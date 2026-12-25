@@ -213,7 +213,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 let devices: Vec<&Backend> = self.shards.iter().map(|shard| &shard.gpu).collect();
                 let outs: Vec<M> = self.shards.iter().map(|shard| shard.work.product.base()).collect();
                 let parts: Vec<P> = self.shards.iter().map(|shard| shard.work.products[buffer].base() as P).collect();
-                ops::sum_devices(&devices, &outs, &parts, summed as u64 * ff)?;
+                let firsts: Vec<u64> = self.shards.iter().map(|shard| shard.rows.ffn.0 as u64).collect();
+                ops::gather_owned(&devices, &outs, &parts, &firsts, summed as u64, self.shards[0].rows.ffn.1 as u64, ff)?;
             }
             for (shard, slots) in self.shards.iter_mut().zip(&acquired) {
                 let work = shard.work.view(first);
@@ -245,6 +246,14 @@ impl<'a, T: Tensors> Engine<'a, T> {
     /// queued before the second's began (the pass then waited for the slower device, ~12 us a
     /// miss later).
     pub(super) fn request_experts(&mut self, layer: usize, experts: &[usize]) -> Result<()> {
+        let heads = self.request_experts_heads(layer, experts);
+        let tails = self.request_experts_tails();
+        heads.and(tails)
+    }
+
+    /// Queue the gate/up fills of `experts` on every device (leaving their down uploads deferred
+    /// for [`request_experts_tails`](Self::request_experts_tails) so GPU work can launch first).
+    pub(super) fn request_experts_heads(&mut self, layer: usize, experts: &[usize]) -> Result<()> {
         let mut failure = None;
         let mut more = false;
         for shard in &mut self.shards {
@@ -268,6 +277,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
             }
         }
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Finish a request begun with [`request_experts_heads`](Self::request_experts_heads): record
+    /// the gate/up completion mark and queue the deferred down uploads on every device.
+    pub(super) fn request_experts_tails(&mut self) -> Result<()> {
+        let mut failure = None;
         for shard in &mut self.shards {
             if let Err(error) = shard.experts.request_end(&mut shard.gpu) {
                 failure.get_or_insert(error);
@@ -293,20 +309,36 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let bases = |list: &[usize], slots: &[Buffer]| -> Vec<u64> {
             routes.iter().map(|&expert| list.binary_search(&(expert as usize)).map_or(0, |at| slots[at].base() as u64)).collect()
         };
-        self.request_experts(layer, misses)?;
+        // For rows <= 3 (1-2 misses/layer), queue miss gate/up DMAs first and immediately launch
+        // hits' gate/up while queuing miss down DMAs in parallel; for rows >= 4 (3+ misses/layer),
+        // queue full head+tail DMAs upfront so await_rest never stalls behind a delayed down DMA.
+        let split_tails = rows <= 3;
+        if split_tails {
+            if let Err(error) = self.request_experts_heads(layer, misses) {
+                let _ = self.request_experts_tails();
+                return Err(error);
+            }
+        } else {
+            self.request_experts(layer, misses)?;
+        }
         self.mark("misses requested")?;
         let mut held = Vec::with_capacity(self.shards.len());
         self.stamp(layer, rows, Stamp::ExpertsStart)?;
-        for shard in &mut self.shards {
-            let slots = shard.experts.acquire(&mut shard.gpu, layer, hits)?;
-            check_slots(shard, layer, hits, &slots, expert_bytes, false)?;
-            let work = shard.work.view(first);
-            let split = if self.link_pass { shard.rows.sending_product(ACTIVATIONS, 0, true) } else { shard.rows.split(1) };
-            shard.gpu.experts(Some(&bases(hits, &slots)), slots[0].bytes, offsets, kinds, w, ff, rows as u64, k as u64, work.x.base(), 0,
-                              Some(work.weights.base()), hp.layers[layer].clamp_routed, true, work.products[0].base(),
-                              work.parts[1].base(), 0, Some(split))?;
-            held.push(slots);
-        }
+        let hits_launched: Result<()> = (|| {
+            for shard in &mut self.shards {
+                let slots = shard.experts.acquire(&mut shard.gpu, layer, hits)?;
+                check_slots(shard, layer, hits, &slots, expert_bytes, false)?;
+                let work = shard.work.view(first);
+                let split = if self.link_pass { shard.rows.sending_product(ACTIVATIONS, 0, true) } else { shard.rows.split(1) };
+                shard.gpu.experts(Some(&bases(hits, &slots)), slots[0].bytes, offsets, kinds, w, ff, rows as u64, k as u64, work.x.base(), 0,
+                                  Some(work.weights.base()), hp.layers[layer].clamp_routed, true, work.products[0].base(),
+                                  work.parts[1].base(), 0, Some(split))?;
+                held.push(slots);
+            }
+            Ok(())
+        })();
+        let tails = if split_tails { self.request_experts_tails() } else { Ok(()) };
+        hits_launched.and(tails)?;
         self.stamp(layer, rows, Stamp::HitsDone)?;
         self.mark("hits' gate/up")?;
         let mut every = Vec::with_capacity(self.shards.len());
@@ -343,7 +375,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let devices: Vec<&Backend> = self.shards.iter().map(|shard| &shard.gpu).collect();
             let outs: Vec<M> = self.shards.iter().map(|shard| shard.work.product.base()).collect();
             let parts: Vec<P> = self.shards.iter().map(|shard| shard.work.products[0].base() as P).collect();
-            ops::sum_devices(&devices, &outs, &parts, (routed_rows + rows) as u64 * ff)?;
+            let firsts: Vec<u64> = self.shards.iter().map(|shard| shard.rows.ffn.0 as u64).collect();
+            ops::gather_owned(&devices, &outs, &parts, &firsts, (routed_rows + rows) as u64, self.shards[0].rows.ffn.1 as u64, ff)?;
         }
         self.stamp(layer, rows, Stamp::ActivationsSummed)?;
         for (((shard, (both, slot_bytes)), held), filled) in self.shards.iter_mut().zip(&every).zip(&held).zip(&filled) {
@@ -412,7 +445,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         // The shared expert over every row (its down writes this device's columns of the output).
         let (clamp_shared, clamp_routed) = (hp.layers[layer].clamp_shared, hp.layers[layer].clamp_routed);
         for shard in &mut self.shards {
-            let (work, scratch, shared) = (shard.work.view(first), shard.scratch, shard.shared[&layer]);
+            let (work, scratch, shared) = (shard.work.view(first), shard.active_scratch(), shard.shared[&layer]);
             let (f0, fs) = shard.rows.ffn;
             let role = |r: usize, end: u64| shared.buffer.slice(shared.offsets[r], end - shared.offsets[r]);
             let (gate, up) = (role(0, shared.offsets[1]), role(1, shared.offsets[2]));
@@ -446,7 +479,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let firsts: Vec<u64> = self.shards.iter().map(|shard| shard.rows.ffn.0 as u64).collect();
             ops::gather_columns(&devices, &outs, &parts, &firsts, rows as u64, self.shards[0].rows.ffn.1 as u64, ff as u64)?;
             for shard in &mut self.shards {
-                let (work, scratch, shared) = (shard.work.view(first), shard.scratch, shard.shared[&layer]);
+                let (work, scratch, shared) = (shard.work.view(first), shard.active_scratch(), shard.shared[&layer]);
                 let (h0, hs) = shard.rows.hidden;
                 let down = shared.buffer.slice(shared.offsets[2], shared.buffer.bytes - shared.offsets[2]);
                 shard.gpu.linear_gemm_half(&down, shared.kinds[2], hs as u64, ff as u64, 0, work.ah.base() as P, rows as u64,
@@ -455,7 +488,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         } else {
             self.sum_activations(rows)?;
             for shard in &mut self.shards {
-                let (work, scratch, shared) = (shard.work.view(first), shard.scratch, shard.shared[&layer]);
+                let (work, scratch, shared) = (shard.work.view(first), shard.active_scratch(), shard.shared[&layer]);
                 let (h0, hs) = shard.rows.hidden;
                 let down = shared.buffer.slice(shared.offsets[2], shared.buffer.bytes - shared.offsets[2]);
                 let (input, target) = (if split { work.act_sum } else { work.act }, if split { work.parts[1] } else { work.out });
@@ -548,7 +581,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                                work.route_weights.at(base), work.ph.base())?;
                     continue;
                 }
-                let scratch = moe::Scratch { gemm: &shard.scratch, half_gemm, input: &work.xe, gate: &work.gate, up: &work.up, output: &work.y };
+                let active_scratch = shard.active_scratch();
+                let scratch = moe::Scratch { gemm: &active_scratch, half_gemm, input: &work.xe, gate: &work.gate, up: &work.up, output: &work.y };
                 for (span, slot) in wave.iter().zip(slots) {
                     moe::gate_up(&mut shard.gpu, slot, &shape, &scratch, work.x.base(), rows, work.route_rows.at(span.first),
                                  work.route_weights.at(span.first), span.routes, clamp_routed, work.act.at((span.first - base) * ff))?;
@@ -593,7 +627,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         }
                     }
                 } else {
-                    let scratch = moe::Scratch { gemm: &shard.scratch, half_gemm, input: &work.xe, gate: &work.gate, up: &work.up, output: &work.y };
+                    let active_scratch = shard.active_scratch();
+                let scratch = moe::Scratch { gemm: &active_scratch, half_gemm, input: &work.xe, gate: &work.gate, up: &work.up, output: &work.y };
                     for (span, slot) in wave.iter().zip(slots) {
                         moe::down(&mut shard.gpu, slot, &shape, &scratch, input.at((span.first - base) * ff), span.routes,
                                   work.route_rows.at(span.first), target.base(), rows)?;

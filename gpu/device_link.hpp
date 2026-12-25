@@ -223,6 +223,208 @@ int sd_op_link_sum(void* handle, const float* part, uint64_t count, float* out, 
     SD_OP_END
 }
 
+// Disjoint-half column gather over SumLink: sends only this device's `share` columns per row into the peer's inbox,
+// writes this device's columns directly into local `out` before waiting, then unpacks the peer's columns after the flag.
+__global__ void link_pack_owned_kernel(const float* part, size_t rows, size_t my_first, size_t share, size_t full,
+                                       float* peer_inbox, float* out, const uint32_t* state, size_t capacity) {
+    SD_KERNEL_ACQUIRE;
+    const size_t slot = size_t((state[0] + 1) & 1) * capacity;
+    const size_t half_count = rows * share;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < half_count; i += size_t(gridDim.x) * blockDim.x) {
+        const size_t r = i / share, c = i - r * share;
+        const size_t at = r * full + my_first + c;
+        const float v = part[at];
+        peer_inbox[slot + i] = v;
+        out[at] = v;
+    }
+}
+__global__ void link_unpack_owned_kernel(size_t rows, size_t peer_first, size_t share, size_t full,
+                                         const uint32_t* state, const float* inbox, size_t capacity, float* out) {
+    SD_KERNEL_ACQUIRE;
+    const size_t slot = size_t(state[0] & 1) * capacity;
+    const size_t half_count = rows * share;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < half_count; i += size_t(gridDim.x) * blockDim.x) {
+        const size_t r = i / share, c = i - r * share;
+        out[r * full + peer_first + c] = link_load(inbox + slot + i);
+    }
+}
+#if defined(__HIPCC__)
+__global__ void link_gather_owned_kernel(const float* part, size_t rows, size_t my_first, size_t peer_first, size_t share, size_t full,
+                                         uint32_t* state, uint32_t* peer_flag, float* peer_inbox, const float* inbox, size_t capacity,
+                                         uint64_t timeout, float* out) {
+    SD_KERNEL_ACQUIRE;
+    __shared__ uint32_t sent;
+    const uint32_t next = state[0] + 1;
+    const size_t slot = size_t(next & 1) * capacity;
+    const size_t half_count = rows * share;
+    const bool wide64 = ((share & 1) == 0) && ((full & 1) == 0) && ((my_first & 1) == 0) && ((peer_first & 1) == 0)
+        && ((uintptr_t(part) & 7) == 0) && ((uintptr_t(out) & 7) == 0)
+        && ((uintptr_t(peer_inbox + slot) & 7) == 0) && ((uintptr_t(inbox + slot) & 7) == 0);
+    if (wide64) {
+        const uint32_t share2 = uint32_t(share >> 1), full2 = uint32_t(full >> 1);
+        const uint32_t my2 = uint32_t(my_first >> 1);
+        const uint32_t half2 = uint32_t(half_count >> 1);
+        const uint64_t* part64 = reinterpret_cast<const uint64_t*>(part);
+        uint64_t* peer64 = reinterpret_cast<uint64_t*>(peer_inbox + slot);
+        uint64_t* out64 = reinterpret_cast<uint64_t*>(out);
+        for (uint32_t i = threadIdx.x; i < half2; i += blockDim.x) {
+            const uint32_t r = i / share2, c = i - r * share2;
+            const size_t at = size_t(r) * full2 + my2 + c;
+            const uint64_t v = part64[at];
+            link_send64(peer64 + i, v);
+            out64[at] = v;
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < half_count; i += blockDim.x) {
+            const size_t r = i / share, c = i - r * share;
+            const size_t at = r * full + my_first + c;
+            const float v = part[at];
+            __hip_atomic_store(peer_inbox + slot + i, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            out[at] = v;
+        }
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (!threadIdx.x) {
+        sent = next;
+        state[0] = sent;
+        __threadfence_system();
+        peer_store(peer_flag, sent);
+        const uint64_t start = peer_clock();
+        while (int32_t(peer_load(state + 1) - sent) < 0) {
+            if (peer_clock() - start > timeout) { state[2] = sent; break; }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+    if (wide64) {
+        const uint32_t share2 = uint32_t(share >> 1), full2 = uint32_t(full >> 1);
+        const uint32_t peer2 = uint32_t(peer_first >> 1);
+        const uint32_t half2 = uint32_t(half_count >> 1);
+        const uint64_t* in64 = reinterpret_cast<const uint64_t*>(inbox + slot);
+        uint64_t* out64 = reinterpret_cast<uint64_t*>(out);
+        for (uint32_t i = threadIdx.x; i < half2; i += blockDim.x) {
+            const uint32_t r = i / share2, c = i - r * share2;
+            out64[size_t(r) * full2 + peer2 + c] = link_load64(in64 + i);
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < half_count; i += blockDim.x) {
+            const size_t r = i / share, c = i - r * share;
+            out[r * full + peer_first + c] = link_load(inbox + slot + i);
+        }
+    }
+}
+
+__global__ void link_gather_owned_grid_kernel(const float* part, size_t rows, size_t my_first, size_t peer_first, size_t share, size_t full,
+                                              uint32_t* state, uint32_t* peer_flag, float* peer_inbox, const float* inbox, size_t capacity,
+                                              uint64_t timeout, float* out) {
+    SD_KERNEL_ACQUIRE;
+    __shared__ uint32_t sent;
+    if (!threadIdx.x) sent = state[0] + 1;
+    __syncthreads();
+    const uint32_t next = sent;
+    const size_t slot = size_t(next & 1) * capacity, step = size_t(gridDim.x) * blockDim.x;
+    const size_t first = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t half_count = rows * share;
+    const bool wide64 = ((share & 1) == 0) && ((full & 1) == 0) && ((my_first & 1) == 0) && ((peer_first & 1) == 0)
+        && ((uintptr_t(part) & 7) == 0) && ((uintptr_t(out) & 7) == 0)
+        && ((uintptr_t(peer_inbox + slot) & 7) == 0) && ((uintptr_t(inbox + slot) & 7) == 0);
+    if (wide64) {
+        const uint32_t share2 = uint32_t(share >> 1), full2 = uint32_t(full >> 1);
+        const uint32_t my2 = uint32_t(my_first >> 1);
+        const uint32_t half2 = uint32_t(half_count >> 1);
+        const uint64_t* part64 = reinterpret_cast<const uint64_t*>(part);
+        uint64_t* peer64 = reinterpret_cast<uint64_t*>(peer_inbox + slot);
+        uint64_t* out64 = reinterpret_cast<uint64_t*>(out);
+        for (uint32_t i = uint32_t(first); i < half2; i += uint32_t(step)) {
+            const uint32_t r = i / share2, c = i - r * share2;
+            const size_t at = size_t(r) * full2 + my2 + c;
+            const uint64_t v = part64[at];
+            link_send64(peer64 + i, v);
+            out64[at] = v;
+        }
+    } else {
+        for (size_t i = first; i < half_count; i += step) {
+            const size_t r = i / share, c = i - r * share;
+            const size_t at = r * full + my_first + c;
+            const float v = part[at];
+            __hip_atomic_store(peer_inbox + slot + i, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            out[at] = v;
+        }
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (!threadIdx.x) {
+        if (atomicAdd(state + 3, 1u) == gridDim.x - 1) {
+            state[3] = 0;
+            state[0] = next;
+            __threadfence_system();
+            peer_store(peer_flag, next);
+        }
+        const uint64_t start = peer_clock();
+        while (int32_t(peer_flag_load(state + 1) - next) < 0) {
+            if (peer_clock() - start > timeout) { state[2] = next; break; }
+            __builtin_amdgcn_s_sleep(1);
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    }
+    __syncthreads();
+    if (wide64) {
+        const uint32_t share2 = uint32_t(share >> 1), full2 = uint32_t(full >> 1);
+        const uint32_t peer2 = uint32_t(peer_first >> 1);
+        const uint32_t half2 = uint32_t(half_count >> 1);
+        const uint64_t* in64 = reinterpret_cast<const uint64_t*>(inbox + slot);
+        uint64_t* out64 = reinterpret_cast<uint64_t*>(out);
+        for (uint32_t i = uint32_t(first); i < half2; i += uint32_t(step)) {
+            const uint32_t r = i / share2, c = i - r * share2;
+            out64[size_t(r) * full2 + peer2 + c] = link_load64(in64 + i);
+        }
+    } else {
+        for (size_t i = first; i < half_count; i += step) {
+            const size_t r = i / share, c = i - r * share;
+            out[r * full + peer_first + c] = link_load(inbox + slot + i);
+        }
+    }
+}
+#endif
+
+extern "C" int sd_op_link_gather_owned(void* handle, const float* part, uint64_t rows, uint64_t my_first, uint64_t peer_first,
+                                       uint64_t share, uint64_t full, float* out) {
+    SD_OP_BEGIN
+    SumLink& link = value.sums;
+    const size_t half_count = size_t(rows * share);
+    if (!link.peer || !half_count || half_count > link.capacity) throw std::runtime_error("invalid Straydog linked gather");
+#if defined(__HIPCC__)
+    if (half_count <= link_single_floats) {
+        link_gather_owned_kernel<<<1, 1024, 0, value.stream>>>(part, size_t(rows), size_t(my_first), size_t(peer_first), size_t(share),
+                                                               size_t(full), link.state, link.peer_flag, link.peer_inbox, link.inbox,
+                                                               link.capacity, value.await_timeout, out);
+        check(hipGetLastError());
+        return 0;
+    }
+    if (half_count <= link_grid_floats) {
+        const size_t room = std::max<size_t>(size_t(value.compute_units) / 2, 1);
+        const size_t work = ((share & 1) == 0 && (full & 1) == 0 && (my_first & 1) == 0 && (peer_first & 1) == 0) ? (half_count >> 1) : half_count;
+        const unsigned blocks = unsigned(std::min<size_t>({(work + 255) / 256, link_grid_blocks, room}));
+        link_gather_owned_grid_kernel<<<blocks, 256, 0, value.stream>>>(part, size_t(rows), size_t(my_first), size_t(peer_first), size_t(share),
+                                                                        size_t(full), link.state, link.peer_flag, link.peer_inbox, link.inbox,
+                                                                        link.capacity, value.await_timeout, out);
+        check(hipGetLastError());
+        return 0;
+    }
+#endif
+    const unsigned blocks = unsigned(std::min<size_t>((half_count + 255) / 256, 1024));
+    link_pack_owned_kernel<<<blocks, 256, 0, value.stream>>>(part, size_t(rows), size_t(my_first), size_t(share), size_t(full),
+                                                             link.peer_inbox, out, link.state, link.capacity);
+    check(hipGetLastError());
+    link_signal_kernel<<<1, 1, 0, value.stream>>>(link.state, link.peer_flag, value.await_timeout);
+    check(hipGetLastError());
+    link_unpack_owned_kernel<<<blocks, 256, 0, value.stream>>>(size_t(rows), size_t(peer_first), size_t(share), size_t(full),
+                                                               link.state, link.inbox, link.capacity, out);
+    flush_if_not_capturing(value);
+    SD_OP_END
+}
+
 int sd_link_skew(void* handle, uint64_t microseconds) {
     try {
         Device& value = device(handle);

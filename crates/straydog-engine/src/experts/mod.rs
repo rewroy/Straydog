@@ -357,6 +357,35 @@ fn lrfu_order(score: f64) -> u64 {
 }
 
 impl DeviceExperts {
+    /// Relative VRAM slot weight per class (in tenths of a layer). In deep MoE models (>= 16
+    /// routed layers with multiple size classes), layer 0 sits right after token embeddings before
+    /// contextual attention concentrates routing (21.9% miss vs 8.4–12.2% on layers 1..39 in
+    /// DeepSeek-V4.1) and the final 5 output-facing layers also show elevated routing entropy
+    /// (12.2% miss vs 8.4% in middle layers), so weight layer 0 at 1.6x and the final 5 layers at 1.2x.
+    fn vram_weights(class_of: &[Option<usize>], classes: usize) -> Vec<u64> {
+        let total_layers = class_of.iter().flatten().count();
+        let mut weights = vec![0u64; classes];
+        let mut seen = 0usize;
+        for (layer, class) in class_of.iter().enumerate() {
+            if let Some(index) = *class {
+                let w = if total_layers >= 16 && classes > 1 {
+                    if layer == 0 {
+                        16
+                    } else if seen >= total_layers - 5 {
+                        12
+                    } else {
+                        10
+                    }
+                } else {
+                    10
+                };
+                weights[index] += w;
+                seen += 1;
+            }
+        }
+        weights
+    }
+
     /// VRAM worth `slots` of the largest experts on this device, and `host_budget` bytes of host
     /// tier, both shared among the layers.
     pub fn new(gpu: &mut Backend, layout: Arc<Layout>, reader: Arc<Reader>, slots: usize, host_budget: u64)
@@ -369,7 +398,7 @@ impl DeviceExperts {
             return Err("an expert store needs at least 16 VRAM slots and a layer of experts".into());
         }
         let vram_budget = largest * slots as u64;
-        Self::build(gpu, layout, reader, host_budget, &|share, layers, vram_bytes| ((vram_budget * share / layers) / vram_bytes).max(16) as usize)
+        Self::build(gpu, layout, reader, host_budget, &|_, weight, total_weight, vram_bytes| ((vram_budget * weight / total_weight) / vram_bytes).max(16) as usize)
     }
 
     /// A store with VRAM slots for every expert of its layers (`experts` a layer) and each size
@@ -379,7 +408,7 @@ impl DeviceExperts {
         if experts == 0 || Self::sizes(&layout.layers, &|_, _, bytes| bytes).iter().flatten().next().is_none() {
             return Err("an expert store needs a layer of experts".into());
         }
-        Self::build(gpu, layout, reader, 0, &|share, _, _| share as usize * experts + MAX_RESERVE)
+        Self::build(gpu, layout, reader, 0, &|share, _, _, _| share as usize * experts + MAX_RESERVE)
     }
 
     /// The VRAM bytes [`resident`](Self::resident) takes for these layers' roles, `experts` a layer.
@@ -410,9 +439,9 @@ impl DeviceExperts {
         })).collect()
     }
 
-    /// A class per experts' size, each with `count(its layers, all layers, its slot bytes)` VRAM
-    /// slots, and its layers' share of `host_budget`.
-    fn build(gpu: &mut Backend, layout: Arc<Layout>, reader: Arc<Reader>, host_budget: u64, count: &dyn Fn(u64, u64, u64) -> usize)
+    /// A class per experts' size, each with `count(its layers, its VRAM weight, total VRAM weight,
+    /// its slot bytes)` VRAM slots, and its layers' share of `host_budget`.
+    fn build(gpu: &mut Backend, layout: Arc<Layout>, reader: Arc<Reader>, host_budget: u64, count: &dyn Fn(u64, u64, u64, u64) -> usize)
              -> Result<DeviceExperts> {
         let sizes = Self::sizes(&layout.layers, &|layer, role, bytes| layout.kept(layer, role, bytes));
         let mut distinct: Vec<(u64, u64)> = sizes.iter().flatten().copied().collect();
@@ -430,9 +459,11 @@ impl DeviceExperts {
         };
         let class_of: Vec<Option<usize>> = sizes.iter()
             .map(|size| size.map(|size| distinct.iter().position(|&other| other == size).unwrap())).collect();
-        let layers = class_of.iter().flatten().count() as u64;
         let shares: Vec<u64> = (0..distinct.len()).map(|index| class_of.iter().filter(|class| **class == Some(index)).count() as u64).collect();
-        let counts: Vec<usize> = distinct.iter().zip(&shares).map(|(&(vram_bytes, _), &share)| count(share, layers, vram_bytes)).collect();
+        let weights = Self::vram_weights(&class_of, distinct.len());
+        let total_weight: u64 = weights.iter().sum();
+        let counts: Vec<usize> = distinct.iter().enumerate()
+            .map(|(index, &(vram_bytes, _))| count(shares[index], weights[index], total_weight, vram_bytes)).collect();
         let budgets = host_shares(&distinct, &shares, &counts, layout.capacity_experts() as u64, host_budget, staging);
         let mut classes = Vec::new();
         let mut all_slots = Vec::new();
@@ -895,31 +926,35 @@ impl DeviceExperts {
             }
         }
         // (an acquire of the gates and ups first takes its misses' downs after all of them, as a
-        // request does)
-        self.deferring = first;
-        let filled = (|| {
-            for (index, &expert) in experts.iter().enumerate() {
-                if slots[index] == usize::MAX {
-                    // (a repeated expert finds the slot its first occurrence filled)
-                    let key = (layer as u32, expert as u32);
-                    let slot = match self.map.get(&key) {
-                        Some(&slot) => slot,
-                        None => {
-                            if !requested.contains(&key) {
-                                self.note_use(key, false);
+        // request does; if a caller already has deferred request tails in flight and every expert
+        // here is a hit, leave those tails for request_end so GPU compute can launch first)
+        let missing = slots.iter().any(|&slot| slot == usize::MAX);
+        if missing {
+            self.deferring = first;
+            let filled = (|| {
+                for (index, &expert) in experts.iter().enumerate() {
+                    if slots[index] == usize::MAX {
+                        // (a repeated expert finds the slot its first occurrence filled)
+                        let key = (layer as u32, expert as u32);
+                        let slot = match self.map.get(&key) {
+                            Some(&slot) => slot,
+                            None => {
+                                if !requested.contains(&key) {
+                                    self.note_use(key, false);
+                                }
+                                self.fill(gpu, key, true, CHUNK)?
                             }
-                            self.fill(gpu, key, true, CHUNK)?
-                        }
-                    };
-                    self.hold(slot);
-                    slots[index] = slot;
+                        };
+                        self.hold(slot);
+                        slots[index] = slot;
+                    }
                 }
-            }
-            Ok(())
-        })();
-        self.deferring = false;
-        let tails = self.upload_tails(gpu);
-        filled.and(tails)?;
+                Ok(())
+            })();
+            self.deferring = false;
+            let tails = self.upload_tails(gpu);
+            filled.and(tails)?;
+        }
         // This layer's prefetches it did not take: reads not yet started are skipped, so the
         // drive's time goes to what passes need. While streaming a layer across waves, guesses
         // for this layer may belong to a later wave and are cancelled at set_streaming(false).
@@ -1109,8 +1144,7 @@ impl DeviceExperts {
         let number = self.regions;
         self.regions += 1;
         let made = self.lent.len();
-        let shares: Vec<u64> = (0..self.classes.len())
-            .map(|class| self.class_of.iter().filter(|other| **other == Some(class)).count() as u64).collect();
+        let shares = Self::vram_weights(&self.class_of, self.classes.len());
         let mut taken = vec![0u64; self.classes.len()];
         let mut at = 0u64;
         while let Some(class) = (0..self.classes.len()).filter(|&class| shares[class] > 0)
