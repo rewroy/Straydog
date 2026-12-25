@@ -14,6 +14,7 @@ pub mod prefix;
 pub mod prefix_store;
 pub mod progress;
 pub mod runtime;
+pub mod scheduler;
 pub mod setup;
 pub mod worker;
 mod behind;

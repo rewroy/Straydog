@@ -44,8 +44,7 @@ struct Mock {
 impl Mock {
     fn new(scripts: Vec<Script>) -> Arc<Mock> {
         Arc::new(Mock {
-            state: Mutex::new(EngineState::Ready { context: 131072, speculative: 0, processing: false,
-                                                   placement: json!({"resident": true}) }),
+            state: Mutex::new(EngineState::ready_single(131072, 0, false, json!({"resident": true}))),
             scripts: Mutex::new(scripts.into()),
             requests: Mutex::new(Vec::new()),
             interrupts: Arc::new(AtomicUsize::new(0)),
@@ -577,7 +576,7 @@ async fn a_reply_asked_with_no_reasoning_keeps_the_thinking_request() {
     assert_eq!(pyjson::dumps(&qwen_asking), pyjson::dumps(&qwen).strip_suffix('}').unwrap().to_string() + r#", "reasoning": false}"#);
     assert_eq!(qwen_written["content"].as_str(), Some("Written."));
     let mock = Mock::new(vec![]);
-    mock.set_state(EngineState::Ready { context: 65536, speculative: 0, processing: false, placement: json!({}) });
+    mock.set_state(EngineState::ready_single(65536, 0, false, json!({})));
     let (_, props) = fetch(router(mock.clone(), ApiConfig { markup: Markup::Dsml, ..config() }), get("/props")).await;
     assert_eq!(props["reasoning_off"], true);
     let (status, body) = fetch(router(mock, ApiConfig { markup: Markup::Dsml, ..config() }), chat(ask(json!({"straydog": {"reasoning": 0}})).to_string())).await;
@@ -891,8 +890,8 @@ async fn health_and_models_follow_the_engine() {
         assert_eq!(fetch(app(&mock), get(path)).await, refused(503, "unavailable_error", "Loading model"), "{path}");
     }
 
-    mock.set_state(EngineState::Ready { context: 131072, speculative: 3, processing: true,
-                                        placement: json!({"resident": true, "host_kv": false, "system_after_first": false}) });
+    mock.set_state(EngineState::ready_single(131072, 3, true,
+                                             json!({"resident": true, "host_kv": false, "system_after_first": false})));
     assert_eq!(fetch(app(&mock), get("/health")).await, (StatusCode::OK, json!({"status": "ok"})));
     let (_, models) = fetch(app(&mock), get("/v1/models")).await;
     assert_eq!(models["data"][0]["meta"], json!({"n_ctx": 131072, "quantization": "IQ3_S", "ready": true, "vision": false, "suppress": ["not_cp932_han"],
@@ -909,6 +908,32 @@ async fn health_and_models_follow_the_engine() {
                              "suppress": ["not_cp932_han"], "tool_writing": true, "reasoning_off": true, "image_digests": true, "latest_reminder": false,
                              "system_after_first": false, "build_info": concat!("straydog-", env!("CARGO_PKG_VERSION")), "is_sleeping": false}));
     assert_eq!(fetch(app(&mock), get("/slots")).await, (StatusCode::OK, json!([slot])));
+
+    // Multi-slot state reports total_slots and per-slot real n_ctx / is_processing.
+    mock.set_state(EngineState::Ready {
+        context: 131072,
+        speculative: 3,
+        processing: true,
+        active: 1,
+        queued: 2,
+        total_slots: 2,
+        effective_parallel: 2,
+        slot_context: 65536,
+        pressure: "none".into(),
+        slot_layout: "fixed_split".into(),
+        concurrency_mode: "timeslice".into(),
+        placement: json!({"resident": true, "host_kv": false, "system_after_first": false}),
+    });
+    let (status, multi_props) = fetch(app(&mock), get("/props")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(multi_props["total_slots"], 2);
+    assert_eq!(multi_props["default_generation_settings"]["n_ctx"], 65536);
+    let (status, multi_slots) = fetch(app(&mock), get("/slots")).await;
+    assert_eq!(status, StatusCode::OK);
+    let arr = multi_slots.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!((arr[0]["id"].as_u64(), arr[0]["n_ctx"].as_u64(), arr[0]["is_processing"].as_bool()), (Some(0), Some(65536), Some(true)));
+    assert_eq!((arr[1]["id"].as_u64(), arr[1]["n_ctx"].as_u64(), arr[1]["is_processing"].as_bool()), (Some(1), Some(65536), Some(false)));
 
     mock.set_state(EngineState::Failed("the GPU stopped responding".into()));
     let mut failed = refused(500, "server_error", "the GPU stopped responding");
@@ -941,7 +966,7 @@ async fn loading_and_busy_engines_answer_503() {
     assert_eq!(complete(&mock, ask(json!({}))).await, refused(503, "unavailable_error", "the worker exited"));
     assert!(mock.requests().is_empty());
 
-    mock.set_state(EngineState::Ready { context: 131072, speculative: 0, processing: false, placement: json!({}) });
+    mock.set_state(EngineState::ready_single(131072, 0, false, json!({})));
     let busy = refused(503, "server_busy", "Straydog generation queue is full");
     assert_eq!(complete(&mock, ask(json!({}))).await, busy);
     let restarting = refused(503, "unavailable_error", "Straydog is restarting");
@@ -1037,9 +1062,9 @@ async fn a_dsml_model_gets_its_own_levels_card_and_tool_calls() {
     let mock = Mock::new(vec![Script::Events(vec![delta("Need the file; after `</think>`"), delta(" the answer."), reasoning_end(),
                                                   delta(first), delta(rest), done("stop")]),
                               Script::Events(vec![delta("Hi"), done("stop")])]);
-    mock.set_state(EngineState::Ready { context: 65536, speculative: 0, processing: false,
-                                        placement: json!({"sampling": {"temperature": 1.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0,
-                                                                       "presence_penalty": 0.0}}) });
+    mock.set_state(EngineState::ready_single(65536, 0, false,
+                                             json!({"sampling": {"temperature": 1.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0,
+                                                                 "presence_penalty": 0.0}})));
     let app = || router(mock.clone(), ApiConfig { markup: Markup::Dsml, ..config() });
     let (status, body) = fetch(app(), chat(ask(json!({"tools": read_file(), "reasoning_effort": "xhigh", "top_p": 0.9})).to_string())).await;
     assert_eq!(status, StatusCode::OK, "{body}");

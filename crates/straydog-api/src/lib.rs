@@ -55,9 +55,46 @@ pub enum EngineState {
     /// `progress` is shown as is by `/health`.
     Loading { progress: serde_json::Value },
     /// `context` in tokens; `speculative` MTP drafts per step (0: none); `processing` while a
-    /// generation runs or waits. `placement` is shown as is by `/v1/models`.
-    Ready { context: u64, speculative: u64, processing: bool, placement: serde_json::Value },
+    /// generation runs or waits; concurrency fields report active/queued counts, total & effective
+    /// parallel slots, per-slot context limit, pressure state (`"none"` / `"ram"` / `"vram_experts"`),
+    /// slot layout (`"single"` / `"independent_full"` / `"fixed_split"` / `"per_slot_lent"`), and
+    /// execution mode (`"serial"` / `"timeslice"` / `"batched"` / `"multi_instance"`).
+    /// `placement` is shown as is by `/v1/models`.
+    Ready {
+        context: u64,
+        speculative: u64,
+        processing: bool,
+        active: usize,
+        queued: usize,
+        total_slots: usize,
+        effective_parallel: usize,
+        slot_context: u64,
+        pressure: String,
+        slot_layout: String,
+        concurrency_mode: String,
+        placement: serde_json::Value,
+    },
     Failed(String),
+}
+
+impl EngineState {
+    /// Convenience constructor for single-slot serial ready state (used in tests and single-slot fallbacks).
+    pub fn ready_single(context: u64, speculative: u64, processing: bool, placement: serde_json::Value) -> Self {
+        Self::Ready {
+            context,
+            speculative,
+            processing,
+            active: usize::from(processing),
+            queued: 0,
+            total_slots: 1,
+            effective_parallel: 1,
+            slot_context: context,
+            pressure: "none".into(),
+            slot_layout: "single".into(),
+            concurrency_mode: "serial".into(),
+            placement,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,10 +247,9 @@ impl Api {
         }
     }
 
-    /// The engine's one slot as llama-server describes a slot: it answers one request at a
-    /// time, with the server's defaults and no output limit but the context.
-    fn slot(&self) -> Result<serde_json::Value, ApiError> {
-        let (context, speculative, processing) = self.ready()?;
+    /// One slot entry as llama-server describes a slot, with its real `n_ctx` (`slot_context` for
+    /// `FixedSplit`, full `context` otherwise) and processing status.
+    fn slot_at(&self, id: usize, n_ctx: u64, speculative: u64, is_processing: bool) -> serde_json::Value {
         // The defaults of the default reasoning (the card the worker reports, if it does); -1 is
         // llama-server's random seed.
         let sampling = match self.engine.state() {
@@ -222,13 +258,39 @@ impl Api {
             }
             _ => self.config.sampling.resolve(self.config.reasoning_effort != ReasoningEffort::None),
         };
-        Ok(json!({
-            "id": 0, "n_ctx": context, "speculative": speculative > 0, "is_processing": processing,
+        json!({
+            "id": id, "n_ctx": n_ctx, "speculative": speculative > 0, "is_processing": is_processing,
             "params": {"n_predict": -1, "seed": self.config.seed.map_or(-1, |seed| seed as i128),
                        "temperature": sampling.temperature, "top_k": sampling.top_k, "top_p": sampling.top_p,
                        "min_p": sampling.min_p, "presence_penalty": sampling.presence_penalty,
                        "speculative.n_max": speculative},
-        }))
+        })
+    }
+
+    fn slots_info(&self) -> Result<(usize, Vec<serde_json::Value>), ApiError> {
+        match self.engine.state() {
+            EngineState::Ready {
+                context,
+                speculative,
+                processing,
+                active,
+                total_slots,
+                slot_context,
+                ..
+            } => {
+                let total = total_slots.max(1);
+                let n_ctx = if slot_context > 0 { slot_context } else { context };
+                let slots = (0..total)
+                    .map(|id| {
+                        let busy = if total == 1 { processing || active > 0 } else { id < active };
+                        self.slot_at(id, n_ctx, speculative, busy)
+                    })
+                    .collect();
+                Ok((total, slots))
+            }
+            EngineState::Loading { .. } => Err(ApiError::unavailable(LOADING)),
+            EngineState::Failed(message) => Err(ApiError::unavailable(message)),
+        }
     }
 }
 
@@ -395,11 +457,12 @@ async fn models(State(api): State<Arc<Api>>, headers: HeaderMap) -> Result<Json<
     Ok(Json(json!({"object": "list", "data": [model]})))
 }
 
-/// llama-server's `/props`, where its clients read the context (`n_ctx`).
+/// llama-server's `/props`, where its clients read the context (`n_ctx`) and `total_slots`.
 async fn props(State(api): State<Arc<Api>>, headers: HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
     api.authorize(&headers)?;
+    let (total_slots, slots) = api.slots_info()?;
     Ok(Json(json!({
-        "default_generation_settings": api.slot()?, "total_slots": 1, "model_alias": api.config.model_id,
+        "default_generation_settings": slots[0], "total_slots": total_slots, "model_alias": api.config.model_id,
         "modalities": {"vision": api.vision(), "audio": false},
         // (what a chat completion's `suppress` may name)
         "suppress": [NOT_CP932_HAN],
@@ -420,7 +483,8 @@ async fn props(State(api): State<Arc<Api>>, headers: HeaderMap) -> Result<Json<s
 /// llama-server's `/slots`.
 async fn slots(State(api): State<Arc<Api>>, headers: HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
     api.authorize(&headers)?;
-    Ok(Json(json!([api.slot()?])))
+    let (_, slots) = api.slots_info()?;
+    Ok(Json(serde_json::Value::Array(slots)))
 }
 
 /// A client that disconnects drops this handler, or the stream it returned, and with it the

@@ -547,7 +547,7 @@ async function poll() {
     } else {
       const status = await response.json();
       render(status);
-      if (status.engine.activity.live) delay = 500;
+      if (liveList(status.engine.activity.live).length) delay = 500;
     }
   } catch {
     setState("offline", t("offline"));
@@ -565,9 +565,20 @@ function stageText(progress) {
     || progress.stage || "";
 }
 
+function liveList(raw) {
+  if (Array.isArray(raw)) return raw;
+  return raw ? [raw] : [];
+}
+
+function primaryLive(raw) {
+  const list = liveList(raw);
+  return list.length ? list[0] : null;
+}
+
 function render(status) {
   const { now, server, engine, samples: fresh = [] } = status;
-  const live = engine.activity.live;
+  const lives = liveList(engine.activity.live);
+  const live = lives[0] || null;
   clockOffset = now - Date.now() / 1000;
   for (const sample of fresh) {
     if (sample.time <= lastSample) continue;
@@ -619,7 +630,8 @@ function gpuList(engine, host) {
 /// The rate of the running reply, as the server's last sample has it.
 function decodeNow() {
   const rate = samples.at(-1)?.decode;
-  return latest?.engine.activity.live?.tokens > 0 && rate > 0 ? rate : null;
+  const lives = liveList(latest?.engine.activity.live);
+  return lives.some((item) => item.tokens > 0) && rate > 0 ? rate : null;
 }
 // A request that generated at most one token has no decode rate.
 const decodeRate = (entry) => (entry.completion_tokens > 1 ? entry.decode_tokens_per_second : null);
@@ -672,7 +684,7 @@ function renderOverview({ now, server, engine, host }) {
   const ready = engine.ready || {};
   const last = activity.recent.at(-1);
   const lastDecoded = [...activity.recent].reverse().find((entry) => decodeRate(entry) !== null);
-  const live = activity.live;
+  const live = primaryLive(activity.live);
   const rate = decodeNow();
   $("decode-now").textContent = number(rate ?? (lastDecoded ? decodeRate(lastDecoded) : null), 1);
   $("decode-now").parentElement.dataset.live = String(rate !== null);

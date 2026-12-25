@@ -109,41 +109,57 @@ fn unix_now() -> f64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64())
 }
 
-/// The running generation's speed between samples: decode in tokens per second over the
-/// last second, prefill on average since the prompt began (its progress arrives per batch).
+/// Aggregate speed across all currently running generations (`live` array or legacy single object):
+/// decode in tokens per second over the last second, prefill on average since each prompt began.
 #[derive(Default)]
 struct Rates {
-    /// The generation's age, its token count and when that was read.
-    previous: Option<(f64, u64, Instant)>,
-    /// When the prefill began and how far it was then.
-    prefill_start: Option<(Instant, u64)>,
+    /// Per-session `(age_seconds, tokens, at)` and `(prefill_start, base_done)`.
+    sessions: std::collections::HashMap<String, ((f64, u64, Instant), Option<(Instant, u64)>)>,
 }
 
 impl Rates {
     fn update(&mut self, live: &Value) -> (f64, f64) {
-        let Some(seconds) = live["seconds"].as_f64() else {
-            *self = Rates::default();
-            return (0.0, 0.0);
+        let items: Vec<&Value> = match live {
+            Value::Array(arr) => arr.iter().collect(),
+            Value::Object(_) => vec![live],
+            _ => Vec::new(),
         };
-        let (tokens, done) = (live["tokens"].as_u64().unwrap_or(0), live["prefill_done"].as_u64().unwrap_or(0));
-        // A younger generation is a new one.
-        if self.previous.is_some_and(|(age, _, _)| seconds < age) {
-            *self = Rates::default();
+        if items.is_empty() {
+            self.sessions.clear();
+            return (0.0, 0.0);
         }
         let now = Instant::now();
-        let decode = match self.previous {
-            Some((_, before, at)) if tokens > before => (tokens - before) as f64 / now.duration_since(at).as_secs_f64(),
-            _ => 0.0,
-        };
-        let prefill = if tokens == 0 {
-            let (start, base) = *self.prefill_start.get_or_insert((now, done));
-            let elapsed = now.duration_since(start).as_secs_f64();
-            if done > base && elapsed > 0.0 { (done - base) as f64 / elapsed } else { 0.0 }
-        } else {
-            0.0
-        };
-        self.previous = Some((seconds, tokens, now));
-        (decode, prefill)
+        let mut seen = std::collections::HashSet::with_capacity(items.len());
+        let (mut total_decode, mut total_prefill) = (0.0, 0.0);
+        for (idx, item) in items.iter().enumerate() {
+            let Some(seconds) = item["seconds"].as_f64() else { continue };
+            let id = item["id"].as_str().map_or_else(|| format!("#{idx}"), str::to_string);
+            seen.insert(id.clone());
+            let (tokens, done) = (item["tokens"].as_u64().unwrap_or(0), item["prefill_done"].as_u64().unwrap_or(0));
+            let prev = self.sessions.get(&id).copied();
+            let (prev_sample, mut prefill_start) = match prev {
+                Some((sample, ps)) if seconds >= sample.0 => (Some(sample), ps),
+                _ => (None, None),
+            };
+            if let Some((_, before, at)) = prev_sample {
+                if tokens > before {
+                    let dt = now.duration_since(at).as_secs_f64();
+                    if dt > 0.0 {
+                        total_decode += (tokens - before) as f64 / dt;
+                    }
+                }
+            }
+            if tokens == 0 {
+                let (start, base) = *prefill_start.get_or_insert((now, done));
+                let elapsed = now.duration_since(start).as_secs_f64();
+                if done > base && elapsed > 0.0 {
+                    total_prefill += (done - base) as f64 / elapsed;
+                }
+            }
+            self.sessions.insert(id, ((seconds, tokens, now), prefill_start));
+        }
+        self.sessions.retain(|id, _| seen.contains(id));
+        (total_decode, total_prefill)
     }
 }
 

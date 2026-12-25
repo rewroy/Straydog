@@ -122,10 +122,10 @@ impl Overview {
     }
 }
 
-/// What the dashboard shows of the generations: the one running and the latest finished.
+/// What the dashboard shows of the generations: those currently running and the latest finished.
 #[derive(Default)]
 struct Activity {
-    live: Option<Live>,
+    live: Vec<Live>,
     recent: VecDeque<Value>,
     requests: u64,
     failed: u64,
@@ -187,8 +187,9 @@ fn token_experts(timings: &Value) -> Value {
     if any { found.clone() } else { Value::Null }
 }
 
-/// The generation running now.
+/// One running generation.
 struct Live {
+    id: String,
     started: Instant,
     /// Prompt tokens computed and to compute, from the worker's progress events.
     prefill: (u64, u64),
@@ -224,11 +225,22 @@ impl Activity {
     }
 
     fn snapshot_live(&self) -> Value {
-        self.live.as_ref().map_or(Value::Null, |live| {
-            let decoding = live.first_token.map_or(0.0, |first| first.elapsed().as_secs_f64());
-            json!({"seconds": live.started.elapsed().as_secs_f64(), "prefill_done": live.prefill.0,
-                   "prefill_total": live.prefill.1, "tokens": live.tokens, "decode_seconds": decoding})
-        })
+        Value::Array(
+            self.live
+                .iter()
+                .map(|live| {
+                    let decoding = live.first_token.map_or(0.0, |first| first.elapsed().as_secs_f64());
+                    json!({
+                        "id": live.id,
+                        "seconds": live.started.elapsed().as_secs_f64(),
+                        "prefill_done": live.prefill.0,
+                        "prefill_total": live.prefill.1,
+                        "tokens": live.tokens,
+                        "decode_seconds": decoding,
+                    })
+                })
+                .collect(),
+        )
     }
 
     fn snapshot(&self) -> Value {
@@ -1611,7 +1623,8 @@ impl Runtime {
             Phase::Failed(message) => json!({"state": "failed", "error": message}),
         };
         let activity = self.shared.activity.lock().unwrap();
-        let running = usize::from(activity.live.is_some());
+        let running = activity.live.len();
+        snapshot["active"] = running.into();
         snapshot["queued"] = self.shared.jobs.load(Ordering::SeqCst).saturating_sub(running).into();
         snapshot["activity"] = activity.snapshot();
         let overview = self.shared.overview.lock().unwrap();
@@ -1804,7 +1817,7 @@ impl Driver {
         // (a start that ran past --startup-timeout is made once more: on 2026-11-30 a start hung 165 s in its GPU warm-up and failed, and the
         // server stayed down until it was started again by hand, where the next start of the same build was ready in 27 s)
         let mut timed_out_once = false;
-        let mut pending_jobs: VecDeque<Job> = VecDeque::new();
+        let mut pending_jobs = crate::scheduler::PendingQueue::<Job>::new();
         let holders = loop {
             let process = match launched {
                 Ok(process) => process,
@@ -1885,7 +1898,7 @@ impl Driver {
             let _ = save.await;
         }
         // The worker is gone: every queued generation fails instead of waiting forever.
-        for job in pending_jobs.drain(..) {
+        for job in pending_jobs.drain_all() {
             let _ = job.events.send(json!({"event": "error", "message": self.failure(), "fatal": true})).await;
             self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
         }
@@ -1964,13 +1977,14 @@ impl Driver {
         writer: &WriterHandle,
         incoming: &mut mpsc::UnboundedReceiver<Incoming>,
         jobs: &mut mpsc::UnboundedReceiver<Job>,
-        pending_jobs: &mut VecDeque<Job>,
+        pending_jobs: &mut crate::scheduler::PendingQueue<Job>,
         controls: &mut mpsc::UnboundedReceiver<Control>,
         warming: bool,
         mut restoring: Option<tokio::task::JoinHandle<Option<Restored>>>,
     ) -> Served {
         struct ActiveJob {
             body: pyjson::Value,
+            prefix: crate::scheduler::PrefixKey,
             delivery: mpsc::UnboundedSender<Value>,
             forwarding: bool,
             cancel_deadline: Option<Instant>,
@@ -1984,6 +1998,7 @@ impl Driver {
         let mut changed = warming;
         let mut closing = false;
         let mut active_jobs: HashMap<String, ActiveJob> = HashMap::new();
+        let mut recent_prefixes: VecDeque<crate::scheduler::PrefixKey> = VecDeque::new();
         let mut control_waiters: HashMap<String, oneshot::Sender<(Value, Option<Vec<u8>>)>> = HashMap::new();
         let mut control_seq = 0u64;
         let mut save = tokio::time::interval(WARM_SAVE);
@@ -2001,15 +2016,20 @@ impl Driver {
                 }
                 self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
             }
-            self.shared.activity.lock().unwrap().live = None;
+            self.shared.activity.lock().unwrap().live.clear();
             message
         };
 
         loop {
-            // Dispatch ready jobs up to `max_parallel` when idle or slots available.
+            // Dispatch ready jobs up to `max_parallel` using Prefix-aware FIFO (max 3 overtakes).
             while active_jobs.len() < max_parallel {
-                let Some(job) = pending_jobs.pop_front() else { break };
-                if self.shared.cancelled.lock().unwrap().remove(&job.id) {
+                let warm: Vec<crate::scheduler::PrefixKey> = active_jobs
+                    .values()
+                    .map(|j| j.prefix.clone())
+                    .chain(recent_prefixes.iter().cloned())
+                    .collect();
+                let Some((job_id, prefix, job)) = pending_jobs.pop_next(&warm) else { break };
+                if self.shared.cancelled.lock().unwrap().remove(&job_id) {
                     self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
                     continue;
                 }
@@ -2054,7 +2074,8 @@ impl Driver {
                     last_warned = None;
                 }
                 changed = true;
-                self.shared.activity.lock().unwrap().live = Some(Live {
+                self.shared.activity.lock().unwrap().live.push(Live {
+                    id: job.id.clone(),
                     started: Instant::now(),
                     prefill: (0, 0),
                     tokens: 0,
@@ -2065,6 +2086,7 @@ impl Driver {
                     job.id,
                     ActiveJob {
                         body: job.body,
+                        prefix,
                         delivery,
                         forwarding: true,
                         cancel_deadline: None,
@@ -2119,9 +2141,8 @@ impl Driver {
                                     }
                                 }
                                 active.cancel_deadline.get_or_insert(Instant::now() + self.cancel_patience);
-                            } else if let Some(pos) = pending_jobs.iter().position(|j| j.id == id) {
+                            } else if pending_jobs.remove(&id).is_some() {
                                 // Waiting job cancelled immediately (< 100 ms) without touching worker.
-                                pending_jobs.remove(pos);
                                 self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
                             } else {
                                 self.shared.cancelled.lock().unwrap().insert(id);
@@ -2199,7 +2220,7 @@ impl Driver {
                                 tracing::info!("{}", request_summary(&header, client_request_id(body_ref)));
                                 self.prefix.note_done(&header);
                             }
-                            self.observe(&kind, &header);
+                            self.observe(&id, &kind, &header);
                             let fatal = kind == "error" && header["fatal"] == true;
                             let why: String = header["message"]
                                 .as_str()
@@ -2226,11 +2247,14 @@ impl Driver {
                                 }
                             }
                             if terminal {
-                                active_jobs.remove(&id);
-                                self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
-                                if active_jobs.is_empty() {
-                                    self.shared.activity.lock().unwrap().live = None;
+                                if let Some(done_job) = active_jobs.remove(&id) {
+                                    if kind == "done" {
+                                        recent_prefixes.push_front(done_job.prefix);
+                                        recent_prefixes.truncate(4);
+                                    }
                                 }
+                                self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
+                                self.shared.activity.lock().unwrap().live.retain(|live| live.id != id);
                                 if fatal {
                                     let msg = fail_worker(
                                         &mut active_jobs,
@@ -2288,7 +2312,10 @@ impl Driver {
                     }
                 }
                 job = jobs.recv(), if !closing => match job {
-                    Some(job) => pending_jobs.push_back(job),
+                    Some(job) => {
+                        let prefix = crate::scheduler::PrefixKey::from_body(&job.body);
+                        pending_jobs.push(job.id.clone(), prefix, job);
+                    }
                     None => closing = true,
                 },
                 status = child.child.wait() => {
@@ -2799,14 +2826,14 @@ impl Driver {
     }
 
     /// Follow a generation's events for the dashboard.
-    fn observe(&self, kind: &str, event: &Value) {
+    fn observe(&self, id: &str, kind: &str, event: &Value) {
         let mut activity = self.shared.activity.lock().unwrap();
         match kind {
             "done" => activity.record(event),
             "error" => activity.failed += 1,
             _ => {}
         }
-        let Some(live) = activity.live.as_mut() else { return };
+        let Some(live) = activity.live.iter_mut().find(|live| live.id == id) else { return };
         match kind {
             "progress" => live.prefill = (event["done"].as_u64().unwrap_or(0), event["total"].as_u64().unwrap_or(0)),
             "delta" => {
@@ -2860,15 +2887,40 @@ impl Engine for Runtime {
         match &*self.shared.phase.lock().unwrap() {
             Phase::Idle => EngineState::Loading { progress: json!({}) },
             Phase::Loading(progress) => EngineState::Loading { progress: progress.clone() },
-            Phase::Ready(ready) => EngineState::Ready {
-                context: ready["context"].as_u64().unwrap_or(0),
-                speculative: most_drafts(ready),
-                processing: self.shared.jobs.load(Ordering::SeqCst) > 0,
-                placement: json!({"placement": ready["placement"], "speculative_drafts": ready["speculative_drafts"],
-                                  "gpu": ready["gpu"], "sampling": ready["sampling"], "vision": ready["vision"] == true,
-                                  "vision_refusal": ready["vision_refusal"], "latest_reminder": ready["latest_reminder"] == true,
-                                  "system_after_first": ready["system_after_first"].as_bool()}),
-            },
+            Phase::Ready(ready) => {
+                let context = ready["context"].as_u64().unwrap_or(0);
+                let active = self.shared.activity.lock().unwrap().live.len();
+                let total_jobs = self.shared.jobs.load(Ordering::SeqCst);
+                let queued = total_jobs.saturating_sub(active);
+                let total_slots = ready["parallel"].as_u64().map_or(1, |n| (n as usize).max(1));
+                let effective_parallel = ready["effective_parallel"]
+                    .as_u64()
+                    .map_or(total_slots, |n| (n as usize).clamp(1, total_slots));
+                let slot_context = ready["slot_context"].as_u64().filter(|&n| n > 0).unwrap_or(context);
+                let pressure = ready["pressure"].as_str().unwrap_or("none").to_string();
+                let slot_layout = ready["slot_layout"].as_str().unwrap_or("single").to_string();
+                let concurrency_mode = ready["concurrency_mode"]
+                    .as_str()
+                    .unwrap_or(if total_slots > 1 { "timeslice" } else { "serial" })
+                    .to_string();
+                EngineState::Ready {
+                    context,
+                    speculative: most_drafts(ready),
+                    processing: total_jobs > 0,
+                    active,
+                    queued,
+                    total_slots,
+                    effective_parallel,
+                    slot_context,
+                    pressure,
+                    slot_layout,
+                    concurrency_mode,
+                    placement: json!({"placement": ready["placement"], "speculative_drafts": ready["speculative_drafts"],
+                                      "gpu": ready["gpu"], "sampling": ready["sampling"], "vision": ready["vision"] == true,
+                                      "vision_refusal": ready["vision_refusal"], "latest_reminder": ready["latest_reminder"] == true,
+                                      "system_after_first": ready["system_after_first"].as_bool()}),
+                }
+            }
             Phase::Failed(message) => EngineState::Failed(message.clone()),
         }
     }
