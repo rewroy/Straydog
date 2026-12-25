@@ -775,8 +775,12 @@ fn draw_for(sampling: &Sampling, seeds: &mut Rng) -> Option<Draw> {
 /// Feed `tokens` (any count) through `engines` in passes of at most `batch`, each added to `history`;
 /// the logits after the last. Cancelled before any pass (a pass can take many seconds): None, with
 /// the history at what was fed. A failure forgets the sequence.
-fn feed<E: Engines>(engines: &mut E, history: &mut Vec<u32>, batch: usize, tokens: &[u32], cancelled: &dyn Fn() -> bool,
-                    progress: &mut dyn FnMut(usize)) -> Result<Option<Vec<f32>>, String> {
+///
+/// When `capture_at` is `Some(pos)`, [`Engines::capture_at`] is armed immediately before the final
+/// pass only (never across earlier passes) and cleared immediately after that pass finishes.
+fn feed_capturing<E: Engines>(engines: &mut E, history: &mut Vec<u32>, batch: usize, tokens: &[u32],
+                              capture_at: Option<usize>, cancelled: &dyn Fn() -> bool,
+                              progress: &mut dyn FnMut(usize)) -> Result<Option<Vec<f32>>, String> {
     let mut logits = None;
     for (index, piece) in tokens.chunks(batch).enumerate() {
         if cancelled() {
@@ -784,8 +788,15 @@ fn feed<E: Engines>(engines: &mut E, history: &mut Vec<u32>, batch: usize, token
         }
         // (the next pass's drive reads start before this pass, to land while it runs)
         let (first, ahead) = (index * batch, ((index + 2) * batch).min(tokens.len()));
+        let armed = capture_at.is_some() && first + piece.len() == tokens.len();
+        if armed {
+            engines.capture_at(capture_at);
+        }
         let output = if ahead > first + piece.len() { engines.prefetch_ahead(&tokens[first..ahead], piece.len()) } else { Ok(()) }
             .and_then(|()| engines.forward(piece));
+        if armed {
+            engines.capture_at(None);
+        }
         match output {
             Ok(output) => logits = Some(output),
             Err(error) => {
@@ -798,6 +809,11 @@ fn feed<E: Engines>(engines: &mut E, history: &mut Vec<u32>, batch: usize, token
         progress(history.len());
     }
     Ok(logits)
+}
+
+fn feed<E: Engines>(engines: &mut E, history: &mut Vec<u32>, batch: usize, tokens: &[u32], cancelled: &dyn Fn() -> bool,
+                    progress: &mut dyn FnMut(usize)) -> Result<Option<Vec<f32>>, String> {
+    feed_capturing(engines, history, batch, tokens, None, cancelled, progress)
 }
 
 /// Sample from `logits` (after the held sequence, `history`) and continue it: up to `max_new`
@@ -1375,6 +1391,12 @@ impl<E: Engines> Session<E> {
         feed(&mut self.engines, &mut self.history, self.batch, tokens, cancelled, progress)
     }
 
+    /// [`feed_capturing`] the held sequence, arming `capture_at` immediately before the final pass.
+    fn feed_capturing(&mut self, tokens: &[u32], capture_at: Option<usize>, cancelled: &dyn Fn() -> bool,
+                      progress: &mut dyn FnMut(usize)) -> Result<Option<Vec<f32>>, String> {
+        feed_capturing(&mut self.engines, &mut self.history, self.batch, tokens, capture_at, cancelled, progress)
+    }
+
     /// Continue the held sequence over `tokens` (or start anew when they do not extend it) and
     /// sample up to `max_new` tokens, each passed to `emit`; an end token ends it unsent.
     #[allow(clippy::too_many_arguments)]
@@ -1473,11 +1495,12 @@ impl<E: Engines> Session<E> {
             fed = root;
             made_root = Some(root);
         }
-        // (a turn inside the last pass of what is left: that pass keeps the state there, saved after it)
+        // (a turn inside the last pass of what is left: that pass keeps the state there, saved after it;
+        //  arm capture_at immediately before the final pass only so earlier passes stay interruptible)
         let mut captured = None;
         if let Some(start) = self.turn_mark(tokens, fed) {
             let last_pass = fed + (total - fed - 1) / self.batch * self.batch;
-            if self.capture_turns && start > last_pass && start < total && self.engines.capture_at(Some(start)) {
+            if self.capture_turns && start > last_pass && start < total && self.engines.capture_at(None) {
                 captured = Some(start);
             } else {
                 // (a turn where the request resumed, or at the root just saved, takes the state as it is: nothing is read)
@@ -1493,10 +1516,7 @@ impl<E: Engines> Session<E> {
         // (the tokens after a checkpoint saved on the way are a pass of their own, whose experts the pass before had read and
         // given up again: what that pass costs, apart, is what a checkpoint taken inside one pass would save)
         let tail = (fed > reused).then(|| (total - fed, Instant::now(), self.engines.counts()));
-        let read = self.feed(&tokens[fed..], cancelled, &mut |done| progress(done, total));
-        if captured.is_some() {
-            self.engines.capture_at(None);
-        }
+        let read = self.feed_capturing(&tokens[fed..], captured, cancelled, &mut |done| progress(done, total));
         let Some(logits) = read? else {
             return Ok(());
         };
@@ -2626,5 +2646,85 @@ mod tests {
         // Explicit --host-experts always wins.
         let explicit = Settings { host_expert_bytes: Some(gib(90)), ..settings };
         assert_eq!(host_tier_with_available(&explicit, gib(240), gib(50)), gib(90));
+    }
+
+    #[test]
+    fn feed_capturing_arms_capture_at_only_around_final_pass() {
+        #[derive(Default)]
+        struct CaptureToy {
+            inner: Toy,
+            armed: Option<usize>,
+            forward_armed_states: Vec<Option<usize>>,
+            capture_calls: Vec<Option<usize>>,
+            fail_on_pass: Option<usize>,
+            passes: usize,
+        }
+
+        impl Engines for CaptureToy {
+            fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+                let pass = self.passes;
+                self.passes += 1;
+                self.forward_armed_states.push(self.armed);
+                if self.fail_on_pass == Some(pass) {
+                    return Err("injected forward failure".into());
+                }
+                self.inner.forward(tokens)
+            }
+            fn reset(&mut self) {
+                self.inner.reset();
+            }
+            fn counts(&self) -> (u64, u64, u64) {
+                (0, 0, 0)
+            }
+            fn contents(&self) -> Contents {
+                (Vec::new(), Vec::new())
+            }
+            fn warm(&mut self, vram: &[(usize, usize)], host: &[(usize, usize)]) -> Result<(usize, usize, usize), String> {
+                self.inner.warm(vram, host)
+            }
+            fn poll(&mut self) -> Result<usize, String> {
+                Ok(0)
+            }
+            fn devices_per_expert(&self) -> usize {
+                1
+            }
+            fn gpus(&self) -> Vec<&Backend> {
+                Vec::new()
+            }
+            fn settle(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn capture_at(&mut self, position: Option<usize>) -> bool {
+                self.armed = position;
+                self.capture_calls.push(position);
+                true
+            }
+        }
+
+        // 1. Multi-pass prefill (10 tokens, batch 4 -> 3 passes): only pass 2 sees Some(9).
+        let mut toy = CaptureToy { inner: Toy { vocabulary: 8, ..Toy::default() }, ..Default::default() };
+        let mut history = Vec::new();
+        let tokens: Vec<u32> = (1..=10).map(|x| x % 8).collect();
+        let out = feed_capturing(&mut toy, &mut history, 4, &tokens, Some(9), &|| false, &mut |_| {}).unwrap();
+        assert!(out.is_some());
+        assert_eq!(toy.forward_armed_states, vec![None, None, Some(9)]);
+        assert_eq!(toy.capture_calls, vec![Some(9), None]);
+        assert_eq!(toy.armed, None);
+
+        // 2. Cancelled before final pass: capture_at is never armed.
+        let mut toy = CaptureToy { inner: Toy { vocabulary: 8, ..Toy::default() }, ..Default::default() };
+        let mut history = Vec::new();
+        let seen = std::cell::Cell::new(0usize);
+        let out = feed_capturing(&mut toy, &mut history, 4, &tokens, Some(9), &|| seen.get() >= 2, &mut |_| seen.set(seen.get() + 1)).unwrap();
+        assert!(out.is_none());
+        assert_eq!(toy.forward_armed_states, vec![None, None]);
+        assert!(toy.capture_calls.is_empty());
+
+        // 3. Failure during final pass still disarms capture_at(None).
+        let mut toy = CaptureToy { inner: Toy { vocabulary: 8, ..Toy::default() }, fail_on_pass: Some(2), ..Default::default() };
+        let mut history = Vec::new();
+        assert!(feed_capturing(&mut toy, &mut history, 4, &tokens, Some(9), &|| false, &mut |_| {}).is_err());
+        assert_eq!(toy.capture_calls, vec![Some(9), None]);
+        assert_eq!(toy.armed, None);
     }
 }
