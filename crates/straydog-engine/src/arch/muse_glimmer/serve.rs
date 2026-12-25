@@ -17,7 +17,10 @@ use super::engine::{
 use super::{Hparams, EOS, EOT, START};
 use crate::arch::checkpoints::{checkpoint_gib_env, checkpoint_slots, CheckpointSlots};
 pub use crate::arch::checkpoints::{CHECKPOINTS, CHECKPOINT_BYTES};
-use crate::arch::served::{self, DraftTree, Draw, Placed, Proposal, Session, Settings, RESERVE};
+use crate::arch::served::{
+    self, DraftTree, Draw, ParallelMode, Placed, Proposal, Session, Settings, SlotLayout,
+    MAX_AUTO_PARALLEL, MIN_SPLIT_CTX, RESERVE,
+};
 use crate::bundle;
 use crate::experts::{Contents, Counts};
 use crate::gpu::{ledger, Backend};
@@ -117,6 +120,38 @@ impl served::Engines for Engines {
     fn reset(&mut self) {
         self.captured_pos = None;
         self.engine.reset();
+    }
+
+    fn total_slots(&self) -> usize {
+        self.engine.total_slots()
+    }
+
+    fn slot_layout(&self) -> SlotLayout {
+        self.engine.slot_layout()
+    }
+
+    fn slot_context(&self) -> usize {
+        self.engine.slot_context()
+    }
+
+    fn select_slot(&mut self, slot: usize) -> Result<(), String> {
+        self.engine.select_slot(slot)
+    }
+
+    fn reset_slot(&mut self, slot: usize) {
+        self.captured_pos = None;
+        self.engine.reset_slot(slot);
+    }
+
+    fn release_slot(&mut self, slot: usize) -> Result<(), String> {
+        self.captured_pos = None;
+        self.engine.reset_slot(slot);
+        Ok(())
+    }
+
+    fn set_combined_single(&mut self, combined: bool) -> Result<(), String> {
+        self.captured_pos = None;
+        self.engine.set_combined_single(combined)
     }
 
     fn verify_rows(&self) -> usize {
@@ -407,6 +442,57 @@ impl served::Engines for Engines {
         self.checkpoints.insert(slot, snap);
         Ok(pos)
     }
+}
+
+/// Pure Muse-Glimmer S1 slot planner (Design §3.2 & §3.3 (B)):
+/// - `Auto` ONLY permits Tier H1 (`IndependentFull`) up to `MAX_AUTO_PARALLEL` and NEVER selects `FixedSplit`.
+/// - Explicit `--parallel N` prefers H1 (`IndependentFull`), falling back to `FixedSplit` only when
+///   H1 does not fit, the model is full-resident (`!host_kv`), `slot_rows >= MIN_SPLIT_CTX`, and
+///   per-slot SWA/DFlash/Graph headroom fits in `spare_vram`.
+/// - All host-KV or host-FFN-spill configurations stay `Single`.
+pub(crate) fn plan_muse_parallel(
+    mode: ParallelMode,
+    context: usize,
+    is_resident: bool,
+    host_kv: bool,
+    spare_vram: u64,
+    one_slot_vram: u64,
+    split_extra_vram: u64,
+) -> (usize, SlotLayout, usize) {
+    if !is_resident || host_kv {
+        return (1, SlotLayout::Single, context);
+    }
+    let cap = match mode {
+        ParallelMode::Single => return (1, SlotLayout::Single, context),
+        ParallelMode::Auto => MAX_AUTO_PARALLEL,
+        ParallelMode::Fixed(n) if n <= 1 => return (1, SlotLayout::Single, context),
+        ParallelMode::Fixed(n) => n,
+    };
+    if one_slot_vram > 0 && spare_vram >= one_slot_vram {
+        let extra = (spare_vram / one_slot_vram) as usize;
+        let n = 1usize.saturating_add(extra).min(cap);
+        if n >= 2 {
+            return (n, SlotLayout::IndependentFull, context);
+        }
+    }
+    // `Auto` MUST NEVER choose `FixedSplit` (Design §3.2 P0-1).
+    if matches!(mode, ParallelMode::Auto) {
+        return (1, SlotLayout::Single, context);
+    }
+    let max_by_ctx = context / MIN_SPLIT_CTX;
+    let max_by_vram = if split_extra_vram > 0 {
+        1usize.saturating_add((spare_vram / split_extra_vram) as usize)
+    } else {
+        cap
+    };
+    let n = cap.min(max_by_ctx).min(max_by_vram);
+    if n >= 2 {
+        let slot_rows = (context / n) & !31;
+        if slot_rows >= MIN_SPLIT_CTX {
+            return (n, SlotLayout::FixedSplit, slot_rows);
+        }
+    }
+    (1, SlotLayout::Single, context)
 }
 
 fn pick_batch(settings: &Settings, min_budget: u64, context: usize) -> usize {
@@ -738,6 +824,45 @@ pub fn place(
     };
 
     let is_resident = eng_settings.host_ffn_layers == 0;
+    // Plan multi-slot S1 VRAM placement AFTER vision resident and FP16 expansion cache are already
+    // allocated so `N=1` residency is never degraded by even a single byte (Design §3.2).
+    if settings.parallel != ParallelMode::Single && is_resident && !eng_settings.host_kv {
+        let min_free = engine
+            .gpus()
+            .filter_map(|gpu| gpu.memory().ok().map(|(used, budget)| budget.saturating_sub(used)))
+            .min()
+            .unwrap_or(0);
+        // Reserve 512 MiB headroom on every GPU for driver/runtime scratch and graph instantiations.
+        let spare_vram = min_free.saturating_sub(512 << 20);
+        let one_slot_vram = engine.one_slot_vram_bytes();
+        let split_extra_vram = engine.fixed_split_extra_vram_bytes();
+        let (planned_slots, planned_layout, planned_slot_rows) = plan_muse_parallel(
+            settings.parallel,
+            settings.context,
+            is_resident,
+            eng_settings.host_kv,
+            spare_vram,
+            one_slot_vram,
+            split_extra_vram,
+        );
+        if planned_slots >= 2 {
+            match engine.configure_slots(planned_slots, planned_layout, planned_slot_rows) {
+                Ok(()) => {
+                    eprintln!(
+                        "Straydog Muse-Glimmer: S1 parallel {} slots ({}, slot_ctx={})",
+                        engine.total_slots(),
+                        engine.slot_layout().as_str(),
+                        engine.slot_context(),
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "WARN Straydog Muse-Glimmer: falling back to Single S1 slot ({err})"
+                    );
+                }
+            }
+        }
+    }
     let mode_label = match (parts > 1, is_resident, eng_settings.host_kv) {
         (true, true, false) => "tp-resident",
         (true, true, true) => "tp-resident-host-kv",
@@ -767,6 +892,9 @@ pub fn place(
         "layers": hp.layers,
         "swa_layers": hp.swa_layers(),
         "full_layers": hp.full_layers(),
+        "total_slots": engine.total_slots(),
+        "slot_layout": engine.slot_layout().as_str(),
+        "slot_context": engine.slot_context(),
     });
     if let Some((bs, max_drafts)) = dflash_info {
         placement["dflash2"] = json!({"block_size": bs, "max_drafts": max_drafts});
@@ -903,5 +1031,53 @@ mod tests {
         // Missing token cleanly disables root checkpointing instead of guessing IDs.
         let empty = ModelHeader { metadata: BTreeMap::new(), ..header };
         assert!(muse_root_end(&empty).is_empty());
+    }
+
+    #[test]
+    fn plan_muse_parallel_respects_auto_no_fixed_split_and_vram_budget() {
+        let ctx = 262_144;
+        let one_slot = 2u64 << 30;
+        let split_extra = 256u64 << 20;
+
+        // Single mode stays Single regardless of abundant VRAM.
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Single, ctx, true, false, 16 << 30, one_slot, split_extra),
+            (1, SlotLayout::Single, ctx)
+        );
+        // Host-KV or host-FFN spill always stays Single.
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Auto, ctx, true, true, 16 << 30, one_slot, split_extra),
+            (1, SlotLayout::Single, ctx)
+        );
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Fixed(2), ctx, false, false, 16 << 30, one_slot, split_extra),
+            (1, SlotLayout::Single, ctx)
+        );
+        // Auto selects H1 IndependentFull capped at MAX_AUTO_PARALLEL when full slot fits.
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Auto, ctx, true, false, 10 << 30, one_slot, split_extra),
+            (MAX_AUTO_PARALLEL, SlotLayout::IndependentFull, ctx)
+        );
+        // Auto MUST NEVER choose FixedSplit when spare VRAM is below one full slot (e.g. after
+        // vision resident + FP16 expansion cache leave 1 GiB spare).
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Auto, ctx, true, false, 1 << 30, one_slot, split_extra),
+            (1, SlotLayout::Single, ctx)
+        );
+        // Explicit --parallel 2 chooses FixedSplit when H1 doesn't fit but context/2 >= 32,768.
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Fixed(2), ctx, true, false, 1 << 30, one_slot, split_extra),
+            (2, SlotLayout::FixedSplit, 131_072)
+        );
+        // Explicit --parallel 4 with 65,536 context clamps to 2 (MIN_SPLIT_CTX = 32,768).
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Fixed(4), 65_536, true, false, 1 << 30, one_slot, split_extra),
+            (2, SlotLayout::FixedSplit, 32_768)
+        );
+        // Explicit --parallel 2 with 32,768 context cannot split (32,768 / 2 < MIN_SPLIT_CTX).
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Fixed(2), 32_768, true, false, 1 << 30, one_slot, split_extra),
+            (1, SlotLayout::Single, 32_768)
+        );
     }
 }

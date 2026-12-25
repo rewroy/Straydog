@@ -17,7 +17,10 @@ use super::mtp::{
 use super::{FfnKind, Hparams, EOS, INST_OPEN};
 use crate::arch::checkpoints::{checkpoint_gib_env, checkpoint_slots, CheckpointSlots};
 pub use crate::arch::checkpoints::{CHECKPOINTS, CHECKPOINT_BYTES};
-use crate::arch::served::{self, Draw, Placed, Proposal, Session, Settings, RESERVE};
+use crate::arch::served::{
+    self, Draw, ParallelMode, Placed, Proposal, Session, Settings, SlotLayout,
+    MAX_AUTO_PARALLEL, MIN_SPLIT_CTX, RESERVE,
+};
 use crate::bundle;
 use crate::experts::{Contents, Counts, Reader};
 use crate::gpu::{ledger, Backend};
@@ -108,6 +111,59 @@ impl served::Engines for Engines {
     fn reset(&mut self) {
         for engine in &mut self.engines {
             engine.reset();
+        }
+    }
+
+    fn total_slots(&self) -> usize {
+        if self.engines.len() == 1 {
+            self.engines[0].total_slots()
+        } else {
+            1
+        }
+    }
+
+    fn slot_layout(&self) -> SlotLayout {
+        if self.engines.len() == 1 {
+            self.engines[0].slot_layout()
+        } else {
+            SlotLayout::Single
+        }
+    }
+
+    fn slot_context(&self) -> usize {
+        if self.engines.len() == 1 {
+            self.engines[0].slot_context()
+        } else {
+            0
+        }
+    }
+
+    fn select_slot(&mut self, slot: usize) -> Result<(), String> {
+        if self.engines.len() == 1 {
+            self.engines[0].select_slot(slot)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn reset_slot(&mut self, slot: usize) {
+        if self.engines.len() == 1 {
+            self.engines[0].reset_slot(slot);
+        } else if slot == 0 {
+            self.reset();
+        }
+    }
+
+    fn release_slot(&mut self, slot: usize) -> Result<(), String> {
+        self.reset_slot(slot);
+        Ok(())
+    }
+
+    fn set_combined_single(&mut self, combined: bool) -> Result<(), String> {
+        if self.engines.len() == 1 {
+            self.engines[0].set_combined_single(combined)
+        } else {
+            Ok(())
         }
     }
 
@@ -429,6 +485,58 @@ impl served::Engines for Engines {
         self.checkpoints.insert(slot, snaps);
         Ok(pos)
     }
+}
+
+/// Pure NemoChonk S1 slot planner (Design §3.2 & §3.3 (B)):
+/// - Restricted to full-expert-resident single-engine placements (`single_engine && is_resident && !uses_host_kv`).
+///   Streaming, layer-split, and host-KV placements ALWAYS stay `Single`.
+/// - `Auto` ONLY permits Tier H1 (`IndependentFull`) up to `MAX_AUTO_PARALLEL` and NEVER selects `FixedSplit`.
+/// - Explicit `--parallel N` prefers H1 (`IndependentFull`), falling back to `FixedSplit` only when
+///   H1 does not fit, `slot_rows >= MIN_SPLIT_CTX`, and GDP/backup/MTP/Graph headroom fits in `spare_vram`.
+pub(crate) fn plan_nemo_parallel(
+    mode: ParallelMode,
+    context: usize,
+    single_engine: bool,
+    is_resident: bool,
+    uses_host_kv: bool,
+    spare_vram: u64,
+    one_slot_vram: u64,
+    split_extra_vram: u64,
+) -> (usize, SlotLayout, usize) {
+    if !single_engine || !is_resident || uses_host_kv {
+        return (1, SlotLayout::Single, context);
+    }
+    let cap = match mode {
+        ParallelMode::Single => return (1, SlotLayout::Single, context),
+        ParallelMode::Auto => MAX_AUTO_PARALLEL,
+        ParallelMode::Fixed(n) if n <= 1 => return (1, SlotLayout::Single, context),
+        ParallelMode::Fixed(n) => n,
+    };
+    if one_slot_vram > 0 && spare_vram >= one_slot_vram {
+        let extra = (spare_vram / one_slot_vram) as usize;
+        let n = 1usize.saturating_add(extra).min(cap);
+        if n >= 2 {
+            return (n, SlotLayout::IndependentFull, context);
+        }
+    }
+    // `Auto` MUST NEVER choose `FixedSplit` (Design §3.2 P0-1).
+    if matches!(mode, ParallelMode::Auto) {
+        return (1, SlotLayout::Single, context);
+    }
+    let max_by_ctx = context / MIN_SPLIT_CTX;
+    let max_by_vram = if split_extra_vram > 0 {
+        1usize.saturating_add((spare_vram / split_extra_vram) as usize)
+    } else {
+        cap
+    };
+    let n = cap.min(max_by_ctx).min(max_by_vram);
+    if n >= 2 {
+        let slot_rows = (context / n) & !31;
+        if slot_rows >= MIN_SPLIT_CTX {
+            return (n, SlotLayout::FixedSplit, slot_rows);
+        }
+    }
+    (1, SlotLayout::Single, context)
 }
 
 fn pick_batch(settings: &Settings, min_budget: u64, context: usize) -> usize {
@@ -1000,6 +1108,50 @@ pub fn place(
         None => None,
     };
 
+    // Plan multi-slot S1 VRAM placement AFTER weights, resident experts, and MTP drafter are placed
+    // so `N=1` placement is never degraded by even a single byte (Design §3.2).
+    if settings.parallel != ParallelMode::Single
+        && engines.len() == 1
+        && is_resident
+        && !uses_host_kv
+    {
+        let min_free = engines[0]
+            .gpus()
+            .filter_map(|gpu| gpu.memory().ok().map(|(used, budget)| budget.saturating_sub(used)))
+            .min()
+            .unwrap_or(0);
+        let spare_vram = min_free.saturating_sub(512 << 20);
+        let one_slot_vram = engines[0].one_slot_vram_bytes();
+        let split_extra_vram = engines[0].fixed_split_extra_vram_bytes();
+        let (planned_slots, planned_layout, planned_slot_rows) = plan_nemo_parallel(
+            settings.parallel,
+            settings.context,
+            engines.len() == 1,
+            is_resident,
+            uses_host_kv,
+            spare_vram,
+            one_slot_vram,
+            split_extra_vram,
+        );
+        if planned_slots >= 2 {
+            match engines[0].configure_slots(planned_slots, planned_layout, planned_slot_rows) {
+                Ok(()) => {
+                    eprintln!(
+                        "Straydog NemoChonk: S1 parallel {} slots ({}, slot_ctx={})",
+                        engines[0].total_slots(),
+                        engines[0].slot_layout().as_str(),
+                        engines[0].slot_context(),
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "WARN Straydog NemoChonk: falling back to Single S1 slot ({err})"
+                    );
+                }
+            }
+        }
+    }
+
     let load_seconds = load_started.elapsed().as_secs_f64();
     let slots = checkpoint_slots();
     let has_mtp = mtp_info.is_some();
@@ -1023,6 +1175,9 @@ pub fn place(
         "moe_layers": hp.moe_layers(),
         "experts": hp.experts,
         "experts_used": hp.experts_used,
+        "total_slots": if engines.len() == 1 { engines[0].total_slots() } else { 1 },
+        "slot_layout": if engines.len() == 1 { engines[0].slot_layout().as_str() } else { SlotLayout::Single.as_str() },
+        "slot_context": if engines.len() == 1 { engines[0].slot_context() } else { settings.context },
     });
     if let Some((drafts, host_experts)) = mtp_info {
         placement["mtp"] = json!({"drafts": drafts, "host_experts": host_experts});
@@ -1104,5 +1259,46 @@ mod tests {
         assert!(s4096 >= 4096u64 * 16_384 * 2 + (16 << 20), "s4096={s4096}");
         let s4096_f32 = scratch_bytes_for(&hp, 1, 4096, false);
         assert!(s4096_f32 >= 4096u64 * 16_384 * 4 + (16 << 20), "s4096_f32={s4096_f32}");
+    }
+
+    #[test]
+    fn plan_nemo_parallel_guards_streaming_layersplit_and_auto_no_split() {
+        let ctx = 262_144;
+        let one_slot = 3u64 << 30;
+        let split_extra = 512u64 << 20;
+
+        // Streaming, layer-split, or host-KV ALWAYS stay Single (even under explicit --parallel).
+        assert_eq!(
+            plan_nemo_parallel(ParallelMode::Fixed(2), ctx, true, false, false, 20 << 30, one_slot, split_extra),
+            (1, SlotLayout::Single, ctx)
+        );
+        assert_eq!(
+            plan_nemo_parallel(ParallelMode::Fixed(2), ctx, false, true, false, 20 << 30, one_slot, split_extra),
+            (1, SlotLayout::Single, ctx)
+        );
+        assert_eq!(
+            plan_nemo_parallel(ParallelMode::Fixed(2), ctx, true, true, true, 20 << 30, one_slot, split_extra),
+            (1, SlotLayout::Single, ctx)
+        );
+        // Auto selects H1 IndependentFull capped at MAX_AUTO_PARALLEL when full slot fits.
+        assert_eq!(
+            plan_nemo_parallel(ParallelMode::Auto, ctx, true, true, false, 12 << 30, one_slot, split_extra),
+            (MAX_AUTO_PARALLEL, SlotLayout::IndependentFull, ctx)
+        );
+        // Auto NEVER chooses FixedSplit when spare VRAM is below one full slot.
+        assert_eq!(
+            plan_nemo_parallel(ParallelMode::Auto, ctx, true, true, false, 2 << 30, one_slot, split_extra),
+            (1, SlotLayout::Single, ctx)
+        );
+        // Explicit --parallel 2 chooses FixedSplit when H1 doesn't fit and split_extra + MIN_SPLIT_CTX fit.
+        assert_eq!(
+            plan_nemo_parallel(ParallelMode::Fixed(2), ctx, true, true, false, 2 << 30, one_slot, split_extra),
+            (2, SlotLayout::FixedSplit, 131_072)
+        );
+        // Explicit --parallel 2 with insufficient split_extra headroom falls back to Single.
+        assert_eq!(
+            plan_nemo_parallel(ParallelMode::Fixed(2), ctx, true, true, false, 128 << 20, one_slot, split_extra),
+            (1, SlotLayout::Single, ctx)
+        );
     }
 }

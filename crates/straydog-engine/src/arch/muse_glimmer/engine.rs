@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::arch::served::DraftTree;
+use crate::arch::served::{DraftTree, SlotLayout};
 use crate::arch::{Tensor, Tensors};
 use crate::gpu::{ledger, Backend, Result};
 use crate::ops::{self, Buffer};
@@ -66,10 +66,11 @@ pub(super) use crate::arch::common::{
     upload_dense_rows, upload_f32_tensor, Dense,
 };
 
+#[derive(Clone, Copy)]
 struct KvCache {
     k: Buffer,
     v: Buffer,
-    /// Capacity in rows (`window + batch` for SWA ring; `context` for Full layers).
+    /// Capacity in rows (`window + batch` for SWA ring; `context` or `slot_rows` for Full layers).
     rows: usize,
     is_ring: bool,
     kv_q8: bool,
@@ -263,6 +264,35 @@ pub(super) struct Work {
     pub(super) scratch: Buffer,
 }
 
+const COMBINED_GRAPH_TAG: u64 = 0xFFFF;
+
+#[derive(Clone)]
+struct SlotState {
+    lineage: u64,
+    swa_valid_from: usize,
+    position: usize,
+    history: Vec<u32>,
+    images: Vec<(usize, Arc<Vec<f32>>)>,
+    graph_warm: bool,
+    verify_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+    verify_tree_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+}
+
+impl SlotState {
+    fn new_empty() -> Self {
+        Self {
+            lineage: next_lineage_id(),
+            swa_valid_from: 0,
+            position: 0,
+            history: Vec::new(),
+            images: Vec::new(),
+            graph_warm: false,
+            verify_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            verify_tree_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+        }
+    }
+}
+
 pub(super) struct Shard {
     pub(super) gpu: Backend,
     q_share: usize,
@@ -275,6 +305,12 @@ pub(super) struct Shard {
     layers: Vec<LayerWeights>,
     kv: Vec<KvCache>,
     kv_compact_table: Buffer,
+    /// Canonical per-slot KV views and compact tables when `total_slots > 1`.
+    slot_kvs: Vec<Vec<KvCache>>,
+    slot_compact_tables: Vec<Buffer>,
+    /// Full-context KV view and compact table reserved for `FixedSplit` combined-single mode.
+    combined_kv: Option<Vec<KvCache>>,
+    combined_kv_compact_table: Option<Buffer>,
     output_norm: Buffer,
     pub(super) output: Dense,
     ffn_stage: Option<[Buffer; 2]>,
@@ -421,6 +457,7 @@ impl Snapshot {
         self.position
     }
 
+
     pub fn history(&self) -> &[u32] {
         &self.history
     }
@@ -513,6 +550,16 @@ pub struct Engine<'a, T: Tensors> {
     /// Whether `shard.work.logits` holds raw `lm_head` outputs awaiting lazy softcap before full D2H readback.
     logits_need_softcap: bool,
     logits_softcap_rows: usize,
+    /// Multi-slot S1 configuration (defaults to `Single` with 1 slot).
+    slot_layout: SlotLayout,
+    total_slots: usize,
+    slot_rows: usize,
+    active_slot: usize,
+    combined_single: bool,
+    slots: Vec<SlotState>,
+    combined_graph_warm: bool,
+    combined_verify_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+    combined_verify_tree_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
 }
 
 fn align256(n: u64) -> u64 {
@@ -901,6 +948,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 layers,
                 kv,
                 kv_compact_table,
+                slot_kvs: Vec::new(),
+                slot_compact_tables: Vec::new(),
+                combined_kv: None,
+                combined_kv_compact_table: None,
                 output_norm,
                 output,
                 ffn_stage,
@@ -924,6 +975,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         };
         shards.iter_mut().for_each(|shard| shard.gpu.charge(ledger::WORK));
 
+        let context = settings.context;
         Ok(Engine {
             hp,
             settings,
@@ -955,6 +1007,15 @@ impl<'a, T: Tensors> Engine<'a, T> {
             adapters: Vec::new(),
             logits_need_softcap: false,
             logits_softcap_rows: 0,
+            slot_layout: SlotLayout::Single,
+            total_slots: 1,
+            slot_rows: context,
+            active_slot: 0,
+            combined_single: false,
+            slots: Vec::new(),
+            combined_graph_warm: false,
+            combined_verify_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            combined_verify_tree_graph_warm: [false; MAX_VERIFY_ROWS + 1],
         })
     }
 
@@ -1087,6 +1148,355 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     pub fn position(&self) -> usize {
         self.position
+    }
+
+    /// Maximum sequence length usable by the currently active S1 slot (`slot_rows` in `FixedSplit`,
+    /// or full `settings.context` in `Single` / `IndependentFull` / `combined_single`).
+    pub fn active_context_limit(&self) -> usize {
+        if self.slot_layout == SlotLayout::FixedSplit && !self.combined_single {
+            self.slot_rows
+        } else {
+            self.settings.context
+        }
+    }
+
+    pub fn total_slots(&self) -> usize {
+        self.total_slots
+    }
+
+    pub fn slot_layout(&self) -> SlotLayout {
+        self.slot_layout
+    }
+
+    pub fn slot_context(&self) -> usize {
+        self.slot_rows
+    }
+
+    /// Per-GPU VRAM bytes required by one additional full S1 slot (`IndependentFull`:
+    /// Full KV + SWA ring + DFlash2 ring + `kv_compact_table` + 128 MiB Graph margin).
+    pub fn one_slot_vram_bytes(&self) -> u64 {
+        let Some(shard) = self.shards.first() else {
+            return 0;
+        };
+        let kv_total: u64 = shard.kv.iter().map(|c| c.k.bytes + c.v.bytes).sum();
+        let table_bytes = (self.hp.layers * 32) as u64;
+        let dflash_rings = self.dflash.as_ref().map_or(0, DFlashDrafter::ring_bytes_per_shard);
+        kv_total
+            .saturating_add(table_bytes)
+            .saturating_add(dflash_rings)
+            .saturating_add(128 << 20)
+    }
+
+    /// Per-GPU VRAM bytes required by one additional `FixedSplit` S1 slot (shares Full KV via
+    /// sub-slices, allocates SWA ring + DFlash2 ring + `kv_compact_table` + 128 MiB Graph margin).
+    pub fn fixed_split_extra_vram_bytes(&self) -> u64 {
+        let Some(shard) = self.shards.first() else {
+            return 0;
+        };
+        let swa_total: u64 = shard.kv.iter().filter(|c| c.is_ring).map(|c| c.k.bytes + c.v.bytes).sum();
+        let table_bytes = (self.hp.layers * 32) as u64;
+        let dflash_rings = self.dflash.as_ref().map_or(0, DFlashDrafter::ring_bytes_per_shard);
+        swa_total
+            .saturating_add(table_bytes)
+            .saturating_add(dflash_rings)
+            .saturating_add(128 << 20)
+    }
+
+    /// Configure multi-slot S1 VRAM state after `N=1` weights, LoRA, DFlash2, vision, and FP16
+    /// expansion cache are all placed. Rolls back all newly allocated buffers on error so `Single`
+    /// remains completely untouched.
+    pub fn configure_slots(&mut self, total_slots: usize, layout: SlotLayout, slot_rows: usize) -> Result<()> {
+        if total_slots <= 1 || layout == SlotLayout::Single {
+            return Ok(());
+        }
+        if self.total_slots > 1 {
+            return Err("Muse-Glimmer S1 slots are already configured".into());
+        }
+        if layout == SlotLayout::FixedSplit
+            && (slot_rows == 0 || slot_rows.saturating_mul(total_slots) > self.settings.context)
+        {
+            return Err(format!(
+                "invalid Muse-Glimmer FixedSplit geometry: {total_slots} x {slot_rows} > context {}",
+                self.settings.context
+            ));
+        }
+
+        let init_table = |gpu: &mut Backend, kv: &[KvCache], kv_share: usize, tracked: &mut Vec<Buffer>| -> Result<Buffer> {
+            let tbl = gpu.buffer((kv.len() * 32) as u64)?;
+            tracked.push(tbl);
+            let k_ptrs: Vec<P> = kv.iter().map(|c| c.k.base() as P).collect();
+            let v_ptrs: Vec<P> = kv.iter().map(|c| c.v.base() as P).collect();
+            let c_rows: Vec<u64> = kv.iter().map(|c| c.rows as u64).collect();
+            let c_ring: Vec<std::ffi::c_int> = kv.iter().map(|c| std::ffi::c_int::from(c.is_ring)).collect();
+            let c_q8: Vec<std::ffi::c_int> = kv.iter().map(|c| std::ffi::c_int::from(c.kv_q8)).collect();
+            gpu.muse_kv_table_init(&tbl, &k_ptrs, &v_ptrs, &c_rows, &c_ring, &c_q8, kv_share as u64)?;
+            Ok(tbl)
+        };
+
+        let mut newly_alloc: Vec<Vec<Buffer>> = vec![Vec::new(); self.shards.len()];
+        let mut built_kvs: Vec<Vec<Vec<KvCache>>> = Vec::with_capacity(self.shards.len());
+        let mut built_tables: Vec<Vec<Buffer>> = Vec::with_capacity(self.shards.len());
+        let mut built_combined: Vec<Option<(Vec<KvCache>, Buffer)>> = Vec::with_capacity(self.shards.len());
+
+        let build_res: Result<()> = (|| {
+            for (shard, tracked) in self.shards.iter_mut().zip(&mut newly_alloc) {
+                let mut per_slot_kvs: Vec<Vec<KvCache>> = Vec::with_capacity(total_slots);
+                let mut per_slot_tables: Vec<Buffer> = Vec::with_capacity(total_slots);
+                match layout {
+                    SlotLayout::IndependentFull => {
+                        per_slot_kvs.push(shard.kv.clone());
+                        per_slot_tables.push(shard.kv_compact_table);
+                        for _ in 1..total_slots {
+                            let mut kv = Vec::with_capacity(self.hp.layers);
+                            for base_c in &shard.kv {
+                                let k = shard.gpu.buffer(base_c.k.bytes)?;
+                                tracked.push(k);
+                                let v = shard.gpu.buffer(base_c.v.bytes)?;
+                                tracked.push(v);
+                                kv.push(KvCache {
+                                    k,
+                                    v,
+                                    rows: base_c.rows,
+                                    is_ring: base_c.is_ring,
+                                    kv_q8: base_c.kv_q8,
+                                });
+                            }
+                            let tbl = init_table(&mut shard.gpu, &kv, shard.kv_share, tracked)?;
+                            per_slot_kvs.push(kv);
+                            per_slot_tables.push(tbl);
+                        }
+                        built_combined.push(None);
+                    }
+                    SlotLayout::FixedSplit => {
+                        let base_kv = shard.kv.clone();
+                        let base_table = shard.kv_compact_table;
+                        for s in 0..total_slots {
+                            let mut kv = Vec::with_capacity(self.hp.layers);
+                            for base_c in &base_kv {
+                                if base_c.is_ring {
+                                    if s == 0 {
+                                        kv.push(*base_c);
+                                    } else {
+                                        let k = shard.gpu.buffer(base_c.k.bytes)?;
+                                        tracked.push(k);
+                                        let v = shard.gpu.buffer(base_c.v.bytes)?;
+                                        tracked.push(v);
+                                        kv.push(KvCache {
+                                            k,
+                                            v,
+                                            rows: base_c.rows,
+                                            is_ring: true,
+                                            kv_q8: false,
+                                        });
+                                    }
+                                } else {
+                                    let head_b = if base_c.kv_q8 { KV_Q8_HEAD_BYTES } else { self.hp.head_dim * 2 };
+                                    let row_b = (shard.kv_share * head_b) as u64;
+                                    let slice_bytes = (slot_rows as u64) * row_b;
+                                    let offset = (s as u64) * slice_bytes;
+                                    kv.push(KvCache {
+                                        k: base_c.k.slice(offset, slice_bytes),
+                                        v: base_c.v.slice(offset, slice_bytes),
+                                        rows: slot_rows,
+                                        is_ring: false,
+                                        kv_q8: base_c.kv_q8,
+                                    });
+                                }
+                            }
+                            let tbl = init_table(&mut shard.gpu, &kv, shard.kv_share, tracked)?;
+                            per_slot_kvs.push(kv);
+                            per_slot_tables.push(tbl);
+                        }
+                        built_combined.push(Some((base_kv, base_table)));
+                    }
+                    _ => return Err(format!("unsupported Muse-Glimmer slot layout {:?}", layout)),
+                }
+                built_kvs.push(per_slot_kvs);
+                built_tables.push(per_slot_tables);
+            }
+            if let Some(df) = self.dflash.as_mut() {
+                df.configure_slots(&mut self.shards, total_slots)?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = build_res {
+            for (shard, bufs) in self.shards.iter_mut().zip(newly_alloc) {
+                for buf in bufs {
+                    let _ = shard.gpu.release_buffer(buf);
+                }
+            }
+            return Err(err);
+        }
+
+        for ((shard, kvs), (tables, combined)) in self
+            .shards
+            .iter_mut()
+            .zip(built_kvs)
+            .zip(built_tables.into_iter().zip(built_combined))
+        {
+            shard.kv = kvs[0].clone();
+            shard.kv_compact_table = tables[0];
+            shard.slot_kvs = kvs;
+            shard.slot_compact_tables = tables;
+            if let Some((ckv, ctbl)) = combined {
+                shard.combined_kv = Some(ckv);
+                shard.combined_kv_compact_table = Some(ctbl);
+            }
+        }
+        self.charge(ledger::STATE);
+        self.slot_layout = layout;
+        self.total_slots = total_slots;
+        self.slot_rows = if layout == SlotLayout::FixedSplit {
+            slot_rows
+        } else {
+            self.settings.context
+        };
+        self.active_slot = 0;
+        self.combined_single = false;
+        self.slots = (0..total_slots).map(|_| SlotState::new_empty()).collect();
+        self.save_active_slot();
+        Ok(())
+    }
+
+    fn save_active_slot(&mut self) {
+        if let Some(st) = self.slots.get_mut(self.active_slot) {
+            st.lineage = self.lineage;
+            st.swa_valid_from = self.swa_valid_from;
+            st.position = self.position;
+            st.history = self.history.clone();
+            st.images = self.images.clone();
+            st.graph_warm = self.graph_warm;
+            st.verify_graph_warm = self.verify_graph_warm;
+            st.verify_tree_graph_warm = self.verify_tree_graph_warm;
+        }
+    }
+
+    fn load_active_slot(&mut self) {
+        if let Some(st) = self.slots.get(self.active_slot) {
+            self.lineage = st.lineage;
+            self.swa_valid_from = st.swa_valid_from;
+            self.position = st.position;
+            self.history = st.history.clone();
+            self.images = st.images.clone();
+            self.graph_warm = st.graph_warm;
+            self.verify_graph_warm = st.verify_graph_warm;
+            self.verify_tree_graph_warm = st.verify_tree_graph_warm;
+        }
+        for shard in &mut self.shards {
+            if let Some(kv) = shard.slot_kvs.get(self.active_slot) {
+                shard.kv = kv.clone();
+            }
+            if let Some(&tbl) = shard.slot_compact_tables.get(self.active_slot) {
+                shard.kv_compact_table = tbl;
+            }
+        }
+    }
+
+    /// Switch active S1 slot to `slot` in O(1), flushing any deferred DFlash2 tap on the previous
+    /// slot before switching. No-op when `total_slots == 1` or `slot == active_slot`.
+    pub fn select_slot(&mut self, slot: usize) -> Result<()> {
+        if self.total_slots <= 1 || slot == self.active_slot {
+            return Ok(());
+        }
+        if slot >= self.total_slots {
+            return Err(format!("Muse-Glimmer slot {slot} out of range (total {})", self.total_slots));
+        }
+        if self.combined_single {
+            return Err("cannot switch Muse-Glimmer S1 slot while in combined-single mode".into());
+        }
+        // Flush any deferred DFlash2 tap into the outgoing slot's KV ring before switching.
+        if let Some(df) = self.dflash.as_mut() {
+            df.flush_pending(&mut self.shards, self.linked, self.part_linked, self.settings.half_gemm)?;
+        }
+        self.last_verify_base = None;
+        self.last_verify_len = 0;
+        self.last_verify_tree = None;
+        self.save_active_slot();
+        self.active_slot = slot;
+        self.load_active_slot();
+        if let Some(df) = self.dflash.as_mut() {
+            df.select_slot(slot);
+        }
+        Ok(())
+    }
+
+    /// Reset only S1 slot `slot` without disturbing any other live or kept slot.
+    pub fn reset_slot(&mut self, slot: usize) {
+        if self.total_slots <= 1 {
+            self.reset();
+            return;
+        }
+        if slot >= self.total_slots {
+            return;
+        }
+        if slot == self.active_slot {
+            self.reset();
+            self.save_active_slot();
+            return;
+        }
+        if let Some(st) = self.slots.get_mut(slot) {
+            st.lineage = next_lineage_id();
+            st.swa_valid_from = 0;
+            st.position = 0;
+            st.history.clear();
+            st.images.clear();
+        }
+        for shard in &mut self.shards {
+            if let Some(kvs) = shard.slot_kvs.get(slot) {
+                for kv in kvs {
+                    let _ = shard.gpu.zero(&kv.k);
+                    let _ = shard.gpu.zero(&kv.v);
+                }
+            }
+        }
+        if let Some(df) = self.dflash.as_mut() {
+            df.reset_slot(slot, 0);
+        }
+    }
+
+    /// Toggle temporary full-context combined-single mode on `FixedSplit` layouts (Design §3.3 (B)):
+    /// resets all slots and bumps every slot's `lineage` so `prefix_intact` never skips copies across
+    /// split/combine transitions, and switches to dedicated `combined_kv`, `combined_kv_compact_table`,
+    /// and Graph keys.
+    pub fn set_combined_single(&mut self, combined: bool) -> Result<()> {
+        if self.slot_layout != SlotLayout::FixedSplit || self.combined_single == combined {
+            return Ok(());
+        }
+        if self.active_slot != 0 {
+            self.select_slot(0)?;
+        }
+        for s in 0..self.total_slots {
+            self.reset_slot(s);
+        }
+        if combined {
+            for shard in &mut self.shards {
+                if let (Some(ckv), Some(ctbl)) = (&shard.combined_kv, shard.combined_kv_compact_table) {
+                    shard.kv = ckv.clone();
+                    shard.kv_compact_table = ctbl;
+                }
+            }
+        } else {
+            for shard in &mut self.shards {
+                shard.kv = shard.slot_kvs[0].clone();
+                shard.kv_compact_table = shard.slot_compact_tables[0];
+            }
+        }
+        self.combined_single = combined;
+        self.lineage = next_lineage_id();
+        self.save_active_slot();
+        if let Some(df) = self.dflash.as_mut() {
+            df.set_combined_single(combined);
+        }
+        Ok(())
+    }
+
+    fn graph_slot_tag(&self) -> u64 {
+        if self.combined_single {
+            COMBINED_GRAPH_TAG
+        } else {
+            self.active_slot as u64
+        }
     }
 
     pub fn batch_size(&self) -> usize {
@@ -1259,7 +1669,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         };
         let block_size = df.hp.block_size;
         let emit_drafts = max_drafts.min(df.emit_drafts);
-        if emit_drafts == 0 || self.position + emit_drafts + 1 > self.settings.context {
+        if emit_drafts == 0 || self.position + emit_drafts + 1 > self.active_context_limit() {
             return Ok(Vec::new());
         }
         let anchor_emb = self.decode_embeddings(&[anchor])?;
@@ -1311,7 +1721,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         };
         let block_size = df.hp.block_size;
         let emit_drafts = max_drafts.min(df.emit_drafts);
-        if emit_drafts == 0 || self.position + emit_drafts + 1 > self.settings.context {
+        if emit_drafts == 0 || self.position + emit_drafts + 1 > self.active_context_limit() {
             return Ok((Vec::new(), Vec::new()));
         }
         let anchor_emb = self.decode_embeddings(&[anchor])?;
@@ -1372,7 +1782,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         };
         let block_size = df.hp.block_size;
         let emit_drafts = df.emit_drafts;
-        let avail = self.settings.context.saturating_sub(self.position);
+        let avail = self.active_context_limit().saturating_sub(self.position);
         let cap_nodes = max_nodes.min(emit_drafts + 1).min(MAX_VERIFY_ROWS).min(avail);
         let cap_depth = max_depth.min(emit_drafts);
         if cap_nodes < 2 || cap_depth == 0 {
@@ -1801,10 +2211,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if n > self.settings.batch {
             return Err(format!("Muse-Glimmer batch {n} exceeds configured batch {}", self.settings.batch));
         }
-        if self.position + n > self.settings.context {
+        let ctx_limit = self.active_context_limit();
+        if self.position + n > ctx_limit {
             return Err(format!(
-                "Muse-Glimmer context overflow: {} + {n} > {}",
-                self.position, self.settings.context
+                "Muse-Glimmer context overflow: {} + {n} > {ctx_limit}",
+                self.position
             ));
         }
         let is_tree = tree.is_some();
@@ -1879,19 +2290,41 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 self.prefetch_first_host_ffn(host_ffn_start)?;
             }
             let use_base_key = can_graph_decode && self.dflash.is_none();
+            let slot_tag = self.graph_slot_tag() << 40;
             let (key, warm) = if use_base_key {
-                (1u64, self.graph_warm)
+                let w = if self.combined_single { self.combined_graph_warm } else { self.graph_warm };
+                (slot_tag | 1u64, w)
             } else if is_tree {
-                (150u64 + n as u64, self.verify_tree_graph_warm[n])
+                let w = if self.combined_single {
+                    self.combined_verify_tree_graph_warm[n]
+                } else {
+                    self.verify_tree_graph_warm[n]
+                };
+                (slot_tag | (150u64 + n as u64), w)
             } else {
-                (100u64 + n as u64, self.verify_graph_warm[n])
+                let w = if self.combined_single {
+                    self.combined_verify_graph_warm[n]
+                } else {
+                    self.verify_graph_warm[n]
+                };
+                (slot_tag | (100u64 + n as u64), w)
             };
             if !warm {
                 self.run_body_range(pos0, n, all_logits, is_tree, 0, host_ffn_start, true, full_graph)?;
                 if use_base_key {
-                    self.graph_warm = true;
+                    if self.combined_single {
+                        self.combined_graph_warm = true;
+                    } else {
+                        self.graph_warm = true;
+                    }
                 } else if is_tree {
-                    self.verify_tree_graph_warm[n] = true;
+                    if self.combined_single {
+                        self.combined_verify_tree_graph_warm[n] = true;
+                    } else {
+                        self.verify_tree_graph_warm[n] = true;
+                    }
+                } else if self.combined_single {
+                    self.combined_verify_graph_warm[n] = true;
                 } else {
                     self.verify_graph_warm[n] = true;
                 }
@@ -3575,7 +4008,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if snap.kv.len() != self.shards.len() {
             return Err("muse-glimmer snapshot shard count mismatch".into());
         }
-        if snap.position > self.settings.context {
+        if snap.position > self.active_context_limit() {
             return Err("muse-glimmer snapshot position exceeds context".into());
         }
         for (si, shard_kv) in snap.kv.iter().enumerate() {

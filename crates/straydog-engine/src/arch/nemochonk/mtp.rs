@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use memmap2::Mmap;
 use straydog_gguf::{ModelHeader, TensorInfo};
 
-use crate::arch::served::{Draw, Proposal};
+use crate::arch::served::{Draw, Proposal, SlotLayout};
 use crate::arch::{Tensor, Tensors};
 use crate::gpu::{Backend, Result};
 use crate::model::Rng;
@@ -262,6 +262,11 @@ pub(super) struct MtpShard {
     mqa: MqaState,
     // Cached last trunk post-output_norm hidden state H[trunk_pos - 1]
     pending_h: Buffer,
+    /// Canonical per-slot MTP MQA views and `pending_h` buffers when `total_slots > 1`.
+    slot_mqa: Vec<MqaState>,
+    slot_pending_h: Vec<Buffer>,
+    /// Full-context MTP MQA view reserved for `FixedSplit` combined-single mode.
+    combined_mqa: Option<MqaState>,
     /// Staged trunk hidden states for deferred fused ingest+draft (`[DECODE_ROWS, width]`).
     pending_h_buf: Buffer,
     /// Optional compact Q4_0 SoA shadow copy of trunk `output.weight` for 2x faster MTP drafting.
@@ -279,8 +284,46 @@ pub(super) struct MtpShard {
     visible: Buffer,
 }
 
+const COMBINED_GRAPH_TAG: u64 = 0xFFFF;
+
+#[derive(Clone)]
+struct MtpSlotState {
+    mtp_pos: usize,
+    has_pending_h: bool,
+    drafted_anchor: Option<(usize, u32)>,
+    last_draft_logits: Vec<Vec<f32>>,
+    pending_ingest_base: usize,
+    pending_ingest_tokens: Vec<u32>,
+    draft_dense_warm: [bool; DECODE_ROWS + 1],
+    draft_sparse_warm: [bool; DECODE_ROWS + 1],
+    draft_sparse_bucket: [Option<usize>; DECODE_ROWS + 1],
+    ingest_dense_warm: [bool; DECODE_ROWS + 1],
+    ingest_sparse_warm: [bool; DECODE_ROWS + 1],
+    ingest_sparse_bucket: [Option<usize>; DECODE_ROWS + 1],
+}
+
+impl Default for MtpSlotState {
+    fn default() -> Self {
+        Self {
+            mtp_pos: 0,
+            has_pending_h: false,
+            drafted_anchor: None,
+            last_draft_logits: Vec::new(),
+            pending_ingest_base: 0,
+            pending_ingest_tokens: Vec::new(),
+            draft_dense_warm: [false; DECODE_ROWS + 1],
+            draft_sparse_warm: [false; DECODE_ROWS + 1],
+            draft_sparse_bucket: [None; DECODE_ROWS + 1],
+            ingest_dense_warm: [false; DECODE_ROWS + 1],
+            ingest_sparse_warm: [false; DECODE_ROWS + 1],
+            ingest_sparse_bucket: [None; DECODE_ROWS + 1],
+        }
+    }
+}
+
 pub(super) struct MtpDrafter {
     pub max_drafts: usize,
+    pub host_kv: bool,
     pub host_experts: bool,
     pub shards: Vec<MtpShard>,
     pub mtp_pos: usize,
@@ -301,6 +344,16 @@ pub(super) struct MtpDrafter {
     ingest_dense_warm: [bool; DECODE_ROWS + 1],
     ingest_sparse_warm: [bool; DECODE_ROWS + 1],
     ingest_sparse_bucket: [Option<usize>; DECODE_ROWS + 1],
+    /// Multi-slot S1 state when `total_slots > 1`.
+    slots: Vec<MtpSlotState>,
+    active_slot: usize,
+    combined_single: bool,
+    combined_draft_dense_warm: [bool; DECODE_ROWS + 1],
+    combined_draft_sparse_warm: [bool; DECODE_ROWS + 1],
+    combined_draft_sparse_bucket: [Option<usize>; DECODE_ROWS + 1],
+    combined_ingest_dense_warm: [bool; DECODE_ROWS + 1],
+    combined_ingest_sparse_warm: [bool; DECODE_ROWS + 1],
+    combined_ingest_sparse_bucket: [Option<usize>; DECODE_ROWS + 1],
 }
 
 fn configured_max_drafts() -> usize {
@@ -671,6 +724,9 @@ impl MtpDrafter {
                 expert_ptrs,
                 mqa,
                 pending_h,
+                slot_mqa: Vec::new(),
+                slot_pending_h: Vec::new(),
+                combined_mqa: None,
                 pending_h_buf,
                 q4_head,
                 e_in: floats(gpu, cap_n * w)?,
@@ -691,6 +747,7 @@ impl MtpDrafter {
             .unwrap_or_else(configured_max_drafts);
         Ok(MtpDrafter {
             max_drafts,
+            host_kv,
             host_experts,
             shards: mtp_shards,
             mtp_pos: 0,
@@ -707,7 +764,236 @@ impl MtpDrafter {
             ingest_dense_warm: [false; DECODE_ROWS + 1],
             ingest_sparse_warm: [false; DECODE_ROWS + 1],
             ingest_sparse_bucket: [None; DECODE_ROWS + 1],
+            slots: Vec::new(),
+            active_slot: 0,
+            combined_single: false,
+            combined_draft_dense_warm: [false; DECODE_ROWS + 1],
+            combined_draft_sparse_warm: [false; DECODE_ROWS + 1],
+            combined_draft_sparse_bucket: [None; DECODE_ROWS + 1],
+            combined_ingest_dense_warm: [false; DECODE_ROWS + 1],
+            combined_ingest_sparse_warm: [false; DECODE_ROWS + 1],
+            combined_ingest_sparse_bucket: [None; DECODE_ROWS + 1],
         })
+    }
+
+    /// Per-GPU VRAM bytes needed by one additional full MTP S1 slot.
+    pub fn one_slot_vram_bytes(&self) -> u64 {
+        let Some(ms0) = self.shards.first() else {
+            return 0;
+        };
+        let kv = if self.host_kv {
+            ms0.mqa.idx_k_cache.bytes()
+        } else {
+            ms0.mqa.k_cache.bytes() + ms0.mqa.v_cache.bytes() + ms0.mqa.idx_k_cache.bytes()
+        };
+        kv.saturating_add(ms0.pending_h.bytes)
+    }
+
+    /// Per-GPU VRAM bytes needed by one additional `FixedSplit` MTP S1 slot (`pending_h` only).
+    pub fn fixed_split_extra_vram_bytes(&self) -> u64 {
+        self.shards.first().map_or(0, |ms0| ms0.pending_h.bytes)
+    }
+
+    /// Configure `total_slots` S1 slots for the MTP drafter (`IndependentFull` or `FixedSplit`).
+    /// Rolls back newly allocated buffers on error so `Single` remains untouched.
+    pub fn configure_slots(
+        &mut self,
+        shards: &mut [Shard],
+        hp: &Hparams,
+        total_slots: usize,
+        layout: SlotLayout,
+        slot_rows: usize,
+    ) -> Result<()> {
+        if total_slots <= 1 || layout == SlotLayout::Single {
+            return Ok(());
+        }
+        let kv_row_b = (hp.head_dim * 2) as u64;
+        let ik_row_b = (hp.index_dim * 2) as u64;
+        let mut newly_alloc: Vec<Vec<Buffer>> = vec![Vec::new(); shards.len()];
+        let mut built_mqa: Vec<Vec<MqaState>> = Vec::with_capacity(shards.len());
+        let mut built_ph: Vec<Vec<Buffer>> = Vec::with_capacity(shards.len());
+        let mut built_combined: Vec<Option<MqaState>> = Vec::with_capacity(shards.len());
+
+        let build_res: Result<()> = (|| {
+            for ((shard, ms), tracked) in shards.iter_mut().zip(&self.shards).zip(&mut newly_alloc) {
+                let mut per_mqa = Vec::with_capacity(total_slots);
+                let mut per_ph = Vec::with_capacity(total_slots);
+                per_ph.push(ms.pending_h);
+                for _ in 1..total_slots {
+                    let ph = shard.gpu.buffer(ms.pending_h.bytes)?;
+                    tracked.push(ph);
+                    per_ph.push(ph);
+                }
+                match layout {
+                    SlotLayout::IndependentFull => {
+                        per_mqa.push(ms.mqa);
+                        for _ in 1..total_slots {
+                            let ord = shard.gpu.ordinal;
+                            let k = KvStorage::alloc(&mut shard.gpu, ord, ms.mqa.k_cache.bytes(), self.host_kv)?;
+                            tracked.push(k.buffer());
+                            let v = KvStorage::alloc(&mut shard.gpu, ord, ms.mqa.v_cache.bytes(), self.host_kv)?;
+                            tracked.push(v.buffer());
+                            let ik = KvStorage::alloc(&mut shard.gpu, ord, ms.mqa.idx_k_cache.bytes(), false)?;
+                            tracked.push(ik.buffer());
+                            per_mqa.push(MqaState { k_cache: k, v_cache: v, idx_k_cache: ik });
+                        }
+                        built_combined.push(None);
+                    }
+                    SlotLayout::FixedSplit => {
+                        let base = ms.mqa;
+                        let kv_slice = (slot_rows as u64) * kv_row_b;
+                        let ik_slice = (slot_rows as u64) * ik_row_b;
+                        for s in 0..total_slots {
+                            per_mqa.push(MqaState {
+                                k_cache: base.k_cache.slice((s as u64) * kv_slice, kv_slice),
+                                v_cache: base.v_cache.slice((s as u64) * kv_slice, kv_slice),
+                                idx_k_cache: base.idx_k_cache.slice((s as u64) * ik_slice, ik_slice),
+                            });
+                        }
+                        built_combined.push(Some(base));
+                    }
+                    _ => return Err(format!("unsupported NemoChonk MTP slot layout {:?}", layout)),
+                }
+                built_mqa.push(per_mqa);
+                built_ph.push(per_ph);
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = build_res {
+            for (shard, bufs) in shards.iter_mut().zip(newly_alloc) {
+                for buf in bufs {
+                    let _ = shard.gpu.release_buffer(buf);
+                }
+            }
+            return Err(err);
+        }
+
+        for ((ms, mqas), (phs, comb)) in self
+            .shards
+            .iter_mut()
+            .zip(built_mqa)
+            .zip(built_ph.into_iter().zip(built_combined))
+        {
+            ms.mqa = mqas[0];
+            ms.pending_h = phs[0];
+            ms.slot_mqa = mqas;
+            ms.slot_pending_h = phs;
+            ms.combined_mqa = comb;
+        }
+        self.slots = vec![MtpSlotState::default(); total_slots];
+        self.active_slot = 0;
+        self.combined_single = false;
+        self.save_active_slot();
+        Ok(())
+    }
+
+    fn save_active_slot(&mut self) {
+        if let Some(st) = self.slots.get_mut(self.active_slot) {
+            st.mtp_pos = self.mtp_pos;
+            st.has_pending_h = self.has_pending_h;
+            st.drafted_anchor = self.drafted_anchor;
+            st.last_draft_logits = self.last_draft_logits.clone();
+            st.pending_ingest_base = self.pending_ingest_base;
+            st.pending_ingest_tokens = self.pending_ingest_tokens.clone();
+            st.draft_dense_warm = self.draft_dense_warm;
+            st.draft_sparse_warm = self.draft_sparse_warm;
+            st.draft_sparse_bucket = self.draft_sparse_bucket;
+            st.ingest_dense_warm = self.ingest_dense_warm;
+            st.ingest_sparse_warm = self.ingest_sparse_warm;
+            st.ingest_sparse_bucket = self.ingest_sparse_bucket;
+        }
+    }
+
+    fn load_active_slot(&mut self) {
+        if let Some(st) = self.slots.get(self.active_slot) {
+            self.mtp_pos = st.mtp_pos;
+            self.has_pending_h = st.has_pending_h;
+            self.drafted_anchor = st.drafted_anchor;
+            self.last_draft_logits = st.last_draft_logits.clone();
+            self.pending_ingest_base = st.pending_ingest_base;
+            self.pending_ingest_tokens = st.pending_ingest_tokens.clone();
+            self.draft_dense_warm = st.draft_dense_warm;
+            self.draft_sparse_warm = st.draft_sparse_warm;
+            self.draft_sparse_bucket = st.draft_sparse_bucket;
+            self.ingest_dense_warm = st.ingest_dense_warm;
+            self.ingest_sparse_warm = st.ingest_sparse_warm;
+            self.ingest_sparse_bucket = st.ingest_sparse_bucket;
+        }
+        for ms in &mut self.shards {
+            if let Some(&mqa) = ms.slot_mqa.get(self.active_slot) {
+                ms.mqa = mqa;
+            }
+            if let Some(&ph) = ms.slot_pending_h.get(self.active_slot) {
+                ms.pending_h = ph;
+            }
+        }
+    }
+
+    /// Switch active MTP S1 slot in O(1). Caller must flush `pending_ingest` on the outgoing slot first.
+    pub fn select_slot(&mut self, slot: usize) {
+        if self.slots.is_empty() || slot == self.active_slot {
+            return;
+        }
+        debug_assert!(slot < self.slots.len());
+        self.save_active_slot();
+        self.active_slot = slot;
+        self.load_active_slot();
+    }
+
+    /// Reset only `slot`'s MTP state and KV range without disturbing any other slot.
+    pub fn reset_slot(&mut self, shards: &mut [Shard], slot: usize) {
+        if self.slots.is_empty() || slot == self.active_slot {
+            self.reset(shards);
+            self.save_active_slot();
+            return;
+        }
+        if let Some(st) = self.slots.get_mut(slot) {
+            st.mtp_pos = 0;
+            st.has_pending_h = false;
+            st.drafted_anchor = None;
+            st.last_draft_logits.clear();
+            st.pending_ingest_tokens.clear();
+        }
+        for (shard, ms) in shards.iter_mut().zip(&self.shards) {
+            if let Some(mqa) = ms.slot_mqa.get(slot) {
+                let _ = mqa.k_cache.zero(&mut shard.gpu);
+                let _ = mqa.v_cache.zero(&mut shard.gpu);
+                let _ = mqa.idx_k_cache.zero(&mut shard.gpu);
+            }
+        }
+    }
+
+    /// Toggle combined-single mode for `FixedSplit` MTP KV (swaps between full `combined_mqa` and
+    /// slot 0's sliced `mqa`, resets all slots, and uses dedicated Graph keys/buckets).
+    pub fn set_combined_single(&mut self, shards: &mut [Shard], combined: bool) {
+        if self.slots.is_empty() || self.combined_single == combined {
+            return;
+        }
+        if self.active_slot != 0 {
+            self.select_slot(0);
+        }
+        for s in 0..self.slots.len() {
+            self.reset_slot(shards, s);
+        }
+        for ms in &mut self.shards {
+            if combined {
+                if let Some(cmqa) = ms.combined_mqa {
+                    ms.mqa = cmqa;
+                }
+            } else if let Some(&s0) = ms.slot_mqa.first() {
+                ms.mqa = s0;
+            }
+        }
+        self.combined_single = combined;
+    }
+
+    fn graph_slot_tag(&self) -> u64 {
+        if self.combined_single {
+            COMBINED_GRAPH_TAG
+        } else {
+            self.active_slot as u64
+        }
     }
 
     pub fn reset(&mut self, shards: &mut [Shard]) {
@@ -1396,18 +1682,35 @@ impl MtpDrafter {
             return self.step_layer_staged(shards, linked, part_linked, hp, context, n_kv, n_kv, n, half);
         }
         let use_indexer = n_kv > hp.index_top_k;
+        let slot_tag = self.graph_slot_tag() << 40;
         let (key, idx_groups, warm, force_recapture) = if !use_indexer {
-            (40u64 + n as u64, n_kv, self.ingest_dense_warm[n], false)
+            let w = if self.combined_single {
+                self.combined_ingest_dense_warm[n]
+            } else {
+                self.ingest_dense_warm[n]
+            };
+            (slot_tag | (40u64 + n as u64), n_kv, w, false)
         } else {
             let bucket = n_kv.div_ceil(2048);
             let groups = (bucket * 2048).min(context);
-            let stale = self.ingest_sparse_bucket[n] != Some(bucket);
-            (50u64 + n as u64, groups, self.ingest_sparse_warm[n], stale)
+            let (w, cur_bucket) = if self.combined_single {
+                (self.combined_ingest_sparse_warm[n], self.combined_ingest_sparse_bucket[n])
+            } else {
+                (self.ingest_sparse_warm[n], self.ingest_sparse_bucket[n])
+            };
+            let stale = cur_bucket != Some(bucket);
+            (slot_tag | (50u64 + n as u64), groups, w, stale)
         };
         if !warm {
             self.step_layer_staged(shards, linked, part_linked, hp, context, n_kv, idx_groups, n, half)?;
             if use_indexer {
-                self.ingest_sparse_warm[n] = true;
+                if self.combined_single {
+                    self.combined_ingest_sparse_warm[n] = true;
+                } else {
+                    self.ingest_sparse_warm[n] = true;
+                }
+            } else if self.combined_single {
+                self.combined_ingest_dense_warm[n] = true;
             } else {
                 self.ingest_dense_warm[n] = true;
             }
@@ -1429,7 +1732,11 @@ impl MtpDrafter {
             }
             recorded?;
             if use_indexer {
-                self.ingest_sparse_bucket[n] = Some(n_kv.div_ceil(2048));
+                if self.combined_single {
+                    self.combined_ingest_sparse_bucket[n] = Some(n_kv.div_ceil(2048));
+                } else {
+                    self.ingest_sparse_bucket[n] = Some(n_kv.div_ceil(2048));
+                }
             }
             let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
             if !Backend::graph_run_all(&mut gpus, key)? {
@@ -1595,19 +1902,36 @@ impl MtpDrafter {
 
             if can_graph {
                 let use_indexer = n_kv > hp.index_top_k;
+                let slot_tag = self.graph_slot_tag() << 40;
                 let (key, idx_groups, warm, force_recapture) = if !use_indexer {
-                    (60u64 + step_n as u64, n_kv, self.draft_dense_warm[step_n], false)
+                    let w = if self.combined_single {
+                        self.combined_draft_dense_warm[step_n]
+                    } else {
+                        self.draft_dense_warm[step_n]
+                    };
+                    (slot_tag | (60u64 + step_n as u64), n_kv, w, false)
                 } else {
                     let bucket = n_kv.div_ceil(2048);
                     let groups = (bucket * 2048).min(context);
-                    let stale = self.draft_sparse_bucket[step_n] != Some(bucket);
-                    (70u64 + step_n as u64, groups, self.draft_sparse_warm[step_n], stale)
+                    let (w, cur_bucket) = if self.combined_single {
+                        (self.combined_draft_sparse_warm[step_n], self.combined_draft_sparse_bucket[step_n])
+                    } else {
+                        (self.draft_sparse_warm[step_n], self.draft_sparse_bucket[step_n])
+                    };
+                    let stale = cur_bucket != Some(bucket);
+                    (slot_tag | (70u64 + step_n as u64), groups, w, stale)
                 };
 
                 if !warm {
                     self.run_draft_step_and_head(shards, linked, part_linked, hp, context, n_kv, idx_groups, step_n, half)?;
                     if use_indexer {
-                        self.draft_sparse_warm[step_n] = true;
+                        if self.combined_single {
+                            self.combined_draft_sparse_warm[step_n] = true;
+                        } else {
+                            self.draft_sparse_warm[step_n] = true;
+                        }
+                    } else if self.combined_single {
+                        self.combined_draft_dense_warm[step_n] = true;
                     } else {
                         self.draft_dense_warm[step_n] = true;
                     }
@@ -1628,7 +1952,11 @@ impl MtpDrafter {
                         }
                         recorded?;
                         if use_indexer {
-                            self.draft_sparse_bucket[step_n] = Some(n_kv.div_ceil(2048));
+                            if self.combined_single {
+                                self.combined_draft_sparse_bucket[step_n] = Some(n_kv.div_ceil(2048));
+                            } else {
+                                self.draft_sparse_bucket[step_n] = Some(n_kv.div_ceil(2048));
+                            }
                         }
                         let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
                         if !Backend::graph_run_all(&mut gpus, key)? {

@@ -6084,8 +6084,21 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
         // Fused FlashAttention-2 WMMA prefill fast path (rows > 16, q_per_kv == 16, VRAM-resident KV):
         // zero scratch traffic and batch-size-invariant 32-key tile order. When KV lives in host
         // memory (`host_kv`), BLAS-Flash-GQA's BQ=512 gathers KV once per 512 rows over PCIe.
-        const bool kv_in_vram = d.host_states.find(const_cast<void*>(k_cache)) == d.host_states.end() &&
-                                d.host_states.find(const_cast<void*>(v_cache)) == d.host_states.end();
+        // Check allocation ranges (not only base-pointer equality) so sub-sliced FixedSplit KV
+        // buffers are classified accurately as host or VRAM.
+        auto is_host_kv_ptr = [&](const void* ptr) -> bool {
+            if (d.host_states.empty() || !ptr) return false;
+            if (d.host_states.find(const_cast<void*>(ptr)) != d.host_states.end()) return true;
+            const uintptr_t addr = uintptr_t(ptr);
+            for (const auto& entry : d.host_states) {
+                const uintptr_t base = uintptr_t(entry.first);
+                if (addr < base) continue;
+                const auto alloc = d.allocations.find(entry.first);
+                if (alloc != d.allocations.end() && addr - base < alloc->second) return true;
+            }
+            return false;
+        };
+        const bool kv_in_vram = !is_host_kv_ptr(k_cache) && !is_host_kv_ptr(v_cache);
         const bool use_prefill_fa2 = d.half_gemm && rows > 16 && q_per_kv == 16 && kv_in_vram &&
 #if defined(__HIPCC__)
             d.rdna4;

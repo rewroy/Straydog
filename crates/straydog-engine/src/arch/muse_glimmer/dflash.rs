@@ -51,6 +51,28 @@ struct DFlashLayer {
 
 const DRAFT_PARAMS_WORDS: usize = 0; // [3] u64 (6 u32, padded to 8 u32 = 32 bytes)
 const DRAFT_POS_WORDS: usize = 8;    // [block_size] i32
+const COMBINED_GRAPH_TAG: u64 = 0xFFFF;
+
+#[derive(Clone)]
+struct DFlashSlotState {
+    ring_begin: usize,
+    ring_end: usize,
+    pending_tap: Option<(usize, usize)>,
+    graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+    ingest_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+}
+
+impl Default for DFlashSlotState {
+    fn default() -> Self {
+        Self {
+            ring_begin: 0,
+            ring_end: 0,
+            pending_tap: None,
+            graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            ingest_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+        }
+    }
+}
 
 pub(super) struct DFlashShard {
     q_share: usize,
@@ -64,6 +86,8 @@ pub(super) struct DFlashShard {
     selector_hidden: Dense,
     rope_freqs: Buffer,
     layers: Vec<DFlashLayer>,
+    /// Canonical per-slot `(k_ring, v_ring)` buffers for every layer when multi-slot S1 is active.
+    slot_rings: Vec<Vec<(Buffer, Buffer)>>,
     // Work buffers (reused across ingest and draft; sized for max(batch, block_size))
     pub(super) tap: Buffer,        // [tap_cap, tap_share * width] F32
     ctx: Buffer,        // [ingest_cap, width] F32
@@ -144,6 +168,12 @@ pub(super) struct DFlashDrafter {
     draft_meta_host: Vec<u32>,
     graph_warm: [bool; MAX_VERIFY_ROWS + 1],
     ingest_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+    /// Per-slot saved DFlash2 ring cursors and graph warm state when multi-slot S1 is active.
+    slots: Vec<DFlashSlotState>,
+    active_slot: usize,
+    combined_single: bool,
+    combined_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+    combined_ingest_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
 }
 
 fn promote_dense_f16(gpu: &mut Backend, m: Dense) -> Result<Dense> {
@@ -306,6 +336,11 @@ impl DFlashDrafter {
             draft_meta_host,
             graph_warm: [false; MAX_VERIFY_ROWS + 1],
             ingest_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            slots: Vec::new(),
+            active_slot: 0,
+            combined_single: false,
+            combined_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            combined_ingest_graph_warm: [false; MAX_VERIFY_ROWS + 1],
         })
     }
 
@@ -352,6 +387,11 @@ impl DFlashDrafter {
             draft_meta_host,
             graph_warm: [false; MAX_VERIFY_ROWS + 1],
             ingest_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            slots: Vec::new(),
+            active_slot: 0,
+            combined_single: false,
+            combined_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            combined_ingest_graph_warm: [false; MAX_VERIFY_ROWS + 1],
         })
     }
 
@@ -548,6 +588,7 @@ impl DFlashDrafter {
                     selector_hidden,
                     rope_freqs,
                     layers,
+                    slot_rings: Vec::new(),
                     tap: floats(gpu, tracked, tap_cap * tap_share * w)?,
                     ctx: floats(gpu, tracked, ingest_cap * w)?,
                     ctx_part: if fc_split { Some(floats(gpu, tracked, 256 * w)?) } else { None },
@@ -587,6 +628,129 @@ impl DFlashDrafter {
         }
 
         Ok((hp, fc_split, df_shards))
+    }
+
+    /// Per-GPU VRAM bytes needed by one additional S1 slot's DFlash2 KV rings.
+    pub fn ring_bytes_per_shard(&self) -> u64 {
+        let Some(df0) = self.shards.first() else {
+            return 0;
+        };
+        df0.layers.iter().map(|ly| ly.k_ring.bytes + ly.v_ring.bytes).sum()
+    }
+
+    /// Allocate independent DFlash2 KV rings for `total_slots` S1 slots (slot 0 reuses existing rings).
+    /// Rolls back all newly allocated buffers on error so `Single` remains untouched.
+    pub fn configure_slots(&mut self, shards: &mut [Shard], total_slots: usize) -> Result<()> {
+        if total_slots <= 1 {
+            return Ok(());
+        }
+        let mut newly_alloc: Vec<Vec<Buffer>> = vec![Vec::new(); shards.len()];
+        let mut built: Vec<Vec<Vec<(Buffer, Buffer)>>> = Vec::with_capacity(shards.len());
+        let build_res: Result<()> = (|| {
+            for ((shard, df), tracked) in shards.iter_mut().zip(&self.shards).zip(&mut newly_alloc) {
+                let mut per_slot: Vec<Vec<(Buffer, Buffer)>> = Vec::with_capacity(total_slots);
+                per_slot.push(df.layers.iter().map(|ly| (ly.k_ring, ly.v_ring)).collect());
+                for _ in 1..total_slots {
+                    let mut rings = Vec::with_capacity(df.layers.len());
+                    for ly in &df.layers {
+                        let k = shard.gpu.buffer(ly.k_ring.bytes)?;
+                        tracked.push(k);
+                        let v = shard.gpu.buffer(ly.v_ring.bytes)?;
+                        tracked.push(v);
+                        rings.push((k, v));
+                    }
+                    per_slot.push(rings);
+                }
+                built.push(per_slot);
+            }
+            Ok(())
+        })();
+        if let Err(err) = build_res {
+            for (shard, bufs) in shards.iter_mut().zip(newly_alloc) {
+                for buf in bufs {
+                    let _ = shard.gpu.release_buffer(buf);
+                }
+            }
+            return Err(err);
+        }
+        for (df, per_slot) in self.shards.iter_mut().zip(built) {
+            df.slot_rings = per_slot;
+        }
+        self.slots = vec![DFlashSlotState::default(); total_slots];
+        self.active_slot = 0;
+        self.save_active_slot();
+        Ok(())
+    }
+
+    fn save_active_slot(&mut self) {
+        if let Some(st) = self.slots.get_mut(self.active_slot) {
+            st.ring_begin = self.ring_begin;
+            st.ring_end = self.ring_end;
+            st.pending_tap = self.pending_tap;
+            st.graph_warm = self.graph_warm;
+            st.ingest_graph_warm = self.ingest_graph_warm;
+        }
+    }
+
+    fn load_active_slot(&mut self) {
+        if let Some(st) = self.slots.get(self.active_slot) {
+            self.ring_begin = st.ring_begin;
+            self.ring_end = st.ring_end;
+            self.pending_tap = st.pending_tap;
+            self.graph_warm = st.graph_warm;
+            self.ingest_graph_warm = st.ingest_graph_warm;
+        }
+        for df in &mut self.shards {
+            if let Some(rings) = df.slot_rings.get(self.active_slot) {
+                for (ly, &(k, v)) in df.layers.iter_mut().zip(rings) {
+                    ly.k_ring = k;
+                    ly.v_ring = v;
+                }
+            }
+        }
+    }
+
+    /// Switch active DFlash2 KV rings and cursors to `slot` in O(1). Caller must flush any pending
+    /// tap on the previous slot before calling this.
+    pub fn select_slot(&mut self, slot: usize) {
+        if self.slots.is_empty() || slot == self.active_slot {
+            return;
+        }
+        debug_assert!(slot < self.slots.len());
+        self.save_active_slot();
+        self.active_slot = slot;
+        self.load_active_slot();
+    }
+
+    /// Reset only `slot`'s DFlash2 ring cursors without disturbing any other slot.
+    pub fn reset_slot(&mut self, slot: usize, floor_pos: usize) {
+        if self.slots.is_empty() || slot == self.active_slot {
+            self.reset(floor_pos);
+            self.save_active_slot();
+            return;
+        }
+        if let Some(st) = self.slots.get_mut(slot) {
+            st.ring_begin = floor_pos;
+            st.ring_end = floor_pos;
+            st.pending_tap = None;
+        }
+    }
+
+    /// Toggle combined-single mode (uses a distinct Graph key tag so combined passes never alias
+    /// with split-slot graphs).
+    pub fn set_combined_single(&mut self, combined: bool) {
+        self.combined_single = combined;
+        for s in 0..self.slots.len().max(1) {
+            self.reset_slot(s, 0);
+        }
+    }
+
+    fn graph_slot_tag(&self) -> u64 {
+        if self.combined_single {
+            COMBINED_GRAPH_TAG
+        } else {
+            self.active_slot as u64
+        }
     }
 
     pub fn reset(&mut self, floor_pos: usize) {
@@ -654,10 +818,19 @@ impl DFlashDrafter {
             && keep <= MAX_VERIFY_ROWS
             && (!self.fc_split || shards.len() == 1 || linked || part_linked);
         if can_graph {
-            let key = 300u64 + keep as u64;
-            if !self.ingest_graph_warm[keep] {
+            let key = (self.graph_slot_tag() << 40) | (300u64 + keep as u64);
+            let warm = if self.combined_single {
+                self.combined_ingest_graph_warm[keep]
+            } else {
+                self.ingest_graph_warm[keep]
+            };
+            if !warm {
                 self.run_ingest_body(shards, linked, part_linked, skip, keep, half)?;
-                self.ingest_graph_warm[keep] = true;
+                if self.combined_single {
+                    self.combined_ingest_graph_warm[keep] = true;
+                } else {
+                    self.ingest_graph_warm[keep] = true;
+                }
             } else {
                 let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
                 let replayed = Backend::graph_run_all(&mut gpus, key)?;
@@ -918,10 +1091,19 @@ impl DFlashDrafter {
         let top_k = self.hp.selector_top_k.max(1);
         let can_graph = gamma <= MAX_VERIFY_ROWS && (shards.len() == 1 || linked || part_linked);
         if can_graph {
-            let key = 200u64 + gamma as u64;
-            if !self.graph_warm[gamma] {
+            let key = (self.graph_slot_tag() << 40) | (200u64 + gamma as u64);
+            let warm = if self.combined_single {
+                self.combined_graph_warm[gamma]
+            } else {
+                self.graph_warm[gamma]
+            };
+            if !warm {
                 self.run_draft_body(shards, linked, part_linked, block_size, gamma, top_k, half)?;
-                self.graph_warm[gamma] = true;
+                if self.combined_single {
+                    self.combined_graph_warm[gamma] = true;
+                } else {
+                    self.graph_warm[gamma] = true;
+                }
             } else {
                 let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
                 let replayed = Backend::graph_run_all(&mut gpus, key)?;
