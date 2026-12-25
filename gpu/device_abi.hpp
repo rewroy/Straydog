@@ -594,6 +594,18 @@ int sd_expansions_forget(void* handle) {
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
+int sd_expansions_pause(void* handle, int paused) {
+    try {
+        auto& value = device(handle);
+        value.expansions_paused = paused != 0;
+        if (value.expansions_paused) {
+            value.expanded_weights.clear();
+            value.expansions_at = 0;
+        }
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
 int sd_expansions(void* handle, uint64_t bytes) {
     try {
         auto& value = device(handle);

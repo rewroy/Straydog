@@ -437,6 +437,10 @@ struct Shard {
     expansions: Option<Buffer>,
     expansion_region: Option<usize>,
     expansions_back: bool,
+    /// The tail of `scratch` past [`DECODE_SCRATCH`], lent to the expert store during decode/verify
+    /// (reclaimed partially for short prompts and fully for long prompts).
+    scratch_region: Option<usize>,
+    scratch_reclaimed: u64,
     /// The kv sources' buffers lent to the store too.
     state_regions: Vec<StateRegion>,
     /// And the batch buffers a pass fills only as far as its rows (the index scores, queries, attended rows).
@@ -457,6 +461,10 @@ struct Shard {
 /// expands it again. 512 MiB holds `engram_kv` and that layer together (about 496 MiB at the fullest
 /// layer); the next layer starts over the ring.
 pub const EXPANSIONS: u64 = 512 << 20;
+/// Permanent decode/verify scratch kept unreclaimed (sparse attention for <= 6 rows needs < 8 MiB).
+pub(super) const DECODE_SCRATCH: u64 = 16 << 20;
+/// Scratch ceiling for short prompts (7..=OWN_ROWS), leaving the rest of the 512 MiB scratch lent.
+pub(super) const SHORT_PROMPT_SCRATCH: u64 = 80 << 20;
 /// Passes of a width before its layers' graphs start to be recorded, one layer a pass.
 const GRAPHS_AFTER: usize = 16;
 
@@ -997,6 +1005,18 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     }
                     continue;
                 }
+                // F32 routers whose weights are exact BF16 values go up as BF16: half the VRAM (~157 MiB/GPU -> +32 expert slots)
+                // and half the per-pass router bandwidth with identical values.
+                if tensor.kind == 0 && placed.ends_with(".ffn_gate_inp.weight") && crate::gpu::bf16_exact(tensor.data) {
+                    let halves = match crate::gpu::narrow_bf16(tensor.data, &placed) {
+                        Ok(halves) => halves,
+                        Err(err) => { taken = Err(err.into()); break; }
+                    };
+                    if !send(&|| Resident::Made(placed.clone(), 30, tensor.dims.clone(), halves.clone())) {
+                        break;
+                    }
+                    continue;
+                }
                 if let (Some(keep), Some(layer)) = (
                     &expert_keep,
                     placed.strip_prefix("blk.").and_then(|s| s.strip_suffix(".exp_probs_b.bias")).and_then(|s| s.parse::<usize>().ok()),
@@ -1208,7 +1228,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
     /// Each device's work and K/V bytes that its expert store has as slots now. (The spare VRAM lent for good is the experts' already.)
     pub fn lent(&self) -> impl Iterator<Item = Vec<(&'static str, u64)>> + '_ {
         self.shards.iter().map(|shard| {
-            let work = shard.arena_region.into_iter().chain(shard.expansion_region).chain(shard.row_regions.iter().map(|rows| rows.region));
+            let work = shard.arena_region.into_iter().chain(shard.expansion_region).chain(shard.scratch_region)
+                .chain(shard.row_regions.iter().map(|rows| rows.region));
             vec![(ledger::WORK, work.map(|region| shard.experts.lent_bytes(region)).sum()),
                  (ledger::STATE, shard.state_regions.iter().map(|state| shard.experts.lent_bytes(state.region)).sum())]
         })

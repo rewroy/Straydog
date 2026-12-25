@@ -121,6 +121,7 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn sd_expansions_forget(handle: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int;
+    pub fn sd_expansions_pause(handle: *mut ::std::os::raw::c_void, paused: ::std::os::raw::c_int) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn sd_write(

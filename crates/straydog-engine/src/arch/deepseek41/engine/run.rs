@@ -199,6 +199,23 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
                 region.reclaimed = need;
             }
+            if let Some(region) = shard.scratch_region {
+                let lendable = shard.scratch.bytes.saturating_sub(DECODE_SCRATCH);
+                let need = if n <= VERIFY_ROWS {
+                    0
+                } else if n <= OWN_ROWS {
+                    SHORT_PROMPT_SCRATCH.saturating_sub(DECODE_SCRATCH).min(lendable)
+                } else {
+                    lendable
+                };
+                if need > shard.scratch_reclaimed {
+                    shard.experts.reclaim_region(&mut shard.gpu, region, need)?;
+                } else if need < shard.scratch_reclaimed {
+                    let after = shard.gpu.mark(Stream::Compute)?;
+                    shard.experts.restore_region(region, after, need);
+                }
+                shard.scratch_reclaimed = need;
+            }
         }
         Ok(())
     }
@@ -263,15 +280,19 @@ impl<'a, T: Tensors> Engine<'a, T> {
         // alone held each device ~6 of a 10.7K-token prompt's 36 s (F32 GEMMs and their weights
         // expanded to F32, every 256 rows).
         let half = self.settings.half_gemm && n >= HALF_ROWS;
-        // A prompt pass takes the expansions' ring back from the store (its experts go to the host tier) and forgets what was
-        // expanded in it before; the first pass of a few rows after lends it again, once the prompt pass's products are done.
+        // Only multi-batch prompt passes reuse per-layer FP16 expansions across batches; short
+        // single-batch prompts (n <= batch) keep the 512 MiB expansion ring lent to the expert
+        // store (paused on the device) so turn-to-turn hot decode experts are not evicted.
+        let need_expansions = half && n > self.settings.batch;
         for shard in &mut self.shards {
             let (Some(region), Some(ring)) = (shard.expansion_region, shard.expansions) else { continue };
-            if half && !shard.expansions_back {
+            if need_expansions && !shard.expansions_back {
                 shard.experts.reclaim_region(&mut shard.gpu, region, ring.bytes)?;
+                shard.gpu.pause_expansions(false)?;
                 shard.gpu.forget_expansions()?;
                 shard.expansions_back = true;
-            } else if !half && shard.expansions_back {
+            } else if !need_expansions && shard.expansions_back {
+                shard.gpu.pause_expansions(true)?;
                 let after = shard.gpu.mark(Stream::Compute)?;
                 shard.experts.restore_region(region, after, 0);
                 shard.expansions_back = false;

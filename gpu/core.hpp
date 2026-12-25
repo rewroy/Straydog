@@ -1055,6 +1055,7 @@ struct Device {
     uint8_t* expansions = nullptr;
     size_t expansions_bytes = 0, expansions_at = 0;
     bool expansions_pin = false;
+    bool expansions_paused = false;
     // Page-locked host copies of recurrent sequence state (conversation checkpoints): pointer -> bytes.
     // Neither VRAM nor mapped state, so they take no budget and no K/V mirror rows.
     std::unordered_map<void*, size_t> checkpoints;

@@ -60,6 +60,8 @@ int sd_expansions(void* handle, uint64_t bytes);
 int sd_expansions_at(void* handle, void* pointer, uint64_t bytes);
 /* Forget every kept expansion: the ring's bytes are another's until the next prompt pass expands into it again. */
 int sd_expansions_forget(void* handle);
+/* Temporarily disable (paused != 0) or re-enable (paused == 0) using the expansion ring while its buffer is lent out. */
+int sd_expansions_pause(void* handle, int paused);
 int sd_write(void* handle, void* pointer, const void* data, uint64_t bytes);
 void* sd_filler_create(void* handle);
 void sd_filler_destroy(void* filler);

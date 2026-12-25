@@ -118,7 +118,7 @@ pub(super) fn attention_ops(shard: &mut Shard, work: &Work, hp: &Hparams, plan: 
     let groups = hp.out_groups / plan.parts;
     let (kv_work, q_work) = (work.view(plan.kv_from), work.view(plan.full_from));
     let freqs = if plan.compressed.is_some() { shard.compressed_rope } else { shard.plain };
-    let scratch = shard.scratch;
+    let scratch = shard.active_scratch();
     let whole = |weight: &Dense, input: M, output: M| Linear {
         weights: weight.buffer, kind: weight.kind, rows: weight.dims[1] as u64, cols: weight.dims[0] as u64, first_row: 0,
         input: input as P, output,
@@ -281,7 +281,7 @@ pub(super) fn router_ops(shard: &mut Shard, work: &Work, hp: &Hparams, layer: us
     // (the router and its routes in one launch where it can)
     let router = shard.dense(&name(layer, "ffn_gate_inp"))?;
     let bias = shard.dense(&format!("blk.{layer}.exp_probs_b.bias"))?;
-    let scratch = shard.scratch;
+    let scratch = shard.active_scratch();
     if publish {
         // (the routes also to the device's route mailbox: Engine::take_routes)
         shard.gpu.linear_route_published(&router.buffer, router.kind, router.dims[1] as u64, router.dims[0] as u64, work.x.base(),
@@ -315,7 +315,7 @@ pub(super) fn compress(shard: &mut Shard, work: &Work, hp: &Hparams, layer: usiz
     // kv and gate read the same rows of x. One linears call rounds those rows to FP16 once.
     if ratio > 1 {
         let (kv, gate) = (shard.dense(&name(layer, "attn_compressor_kv"))?, shard.dense(&name(layer, "attn_compressor_gate"))?);
-        let scratch = shard.scratch;
+        let scratch = shard.active_scratch();
         let item = |weight: &Dense, output: M| Linear {
             weights: weight.buffer, kind: weight.kind, rows: weight.dims[1] as u64, cols: weight.dims[0] as u64, first_row: 0,
             input: work.x.base() as P, output,
@@ -354,7 +354,7 @@ pub(super) fn compress(shard: &mut Shard, work: &Work, hp: &Hparams, layer: usiz
         shard.norm(&name(layer, "attn_compressor_norm"), target, groups, dim, hp.norm_eps)?;
         let key_target = staging.at(groups * dim);
         let weight = shard.dense(&name(layer, "indexer.attn_k"))?;
-        let scratch = shard.scratch;
+        let scratch = shard.active_scratch();
         shard.gpu.linear(&weight.buffer, weight.kind, weight.dims[1] as u64, weight.dims[0] as u64, 0, target, 0, groups as u64,
                          key_target, 0, &scratch)?;
         let starts: Vec<i32> = (first_group..first_group + groups).map(|g| (g * ratio) as i32).collect();

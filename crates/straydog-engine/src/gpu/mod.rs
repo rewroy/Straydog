@@ -381,6 +381,8 @@ pub struct Backend {
     shape: Shape,
     /// What the load attributed the device's memory to ([`Backend::charge`]).
     ledger: ledger::Ledger,
+    /// Whether this device is joined to a peer via [`Backend::link_sums`].
+    linked_sums: bool,
 }
 
 /// Move prompt rows a span left on `from` (layer `from_layer`'s workspace) to `to`'s
@@ -487,6 +489,7 @@ impl Backend {
             deferred: None,
             shape: shape::QWEN38,
             ledger: ledger::Ledger::default(),
+            linked_sums: false,
         };
         // SAFETY: a live handle, before any state or layer.
         check(unsafe { ffi::sd_kv_format(backend.handle, KvFormat::selected().row_bytes() as u32) })?;
@@ -540,6 +543,7 @@ impl Backend {
             deferred: None,
             shape: shape::QWEN38,
             ledger: ledger::Ledger::default(),
+            linked_sums: false,
         }
     }
 
@@ -571,6 +575,14 @@ impl Backend {
 
     pub fn handle(&self) -> *mut c_void {
         self.handle
+    }
+
+    pub fn has_link_sums(&self) -> bool {
+        self.linked_sums
+    }
+
+    pub(crate) fn set_linked_sums(&mut self) {
+        self.linked_sums = true;
     }
 
     /// Allocated bytes and the enforced budget, workspace included.
@@ -776,6 +788,12 @@ impl Backend {
     pub fn forget_expansions(&self) -> Result<()> {
         // SAFETY: a live handle.
         check(unsafe { ffi::sd_expansions_forget(self.handle) }).map(drop)
+    }
+
+    /// Pause or resume keeping FP16 expansions in the expansion ring (paused while lent to expert slots).
+    pub fn pause_expansions(&self, paused: bool) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_expansions_pause(self.handle, i32::from(paused)) }).map(drop)
     }
 
     pub fn configure_decode(&self, q8: bool) -> Result<()> {

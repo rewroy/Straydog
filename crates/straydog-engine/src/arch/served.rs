@@ -843,6 +843,9 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
         let mut sparse_proposals: Vec<Vec<(u32, f64)>> = Vec::new();
         if rows > 1 {
             ngrams.push(next);
+            // Start reading the anchor token's row-table entries (e.g. DeepSeek-V4.1's Engram rows)
+            // before drafting runs so they overlap with the drafter's ~2.5 ms GPU pass.
+            engines.prefetch_ahead(&[next], 1)?;
         }
         let (mut drafts, engine_draft) = if rows > 1 && constraint.as_deref().is_none_or(Constraint::takes_drafts) {
             // A long match is verified as it is: those drafts are accepted nearly always (an edit

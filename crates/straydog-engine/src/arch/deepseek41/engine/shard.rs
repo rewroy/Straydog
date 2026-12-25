@@ -183,10 +183,20 @@ impl Shard {
             Some(arena) => Some(experts.lend_region(arena)?.0),
             None => None,
         };
-        // The expansions' ring holds experts between prompt passes.
+        // The expansions' ring holds experts between prompt passes (paused until reclaimed by a multi-batch prompt).
         let expansion_region = match expansions {
-            Some(ring) => Some(experts.lend_region(ring)?.0),
+            Some(ring) => {
+                gpu.pause_expansions(true)?;
+                Some(experts.lend_region(ring)?.0)
+            }
             None => None,
+        };
+        // The tail of `scratch` past DECODE_SCRATCH (496 MiB/GPU on default 512 MiB scratch) holds
+        // ~100 extra expert slots during decode/verify and is reclaimed only for prompt passes.
+        let scratch_region = if scratch.bytes > DECODE_SCRATCH {
+            Some(experts.lend_region(scratch.slice(DECODE_SCRATCH, scratch.bytes - DECODE_SCRATCH))?.0)
+        } else {
+            None
         };
         // The kv sources' compressed rows and index keys past the sequence's reach hold experts
         // too: a pass takes back what it reaches, a shorter sequence gives the rest back.
@@ -219,7 +229,7 @@ impl Shard {
             rows,
             gpu, dense: HashMap::new(), shared: HashMap::new(), scratch, rings, sources, staging, plain: plain_buffer,
             compressed_rope: compressed_buffer, own: work.clone(), work, arena, shape, reclaimed: 0, arena_region, expansions, expansion_region,
-            expansions_back: false, state_regions, row_regions, experts,
+            expansions_back: false, scratch_region, scratch_reclaimed: 0, state_regions, row_regions, experts,
             image_bias: None,
         })
     }
@@ -269,6 +279,15 @@ impl Shard {
         self.dense.get(name).cloned().ok_or_else(|| format!("tensor {name} is not resident"))
     }
 
+    /// Currently accessible prefix of `scratch` (excluding the tail lent to the expert store).
+    pub(super) fn active_scratch(&self) -> Buffer {
+        if self.scratch_region.is_some() {
+            self.scratch.slice(0, (DECODE_SCRATCH + self.scratch_reclaimed).min(self.scratch.bytes))
+        } else {
+            self.scratch
+        }
+    }
+
     pub(super) fn upload(&mut self, name: String, kind: u32, dims: Vec<usize>, data: &[u8]) -> Result<()> {
         let buffer = self.gpu.upload_bytes(data)?;
         self.dense.insert(name, Dense { buffer, kind, dims });
@@ -278,7 +297,7 @@ impl Shard {
     /// out = W . input over `steps` rows (a whole resident 2D tensor).
     pub(super) fn linear(&mut self, name: &str, input: P, steps: usize, out: M) -> Result<()> {
         let weight = self.dense(name)?;
-        let scratch = self.scratch;
+        let scratch = self.active_scratch();
         self.gpu.linear(&weight.buffer, weight.kind, weight.dims[1] as u64, weight.dims[0] as u64, 0, input, 0, steps as u64, out, 0,
                         &scratch)
     }
