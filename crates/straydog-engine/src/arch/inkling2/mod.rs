@@ -694,6 +694,10 @@ impl served::Engines for Engines {
         self.gpus.iter().collect()
     }
 
+    fn check_device_health(&mut self) -> Result<(), String> {
+        self.gpus.iter_mut().try_for_each(Backend::check_health)
+    }
+
     fn settle(&mut self) -> Result<(), String> {
         Ok(())
     }

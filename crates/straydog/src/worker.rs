@@ -275,7 +275,7 @@ pub(crate) trait Served: Send {
 impl Served for Engine {
     fn run(&mut self, text: &Arc<Text>, output: &Output, id: &str, body: &pyjson::Value, cancel: &Arc<AtomicBool>,
            started: Instant) -> Result<Value, Failure> {
-        self.vram_ready().map_err(|message| Failure { message: format!("{message}. Restart the worker before retrying."), fatal: true, kind: None })?;
+        self.vram_ready().map_err(|message| engine_lost(format!("{message}. Restart the worker before retrying.")))?;
         self.requests += 1;
         // (while it runs, the locking behind "ready" checks its banks on a quarter of the cores, not all of them)
         let _running = straydog_engine::banks::RequestRunning::begin();
@@ -285,7 +285,7 @@ impl Served for Engine {
         if let Err(error) = &result {
             if !error.fatal && error.message.ends_with(straydog_engine::gpu::HYBRID_WAIT_RECOVERED) {
                 let lowered = self.backoff_vram().map_err(|message| engine_failed(message, "reducing the GPU memory budget after a wait timeout"))?;
-                return Err(refused(if lowered {
+                return Err(session_lost(if lowered {
                     "The GPU wait exceeded its limit. The memory budget was lowered and this request was stopped. You can retry with the next request."
                 } else {
                     "The GPU wait exceeded its limit and this request was stopped. The GPU state was reset; you can retry with the next request."
@@ -1836,6 +1836,9 @@ impl Engine {
             Some(Ok(rows)) => rows,
             other => {
                 if let Some(Err(reason)) = other {
+                    if let Err(health) = self.model.check_device_health() {
+                        return Err(engine_lost(format!("the vision encoder: {reason} (device health check failed: {health})")));
+                    }
                     eprintln!("Straydog vision: on the CPU, as the GPU could not: {reason}");
                 }
                 let mut all = Vec::with_capacity(prepared.len());
@@ -1843,7 +1846,7 @@ impl Engine {
                     // (a refusal: nothing of the model's state has moved, and the worker reads on; whatever an image does in there, the worker reads on)
                     let one = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encoder.encode(image, &cancelled)))
                         .unwrap_or_else(|_| Err("it failed on this image".to_string()))
-                        .map_err(|message| refused(format!("the vision encoder: {message}")))?;
+                        .map_err(|message| rejected(format!("the vision encoder: {message}")))?;
                     let Some(one) = one else { return Ok(None) };
                     all.push(one);
                 }
@@ -2063,10 +2066,25 @@ pub(crate) fn serve<S: Served + 'static>(engine: Arc<Mutex<S>>, text: Arc<Text>,
     result
 }
 
-/// One request's failure. Request errors need a successful reset; engine/device
-/// failures stay fatal even where resetting their host state succeeds.
+/// Three-tier error classification isolating state-preserving request rejections,
+/// session-scoped failures, and worker-fatal engine/device faults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ErrorClass {
+    /// Refused before touching any session/engine state (400 / 503 / `IMAGE_NOT_HELD`).
+    /// Never resets the engine or disturbs live/other sessions.
+    Rejected,
+    /// Failed after touching session/engine state while devices remain sound.
+    /// Resets only the affected session state and stays non-fatal unless reset fails.
+    SessionLost,
+    /// Fatal device/engine/IPC/unclassified fault. Always fatal and restarts the worker.
+    EngineLost,
+}
+
+/// One request's failure. `Rejected` leaves all session/engine state untouched; `SessionLost`
+/// requires a successful reset; `EngineLost` stays fatal even where resetting host state succeeds.
 pub(crate) struct Failure {
     pub message: String,
+    pub class: ErrorClass,
     pub fatal: bool,
     /// What the client is told it is, where it can act on that: [`images::NOT_HELD`].
     pub kind: Option<&'static str>,
@@ -2079,13 +2097,25 @@ pub(crate) fn fitted_max_new(prompt: usize, asked: i128, context: usize) -> i128
     if prompt < context { asked.min(context as i128 - prompt as i128) } else { asked }
 }
 
+pub(crate) fn rejected(message: impl Into<String>) -> Failure {
+    Failure { message: message.into(), class: ErrorClass::Rejected, fatal: false, kind: None }
+}
+
 pub(crate) fn refused(message: impl Into<String>) -> Failure {
-    Failure { message: message.into(), fatal: false, kind: None }
+    rejected(message)
+}
+
+pub(crate) fn session_lost(message: impl Into<String>) -> Failure {
+    Failure { message: message.into(), class: ErrorClass::SessionLost, fatal: false, kind: None }
+}
+
+pub(crate) fn engine_lost(message: impl Into<String>) -> Failure {
+    Failure { message: message.into(), class: ErrorClass::EngineLost, fatal: true, kind: None }
 }
 
 /// A request that names by digest images the worker does not keep ([`images::not_held`]), refused before anything of it ran.
 pub(crate) fn not_held(digests: &[[u8; 32]]) -> Failure {
-    Failure { message: images::not_held(digests), fatal: false, kind: Some(images::NOT_HELD) }
+    Failure { message: images::not_held(digests), class: ErrorClass::Rejected, fatal: false, kind: Some(images::NOT_HELD) }
 }
 
 /// Where a request was when its generation failed fatally, for a log line beside the failure's: a GPU fault is found at a later wait than the work that made it, so its file
@@ -2129,7 +2159,8 @@ pub(crate) fn engine_failed(message: impl Into<String>, site: &str) -> Failure {
         && !message.ends_with(straydog_engine::rows::ROW_READ_REFUSED)
         && !message.ends_with(straydog_engine::model::IMAGE_REFUSED)
         && !message.ends_with("exceeds the allocated context");
-    Failure { message: format!("{site}: {message}"), fatal, kind: None }
+    let class = if fatal { ErrorClass::EngineLost } else { ErrorClass::SessionLost };
+    Failure { message: format!("{site}: {message}"), class, fatal, kind: None }
 }
 
 /// Telemetry must not turn a completed generation into a failed request.
@@ -2156,11 +2187,12 @@ fn generate<S: Served>(engine: &Mutex<S>, text: &Arc<Text>, output: &Output, id:
     match engine.run(text, output, id, body, cancel, started) {
         Ok(done) => done,
         Err(failure) => {
-            let mut fatal = failure.fatal;
+            let mut fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
             let mut message = failure.message;
-            // A failed device (an illegal memory access) cannot be reset; the request still ends. A request refused for images it names by
-            // digest ran nothing, and the conversation it goes on stays live for the same request with their bytes.
-            if failure.kind != Some(images::NOT_HELD) {
+            // `Rejected` failed before touching session/engine state, so live sessions stay untouched.
+            // `SessionLost` resets the affected state (promoting to fatal if reset fails).
+            // `EngineLost` attempts host cleanup reset while remaining fatal.
+            if failure.class != ErrorClass::Rejected {
                 if let Err(exc) = engine.reset() {
                     eprintln!("Straydog could not reset after a failed generation: {exc}; original failure: {message}");
                     fatal = true;
@@ -2258,24 +2290,8 @@ fn run(engine: &mut Engine, text: &Text, output: &Output, id: &str, body: &pyjso
         (ids, prepared, spans)
     };
     let encode_seconds = started.elapsed().as_secs_f64();
-    let image_started = Instant::now();
     let context = engine.model.context;
-    // (a prompt too long is refused before its images are encoded)
-    if ids.len() >= context {
-        return Err(refused("Straydog prompt plus output exceeds the allocated context"));
-    }
-    let image_rows = if spans.is_empty() {
-        Vec::new()
-    } else {
-        let Some(rows) = engine.image_rows(&prepared, &spans, cancel)? else {
-            return Ok(json!({"id": id, "event": "done", "finish_reason": "cancelled",
-                             "usage": {"prompt_tokens": ids.len(), "completion_tokens": 0, "total_tokens": ids.len(), "cached_tokens": 0},
-                             "gpu": gpu_info_or_null(engine.model.info(), concat!(file!(), ":", line!(), " model.info")),
-                             "timings": {"encode_seconds": encode_seconds, "images": spans.len()}}));
-        };
-        rows
-    };
-    let image_seconds = image_started.elapsed().as_secs_f64();
+    // Validate all request parameters, context bounds, and constraints before touching GPU vision/state.
     let max_new = match body.get("max_tokens") {
         None => 512,
         Some(Py::Null) => context as i128 - ids.len() as i128,
@@ -2325,6 +2341,22 @@ fn run(engine: &mut Engine, text: &Text, output: &Output, id: &str, body: &pyjso
         return Err(refused("Straydog prompt plus output exceeds the allocated context"));
     }
     sampling.check().map_err(refused)?;
+    let constraint = Constraint::from_request(body.get("constraint").unwrap_or(&Py::Null), text.token_bytes(), &END_TOKENS, thinking)
+        .map_err(refused)?;
+    let mut constraint = Constraint::suppressing(constraint, body.get("suppress").unwrap_or(&Py::Null), text.token_bytes()).map_err(refused)?;
+    let image_started = Instant::now();
+    let image_rows = if spans.is_empty() {
+        Vec::new()
+    } else {
+        let Some(rows) = engine.image_rows(&prepared, &spans, cancel)? else {
+            return Ok(json!({"id": id, "event": "done", "finish_reason": "cancelled",
+                             "usage": {"prompt_tokens": ids.len(), "completion_tokens": 0, "total_tokens": ids.len(), "cached_tokens": 0},
+                             "gpu": gpu_info_or_null(engine.model.info(), concat!(file!(), ":", line!(), " model.info")),
+                             "timings": {"encode_seconds": encode_seconds, "images": spans.len()}}));
+        };
+        rows
+    };
+    let image_seconds = image_started.elapsed().as_secs_f64();
     // A prompt ending in a tool result continues the same reply; one ending in a user message starts one.
     let turn = match messages {
         Py::Array(items) => items.last().and_then(|last| last.get("role")).and_then(Py::as_str) != Some("tool"),
@@ -2338,9 +2370,6 @@ fn run(engine: &mut Engine, text: &Text, output: &Output, id: &str, body: &pyjso
     let mut read = (0usize, 0usize);
     let mut decode_error: Option<Failure> = None;
     let cancelled = || cancel.load(Ordering::SeqCst);
-    let constraint = Constraint::from_request(body.get("constraint").unwrap_or(&Py::Null), text.token_bytes(), &END_TOKENS, thinking)
-        .map_err(refused)?;
-    let mut constraint = Constraint::suppressing(constraint, body.get("suppress").unwrap_or(&Py::Null), text.token_bytes()).map_err(refused)?;
     // A reply that reasons ends it with the template's `</think>`, its one added token: the deltas go
     // without it and a reasoning_end event marks the place. The same text otherwise written (the
     // reasoning quoting a tag) stays the reasoning's.
@@ -2421,7 +2450,7 @@ fn run(engine: &mut Engine, text: &Text, output: &Output, id: &str, body: &pyjso
                         }
                     }
                     Err(exc) => {
-                        decode_error.get_or_insert_with(|| exc.into());
+                        decode_error.get_or_insert_with(|| session_lost(exc.to_string()));
                     }
                 }
             }
@@ -2538,7 +2567,7 @@ fn run(engine: &mut Engine, text: &Text, output: &Output, id: &str, body: &pyjso
     if let Some(failure) = decode_error {
         return Err(failure);
     }
-    let rest = stream.finish().map_err(Failure::from)?;
+    let rest = stream.finish().map_err(|exc| session_lost(exc.to_string()))?;
     if !rest.is_empty() {
         output.send(&json!({"id": id, "event": "delta", "content": rest, "tokens": generated}));
     }
@@ -3028,7 +3057,10 @@ mod tests {
                 return Err(engine_failed("an illegal memory access was encountered", concat!(file!(), ":", line!(), " device fault")));
             }
             if prompt == "recovered-wait" {
-                return Err(refused("The GPU wait exceeded its limit. The GPU state was reset; you can retry with the next request."));
+                return Err(session_lost("The GPU wait exceeded its limit. The GPU state was reset; you can retry with the next request."));
+            }
+            if prompt == "session-lost" {
+                return Err(engine_failed(format!("row table read failed: os error 1453; {}", straydog_engine::rows::ROW_READ_REFUSED), "test"));
             }
             if prompt == "not-held" {
                 return Err(not_held(&[[0xab; 32], [1; 32]]));
@@ -3058,13 +3090,28 @@ mod tests {
     }
 
     #[test]
-    fn tokenizer_failure_resets_and_next_request_succeeds() {
-        let engine = Mutex::new(TokenizerOnly { resets: 0, reset_fails: false });
+    fn rejected_tokenizer_failure_preserves_state_without_reset_and_next_succeeds() {
+        let engine = Mutex::new(TokenizerOnly { resets: 0, reset_fails: true });
         let text = tokenizer();
         let failed = request(&engine, &text, "unknown", "first");
         assert_eq!(failed["event"], "error");
         assert_eq!(failed["fatal"], false);
         assert!(failed["message"].as_str().unwrap().starts_with("Straydog tokenizer:"));
+        // Rejected errors never touch session/engine state and must not invoke reset().
+        assert_eq!(engine.lock().unwrap().resets, 0);
+        let next = request(&engine, &text, "ok", "second");
+        assert_eq!(next["event"], "done");
+        assert_eq!(next["id"], "second");
+        assert_eq!(next["tokens"], json!([0]));
+    }
+
+    #[test]
+    fn session_lost_resets_and_next_request_succeeds() {
+        let engine = Mutex::new(TokenizerOnly { resets: 0, reset_fails: false });
+        let text = tokenizer();
+        let failed = request(&engine, &text, "session-lost", "first");
+        assert_eq!(failed["event"], "error");
+        assert_eq!(failed["fatal"], false);
         assert_eq!(engine.lock().unwrap().resets, 1);
         let next = request(&engine, &text, "ok", "second");
         assert_eq!(next["event"], "done");
@@ -3087,9 +3134,9 @@ mod tests {
     }
 
     #[test]
-    fn reset_failure_makes_a_request_error_fatal() {
+    fn reset_failure_makes_a_session_lost_error_fatal() {
         let engine = Mutex::new(TokenizerOnly { resets: 0, reset_fails: true });
-        assert_eq!(request(&engine, &tokenizer(), "unknown", "reset-fails")["fatal"], true);
+        assert_eq!(request(&engine, &tokenizer(), "session-lost", "reset-fails")["fatal"], true);
         assert_eq!(engine.lock().unwrap().resets, 1);
     }
 
@@ -3118,23 +3165,29 @@ mod tests {
         let void = straydog_engine::arch::deepseek41::engine::VOID_PASS;
         let failed = engine_failed(void, "site");
         assert!(!failed.fatal);
+        assert_eq!(failed.class, ErrorClass::SessionLost);
         assert_eq!(failed.message, format!("site: {void}"));
-        assert!(engine_failed("an illegal memory access was encountered", "site").fatal);
+        let fatal_fault = engine_failed("an illegal memory access was encountered", "site");
+        assert!(fatal_fault.fatal && fatal_fault.class == ErrorClass::EngineLost);
         // (a K/V that found no memory to grow into, and a copy of the conversation that found none: the devices are sound)
-        assert!(!engine_failed(format!("Muse-Glimmer two-GPU {}", straydog_engine::arch::served::PART_LINK_VOID_SUFFIX), "site").fatal);
-        assert!(!engine_failed(format!("NemoChonk two-GPU {}", straydog_engine::arch::served::PART_LINK_VOID_SUFFIX), "site").fatal);
-        assert!(!engine_failed(format!("site: {}", straydog_engine::model::KV_NO_MEMORY), "site").fatal);
-        assert!(!engine_failed(format!("site: {}", straydog_engine::model::KV_NO_VRAM), "site").fatal);
-        assert!(!engine_failed(format!("GPU 0 could not reduce its budget; {}", straydog_engine::model::VRAM_NO_MEMORY), "site").fatal);
-        assert!(!engine_failed(format!("site: {}", straydog_engine::gpu::HOST_NO_MEMORY), "site").fatal);
-        assert!(!engine_failed(format!("site: {}", straydog_engine::gpu::HYBRID_WAIT_RECOVERED), "site").fatal);
-        // (a row read the working-set quota refused, after the smaller and cached retries; a bare 1453 stays fatal)
-        assert!(!engine_failed(format!("row table read failed: os error 1453; {}", straydog_engine::rows::ROW_READ_REFUSED), "site").fatal);
-        assert!(engine_failed("row table read failed: os error 1453", "site").fatal);
-        // (what an image asked is refused, the engine reset)
-        assert!(!engine_failed(format!("no memory for its positions {}", straydog_engine::model::IMAGE_REFUSED), "site").fatal);
-        // (a prompt found too long before anything ran leaves the engine as it was)
-        assert!(!engine_failed("Straydog prompt plus output exceeds the allocated context", "site").fatal);
+        for known in [
+            format!("Muse-Glimmer two-GPU {}", straydog_engine::arch::served::PART_LINK_VOID_SUFFIX),
+            format!("NemoChonk two-GPU {}", straydog_engine::arch::served::PART_LINK_VOID_SUFFIX),
+            format!("site: {}", straydog_engine::model::KV_NO_MEMORY),
+            format!("site: {}", straydog_engine::model::KV_NO_VRAM),
+            format!("GPU 0 could not reduce its budget; {}", straydog_engine::model::VRAM_NO_MEMORY),
+            format!("site: {}", straydog_engine::gpu::HOST_NO_MEMORY),
+            format!("site: {}", straydog_engine::gpu::HYBRID_WAIT_RECOVERED),
+            format!("row table read failed: os error 1453; {}", straydog_engine::rows::ROW_READ_REFUSED),
+            format!("no memory for its positions {}", straydog_engine::model::IMAGE_REFUSED),
+            "Straydog prompt plus output exceeds the allocated context".to_string(),
+        ] {
+            let f = engine_failed(known.clone(), "site");
+            assert!(!f.fatal && f.class == ErrorClass::SessionLost, "{known}: {:?}", f.class);
+        }
+        // Unclassified errors default to EngineLost (fatal).
+        let bare = engine_failed("row table read failed: os error 1453", "site");
+        assert!(bare.fatal && bare.class == ErrorClass::EngineLost);
     }
 
     /// A max_tokens past the context gets the room left; one that fits, or a prompt that does not fit, is as asked.

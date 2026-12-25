@@ -1410,6 +1410,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.shards.iter().map(|s| &s.gpu)
     }
 
+    pub fn check_device_health(&mut self) -> Result<()> {
+        self.shards.iter_mut().try_for_each(|s| s.gpu.check_health())
+    }
+
     /// Borrow GPU 0 together with its idle prefill workspace buffers for zero-permanent-VRAM vision encoding.
     pub fn gpu0_and_vision_scratch(&mut self) -> (&mut Backend, crate::nemo_vision::VisionScratch) {
         let s = &mut self.shards[0];

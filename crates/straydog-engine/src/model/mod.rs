@@ -1799,6 +1799,11 @@ impl Model {
         self.group.backends.first_mut()
     }
 
+    /// Lightweight synchronous health probe across every GPU backend in this model's group.
+    pub fn check_device_health(&mut self) -> Result<()> {
+        self.group.backends.iter_mut().try_for_each(crate::gpu::Backend::check_health)
+    }
+
     /// Place the model on the group's GPUs, then read and authenticate the weights into the
     /// placement (see `crate::load`); `progress` follows the reading.
     pub fn new(weights: Weights, mut group: Group, settings: &Settings, progress: Progress) -> Result<Model> {

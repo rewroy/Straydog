@@ -174,6 +174,11 @@ pub trait Engines {
     /// The devices that each read part of an expert.
     fn devices_per_expert(&self) -> usize;
     fn gpus(&self) -> Vec<&Backend>;
+    /// Lightweight GPU health probe (`mark(Stream::Compute)` + `mark_done(mark, true)` across all devices)
+    /// used to distinguish a request-level vision failure (`Rejected`) from a dead device (`EngineLost`).
+    fn check_device_health(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     /// Wait for the stores' reads and copies (before the process ends).
     fn settle(&mut self) -> Result<(), String>;
     /// After the first passes (the runtime has taken what it keeps beside the counted buffers): lend
@@ -2726,5 +2731,18 @@ mod tests {
         assert!(feed_capturing(&mut toy, &mut history, 4, &tokens, Some(9), &|| false, &mut |_| {}).is_err());
         assert_eq!(toy.capture_calls, vec![Some(9), None]);
         assert_eq!(toy.armed, None);
+
+        // 4. Mid-pass ROW_READ_REFUSED resets held sequence cleanly so the next request succeeds.
+        let mut toy = CaptureToy { inner: Toy { vocabulary: 8, ..Toy::default() }, fail_on_pass: Some(1), ..Default::default() };
+        let mut history = Vec::new();
+        let err = feed_capturing(&mut toy, &mut history, 4, &tokens, None, &|| false, &mut |_| {}).unwrap_err();
+        assert!(err.contains("injected forward failure"));
+        assert!(history.is_empty());
+        assert!(toy.inner.held.is_empty());
+        toy.fail_on_pass = None;
+        let recovered = feed_capturing(&mut toy, &mut history, 4, &tokens, None, &|| false, &mut |_| {}).unwrap();
+        assert!(recovered.is_some());
+        assert_eq!(history, tokens);
+        assert_eq!(toy.inner.held, tokens);
     }
 }

@@ -238,6 +238,10 @@ impl served::Engines for Engines {
         self.engines.iter().flat_map(Engine::gpus).collect()
     }
 
+    fn check_device_health(&mut self) -> Result<(), String> {
+        self.engines.iter_mut().try_for_each(Engine::check_device_health)
+    }
+
     fn settle(&mut self) -> Result<(), String> {
         for engine in &mut self.engines {
             engine.settle()?;

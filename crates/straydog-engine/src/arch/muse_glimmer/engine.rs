@@ -1097,6 +1097,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.shards.iter().map(|s| &s.gpu)
     }
 
+    pub fn check_device_health(&mut self) -> Result<()> {
+        self.shards.iter_mut().try_for_each(|s| s.gpu.check_health())
+    }
+
     pub fn gpu0_mut(&mut self) -> &mut Backend {
         &mut self.shards[0].gpu
     }

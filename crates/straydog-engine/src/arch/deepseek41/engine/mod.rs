@@ -1220,6 +1220,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.shards.iter().map(|shard| &shard.gpu)
     }
 
+    /// Synchronous health probe across all shards' GPU backends.
+    pub fn check_device_health(&mut self) -> Result<()> {
+        self.shards.iter_mut().try_for_each(|shard| shard.gpu.check_health())
+    }
+
     /// Count what each device allocated since the last charge as `part`'s ([`Backend::charge`]).
     pub fn charge(&mut self, part: &'static str) {
         self.shards.iter_mut().for_each(|shard| shard.gpu.charge(part));

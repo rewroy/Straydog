@@ -252,6 +252,10 @@ impl served::Engines for Engines {
         self.engine.gpus().collect()
     }
 
+    fn check_device_health(&mut self) -> Result<(), String> {
+        self.engine.check_device_health()
+    }
+
     fn settle(&mut self) -> Result<(), String> {
         Ok(())
     }

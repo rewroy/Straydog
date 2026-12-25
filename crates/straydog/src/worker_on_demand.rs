@@ -21,7 +21,7 @@ use straydog_engine::text::Text;
 
 use crate::images;
 use crate::loop_guard::{self, LoopGuard, Seen};
-use crate::worker::{engine_failed, gpu_info_or_null, loop_guarding, refused, serve, Failure, Output, Plan, Served, WorkerArgs, LOOPS_ENDING};
+use crate::worker::{engine_failed, engine_lost, gpu_info_or_null, loop_guarding, refused, rejected, serve, session_lost, Failure, Output, Plan, Served, WorkerArgs, LOOPS_ENDING};
 
 /// Architecture profile for on-demand models: centralizes every architecture-specific hook so
 /// adding a new model causes the compiler to point out every required branch exhaustively.
@@ -765,19 +765,8 @@ impl<E: Engines> Loaded<E> {
             }
         }
         let encode_seconds = started.elapsed().as_secs_f64();
-        // (a conversation an earlier run kept, which this prompt goes on from: its images' positions are in the state, by their digests' ids)
-        let kept_seconds = crate::worker::take_kept(&mut self.model, output, id, cancel, &ids);
-        let image_started = Instant::now();
-        // (an image covered by a checkpoint needs no rows, as even a VOID_PASS retry from checkpoints skips past it;
-        //  for Inkling, which never retries a void pass, the live held prefix is also safe to skip)
-        let held = if self.arch.uses_held_prefix_for_images() {
-            self.model.held_prefix(&ids)
-        } else {
-            self.model.checkpointed_prefix(&ids)
-        };
-        let rows = self.image_rows(&images, &spans, held)?;
-        self.model.engines.set_images(spans.iter().map(|&(index, start)| (start, rows[index].clone().unwrap_or_default())).collect());
-        let image_seconds = image_started.elapsed().as_secs_f64();
+        // Phase A/B validation before touching session/engine state (`take_kept`, `encode_vision`, `set_images`):
+        // parameter parsing, sampling, constraints, and `reach`-finalized context bounds all fail as `Rejected`.
         let context = self.model.context;
         let max_new = match body.get("max_tokens") {
             None => 512,
@@ -818,15 +807,11 @@ impl<E: Engines> Loaded<E> {
         }
         sampling.check().map_err(refused)?;
         let max_new = max_new as usize;
-        let mut stream = text.stream();
-        let mut generated = 0usize;
-        let mut first_text: Option<f64> = None;
-        let mut decode_error: Option<Failure> = None;
-        let cancelled = || cancel.load(Ordering::SeqCst);
         let token_bytes = text.token_bytes();
         let end_tokens = self.model.end_tokens().to_vec();
+        let arch = self.arch;
         let build_constraint = || -> Result<Option<Constraint>, String> {
-            let constraint = if self.arch == OnDemandArch::MuseGlimmer {
+            let constraint = if arch == OnDemandArch::MuseGlimmer {
                 let held = Constraint::from_request(
                     body.get("constraint").unwrap_or(&Py::Null),
                     Arc::clone(&token_bytes),
@@ -853,6 +838,25 @@ impl<E: Engines> Loaded<E> {
             Ok(if thinking { constraint } else { Constraint::closing_once(constraint, Arc::clone(&token_bytes), false) })
         };
         let initial_constraint = build_constraint().map_err(refused)?;
+        // Phase C (execution prep): load kept conversation, encode needed images, then arm `set_images` immediately before generation.
+        // (a conversation an earlier run kept, which this prompt goes on from: its images' positions are in the state, by their digests' ids)
+        let kept_seconds = crate::worker::take_kept(&mut self.model, output, id, cancel, &ids);
+        let image_started = Instant::now();
+        // (an image covered by a checkpoint needs no rows, as even a VOID_PASS retry from checkpoints skips past it;
+        //  for Inkling, which never retries a void pass, the live held prefix is also safe to skip)
+        let held = if self.arch.uses_held_prefix_for_images() {
+            self.model.held_prefix(&ids)
+        } else {
+            self.model.checkpointed_prefix(&ids)
+        };
+        let rows = self.image_rows(&images, &spans, held)?;
+        let image_seconds = image_started.elapsed().as_secs_f64();
+        let mut stream = text.stream();
+        let mut generated = 0usize;
+        let mut first_text: Option<f64> = None;
+        let mut decode_error: Option<Failure> = None;
+        let cancelled = || cancel.load(Ordering::SeqCst);
+        self.model.engines.set_images(spans.iter().map(|&(index, start)| (start, rows[index].clone().unwrap_or_default())).collect());
         // A reply that reasons ends it with the template's `</think>`, its one added token: the deltas
         // go without it and a reasoning_end event marks the place. The same text otherwise written (the
         // reasoning quoting a tag) stays the reasoning's.
@@ -948,7 +952,7 @@ impl<E: Engines> Loaded<E> {
                         }
                     }
                     Err(exc) => {
-                        decode_error.get_or_insert_with(|| exc.into());
+                        decode_error.get_or_insert_with(|| session_lost(exc.to_string()));
                     }
                 }
             },
@@ -957,7 +961,7 @@ impl<E: Engines> Loaded<E> {
         if let Some(failure) = decode_error {
             return Err(failure);
         }
-        let rest = stream.finish().map_err(Failure::from)?;
+        let rest = stream.finish().map_err(|exc| session_lost(exc.to_string()))?;
         if !rest.is_empty() {
             output.send(&json!({"id": id, "event": "delta", "content": rest, "tokens": generated}));
         }
@@ -1034,13 +1038,21 @@ impl<E: Engines> Loaded<E> {
         }
         // (an image taken as known had its rows above: one with no input here would be a mistake of this worker's, said and not served)
         let gone = || refused("an image's kept rows went before they were read".to_string());
-        // (a refusal: a device that failed fails the reset after it)
-        let failed = |message: String| refused(format!("the vision encoder: {message}"));
         let inputs: Vec<VisionInput<'_>> = missing
             .iter()
             .map(|&index| images[index].input.as_ref().map(images::Input::as_vision_input).ok_or_else(gone))
             .collect::<Result<_, _>>()?;
-        let encoded = self.model.engines.encode_vision(&inputs).map_err(failed)?;
+        let encoded = match self.model.engines.encode_vision(&inputs) {
+            Ok(encoded) => encoded,
+            Err(message) => {
+                // Probe device health before classifying: a sound GPU stays `Rejected` without resetting live state,
+                // while a dead GPU promotes immediately to `EngineLost`.
+                return Err(match self.model.engines.check_device_health() {
+                    Ok(()) => rejected(format!("the vision encoder: {message}")),
+                    Err(health) => engine_lost(format!("the vision encoder: {message} (device health check failed: {health})")),
+                });
+            }
+        };
         for (index, values) in missing.into_iter().zip(encoded) {
             let values = Arc::new(values);
             rows[index] = Some(values.clone());
