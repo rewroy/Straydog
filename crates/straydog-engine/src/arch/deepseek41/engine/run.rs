@@ -771,8 +771,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 self.mark("engram")?;
             }
             let attention = self.attention_plan(layer, first, end, kv_from, full_from, saves);
+            let slot_bits = (self.active_slot as u64) << 40;
             let key = |segment: u64| {
-                (layer as u64) << 8 | u64::from(link) << 5 | segment << 4 | u64::from(expand) << 1 | u64::from(attention.groups > 0)
+                slot_bits | (layer as u64) << 8 | u64::from(link) << 5 | segment << 4 | u64::from(expand) << 1 | u64::from(attention.groups > 0)
                     | (n as u64) << 20 | (attention.kv_from as u64) << 24 | (attention.full_from as u64) << 28 | u64::from(saves) << 32
             };
             // the rows of the batch that attend, from this row

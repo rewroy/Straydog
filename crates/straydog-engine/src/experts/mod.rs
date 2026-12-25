@@ -659,6 +659,31 @@ impl DeviceExperts {
         })).fold((0, 0, 0), |sum, value| (sum.0 + value.0, sum.1 + value.1, sum.2 + value.2))
     }
 
+    /// Whether every class's background host-tier pinning thread has finished (or stopped at
+    /// `PIN_ALLOC_FLOOR`), so post-pin `residency_ratio` can be evaluated definitively (Design §3.2).
+    pub fn host_pinning_done(&self) -> bool {
+        self.classes.iter().all(|class| {
+            class.pinner.as_ref().is_none_or(|pinner| {
+                pinner.exhausted || pinner.thread.as_ref().is_none_or(|t| t.is_finished())
+            })
+        })
+    }
+
+    /// Actual host-tier expert slots backed by currently pinned host bytes (never trusting planned
+    /// `capacity().1` which may exceed actual pinned bytes when pinning stops early).
+    pub fn actual_host_slots(&self) -> usize {
+        self.classes
+            .iter()
+            .map(|class| match class.pinner.as_ref() {
+                Some(pinner) if class.host_bytes > 0 => {
+                    (pinner.pinned_bytes.load(Ordering::Relaxed) / class.host_bytes) as usize
+                }
+                Some(_) => 0,
+                None => class.arenas.len().saturating_mul(class.per_arena),
+            })
+            .sum()
+    }
+
     /// A running DS engine must always have staging, even if later expansions fail.
     /// Call after dense placement so the first pin overlaps loading, before READY.
     pub fn prepare_staging(&mut self) -> Result<()> {

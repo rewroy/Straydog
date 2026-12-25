@@ -1010,6 +1010,31 @@ pub struct Policy {
     seen: [[(u32, u32); 11]; MAX_SLOTS - 1],
     /// Tries since the last line of them.
     since_line: u32,
+    /// Post-switch warmup passes excluded from engine timing updates (`unit_ms`, `extra`, `draft_ms`)
+    /// so cross-session expert cold-start stalls do not poison shared timing calibration (Design §2.4).
+    warmup_skip: usize,
+}
+
+/// Conversation-owned subset of [`Policy`] swapped per S1 slot (Design §4.2).
+#[derive(Clone, Debug)]
+pub struct SessionPolicy {
+    skill: f64,
+    chosen: (usize, f64),
+    saved: f64,
+    paused: usize,
+    last: Vec<f32>,
+}
+
+impl Default for SessionPolicy {
+    fn default() -> Self {
+        Self {
+            skill: 1.0,
+            chosen: (0, 0.0),
+            saved: INITIAL_SAVED_MS,
+            paused: 0,
+            last: Vec::new(),
+        }
+    }
 }
 
 /// The drafts tried between two lines of what DSpark's confidences met on served traffic ([`Policy::calibration_line`]).
@@ -1077,7 +1102,33 @@ impl Policy {
     /// With a first guess at a one-row pass's and a draft's milliseconds.
     pub fn new(pass_ms: f64, draft_ms: f64) -> Policy {
         Policy { unit_ms: pass_ms, extra: 1.0, draft_ms, skill: 1.0, chosen: (0, 0.0), saved: INITIAL_SAVED_MS, pass_ms, paused: 0, stats: Stats::default(),
-                 last: Vec::new(), seen: [[(0, 0); 11]; MAX_SLOTS - 1], since_line: 0 }
+                 last: Vec::new(), seen: [[(0, 0); 11]; MAX_SLOTS - 1], since_line: 0, warmup_skip: 0 }
+    }
+
+    /// Save the conversation-owned state for an S1 slot before switching away.
+    pub fn save_session(&self) -> SessionPolicy {
+        SessionPolicy {
+            skill: self.skill,
+            chosen: self.chosen,
+            saved: self.saved,
+            paused: self.paused,
+            last: self.last.clone(),
+        }
+    }
+
+    /// Restore a conversation's state when activating its S1 slot (keeping engine-owned timings).
+    pub fn load_session(&mut self, session: &SessionPolicy) {
+        self.skill = session.skill;
+        self.chosen = session.chosen;
+        self.saved = session.saved;
+        self.paused = session.paused;
+        self.last.clone_from(&session.last);
+    }
+
+    /// Exclude the next [`crate::arch::served::WARMUP_PASSES_AFTER_SWITCH`] passes from engine
+    /// timing calibration after switching S1 slots (Design §2.4).
+    pub fn note_slot_switch(&mut self) {
+        self.warmup_skip = crate::arch::served::WARMUP_PASSES_AFTER_SWITCH;
     }
 
     /// A pass of `rows` rows (1 to 4) in one-row passes now.
@@ -1101,7 +1152,9 @@ impl Policy {
 
     /// A draft took `ms`.
     pub fn drafted(&mut self, ms: f64) {
-        self.draft_ms = 0.8 * self.draft_ms + 0.2 * ms;
+        if self.warmup_skip == 0 {
+            self.draft_ms = 0.8 * self.draft_ms + 0.2 * ms;
+        }
         self.stats.draft_ms += ms;
     }
 
@@ -1111,6 +1164,10 @@ impl Policy {
     /// dear ever to be tried again). A pass of other rows than the policy plans for is no one's.
     pub fn passed(&mut self, rows: usize, ms: f64) {
         self.pass_ms = ms;
+        if self.warmup_skip > 0 {
+            self.warmup_skip -= 1;
+            return;
+        }
         match rows {
             1 => self.unit_ms = 0.85 * self.unit_ms + 0.15 * ms.min(2.0 * self.unit_ms),
             2..=MAX_SLOTS => {

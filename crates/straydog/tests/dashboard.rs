@@ -55,6 +55,7 @@ fn settings() -> Settings {
         prefix_cache: false,
         keep_conversation: false,
         stop_on_stdin: false,
+        parallel: straydog_engine::arch::served::ParallelMode::Single,
     }
 }
 

@@ -58,23 +58,35 @@ impl Shard {
         let ring = hp.window + b;
         let floats = |gpu: &mut Backend, count: usize| gpu.buffer((count.max(1) * 4) as u64);
         let halves = |gpu: &mut Backend, count: usize| gpu.buffer((count.max(1) * 2) as u64);
-        gpu.charge(ledger::WORK);
-        let rings = range.clone().map(|layer| Ok((layer, floats(&mut gpu, ring * hp.head_dim)?))).collect::<Result<BTreeMap<_, _>>>()?;
-        let mut sources = BTreeMap::new();
-        for (layer, plan) in hp.layers.iter().enumerate().filter(|(layer, _)| range.contains(layer)) {
-            if let Some(c) = plan.compressed.filter(|c| c.kv_source == layer) {
-                let groups = settings.context / c.ratio + 1;
-                sources.insert(layer, SourceRows {
-                    rows: halves(&mut gpu, groups * hp.head_dim)?,
-                    keys: halves(&mut gpu, groups * hp.index_dim)?,
-                    tail_kv: floats(&mut gpu, hp.head_dim)?,
-                    tail_gate: floats(&mut gpu, hp.head_dim)?,
-                    pass_kv: floats(&mut gpu, (VERIFY_ROWS + 1) * hp.head_dim)?,
-                    pass_gate: floats(&mut gpu, (VERIFY_ROWS + 1) * hp.head_dim)?,
-                    mark_kv: floats(&mut gpu, hp.head_dim)?,
-                    mark_gate: floats(&mut gpu, hp.head_dim)?,
-                });
+        let alloc_slot_state = |gpu: &mut Backend| -> Result<(BTreeMap<usize, Buffer>, BTreeMap<usize, SourceRows>)> {
+            let rings = range
+                .clone()
+                .map(|layer| Ok((layer, floats(gpu, ring * hp.head_dim)?)))
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            let mut sources = BTreeMap::new();
+            for (layer, plan) in hp.layers.iter().enumerate().filter(|(layer, _)| range.contains(layer)) {
+                if let Some(c) = plan.compressed.filter(|c| c.kv_source == layer) {
+                    let groups = settings.context / c.ratio + 1;
+                    sources.insert(layer, SourceRows {
+                        rows: halves(gpu, groups * hp.head_dim)?,
+                        keys: halves(gpu, groups * hp.index_dim)?,
+                        tail_kv: floats(gpu, hp.head_dim)?,
+                        tail_gate: floats(gpu, hp.head_dim)?,
+                        pass_kv: floats(gpu, (VERIFY_ROWS + 1) * hp.head_dim)?,
+                        pass_gate: floats(gpu, (VERIFY_ROWS + 1) * hp.head_dim)?,
+                        mark_kv: floats(gpu, hp.head_dim)?,
+                        mark_gate: floats(gpu, hp.head_dim)?,
+                    });
+                }
             }
+            Ok((rings, sources))
+        };
+        let state_slots = settings.state_slots.max(1);
+        gpu.charge(ledger::WORK);
+        let (rings, sources) = alloc_slot_state(&mut gpu)?;
+        let mut extra_slot_buffers = Vec::with_capacity(state_slots.saturating_sub(1));
+        for _ in 1..state_slots {
+            extra_slot_buffers.push(alloc_slot_state(&mut gpu)?);
         }
         gpu.charge(ledger::STATE);
         // A batch's new compressed rows and index keys in F32 before they are rounded into the state
@@ -198,15 +210,30 @@ impl Shard {
         } else {
             None
         };
-        // The kv sources' compressed rows and index keys past the sequence's reach hold experts
-        // too: a pass takes back what it reaches, a shorter sequence gives the rest back.
-        let mut state_regions = Vec::new();
-        for (&layer, rows) in &sources {
-            let ratio = hp.layers[layer].compressed.map_or(1, |c| c.ratio);
-            for (buffer, dim) in [(rows.rows, hp.head_dim), (rows.keys, hp.index_dim)] {
-                let (region, _) = experts.lend_region(buffer)?;
-                state_regions.push(StateRegion { region, ratio, row_bytes: (dim * 2) as u64, bytes: buffer.bytes, reclaimed: 0 });
+        // The kv sources' compressed rows and index keys past each S1 slot's reach hold experts
+        // too: every slot's full-length buffers are lent separately via `lend_region` so slots
+        // never collide or fragment (Design §3.3 (A)).
+        let lend_sources = |experts: &mut DeviceExperts, src: &BTreeMap<usize, SourceRows>| -> Result<Vec<StateRegion>> {
+            let mut regions = Vec::new();
+            for (&layer, rows) in src {
+                let ratio = hp.layers[layer].compressed.map_or(1, |c| c.ratio);
+                for (buffer, dim) in [(rows.rows, hp.head_dim), (rows.keys, hp.index_dim)] {
+                    let (region, _) = experts.lend_region(buffer)?;
+                    regions.push(StateRegion { region, ratio, row_bytes: (dim * 2) as u64, bytes: buffer.bytes, reclaimed: 0 });
+                }
             }
+            Ok(regions)
+        };
+        let state_regions = lend_sources(&mut experts, &sources)?;
+        let mut inactive_slots: Vec<Option<ShardSlot>> = Vec::with_capacity(state_slots);
+        inactive_slots.push(None);
+        for (slot_rings, slot_sources) in extra_slot_buffers {
+            let slot_regions = lend_sources(&mut experts, &slot_sources)?;
+            inactive_slots.push(Some(ShardSlot {
+                rings: slot_rings,
+                sources: slot_sources,
+                state_regions: slot_regions,
+            }));
         }
         // The batch buffers are sized for ATTENTION_ROWS rows (the index scores for each row's groups of
         // the whole context), and a pass fills the first rows it has.
@@ -227,7 +254,7 @@ impl Shard {
             tap: None,
             checks,
             rows,
-            gpu, dense: HashMap::new(), shared: HashMap::new(), scratch, rings, sources, staging, plain: plain_buffer,
+            gpu, dense: HashMap::new(), shared: HashMap::new(), scratch, rings, sources, inactive_slots, staging, plain: plain_buffer,
             compressed_rope: compressed_buffer, own: work.clone(), work, arena, shape, reclaimed: 0, arena_region, expansions, expansion_region,
             expansions_back: false, scratch_region, scratch_reclaimed: 0, state_regions, row_regions, experts,
             image_bias: None,

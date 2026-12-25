@@ -17,12 +17,20 @@ pub struct Snapshot {
     pub(super) rows: Vec<(usize, [Vec<f32>; 4])>,
     /// Compressed rows and index keys still in the devices' buffers ([`Engine::finish_snapshot`]).
     pub(super) pending: bool,
+    /// S1 VRAM slot from which this snapshot was captured (so pending background copies always
+    /// read from the originating slot's buffers even after switching slots; not serialized).
+    pub(super) slot_id: usize,
 }
 
 impl Snapshot {
     /// Whether its compressed rows and index keys are still to be copied.
     pub fn pending(&self) -> bool {
         self.pending
+    }
+
+    /// Originating S1 VRAM slot for pending copies.
+    pub fn slot_id(&self) -> usize {
+        self.slot_id
     }
 
     /// The sequence's length when it was taken.
@@ -320,6 +328,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             snapshot.sources.push((layer, groups, tail));
         }
         snapshot.pending = snapshot.rows.iter().any(|(_, kept)| kept[0].capacity() + kept[1].capacity() > 0);
+        snapshot.slot_id = self.active_slot;
         let held = self.history.len() - (point.rows - keep);
         fit(&mut snapshot.history, held);
         snapshot.history.copy_from_slice(&self.history[..held]);
@@ -362,6 +371,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
         }
         snapshot.pending = snapshot.rows.iter().any(|(_, kept)| kept[0].capacity() + kept[1].capacity() > 0);
+        snapshot.slot_id = self.active_slot;
         snapshot.sources.clear();
         snapshot.sources.extend(self.sources.iter().map(|(&layer, source)| (layer, source.groups, source.tail)));
         fit(&mut snapshot.history, self.history.len());
@@ -371,17 +381,29 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     /// Copy up to `most` floats of a [`Engine::snapshot_into`]'s pending compressed rows and index
-    /// keys, while the sequence has not gone below it; the floats copied.
+    /// keys from the originating S1 slot (`snapshot.slot_id`), while the sequence has not gone below it;
+    /// the floats copied.
     pub fn finish_snapshot(&mut self, snapshot: &mut Snapshot, most: usize) -> Result<usize> {
         if !snapshot.pending {
             return Ok(0);
         }
         let (dim, index_dim) = (self.hp.head_dim, self.hp.index_dim);
+        let active_slot = self.active_slot;
         let shard = &mut self.shards[0];
+        let slot_sources = if snapshot.slot_id == active_slot {
+            &shard.sources
+        } else {
+            &shard
+                .inactive_slots
+                .get(snapshot.slot_id)
+                .and_then(Option::as_ref)
+                .ok_or("a pending snapshot's originating S1 slot is missing")?
+                .sources
+        };
         let (mut copied, mut pending) = (0, false);
         for (layer, kept) in &mut snapshot.rows {
             let groups = snapshot.sources.iter().find(|source| source.0 == *layer).ok_or("a snapshot of another engine's layers")?.1;
-            let buffers = shard.sources.get(layer).ok_or("a snapshot of another engine's layers")?;
+            let buffers = slot_sources.get(layer).ok_or("a snapshot of another engine's layers")?;
             for ((buffer, len), values) in [(&buffers.rows, groups * dim / 2), (&buffers.keys, groups * index_dim / 2)].into_iter().zip(kept.iter_mut()) {
                 let (done, take) = (values.len(), (len - values.len()).min(most - copied));
                 if take > 0 {
@@ -396,13 +418,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok(copied)
     }
 
-    /// [`Engine::finish_snapshot`] as far as a sequence of `tokens` reaches (as [`Engine::reserve_state`]
-    /// takes the buffers back for it): the rows a new sequence's passes up to there write over. The
-    /// copy goes on from there later, in steps between requests.
+    /// [`Engine::finish_snapshot`] as far as a sequence of `tokens` reaches on the active slot
+    /// (only checkpoints originating from `self.active_slot` can be overwritten by the active slot's
+    /// next pass).
     pub fn finish_snapshot_below(&mut self, snapshot: &mut Snapshot, tokens: usize) -> Result<()> {
-        // A sequence at or past the snapshot's position writes past its rows: those it went over were copied on the way, or (the
-        // snapshot's own sequence, going on) are the sequence's still (a follow-up turn copied the whole checkpoint, 2.07 s).
-        if !snapshot.pending || self.position >= snapshot.position {
+        // Only snapshots whose pending rows still reside in `self.active_slot`'s buffers can collide
+        // with writes from the active slot.
+        if !snapshot.pending || snapshot.slot_id != self.active_slot || self.position >= snapshot.position {
             return Ok(());
         }
         let (hp, shard) = (&self.hp, &mut self.shards[0]);
