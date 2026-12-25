@@ -5,8 +5,8 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::Instant;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use straydog_engine::arch::served::{Engines, Session, Settings, VisionInput, Warmed};
@@ -21,7 +21,11 @@ use straydog_engine::text::Text;
 
 use crate::images;
 use crate::loop_guard::{self, LoopGuard, Seen};
-use crate::worker::{engine_failed, engine_lost, gpu_info_or_null, loop_guarding, refused, rejected, serve, session_lost, Failure, Output, Plan, Served, WorkerArgs, LOOPS_ENDING};
+use crate::worker::{
+    apply_kept_result, check_kept_needed, engine_failed, engine_lost, gpu_info_or_null, loop_guarding, refused,
+    rejected, serve_sink, session_lost, ErrorClass, Failure, JobTracker, Output, Plan, WorkerArgs, WorkerSink,
+    KEPT_INTER_CHUNK_PATIENCE, KEPT_PATIENCE, LOOPS_ENDING,
+};
 
 /// Architecture profile for on-demand models: centralizes every architecture-specific hook so
 /// adding a new model causes the compiler to point out every required branch exhaustively.
@@ -237,20 +241,48 @@ type Place<E> = fn(&Path, bundle::Id, &Path, &Settings, &(dyn Fn(&str, u64, u64)
 
 /// A request for the model's thread.
 enum Job {
-    Run { body: pyjson::Value, id: String, output: Output, cancel: Arc<AtomicBool>, started: Instant, text: Arc<Text>,
-          reply: mpsc::Sender<Result<Value, Failure>> },
-    Reset(mpsc::Sender<Result<(), String>>),
-    WarmState(mpsc::Sender<Value>),
-    /// What the dashboard shows of the model beside its speed (`Session::overview`).
-    Overview(mpsc::Sender<Value>),
+    Run { id: String, body: pyjson::Value, cancel: Arc<AtomicBool>, started: Instant },
+    WarmState { id: String },
     Warm(Value),
     /// The kept conversation's state at a stop (`--keep-conversation`), within so many bytes.
-    ConversationState(u64, mpsc::Sender<Result<Option<(Value, Vec<u8>)>, String>>),
-    /// The system block's state, the newest root checkpoint (`Session::export_root`), for the next start.
-    PrefixState(mpsc::Sender<Result<Option<(Value, Vec<u8>)>, String>>),
+    ConversationState { id: String, limit: u64 },
+    /// The system block's state, optionally pinned to a specific root `digest`.
+    PrefixState { id: String, digest: Option<String> },
     /// A system block's state an earlier start saved, taken as a root checkpoint (`Session::import_root`); the seconds the server took
     /// to read it, and when its frame came.
     Prefix(Vec<u8>, f64, Instant),
+    /// A chunk arrived for an in-flight kept conversation transfer (resets timeout to inter-chunk 30 s).
+    ConversationChunk { for_id: Option<String> },
+    /// Kept conversation transfer completed or failed; resumes any matching [`WaitingKept`] request.
+    ConversationReady { for_id: Option<String>, result: Result<(Vec<u8>, f64), String> },
+}
+
+/// Phase A/B validated request ready for Phase C execution (either immediately or after
+/// `WaitingState` receives a kept conversation from the runtime).
+struct PreparedRun {
+    ids: Vec<u32>,
+    spans: Vec<(usize, usize)>,
+    images: Vec<images::Image>,
+    encode_seconds: f64,
+    thinking: bool,
+    max_new: usize,
+    sampling: Sampling,
+    seed: u64,
+    initial_constraint: Option<Constraint>,
+}
+
+/// Request parked in `WaitingState` while the runtime reads and streams a kept conversation file,
+/// freeing the model thread to serve other requests in the meantime.
+struct WaitingKept {
+    id: String,
+    body: pyjson::Value,
+    prepared: PreparedRun,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+    slot: usize,
+    requested_at: Instant,
+    first_chunk_seen: bool,
+    last_chunk_at: Instant,
 }
 
 /// Warm-up experts started per step while the model is idle (a step every millisecond), and
@@ -282,63 +314,96 @@ fn waits_note((steps, full, roomless): (usize, usize, usize)) -> String {
     format!("of {steps} steps with experts to read, {:.0}% found the reads at their most, {:.0}% no room", share(full), share(roomless))
 }
 
-/// The request loop's side: each request runs on the model's thread.
-struct Handle(mpsc::Sender<Job>);
+/// Non-blocking sink from the lock-free stdin reader to the on-demand model thread.
+struct OnDemandSink(mpsc::Sender<Job>);
 
-impl Served for Handle {
-    fn run(&mut self, text: &Arc<Text>, output: &Output, id: &str, body: &pyjson::Value, cancel: &Arc<AtomicBool>,
-           started: Instant) -> Result<Value, Failure> {
-        // (as the resident worker's: a background check behind "ready" takes a quarter of the cores while a request runs)
-        let _running = straydog_engine::banks::RequestRunning::begin();
-        let (reply, result) = mpsc::channel();
-        let job = Job::Run { body: body.clone(), id: id.to_string(), output: output.clone(), cancel: cancel.clone(), started,
-                             text: text.clone(), reply };
-        let gone = || engine_failed("the Straydog model thread has stopped", concat!(file!(), ":", line!(), " Handle::run"));
-        self.0.send(job).map_err(|_| gone())?;
-        result.recv().map_err(|_| gone())?
+impl WorkerSink for OnDemandSink {
+    fn chat(&self, id: String, body: pyjson::Value, cancel: Arc<AtomicBool>, started: Instant) -> Result<(), String> {
+        self.0.send(Job::Run { id, body, cancel, started }).map_err(|_| "the Straydog model thread has stopped".into())
     }
-
-    fn reset(&mut self) -> Result<(), String> {
-        let (reply, result) = mpsc::channel();
-        self.0.send(Job::Reset(reply)).map_err(|_| "the Straydog model thread has stopped".to_string())?;
-        result.recv().map_err(|_| "the Straydog model thread has stopped".to_string())?
+    fn warm_state(&self, id: String) -> Result<(), String> {
+        self.0.send(Job::WarmState { id }).map_err(|_| "the Straydog model thread has stopped".into())
     }
-
-    fn warm_state(&mut self) -> Result<Value, String> {
-        let (reply, result) = mpsc::channel();
-        self.0.send(Job::WarmState(reply)).map_err(|_| "the Straydog model thread has stopped".to_string())?;
-        result.recv().map_err(|_| "the Straydog model thread has stopped".to_string())
+    fn warm(&self, state: Value) -> Result<(), String> {
+        self.0.send(Job::Warm(state)).map_err(|_| "the Straydog model thread has stopped".into())
     }
-
-    fn overview(&mut self) -> Value {
-        let (reply, result) = mpsc::channel();
-        self.0.send(Job::Overview(reply)).ok().and_then(|()| result.recv().ok()).unwrap_or_default()
+    fn prefix_state(&self, id: String, digest: Option<String>) -> Result<(), String> {
+        self.0.send(Job::PrefixState { id, digest }).map_err(|_| "the Straydog model thread has stopped".into())
     }
-
-    fn warm(&mut self, state: &Value) -> Result<(), String> {
-        self.0.send(Job::Warm(state.clone())).map_err(|_| "the Straydog model thread has stopped".to_string())
+    fn conversation_state(&self, id: String, limit: u64) -> Result<(), String> {
+        self.0.send(Job::ConversationState { id, limit }).map_err(|_| "the Straydog model thread has stopped".into())
     }
-
-    fn conversation_state(&mut self, limit: u64) -> Result<Option<(Value, Vec<u8>)>, String> {
-        let (reply, result) = mpsc::channel();
-        self.0.send(Job::ConversationState(limit, reply)).map_err(|_| "the Straydog model thread has stopped".to_string())?;
-        result.recv().map_err(|_| "the Straydog model thread has stopped".to_string())?
-    }
-
-    fn prefix_state(&mut self) -> Result<Option<(Value, Vec<u8>)>, String> {
-        let (reply, result) = mpsc::channel();
-        self.0.send(Job::PrefixState(reply)).map_err(|_| "the Straydog model thread has stopped".to_string())?;
-        result.recv().map_err(|_| "the Straydog model thread has stopped".to_string())?
-    }
-
-    /// The model's thread takes the state in its turn, before any request the request loop reads after the frame: the server hands it
-    /// over behind ready or ahead of the first request (runtime.rs serve), and a request that begins with the block goes on from it.
-    fn prefix_in_background(engine: &Arc<Mutex<Self>>, state: Vec<u8>, read_seconds: f64, arrived: Instant) {
-        let handle = engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if handle.0.send(Job::Prefix(state, read_seconds, arrived)).is_err() {
+    fn prefix(&self, state: Vec<u8>, read_seconds: f64, arrived: Instant) -> Result<(), String> {
+        if self.0.send(Job::Prefix(state, read_seconds, arrived)).is_err() {
             eprintln!("Straydog prefix: not restored (the model thread has stopped)");
         }
+        Ok(())
     }
+    fn conversation_chunk(&self, for_id: Option<String>) {
+        let _ = self.0.send(Job::ConversationChunk { for_id });
+    }
+    fn conversation_ready(&self, for_id: Option<String>, result: Result<(Vec<u8>, f64), String>) {
+        let _ = self.0.send(Job::ConversationReady { for_id, result });
+    }
+}
+
+fn failure_event(id: &str, failure: Failure) -> Value {
+    let fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+    let mut event = json!({
+        "id": id,
+        "event": "error",
+        "message": failure.message.chars().take(500).collect::<String>(),
+        "fatal": fatal,
+    });
+    if let Some(kind) = failure.kind.filter(|_| !fatal) {
+        event["kind"] = kind.into();
+    }
+    event
+}
+
+fn cancelled_done(id: &str, prompt_tokens: usize, encode_seconds: f64) -> Value {
+    json!({
+        "id": id,
+        "event": "done",
+        "finish_reason": "cancelled",
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": 0,
+            "total_tokens": prompt_tokens,
+            "cached_tokens": 0,
+        },
+        "timings": {"encode_seconds": encode_seconds},
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_and_finish<E: Engines>(
+    served: &mut Loaded<E>,
+    text: &Text,
+    output: &Output,
+    tracker: &JobTracker,
+    id: &str,
+    body: &pyjson::Value,
+    prepared: PreparedRun,
+    cancel: &AtomicBool,
+    started: Instant,
+    kept_seconds: Option<f64>,
+) -> bool {
+    let _running = straydog_engine::banks::RequestRunning::begin();
+    let outcome = served.execute_run(text, output, id, body, prepared, cancel, started, kept_seconds);
+    let terminal = match outcome {
+        Ok(done) => done,
+        Err(failure) => {
+            if failure.class != ErrorClass::Rejected {
+                served.model.reset();
+            }
+            failure_event(id, failure)
+        }
+    };
+    let ok = terminal["event"] == "done";
+    tracker.finish(id);
+    output.send(&terminal);
+    ok
 }
 
 pub(crate) fn main(args: &WorkerArgs, plan: &Plan, output: Output, report: &(dyn Fn(&str, u64, u64) + Sync)) -> Result<(), String> {
@@ -391,7 +456,10 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
     };
     let (jobs, queue) = mpsc::channel::<Job>();
     let (loaded, ready) = mpsc::channel::<Result<(Value, Arc<Text>), String>>();
-    std::thread::scope(|scope| {
+    let tracker = JobTracker::new();
+    let model_output = output.clone();
+    let model_tracker = Arc::clone(&tracker);
+    let result = std::thread::scope(|scope| {
         scope.spawn(move || {
             // (the kernel's reclaiming from here to the warm-up's end; the memory as the start found it is the worker's first line)
             let memory_at_start = straydog_engine::host::reclaim_counts();
@@ -407,10 +475,10 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                 }
                 Ok((served, frame, text))
             });
-            let mut served = match initialized {
+            let (mut served, text) = match initialized {
                 Ok((served, frame, text)) => {
-                    let _ = loaded.send(Ok((frame, text)));
-                    served
+                    let _ = loaded.send(Ok((frame, Arc::clone(&text))));
+                    (served, text)
                 }
                 Err(error) => {
                     let _ = loaded.send(Err(plan.startup_error(error)));
@@ -427,11 +495,65 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
             let mut warming: Option<Instant> = None;
             let mut listed: Option<Instant> = None;
             let mut rooming = false;
+            let mut waiting_kept: Vec<WaitingKept> = Vec::new();
             // (where a warm-up's time went: the readers' totals at its start and at its last line, and the time it stood paused for requests
             // and for making room, which it does not run beside)
             let mut reads_at = straydog_engine::experts::reader_totals();
             let mut paused = std::time::Duration::ZERO;
             loop {
+                if !waiting_kept.is_empty() {
+                    let mut ready_now = Vec::new();
+                    let mut idx = 0;
+                    while idx < waiting_kept.len() {
+                        let w = &waiting_kept[idx];
+                        if w.cancel.load(Ordering::SeqCst) {
+                            let w = waiting_kept.remove(idx);
+                            let done = cancelled_done(&w.id, w.prepared.ids.len(), w.prepared.encode_seconds);
+                            model_tracker.finish(&w.id);
+                            model_output.send(&done);
+                            continue;
+                        }
+                        if !w.first_chunk_seen && w.requested_at.elapsed() > KEPT_PATIENCE {
+                            eprintln!(
+                                "Straydog conversation: not loaded (the server sent nothing in {} s)",
+                                KEPT_PATIENCE.as_secs()
+                            );
+                            ready_now.push(waiting_kept.remove(idx));
+                            continue;
+                        }
+                        if w.first_chunk_seen && w.last_chunk_at.elapsed() > KEPT_INTER_CHUNK_PATIENCE {
+                            eprintln!(
+                                "Straydog conversation: not loaded (chunk transfer stalled for {} s)",
+                                KEPT_INTER_CHUNK_PATIENCE.as_secs()
+                            );
+                            ready_now.push(waiting_kept.remove(idx));
+                            continue;
+                        }
+                        idx += 1;
+                    }
+                    for w in ready_now {
+                        let running = Instant::now();
+                        execute_and_finish(
+                            &mut served,
+                            &text,
+                            &model_output,
+                            &model_tracker,
+                            &w.id,
+                            &w.body,
+                            w.prepared,
+                            &w.cancel,
+                            w.started,
+                            None,
+                        );
+                        if warming.is_some() {
+                            paused += running.elapsed();
+                        }
+                        if let Err(error) = served.model.tend_memory() {
+                            eprintln!("Straydog could not give host memory back: {error}");
+                        }
+                        rooming = true;
+                    }
+                }
                 let job = if warming.is_some() || rooming || vision_cold {
                     match recv_within(&queue, std::time::Duration::from_millis(1)) {
                         Ok(job) => job,
@@ -489,6 +611,12 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
+                } else if !waiting_kept.is_empty() {
+                    match queue.recv_timeout(Duration::from_millis(50)) {
+                        Ok(job) => job,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 } else {
                     // (while no request comes, the machine's memory is looked at every few seconds: what grows beside the host tier)
                     match queue.recv_timeout(MEMORY_LOOK) {
@@ -503,9 +631,50 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                     }
                 };
                 match job {
-                    Job::Run { body, id, output, cancel, started, text, reply } => {
+                    Job::Run { id, body, cancel, started } => {
+                        if cancel.load(Ordering::SeqCst) {
+                            let done = cancelled_done(&id, 0, started.elapsed().as_secs_f64());
+                            model_tracker.finish(&id);
+                            model_output.send(&done);
+                            continue;
+                        }
+                        let prepared = match served.prepare_run(&text, &body, started) {
+                            Ok(prepared) => prepared,
+                            Err(failure) => {
+                                model_tracker.finish(&id);
+                                model_output.send(&failure_event(&id, failure));
+                                continue;
+                            }
+                        };
+                        if let Some((slot, wanted)) = check_kept_needed(&served.model, &prepared.ids) {
+                            let now = Instant::now();
+                            model_output.send(&json!({"id": id, "event": "conversation_wanted", "tokens": wanted, "slot": slot}));
+                            waiting_kept.push(WaitingKept {
+                                id,
+                                body,
+                                prepared,
+                                cancel,
+                                started,
+                                slot,
+                                requested_at: now,
+                                first_chunk_seen: false,
+                                last_chunk_at: now,
+                            });
+                            continue;
+                        }
                         let running = Instant::now();
-                        let _ = reply.send(served.run(&text, &output, &id, &body, &cancel, started));
+                        execute_and_finish(
+                            &mut served,
+                            &text,
+                            &model_output,
+                            &model_tracker,
+                            &id,
+                            &body,
+                            prepared,
+                            &cancel,
+                            started,
+                            None,
+                        );
                         if warming.is_some() {
                             paused += running.elapsed();
                         }
@@ -514,23 +683,98 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                         }
                         rooming = true;
                     }
-                    Job::Reset(reply) => {
-                        served.model.reset();
-                        let _ = reply.send(Ok(()));
+                    Job::ConversationChunk { for_id } => {
+                        let entry = match for_id.as_deref() {
+                            Some(id) => waiting_kept.iter_mut().find(|w| w.id == id),
+                            None if waiting_kept.len() == 1 => waiting_kept.first_mut(),
+                            None => None,
+                        };
+                        if let Some(w) = entry {
+                            w.first_chunk_seen = true;
+                            w.last_chunk_at = Instant::now();
+                        }
                     }
-                    Job::WarmState(reply) => {
-                        let _ = reply.send(served.model.warm_state());
+                    Job::ConversationReady { for_id, result } => {
+                        let pos = match for_id.as_deref() {
+                            Some(id) => waiting_kept.iter().position(|w| w.id == id),
+                            None if waiting_kept.len() == 1 => Some(0),
+                            None => None,
+                        };
+                        if let Some(idx) = pos {
+                            let w = waiting_kept.remove(idx);
+                            if w.cancel.load(Ordering::SeqCst) {
+                                let done = cancelled_done(&w.id, w.prepared.ids.len(), w.prepared.encode_seconds);
+                                model_tracker.finish(&w.id);
+                                model_output.send(&done);
+                                continue;
+                            }
+                            let kept_seconds = apply_kept_result(&mut served.model, w.slot, &w.prepared.ids, result, w.requested_at);
+                            let running = Instant::now();
+                            execute_and_finish(
+                                &mut served,
+                                &text,
+                                &model_output,
+                                &model_tracker,
+                                &w.id,
+                                &w.body,
+                                w.prepared,
+                                &w.cancel,
+                                w.started,
+                                kept_seconds,
+                            );
+                            if warming.is_some() {
+                                paused += running.elapsed();
+                            }
+                            if let Err(error) = served.model.tend_memory() {
+                                eprintln!("Straydog could not give host memory back: {error}");
+                            }
+                            rooming = true;
+                        }
                     }
-                    Job::Overview(reply) => {
-                        let _ = reply.send(served.model.overview(false));
+                    Job::WarmState { id } => {
+                        let state = served.model.warm_state();
+                        let overview = served.model.overview(false);
+                        model_output.send(&json!({"id": id, "event": "warm_state", "state": state, "overview": overview}));
                     }
-                    Job::ConversationState(limit, reply) => {
-                        let _ = reply.send(served.conversation_state(limit));
+                    Job::ConversationState { id, limit } => {
+                        match served.conversation_state(limit) {
+                            Ok(Some((mut header, bytes))) => {
+                                header["id"] = id.into();
+                                header["event"] = "conversation_state".into();
+                                model_output.send_with_body(&header, &bytes);
+                            }
+                            Ok(None) => model_output.send(&json!({
+                                "id": id,
+                                "event": "conversation_state",
+                                "bytes": 0,
+                                "reason": "the model holds no conversation to keep"
+                            })),
+                            Err(message) => model_output.send(&json!({
+                                "id": id,
+                                "event": "conversation_state",
+                                "bytes": 0,
+                                "reason": message
+                            })),
+                        }
                     }
-                    Job::PrefixState(reply) => {
-                        let _ = reply.send(served.model.export_root().map(|root| root.map(|(tokens, bytes)| {
-                            (json!({"tokens": tokens.len(), "digest": straydog_engine::prefix::tokens_digest(&tokens)}), bytes)
-                        })));
+                    Job::PrefixState { id, digest } => {
+                        let res = served.model.export_root_matching(digest.as_deref()).map(|root| {
+                            root.map(|(tokens, bytes)| {
+                                (json!({"tokens": tokens.len(), "digest": straydog_engine::prefix::tokens_digest(&tokens)}), bytes)
+                            })
+                        });
+                        match res {
+                            Ok(Some((_, bytes))) if bytes.len() as u64 > crate::frames::BODY_LIMIT => {
+                                model_output.send(&json!({"id": id, "event": "prefix_state", "bytes": 0, "reason": "too large"}));
+                            }
+                            Ok(Some((mut header, bytes))) => {
+                                header["id"] = id.into();
+                                header["event"] = "prefix_state".into();
+                                model_output.send_with_body(&header, &bytes);
+                            }
+                            Ok(None) => model_output.send(&json!({"id": id, "event": "prefix_state", "bytes": 0})),
+                            Err(message) => model_output.send(&json!({"id": id, "event": "error", "message": message, "fatal": false})),
+                        }
                     }
                     Job::Prefix(state, read_seconds, arrived) => {
                         let taking = Instant::now();
@@ -559,8 +803,10 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
         });
         let (frame, text) = ready.recv().map_err(|_| "the Straydog model thread failed to start".to_string())??;
         output.send(&frame);
-        serve(Arc::new(Mutex::new(Handle(jobs))), text, output)
-    })
+        serve_sink(OnDemandSink(jobs), text, output.clone(), tracker)
+    });
+    output.finish();
+    result
 }
 
 /// Open, authenticate and place the model; the ready frame.
@@ -673,11 +919,41 @@ impl<E: Engines> Loaded<E> {
         }))
     }
 
-    fn run(&mut self, text: &Text, output: &Output, id: &str, body: &pyjson::Value, cancel: &AtomicBool, started: Instant)
-           -> Result<Value, Failure> {
+    fn build_constraint_for(
+        arch: OnDemandArch,
+        text: &Text,
+        end_tokens: &[u32],
+        body: &pyjson::Value,
+        thinking: bool,
+    ) -> Result<Option<Constraint>, String> {
+        use pyjson::Value as Py;
+        let token_bytes = text.token_bytes();
+        let constraint = if arch == OnDemandArch::MuseGlimmer {
+            let held = Constraint::from_request(
+                body.get("constraint").unwrap_or(&Py::Null),
+                Arc::clone(&token_bytes),
+                end_tokens,
+                false,
+            )?;
+            match (held, thinking, text.added_token("<|eom|>")) {
+                (Some(held), true, Some(eom)) => Some(held.with_muse_thinking(eom)),
+                (held, _, _) => held,
+            }
+        } else {
+            Constraint::from_request(
+                body.get("constraint").unwrap_or(&Py::Null),
+                Arc::clone(&token_bytes),
+                end_tokens,
+                thinking,
+            )?
+        };
+        let constraint = Constraint::suppressing(constraint, body.get("suppress").unwrap_or(&Py::Null), Arc::clone(&token_bytes))?;
+        Ok(if thinking { constraint } else { Constraint::closing_once(constraint, Arc::clone(&token_bytes), false) })
+    }
+
+    fn prepare_run(&self, text: &Text, body: &pyjson::Value, started: Instant) -> Result<PreparedRun, Failure> {
         use pyjson::Value as Py;
         let messages = body.get("messages").ok_or_else(|| refused("'messages'"))?;
-        // (each image part a marker of its own until the prompt is rendered; NemoChonk uses media_marker parts)
         let (messages, images) = images::take_for(messages, self.arch.media_marker_parts()).map_err(refused)?;
         if !images.is_empty() && !self.model.engines.vision() {
             return Err(refused("this model reads no images: its vision encoder file is not beside it (`straydog setup --vision-only` fetches it)"));
@@ -687,12 +963,9 @@ impl<E: Engines> Loaded<E> {
         let thinking = body.get("thinking").is_some_and(Py::truthy);
         let mut variables = vec![("enable_thinking", Py::Bool(thinking))];
         self.arch.push_template_variables(body, &mut variables).map_err(refused)?;
-        // (a message's own text never writes the template's tokens: see Text::defuse)
         let defuse = |own: &str, assistant: bool| text.defuse_own(own, assistant).into_owned();
         let (messages, tools) = (&chat::defuse_messages(messages, &defuse), chat::defuse_tools(&tools, &defuse));
         let prompt = self.template.render_with(messages, &tools, &variables).map_err(|exc| refused(exc.0))?;
-        // A reply asked with no reasoning in a conversation that thinks (`"reasoning": false`): the prompt as it is, its reasoning
-        // closed where it opens. That is how the template writes back a reply that had none, so the next request goes on from it.
         const THINK_OPEN: &str = "<think>";
         let unreasoned = thinking && matches!(body.get("reasoning"), Some(Py::Bool(false)));
         let prompt = if unreasoned && prompt.ends_with(THINK_OPEN) { prompt + THINK_CLOSE } else { prompt };
@@ -703,8 +976,6 @@ impl<E: Engines> Loaded<E> {
             self.arch.rewrite_image_prompt(prompt).map_err(refused)?
         };
         let pieces = images::pieces(&prompt, images.len()).map_err(refused)?;
-        // (one whose rows are kept is not decoded again: its plan says how long its span is)
-        // (one named by its digest is one whose rows are kept, or the request is sent again with its bytes: refused before any is decoded)
         let kept_plan = |digest: &[u8; 32]| self.encoded.iter().find(|(kept, _, _)| kept == digest).map(|&(_, _, shape)| shape);
         let gone: Vec<[u8; 32]> = images.iter().filter_map(|image| match image {
             images::Taken::Held(digest) if kept_plan(digest).is_none() => Some(*digest),
@@ -728,10 +999,6 @@ impl<E: Engines> Loaded<E> {
             .collect::<Result<_, _>>()
             .map_err(refused)?;
         let (ids, spans) = images::ids(text, &pieces, &images).map_err(Failure::from)?;
-        // A reply sent back keeps the ids the model wrote it in, as far as its text is the prompt's (Text::reach): the same text
-        // encoded again can be split otherwise, and the engines then read the reply again from the first such place. Piece by
-        // piece, through each picture whose ids the session holds where the prompt has it: a conversation's first picture had
-        // every earlier reply encoded again, and an agent's 86K-token conversation was read again from 19K tokens in (45 s).
         let parts: Vec<Part> = {
             let mut placed = spans.iter();
             pieces.iter().map(|piece| match piece {
@@ -746,16 +1013,12 @@ impl<E: Engines> Loaded<E> {
         let encoded = |part: &str| text.encode(part).map_err(Failure::from);
         let held = self.model.held();
         let (kept, starts) = written(held, &parts, reach, encoded)?;
-        // (only where that agrees with the session further than the prompt encoded afresh)
         let agreed = |ids: &[u32]| ids.iter().zip(held).take_while(|(new, old)| new == old).count();
         let (mut ids, mut spans) = if agreed(&kept) > agreed(&ids) {
             (kept, spans.iter().zip(starts).map(|(&(index, _), start)| (index, start)).collect::<Vec<_>>())
         } else {
             (ids.clone(), spans.clone())
         };
-        // (after a start, the kept conversation's tokens are what its replies were written in: a prompt encoded afresh split one of
-        // them otherwise and never began with all of them, so a conversation of more than one turn was never taken. Kept to where
-        // the prompt then begins with all of them, and goes on from that conversation.)
         for tokens in crate::worker::kept_tokens() {
             let (from_kept, kept_starts) = written(&tokens, &parts, reach, encoded)?;
             if from_kept.len() > tokens.len() && from_kept.starts_with(&tokens) && !ids.starts_with(&tokens) {
@@ -765,8 +1028,6 @@ impl<E: Engines> Loaded<E> {
             }
         }
         let encode_seconds = started.elapsed().as_secs_f64();
-        // Phase A/B validation before touching session/engine state (`take_kept`, `encode_vision`, `set_images`):
-        // parameter parsing, sampling, constraints, and `reach`-finalized context bounds all fail as `Rejected`.
         let context = self.model.context;
         let max_new = match body.get("max_tokens") {
             None => 512,
@@ -774,7 +1035,6 @@ impl<E: Engines> Loaded<E> {
             Some(Py::Int(value)) => *value,
             Some(_) => return Err(refused("Straydog max_tokens must be an integer")),
         };
-        // A control the request leaves null follows the model card.
         let card = self.model.card.clone();
         let number = |key: &str, card: f64| match body.get(key) {
             None | Some(Py::Null) => Ok(card),
@@ -799,48 +1059,55 @@ impl<E: Engines> Loaded<E> {
             Some(Py::Int(value)) if *value >= 0 => *value as u64,
             Some(_) => return Err(refused("invalid Straydog seed")),
         };
-        // (a max_tokens past the context gets the room there is, and the reply ends at the context as its length: refused, an agent with
-        // an output limit of its own lost its turn at a 215,346-token prompt of 262,144 with max_tokens 65,536)
         let max_new = crate::worker::fitted_max_new(ids.len(), max_new, context);
         if ids.is_empty() || max_new < 1 || max_new > context as i128 || ids.len() as i128 + max_new > context as i128 {
             return Err(refused("Straydog prompt plus output exceeds the allocated context"));
         }
         sampling.check().map_err(refused)?;
         let max_new = max_new as usize;
+        let end_tokens = self.model.end_tokens().to_vec();
+        let initial_constraint = Self::build_constraint_for(self.arch, text, &end_tokens, body, thinking).map_err(refused)?;
+        Ok(PreparedRun {
+            ids,
+            spans,
+            images,
+            encode_seconds,
+            thinking,
+            max_new,
+            sampling,
+            seed,
+            initial_constraint,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_run(
+        &mut self,
+        text: &Text,
+        output: &Output,
+        id: &str,
+        body: &pyjson::Value,
+        prepared: PreparedRun,
+        cancel: &AtomicBool,
+        started: Instant,
+        kept_seconds: Option<f64>,
+    ) -> Result<Value, Failure> {
+        let PreparedRun {
+            ids,
+            spans,
+            images,
+            encode_seconds,
+            thinking,
+            max_new,
+            sampling,
+            seed,
+            initial_constraint,
+        } = prepared;
         let token_bytes = text.token_bytes();
         let end_tokens = self.model.end_tokens().to_vec();
         let arch = self.arch;
-        let build_constraint = || -> Result<Option<Constraint>, String> {
-            let constraint = if arch == OnDemandArch::MuseGlimmer {
-                let held = Constraint::from_request(
-                    body.get("constraint").unwrap_or(&Py::Null),
-                    Arc::clone(&token_bytes),
-                    &end_tokens,
-                    false,
-                )?;
-                match (held, thinking, text.added_token("<|eom|>")) {
-                    (Some(held), true, Some(eom)) => Some(held.with_muse_thinking(eom)),
-                    (held, _, _) => held,
-                }
-            } else {
-                Constraint::from_request(
-                    body.get("constraint").unwrap_or(&Py::Null),
-                    Arc::clone(&token_bytes),
-                    &end_tokens,
-                    thinking,
-                )?
-            };
-            let constraint = Constraint::suppressing(constraint, body.get("suppress").unwrap_or(&Py::Null), Arc::clone(&token_bytes))?;
-            // (a reply that does not reason: the template's `</think>` refused, as no text of it. One that reasons may write it again
-            //  after its answer, and that ends the reply (generate_guarded's `close_ends`): refused there, the model that believed it
-            //  still reasoned had no way out and wrote its answer again and again, DeepSeek-V4.1 with --expert-keep 320. Here alone:
-            //  Qwen's own loop (crate::worker) keeps its pipelined and chained passes for requests with no constraint)
-            Ok(if thinking { constraint } else { Constraint::closing_once(constraint, Arc::clone(&token_bytes), false) })
-        };
-        let initial_constraint = build_constraint().map_err(refused)?;
-        // Phase C (execution prep): load kept conversation, encode needed images, then arm `set_images` immediately before generation.
-        // (a conversation an earlier run kept, which this prompt goes on from: its images' positions are in the state, by their digests' ids)
-        let kept_seconds = crate::worker::take_kept(&mut self.model, output, id, cancel, &ids);
+        let build_constraint = || Self::build_constraint_for(arch, text, &end_tokens, body, thinking);
+        // Phase C (execution prep): encode needed images, then arm `set_images` immediately before generation.
         let image_started = Instant::now();
         // (an image covered by a checkpoint needs no rows, as even a VOID_PASS retry from checkpoints skips past it;
         //  for Inkling, which never retries a void pass, the live held prefix is also safe to skip)
@@ -1043,7 +1310,10 @@ impl<E: Engines> Loaded<E> {
             .map(|&index| images[index].input.as_ref().map(images::Input::as_vision_input).ok_or_else(gone))
             .collect::<Result<_, _>>()?;
         let encoded = match self.model.engines.encode_vision(&inputs) {
-            Ok(encoded) => encoded,
+            Ok(encoded) => {
+                straydog_engine::progress::touch();
+                encoded
+            }
             Err(message) => {
                 // Probe device health before classifying: a sound GPU stays `Rejected` without resetting live state,
                 // while a dead GPU promotes immediately to `EngineLost`.

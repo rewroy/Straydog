@@ -1,16 +1,36 @@
-//! Frames that carry bytes between the server and its worker: a JSON header line, as every frame is, that says how many bytes follow in its
-//! `bytes`, then exactly that many raw bytes, no line end after them. A system block's state (hundreds of megabytes) goes this way, never as text.
+//! Frames that carry bytes between the server and its worker: a JSON header line, as every frame is,
+//! that says how many bytes follow in its `bytes`, then exactly that many raw bytes, no line end
+//! after them. A system block's or kept conversation's state (hundreds of megabytes to gigabytes)
+//! goes this way, never as text.
 //!
-//! The count is the header's word and is bounded before anything is read: [`BODY_LIMIT`]. A body that ends short leaves the two sides out of step,
-//! which neither can mend: the reader reports it and its caller ends the worker.
+//! Large binary payloads are transferred in bounded [`CHUNK_BYTES`] (4 MiB) chunks in both
+//! directions, carrying `seq` (0-based monotonic sequence), `eof` (final chunk), and optional
+//! `abort` (cancels an in-flight transfer and frees its assembly buffer immediately). Between any
+//! two 4 MiB chunks, high-priority JSON frames (`cancel`, `delta`, `heartbeat`, etc.) can be
+//! interleaved without stalling for the duration of a multi-hundred-megabyte transfer.
+//!
+//! Legacy single-frame binary messages (without `seq`/`eof`/`abort`) remain accepted as a single
+//! `seq = 0, eof = true` chunk.
+//!
+//! The count is the header's word and is bounded before anything is read: [`BODY_LIMIT`]. A body
+//! that ends short leaves the two sides out of step, which neither can mend: the reader reports it
+//! and its caller ends the worker.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use straydog_engine::pyjson;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// The most bytes a frame's body may be: a system block's state is about 50 KB a token, and no block of a hundred thousand tokens is one a
-/// prompt starts with.
+/// The most bytes a complete frame body (single-shot or reassembled from chunks) may be: a system
+/// block's state is about 50 KB a token, and no block of a hundred thousand tokens is one a prompt
+/// starts with.
 pub const BODY_LIMIT: u64 = 4 << 30;
+
+/// Maximum raw binary bytes per chunk on the wire (4 MiB). Ensures `cancel` and `delta` frames are
+/// never blocked behind a large state transfer for more than a few milliseconds.
+pub const CHUNK_BYTES: usize = 4 << 20;
 
 /// The frame's body length when its header gave `bytes`, refused above [`BODY_LIMIT`].
 pub fn body_length(bytes: u64) -> Result<usize, String> {
@@ -20,6 +40,171 @@ pub fn body_length(bytes: u64) -> Result<usize, String> {
     Ok(bytes as usize)
 }
 
+/// Parsed chunk metadata from a frame header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkHeader {
+    pub seq: u64,
+    pub eof: bool,
+    pub abort: bool,
+    pub bytes: u64,
+}
+
+impl ChunkHeader {
+    /// Parse from a `serde_json::Value` header. If `seq`/`eof`/`abort` are omitted, treats the
+    /// frame as a legacy single-shot body (`seq = 0, eof = true, abort = false`).
+    pub fn from_json(header: &serde_json::Value) -> Result<Self, String> {
+        let bytes = header.get("bytes").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let _ = body_length(bytes)?;
+        let abort = header.get("abort").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let has_seq = header.get("seq").is_some();
+        let seq = match header.get("seq") {
+            None => 0,
+            Some(v) => v.as_u64().ok_or_else(|| "invalid Straydog chunk seq".to_string())?,
+        };
+        let eof = match header.get("eof") {
+            None => !has_seq || abort,
+            Some(v) => v.as_bool().ok_or_else(|| "invalid Straydog chunk eof".to_string())?,
+        };
+        Ok(Self { seq, eof, abort, bytes })
+    }
+
+    /// Parse from a `pyjson::Value` header (worker stdin side).
+    pub fn from_pyjson(header: &pyjson::Value) -> Result<Self, String> {
+        let bytes = match header.get("bytes") {
+            None => 0,
+            Some(pyjson::Value::Int(n)) if *n >= 0 => *n as u64,
+            _ => return Err("Straydog frame has invalid byte count".into()),
+        };
+        let _ = body_length(bytes)?;
+        let abort = matches!(header.get("abort"), Some(pyjson::Value::Bool(true)));
+        let has_seq = header.get("seq").is_some();
+        let seq = match header.get("seq") {
+            None => 0,
+            Some(pyjson::Value::Int(n)) if *n >= 0 => *n as u64,
+            _ => return Err("invalid Straydog chunk seq".into()),
+        };
+        let eof = match header.get("eof") {
+            None => !has_seq || abort,
+            Some(pyjson::Value::Bool(b)) => *b,
+            _ => return Err("invalid Straydog chunk eof".into()),
+        };
+        Ok(Self { seq, eof, abort, bytes })
+    }
+}
+
+/// Completed outcome returned by [`ChunkAssembler::push`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Assembled {
+    Complete { data: Vec<u8>, started: Instant },
+    Aborted { reason: Option<String> },
+}
+
+struct InFlight {
+    next_seq: u64,
+    data: Vec<u8>,
+    started: Instant,
+    last_chunk: Instant,
+}
+
+/// Reassembles bidirectional chunked binary transfers keyed by transfer ID, enforcing monotonic
+/// `seq`, cumulative [`BODY_LIMIT`], immediate release on `abort`, and inter-chunk timeouts.
+#[derive(Default)]
+pub struct ChunkAssembler {
+    transfers: HashMap<String, InFlight>,
+}
+
+impl ChunkAssembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether a transfer with `key` currently has chunks buffered.
+    pub fn is_active(&self, key: &str) -> bool {
+        self.transfers.contains_key(key)
+    }
+
+    /// Push one received chunk for `key`. Returns `Ok(None)` while waiting for more chunks,
+    /// `Ok(Some(Assembled::Complete { .. }))` when `eof` arrives, `Ok(Some(Assembled::Aborted { .. }))`
+    /// when `abort` arrives, or `Err` on protocol / sequence / size violation (clearing the buffer).
+    pub fn push(
+        &mut self,
+        key: &str,
+        chunk: ChunkHeader,
+        body: Vec<u8>,
+        reason: Option<String>,
+        now: Instant,
+    ) -> Result<Option<Assembled>, String> {
+        if chunk.abort {
+            self.transfers.remove(key);
+            return Ok(Some(Assembled::Aborted { reason }));
+        }
+        if chunk.seq == 0 && chunk.eof {
+            // Fast path: single-chunk or empty payload needs no intermediate map allocation.
+            self.transfers.remove(key);
+            if body.len() as u64 > BODY_LIMIT {
+                return Err(format!("Straydog frame body of {} bytes exceeds its limit of {BODY_LIMIT}", body.len()));
+            }
+            return Ok(Some(Assembled::Complete { data: body, started: now }));
+        }
+        if chunk.seq == 0 {
+            if body.len() as u64 > BODY_LIMIT {
+                return Err(format!("Straydog frame body of {} bytes exceeds its limit of {BODY_LIMIT}", body.len()));
+            }
+            self.transfers.insert(
+                key.to_string(),
+                InFlight { next_seq: 1, data: body, started: now, last_chunk: now },
+            );
+            return Ok(None);
+        }
+        let Some(entry) = self.transfers.get_mut(key) else {
+            return Err(format!("unexpected Straydog chunk seq {} without seq 0 for {key}", chunk.seq));
+        };
+        if chunk.seq != entry.next_seq {
+            let expected = entry.next_seq;
+            self.transfers.remove(key);
+            return Err(format!("out-of-order Straydog chunk seq {} (expected {expected}) for {key}", chunk.seq));
+        }
+        let new_len = (entry.data.len() as u64).saturating_add(body.len() as u64);
+        if new_len > BODY_LIMIT {
+            self.transfers.remove(key);
+            return Err(format!("Straydog chunked body of {new_len} bytes exceeds its limit of {BODY_LIMIT}"));
+        }
+        if entry.data.try_reserve(body.len()).is_err() {
+            self.transfers.remove(key);
+            return Err(format!("no memory for a chunked frame body of {} MB", new_len >> 20));
+        }
+        entry.data.extend_from_slice(&body);
+        entry.next_seq += 1;
+        entry.last_chunk = now;
+        if chunk.eof {
+            let finished = self.transfers.remove(key).expect("in-flight transfer exists");
+            Ok(Some(Assembled::Complete { data: finished.data, started: finished.started }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Immediately discard and free any buffered chunks for `key`.
+    pub fn cancel(&mut self, key: &str) -> bool {
+        self.transfers.remove(key).is_some()
+    }
+
+    /// Drop any in-flight transfers whose last chunk arrived longer than `inter_chunk_timeout` ago
+    /// and return their keys so callers can fail or resume waiting sessions.
+    pub fn expire_stale(&mut self, now: Instant, inter_chunk_timeout: Duration) -> Vec<String> {
+        let mut expired = Vec::new();
+        self.transfers.retain(|key, entry| {
+            if now.saturating_duration_since(entry.last_chunk) > inter_chunk_timeout {
+                expired.push(key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        expired
+    }
+}
+
 /// A buffer for `count` bytes that reports a lack of memory instead of aborting.
 fn buffer(count: usize) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
@@ -27,10 +212,11 @@ fn buffer(count: usize) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
-/// The size of the reads a body is taken in. A pipe holds 4 KiB, and `read_to_end` sizes its reads by what the last one returned: it never asks for more than
-/// a page or two, and a gigabyte then crosses in a quarter of a million reads (7.5 s, for a kept conversation's 1084 MB). A read that asks for megabytes is
-/// answered by the writer's write at once.
-const READ_CHUNK: usize = 4 << 20;
+/// The size of the reads a body is taken in. A pipe holds 4 KiB, and `read_to_end` sizes its reads
+/// by what the last one returned: it never asks for more than a page or two, and a gigabyte then
+/// crosses in a quarter of a million reads (7.5 s, for a kept conversation's 1084 MB). A read that
+/// asks for megabytes is answered by the writer's write at once.
+const READ_CHUNK: usize = CHUNK_BYTES;
 
 /// Exactly `count` bytes from `reader` (blocking), an error if it ends before them.
 pub fn read_body(reader: &mut impl Read, count: u64) -> Result<Vec<u8>, String> {
@@ -69,6 +255,101 @@ pub fn write_with_body(out: &mut impl Write, header: &serde_json::Value, body: &
     out.write_all(&line)?;
     out.write_all(body)?;
     out.flush()
+}
+
+/// Write a single chunk frame (`seq`, `eof`, `bytes`) followed by raw `chunk` bytes.
+pub fn write_chunk(
+    out: &mut impl Write,
+    header: &serde_json::Value,
+    seq: u64,
+    eof: bool,
+    chunk: &[u8],
+) -> std::io::Result<()> {
+    let mut header = header.clone();
+    header["seq"] = seq.into();
+    header["eof"] = eof.into();
+    header["bytes"] = chunk.len().into();
+    let mut line = serde_json::to_vec(&header).expect("frames serialize");
+    line.push(b'\n');
+    out.write_all(&line)?;
+    if !chunk.is_empty() {
+        out.write_all(chunk)?;
+    }
+    out.flush()
+}
+
+/// Write a full payload as one or more [`CHUNK_BYTES`] chunks.
+pub fn write_chunked(out: &mut impl Write, header: &serde_json::Value, body: &[u8]) -> std::io::Result<()> {
+    if body.is_empty() {
+        return write_chunk(out, header, 0, true, &[]);
+    }
+    let total_chunks = body.len().div_ceil(CHUNK_BYTES);
+    for (seq, chunk) in body.chunks(CHUNK_BYTES).enumerate() {
+        let eof = seq + 1 == total_chunks;
+        write_chunk(out, header, seq as u64, eof, chunk)?;
+    }
+    Ok(())
+}
+
+/// Write an abort frame (`abort: true, eof: true, bytes: 0`) to cancel an in-flight chunked transfer.
+pub fn write_abort(out: &mut impl Write, header: &serde_json::Value, reason: &str) -> std::io::Result<()> {
+    let mut header = header.clone();
+    header["abort"] = true.into();
+    header["eof"] = true.into();
+    header["bytes"] = 0u64.into();
+    if !reason.is_empty() {
+        header["reason"] = reason.into();
+    }
+    let mut line = serde_json::to_vec(&header).expect("frames serialize");
+    line.push(b'\n');
+    out.write_all(&line)?;
+    out.flush()
+}
+
+/// Async helper to write one chunk frame with a `pyjson::Value` header (runtime -> worker).
+pub async fn write_chunk_async(
+    out: &mut (impl AsyncWrite + Unpin),
+    header: &pyjson::Value,
+    seq: u64,
+    eof: bool,
+    chunk: &[u8],
+) -> Result<(), String> {
+    let mut header = header.clone();
+    if let pyjson::Value::Object(entries) = &mut header {
+        entries.retain(|(key, _)| !matches!(key.as_str(), "bytes" | "seq" | "eof" | "abort"));
+        entries.push(("seq".to_string(), pyjson::Value::Int(i128::from(seq))));
+        entries.push(("eof".to_string(), pyjson::Value::Bool(eof)));
+        entries.push(("bytes".to_string(), pyjson::Value::Int(chunk.len() as i128)));
+    }
+    let mut line = pyjson::dumps(&header).into_bytes();
+    line.push(b'\n');
+    out.write_all(&line).await.map_err(|exc| exc.to_string())?;
+    if !chunk.is_empty() {
+        out.write_all(chunk).await.map_err(|exc| exc.to_string())?;
+    }
+    out.flush().await.map_err(|exc| exc.to_string())
+}
+
+/// Async helper to write an abort frame with a `pyjson::Value` header (runtime -> worker).
+pub async fn write_abort_async(
+    out: &mut (impl AsyncWrite + Unpin),
+    header: &pyjson::Value,
+    reason: &str,
+) -> Result<(), String> {
+    let mut header = header.clone();
+    if let pyjson::Value::Object(entries) = &mut header {
+        entries.retain(|(key, _)| !matches!(key.as_str(), "bytes" | "seq" | "eof" | "abort" | "reason"));
+        entries.push(("abort".to_string(), pyjson::Value::Bool(true)));
+        entries.push(("eof".to_string(), pyjson::Value::Bool(true)));
+        entries.push(("bytes".to_string(), pyjson::Value::Int(0)));
+        if !reason.is_empty() {
+            entries.push(("reason".to_string(), pyjson::Value::Str(reason.to_string())));
+        }
+    }
+    let mut line = pyjson::dumps(&header).into_bytes();
+    line.push(b'\n');
+    out.write_all(&line).await.map_err(|exc| exc.to_string())?;
+    out.flush().await.map_err(|exc| exc.to_string())
 }
 
 #[cfg(test)]
@@ -158,5 +439,80 @@ mod tests {
         let short = read_body_async(&mut reader, 10).await.unwrap_err();
         assert!(short.contains("ended after 0 of 10 bytes"), "{short}");
         assert!(read_body_async(&mut reader, BODY_LIMIT + 1).await.unwrap_err().contains("exceeds its limit"));
+    }
+
+    /// Multi-chunk (> 4 MiB) payload roundtrips with interleaved JSON control frames between chunks.
+    #[test]
+    fn chunked_payload_roundtrips_with_interleaved_frames() {
+        let payload: Vec<u8> = (0..=255u8).cycle().take(CHUNK_BYTES * 2 + 1234).collect();
+        let mut wire = Vec::new();
+        let base = json!({"id": "prefix-state", "event": "prefix_state"});
+        let chunks: Vec<&[u8]> = payload.chunks(CHUNK_BYTES).collect();
+        assert_eq!(chunks.len(), 3);
+        write_chunk(&mut wire, &base, 0, false, chunks[0]).unwrap();
+        wire.extend_from_slice(b"{\"id\":\"job-1\",\"event\":\"delta\",\"content\":\"hi\"}\n");
+        write_chunk(&mut wire, &base, 1, false, chunks[1]).unwrap();
+        wire.extend_from_slice(b"{\"id\":\"job-2\",\"event\":\"heartbeat\"}\n");
+        write_chunk(&mut wire, &base, 2, true, chunks[2]).unwrap();
+
+        let mut reader = Cursor::new(wire);
+        let mut assembler = ChunkAssembler::new();
+        let mut interleaved = Vec::new();
+        let mut assembled = None;
+        let now = Instant::now();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let header: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if header["event"] == "prefix_state" {
+                let ch = ChunkHeader::from_json(&header).unwrap();
+                let data = read_body(&mut reader, ch.bytes).unwrap();
+                if let Some(done) = assembler.push("prefix-state", ch, data, None, now).unwrap() {
+                    assembled = Some(done);
+                }
+            } else {
+                interleaved.push(header);
+            }
+        }
+        assert_eq!(interleaved.len(), 2);
+        assert_eq!(interleaved[0]["event"], "delta");
+        assert_eq!(interleaved[1]["event"], "heartbeat");
+        match assembled {
+            Some(Assembled::Complete { data, .. }) => assert_eq!(data, payload),
+            other => panic!("expected complete assembly, got {other:?}"),
+        }
+        assert!(!assembler.is_active("prefix-state"));
+    }
+
+    /// Abort releases buffered chunks immediately; out-of-order seq and inter-chunk timeout are caught.
+    #[test]
+    fn chunk_assembler_abort_order_and_expiry() {
+        let mut assembler = ChunkAssembler::new();
+        let t0 = Instant::now();
+        // Start transfer, then abort -> frees immediately.
+        assert_eq!(
+            assembler.push("k1", ChunkHeader { seq: 0, eof: false, abort: false, bytes: 4 }, vec![1, 2, 3, 4], None, t0).unwrap(),
+            None
+        );
+        assert!(assembler.is_active("k1"));
+        assert_eq!(
+            assembler.push("k1", ChunkHeader { seq: 1, eof: true, abort: true, bytes: 0 }, Vec::new(), Some("cancelled".into()), t0).unwrap(),
+            Some(Assembled::Aborted { reason: Some("cancelled".into()) })
+        );
+        assert!(!assembler.is_active("k1"));
+
+        // Out-of-order sequence errors and drops buffer.
+        assembler.push("k2", ChunkHeader { seq: 0, eof: false, abort: false, bytes: 2 }, vec![9, 8], None, t0).unwrap();
+        let err = assembler.push("k2", ChunkHeader { seq: 2, eof: true, abort: false, bytes: 2 }, vec![7, 6], None, t0).unwrap_err();
+        assert!(err.contains("out-of-order"), "{err}");
+        assert!(!assembler.is_active("k2"));
+
+        // Inter-chunk timeout expires stale transfers.
+        assembler.push("k3", ChunkHeader { seq: 0, eof: false, abort: false, bytes: 2 }, vec![1, 2], None, t0).unwrap();
+        assert!(assembler.expire_stale(t0 + Duration::from_secs(29), Duration::from_secs(30)).is_empty());
+        assert_eq!(assembler.expire_stale(t0 + Duration::from_secs(31), Duration::from_secs(30)), vec!["k3".to_string()]);
+        assert!(!assembler.is_active("k3"));
     }
 }

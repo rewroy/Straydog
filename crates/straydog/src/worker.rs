@@ -4,11 +4,11 @@
 //! stdin; events leave as JSON lines on stdout. One generation runs at a time on its own
 //! thread, so a cancellation is read while it runs. Every model byte is authenticated first.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::behind;
@@ -129,11 +129,143 @@ pub struct WorkerArgs {
     pub host_expert_bytes: Option<u64>,
 }
 
-/// Frames go to stdout whole, one line each, from whichever thread sends them.
+struct BulkTransfer {
+    header: Value,
+    body: Vec<u8>,
+    offset: usize,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct OutQueue {
+    urgent: VecDeque<Vec<u8>>,
+    bulk: VecDeque<BulkTransfer>,
+    closed: bool,
+}
+
+struct OutInner {
+    queue: Mutex<OutQueue>,
+    cv: Condvar,
+    writer: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// Frames go to stdout whole from a dedicated writer thread so producers never block on pipe
+/// backpressure and large binary state transfers (4 MiB chunks) never stall `delta`/`done`/
+/// `heartbeat` frames by more than one chunk.
 #[derive(Clone)]
-pub(crate) struct Output(Arc<Mutex<std::io::Stdout>>);
+pub(crate) struct Output(Arc<OutInner>);
 
 impl Output {
+    /// Start the dedicated stdout writer thread.
+    pub(crate) fn to_stdout() -> Self {
+        let inner = Arc::new(OutInner {
+            queue: Mutex::new(OutQueue::default()),
+            cv: Condvar::new(),
+            writer: Mutex::new(None),
+        });
+        let bg = Arc::clone(&inner);
+        let handle = std::thread::Builder::new()
+            .name("straydog-stdout".into())
+            .spawn(move || {
+                let stdout = std::io::stdout();
+                let mut out = stdout.lock();
+                loop {
+                    let next = {
+                        let mut q = bg.queue.lock().unwrap_or_else(|p| p.into_inner());
+                        loop {
+                            if let Some(line) = q.urgent.pop_front() {
+                                break Some(Ok(line));
+                            }
+                            if let Some(front) = q.bulk.front_mut() {
+                                let seq = front.seq;
+                                let end = (front.offset + crate::frames::CHUNK_BYTES).min(front.body.len());
+                                let chunk = front.body[front.offset..end].to_vec();
+                                let eof = end >= front.body.len();
+                                let header = front.header.clone();
+                                if eof {
+                                    q.bulk.pop_front();
+                                } else {
+                                    front.offset = end;
+                                    front.seq += 1;
+                                }
+                                break Some(Err((header, seq, eof, chunk)));
+                            }
+                            if q.closed {
+                                break None;
+                            }
+                            q = bg.cv.wait(q).unwrap_or_else(|p| p.into_inner());
+                        }
+                    };
+                    match next {
+                        Some(Ok(line)) => {
+                            // A closed pipe means the server is gone; stdin EOF ends the worker.
+                            let _ = out.write_all(&line).and_then(|()| out.flush());
+                        }
+                        Some(Err((header, seq, eof, chunk))) => {
+                            let _ = crate::frames::write_chunk(&mut out, &header, seq, eof, &chunk);
+                        }
+                        None => break,
+                    }
+                }
+            })
+            .expect("spawn straydog-stdout writer thread");
+        *inner.writer.lock().unwrap() = Some(handle);
+        Output(inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_sink(sink: Arc<Mutex<Vec<u8>>>) -> Self {
+        let inner = Arc::new(OutInner {
+            queue: Mutex::new(OutQueue::default()),
+            cv: Condvar::new(),
+            writer: Mutex::new(None),
+        });
+        let bg = Arc::clone(&inner);
+        let handle = std::thread::Builder::new()
+            .name("straydog-stdout-test".into())
+            .spawn(move || loop {
+                let next = {
+                    let mut q = bg.queue.lock().unwrap_or_else(|p| p.into_inner());
+                    loop {
+                        if let Some(line) = q.urgent.pop_front() {
+                            break Some(Ok(line));
+                        }
+                        if let Some(front) = q.bulk.front_mut() {
+                            let seq = front.seq;
+                            let end = (front.offset + crate::frames::CHUNK_BYTES).min(front.body.len());
+                            let chunk = front.body[front.offset..end].to_vec();
+                            let eof = end >= front.body.len();
+                            let header = front.header.clone();
+                            if eof {
+                                q.bulk.pop_front();
+                            } else {
+                                front.offset = end;
+                                front.seq += 1;
+                            }
+                            break Some(Err((header, seq, eof, chunk)));
+                        }
+                        if q.closed {
+                            break None;
+                        }
+                        q = bg.cv.wait(q).unwrap_or_else(|p| p.into_inner());
+                    }
+                };
+                match next {
+                    Some(Ok(line)) => {
+                        let _ = sink.lock().unwrap().write_all(&line);
+                    }
+                    Some(Err((header, seq, eof, chunk))) => {
+                        let mut buf = sink.lock().unwrap();
+                        let _ = crate::frames::write_chunk(&mut *buf, &header, seq, eof, &chunk);
+                    }
+                    None => break,
+                }
+            })
+            .expect("spawn test stdout writer");
+        *inner.writer.lock().unwrap() = Some(handle);
+        Output(inner)
+    }
+
     pub(crate) fn send(&self, frame: &Value) {
         let mut line = serde_json::to_vec(frame).expect("frames serialize");
         if line.len() > FRAME_BYTES {
@@ -142,15 +274,34 @@ impl Output {
                 .unwrap();
         }
         line.push(b'\n');
-        let mut out = self.0.lock().unwrap();
-        // A closed pipe means the server is gone; the next read of stdin ends the worker.
-        let _ = out.write_all(&line).and_then(|()| out.flush());
+        let mut q = self.0.queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.urgent.push_back(line);
+        self.0.cv.notify_one();
     }
 
-    /// A frame that carries bytes ([`crate::frames`]): its header, then `body`, written together so that no other frame comes between.
+    /// A frame that carries bytes ([`crate::frames`]): queued for 4 MiB chunked delivery so urgent
+    /// control/delta frames interleave between chunks.
     pub(crate) fn send_with_body(&self, frame: &Value, body: &[u8]) {
-        let mut out = self.0.lock().unwrap();
-        let _ = crate::frames::write_with_body(&mut *out, frame, body);
+        let mut q = self.0.queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.bulk.push_back(BulkTransfer {
+            header: frame.clone(),
+            body: body.to_vec(),
+            offset: 0,
+            seq: 0,
+        });
+        self.0.cv.notify_one();
+    }
+
+    /// Flush every queued frame and join the dedicated writer thread.
+    pub(crate) fn finish(&self) {
+        {
+            let mut q = self.0.queue.lock().unwrap_or_else(|p| p.into_inner());
+            q.closed = true;
+            self.0.cv.notify_all();
+        }
+        if let Some(handle) = self.0.writer.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -242,8 +393,8 @@ pub(crate) trait Served: Send {
     }
 
     /// The state of the system block the held sequence began with, as bytes, and what names it (its tokens and their digest): none when the
-    /// model keeps none.
-    fn prefix_state(&mut self) -> Result<Option<(Value, Vec<u8>)>, String> {
+    /// model keeps none. When `digest` is given, only a root matching that digest is returned.
+    fn prefix_state(&mut self, _digest: Option<&str>) -> Result<Option<(Value, Vec<u8>)>, String> {
         Ok(None)
     }
 
@@ -340,9 +491,13 @@ impl Served for Engine {
         Ok(routes::with_drafts(kept.to_state(), &self.earlier_drafts, &self.placement, self.model.chosen_drafts()))
     }
 
-    fn prefix_state(&mut self) -> Result<Option<(Value, Vec<u8>)>, String> {
+    fn prefix_state(&mut self, digest: Option<&str>) -> Result<Option<(Value, Vec<u8>)>, String> {
         self.vram_ready()?;
-        Ok(self.model.export_prefix()?.map(|prefix| (json!({"tokens": prefix.tokens, "digest": prefix.digest}), prefix.bytes)))
+        Ok(self
+            .model
+            .export_prefix()?
+            .filter(|prefix| digest.is_none_or(|want| prefix.digest == want))
+            .map(|prefix| (json!({"tokens": prefix.tokens, "digest": prefix.digest}), prefix.bytes)))
     }
 
     fn conversation_state(&mut self, limit: u64) -> Result<Option<(Value, Vec<u8>)>, String> {
@@ -716,24 +871,35 @@ fn take_prefix(model: &mut straydog_engine::model::Model, prompt: &[u32]) -> Opt
     }
 }
 
+/// Events delivered to a request waiting on a kept conversation state from the server.
+pub(crate) enum KeptEvent {
+    /// At least one chunk has arrived (switches timeout from first-chunk 120 s to inter-chunk 30 s).
+    Chunk,
+    /// Transfer completed or aborted.
+    Ready(Result<(Vec<u8>, f64), String>),
+}
+
 /// The conversation an earlier run kept ([`crate::conversation`]), as this run knows it: the tokens its state is held at, which the server read from the
 /// file without the state, and where the state will arrive if a request has asked for it. A static, for the request loop that reads the frames and the
-/// request that waits for one are different threads, and the engine is behind the lock the request holds.
+/// request that waits for one are different threads.
 struct KeptConversation {
     /// The conversations earlier runs kept that no request of this one has taken: each by the server's slot of its file, with its tokens.
     tokens: Vec<(usize, Vec<u32>)>,
-    /// Where the state arrives, with the seconds the server took to read and open it.
-    waiting: Option<std::sync::mpsc::Sender<Result<(Vec<u8>, f64), String>>>,
+    /// Per-request waiters keyed by request `id`, receiving chunk progress and completion.
+    waiting: HashMap<String, mpsc::Sender<KeptEvent>>,
 }
 
-static KEPT: Mutex<KeptConversation> = Mutex::new(KeptConversation { tokens: Vec::new(), waiting: None });
+static KEPT: std::sync::LazyLock<Mutex<KeptConversation>> =
+    std::sync::LazyLock::new(|| Mutex::new(KeptConversation { tokens: Vec::new(), waiting: HashMap::new() }));
 
 fn kept() -> std::sync::MutexGuard<'static, KeptConversation> {
     KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// How long a request waits for the server to read the kept state and send it.
-const KEPT_PATIENCE: Duration = Duration::from_secs(120);
+/// How long a request waits for the server to read the kept state and send its first chunk (120 s).
+pub(crate) const KEPT_PATIENCE: Duration = Duration::from_secs(120);
+/// Maximum gap allowed between subsequent 4 MiB chunks once transfer has started (30 s).
+pub(crate) const KEPT_INTER_CHUNK_PATIENCE: Duration = Duration::from_secs(30);
 /// The host memory a load of the kept state leaves free besides its copies: the commit the rest of the engine asks for as it goes.
 const KEPT_MARGIN: u64 = 2 << 30;
 
@@ -796,77 +962,146 @@ fn kept_for(kept: &[(usize, Vec<u32>)], prompt: &[u32]) -> Option<(usize, usize)
         .map(|(slot, tokens)| (*slot, tokens.len()))
 }
 
-pub(crate) fn take_kept(model: &mut impl KeepsConversation, output: &Output, id: &str, cancel: &AtomicBool, prompt: &[u32]) -> Option<f64> {
-    // (the prompt begins with all of a kept conversation's tokens, and a token is left to run)
+/// Check whether `prompt` should ask the server for a kept conversation state without blocking.
+/// Returns `Some((slot, wanted))` when a kept state is eligible and fits host memory.
+pub(crate) fn check_kept_needed(model: &impl KeepsConversation, prompt: &[u32]) -> Option<(usize, usize)> {
     let (slot, wanted) = kept_for(&kept().tokens, prompt)?;
-    let drop_kept = || kept().tokens.retain(|(held, _)| *held != slot);
-    let not_loaded = |why: String| eprintln!("Straydog conversation: not loaded ({why})");
     if model.held_prefix(prompt) >= wanted {
-        // (the model holds this much of it already: the state would add nothing)
-        drop_kept();
+        drop_kept_slot(slot);
         return None;
     }
-    // (the file's bytes in the server, the same in this process, and the copies of its parts: three of the state's size at once)
     let size = model.state_size(wanted);
-    // (the commit left on Windows; on Linux the memory available, which no commit limit bounds)
     #[cfg(target_os = "linux")]
     let left = {
-        let mut system = sysinfo::System::new();
-        system.refresh_memory();
-        Some(((), system.available_memory())).filter(|(_, bytes)| *bytes > 0)
+        let avail = straydog_engine::host::prefetch_available_bytes();
+        let phys = straydog_engine::host::available_bytes();
+        (phys > 0).then_some(((), avail))
     };
     #[cfg(not(target_os = "linux"))]
     let left = straydog_engine::host::commit_left();
     if let Some((_, left)) = left.filter(|_| size > 0) {
         if left < 3 * size + KEPT_MARGIN {
-            not_loaded(format!("the state of {wanted} tokens is {} MB, and the host memory left for it is {} MB", size >> 20, left >> 20));
+            eprintln!(
+                "Straydog conversation: not loaded (the state of {wanted} tokens is {} MB, and the host memory left for it is {} MB)",
+                size >> 20,
+                left >> 20
+            );
             return None;
         }
     }
-    let started = Instant::now();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    kept().waiting = Some(sender);
-    output.send(&json!({"id": id, "event": "conversation_wanted", "tokens": wanted, "slot": slot}));
-    let arrived = loop {
-        match receiver.recv_timeout(Duration::from_millis(100)) {
-            Ok(arrived) => break arrived,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if cancel.load(Ordering::SeqCst) || started.elapsed() > KEPT_PATIENCE => {
-                // (what arrives later is read and dropped by the request loop)
-                kept().waiting = None;
-                if !cancel.load(Ordering::SeqCst) {
-                    not_loaded(format!("the server sent nothing in {} s", KEPT_PATIENCE.as_secs()));
-                }
-                return None;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
-        }
-    };
+    Some((slot, wanted))
+}
+
+pub(crate) fn drop_kept_slot(slot: usize) {
+    kept().tokens.retain(|(held, _)| *held != slot);
+}
+
+/// Apply a completed kept-conversation transfer result to `model` and log timing/errors.
+pub(crate) fn apply_kept_result(
+    model: &mut impl KeepsConversation,
+    slot: usize,
+    prompt: &[u32],
+    arrived: Result<(Vec<u8>, f64), String>,
+    started: Instant,
+) -> Option<f64> {
     let arrived_at = started.elapsed().as_secs_f64();
     let (state, read_seconds) = match arrived {
         Ok(arrived) => arrived,
         Err(why) => {
-            // (the file is gone or cannot be read: asking again would only ask the same)
-            drop_kept();
-            not_loaded(why);
+            drop_kept_slot(slot);
+            eprintln!("Straydog conversation: not loaded ({why})");
             return None;
         }
     };
     let importing = Instant::now();
     match model.import_conversation(&state, prompt.len() + 1) {
         Ok(tokens) => {
-            drop_kept();
+            drop_kept_slot(slot);
             let seconds = started.elapsed().as_secs_f64();
-            eprintln!("Straydog conversation: loaded {tokens} tokens ({} MB) in {seconds:.1} s (the server read it in {read_seconds:.1} s, it came in {:.1} s, the import took {:.1} s)",
-                      state.len() >> 20, (arrived_at - read_seconds).max(0.0), importing.elapsed().as_secs_f64());
+            eprintln!(
+                "Straydog conversation: loaded {tokens} tokens ({} MB) in {seconds:.1} s (the server read it in {read_seconds:.1} s, it came in {:.1} s, the import took {:.1} s)",
+                state.len() >> 20,
+                (arrived_at - read_seconds).max(0.0),
+                importing.elapsed().as_secs_f64()
+            );
             Some(seconds)
         }
         Err(why) => {
-            drop_kept();
-            not_loaded(why);
+            drop_kept_slot(slot);
+            eprintln!("Straydog conversation: not loaded ({why})");
             None
         }
     }
+}
+
+fn notify_kept_chunk(for_id: Option<&str>) {
+    let kept = kept();
+    let target = match for_id {
+        Some(id) => kept.waiting.get(id),
+        None if kept.waiting.len() == 1 => kept.waiting.values().next(),
+        None => None,
+    };
+    if let Some(tx) = target {
+        let _ = tx.send(KeptEvent::Chunk);
+    }
+}
+
+fn deliver_kept(for_id: Option<&str>, result: Result<(Vec<u8>, f64), String>) {
+    let mut kept = kept();
+    let tx = match for_id {
+        Some(id) => kept.waiting.remove(id),
+        None if kept.waiting.len() == 1 => {
+            let only = kept.waiting.keys().next().cloned();
+            only.and_then(|k| kept.waiting.remove(&k))
+        }
+        None => None,
+    };
+    if let Some(tx) = tx {
+        let _ = tx.send(KeptEvent::Ready(result));
+    }
+}
+
+pub(crate) fn take_kept(model: &mut impl KeepsConversation, output: &Output, id: &str, cancel: &AtomicBool, prompt: &[u32]) -> Option<f64> {
+    let (slot, wanted) = check_kept_needed(model, prompt)?;
+    let started = Instant::now();
+    let (sender, receiver) = mpsc::channel();
+    kept().waiting.insert(id.to_string(), sender);
+    output.send(&json!({"id": id, "event": "conversation_wanted", "tokens": wanted, "slot": slot}));
+    let mut first_chunk_seen = false;
+    let mut last_chunk_at = started;
+    let arrived = loop {
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(KeptEvent::Chunk) => {
+                first_chunk_seen = true;
+                last_chunk_at = Instant::now();
+            }
+            Ok(KeptEvent::Ready(arrived)) => break arrived,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.load(Ordering::SeqCst) {
+                    kept().waiting.remove(id);
+                    return None;
+                }
+                if !first_chunk_seen && started.elapsed() > KEPT_PATIENCE {
+                    kept().waiting.remove(id);
+                    eprintln!("Straydog conversation: not loaded (the server sent nothing in {} s)", KEPT_PATIENCE.as_secs());
+                    return None;
+                }
+                if first_chunk_seen && last_chunk_at.elapsed() > KEPT_INTER_CHUNK_PATIENCE {
+                    kept().waiting.remove(id);
+                    eprintln!(
+                        "Straydog conversation: not loaded (chunk transfer stalled for {} s)",
+                        KEPT_INTER_CHUNK_PATIENCE.as_secs()
+                    );
+                    return None;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                kept().waiting.remove(id);
+                return None;
+            }
+        }
+    };
+    apply_kept_result(model, slot, prompt, arrived, started)
 }
 
 /// Run two prompts and a few tokens once, so that no request pays for loading the GPU code it
@@ -1439,7 +1674,7 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
     if !straydog_engine::host::full_speed() {
         eprintln!("WARN Straydog could not turn off the system's power throttling of its worker");
     }
-    let output = Output(Arc::new(Mutex::new(std::io::stdout())));
+    let output = Output::to_stdout();
     let loading = Loading { output: output.clone(), last: Mutex::new((String::new(), Instant::now())) };
     #[cfg(all(windows, feature = "cuda"))]
     memory_diagnostic(&args.devices, false);
@@ -1631,7 +1866,9 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
     output.send(&ready);
     let ready_at = Instant::now();
     behind_ready(&engine, ready_at);
-    serve(engine, text, output)
+    let result = serve(engine, text, output.clone());
+    output.finish();
+    result
 }
 
 /// The warm-up and then the locking of the banks, on a thread of their own, from "ready" on ([`behind`]). One INFO line each says how it went and
@@ -1871,11 +2108,108 @@ fn vision_on_device() -> bool {
     std::env::var("STRAYDOG_VISION_GPU").map_or(true, |value| value != "0")
 }
 
-/// Read bounded frames until stdin closes or `shutdown`; reject concurrent generation.
-pub(crate) fn serve<S: Served + 'static>(engine: Arc<Mutex<S>>, text: Arc<Text>, output: Output) -> Result<(), String> {
-    let active: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let cancel = Arc::new(AtomicBool::new(false));
-    let mut thread: Option<std::thread::JoinHandle<()>> = None;
+/// Shared lock-free cancellation & active-job counter shared between the stdin reader,
+/// the heartbeat thread, and the dedicated model thread.
+#[derive(Default)]
+pub(crate) struct JobTracker {
+    cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    active: AtomicUsize,
+}
+
+impl JobTracker {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub(crate) fn register(&self, id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.cancels.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_string(), Arc::clone(&flag));
+        self.active.fetch_add(1, Ordering::SeqCst);
+        straydog_engine::progress::touch();
+        flag
+    }
+
+    pub(crate) fn cancel(&self, id: &str) {
+        if let Some(flag) = self.cancels.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn cancel_all(&self) {
+        for flag in self.cancels.lock().unwrap_or_else(|p| p.into_inner()).values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn finish(&self, id: &str) {
+        if self.cancels.lock().unwrap_or_else(|p| p.into_inner()).remove(id).is_some() {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn active_count(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+}
+
+/// Non-blocking sink from the lock-free stdin reader to the dedicated model thread.
+pub(crate) trait WorkerSink {
+    fn chat(&self, id: String, body: pyjson::Value, cancel: Arc<AtomicBool>, started: Instant) -> Result<(), String>;
+    fn warm_state(&self, id: String) -> Result<(), String>;
+    fn warm(&self, state: Value) -> Result<(), String>;
+    fn prefix_state(&self, id: String, digest: Option<String>) -> Result<(), String>;
+    fn conversation_state(&self, id: String, limit: u64) -> Result<(), String>;
+    fn prefix(&self, state: Vec<u8>, read_seconds: f64, arrived: Instant) -> Result<(), String>;
+    fn conversation_chunk(&self, for_id: Option<String>);
+    fn conversation_ready(&self, for_id: Option<String>, result: Result<(Vec<u8>, f64), String>);
+}
+
+const WORKER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const WORKER_PROGRESS_FRESH_MS: u64 = 45_000;
+
+/// Lock-free stdin reader loop driving any [`WorkerSink`] (both `qwen4exp` and on-demand engines).
+/// Never acquires an engine mutex: `cancel` flips per-job atomics immediately and large binary
+/// frames are reassembled from 4 MiB chunks without blocking control messages.
+pub(crate) fn serve_sink<W: WorkerSink>(
+    sink: W,
+    text: Arc<Text>,
+    output: Output,
+    tracker: Arc<JobTracker>,
+) -> Result<(), String> {
+    let hb_stop = Arc::new(AtomicBool::new(false));
+    let hb_thread = {
+        let stop = Arc::clone(&hb_stop);
+        let tracker = Arc::clone(&tracker);
+        let output = output.clone();
+        std::thread::Builder::new()
+            .name("straydog-heartbeat".into())
+            .spawn(move || {
+                let mut last_seq = straydog_engine::progress::seq();
+                let mut since_beat = Instant::now();
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(500));
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if since_beat.elapsed() < WORKER_HEARTBEAT_INTERVAL {
+                        continue;
+                    }
+                    since_beat = Instant::now();
+                    let active = tracker.active_count();
+                    if active == 0 {
+                        continue;
+                    }
+                    let seq = straydog_engine::progress::seq();
+                    if seq != last_seq || (seq > 0 && straydog_engine::progress::idle_ms() < WORKER_PROGRESS_FRESH_MS) {
+                        last_seq = seq;
+                        output.send(&json!({"event": "heartbeat", "active": active}));
+                    }
+                }
+            })
+            .ok()
+    };
+
+    let mut chunks = crate::frames::ChunkAssembler::new();
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     let mut line = Vec::new();
@@ -1899,9 +2233,7 @@ pub(crate) fn serve<S: Served + 'static>(engine: Arc<Mutex<S>>, text: Arc<Text>,
         match request.get("command").and_then(pyjson::Value::as_str) {
             Some("shutdown") => break Ok(()),
             Some("cancel") => {
-                if active.lock().unwrap().as_deref() == Some(id.as_str()) {
-                    cancel.store(true, Ordering::SeqCst);
-                }
+                tracker.cancel(&id);
             }
             Some("tokenize") => {
                 let Some(content) = request.get("text").and_then(pyjson::Value::as_str) else {
@@ -1909,76 +2241,47 @@ pub(crate) fn serve<S: Served + 'static>(engine: Arc<Mutex<S>>, text: Arc<Text>,
                 };
                 match text.encode(content) {
                     Ok(ids) => output.send(&json!({"id": id, "event": "count", "tokens": ids.len()})),
-                    Err(exc) => output.send(&json!({"id": id, "event": "error", "message": exc.to_string(),
-                                                    "fatal": false})),
+                    Err(exc) => output.send(&json!({"id": id, "event": "error", "message": exc.to_string(), "fatal": false})),
                 }
             }
             Some("warm_state") => {
                 behind::arrive();
-                if active.lock().unwrap().is_some() {
-                    output.send(&json!({"id": id, "event": "error", "message": "Straydog is busy", "fatal": false}));
-                    continue;
-                }
-                let mut engine = engine.lock().unwrap();
-                match engine.warm_state() {
-                    Ok(state) => output.send(&json!({"id": id, "event": "warm_state", "state": state, "overview": engine.overview()})),
-                    Err(message) => output.send(&json!({"id": id, "event": "error", "message": message, "fatal": false})),
+                if let Err(message) = sink.warm_state(id.clone()) {
+                    output.send(&json!({"id": id, "event": "error", "message": message, "fatal": false}));
                 }
             }
             Some("warm") => {
-                let state = request.get("state").and_then(|state| serde_json::from_str(&pyjson::dumps(state)).ok())
+                let state = request
+                    .get("state")
+                    .and_then(|state| serde_json::from_str(&pyjson::dumps(state)).ok())
                     .unwrap_or(Value::Null);
-                if let Err(message) = S::warm_in_background(&engine, &state) {
+                if let Err(message) = sink.warm(state) {
                     eprintln!("Straydog cannot warm up: {message}");
                 }
             }
             Some("prefix_state") => {
                 behind::arrive();
-                if active.lock().unwrap().is_some() {
-                    output.send(&json!({"id": id, "event": "error", "message": "Straydog is busy", "fatal": false}));
-                    continue;
-                }
-                let state = engine.lock().unwrap().prefix_state();
-                match state {
-                    Ok(Some((_, bytes))) if bytes.len() as u64 > crate::frames::BODY_LIMIT => {
-                        output.send(&json!({"id": id, "event": "prefix_state", "bytes": 0, "reason": "too large"}));
-                    }
-                    Ok(Some((mut header, bytes))) => {
-                        header["id"] = id.clone().into();
-                        header["event"] = "prefix_state".into();
-                        output.send_with_body(&header, &bytes);
-                    }
-                    Ok(None) => output.send(&json!({"id": id, "event": "prefix_state", "bytes": 0})),
-                    Err(message) => output.send(&json!({"id": id, "event": "error", "message": message, "fatal": false})),
+                let digest = request.get("digest").and_then(pyjson::Value::as_str).map(str::to_string);
+                if let Err(message) = sink.prefix_state(id.clone(), digest) {
+                    output.send(&json!({"id": id, "event": "error", "message": message, "fatal": false}));
                 }
             }
             Some("conversation_state") => {
                 behind::arrive();
-                if active.lock().unwrap().is_some() {
-                    output.send(&json!({"id": id, "event": "error", "message": "Straydog is busy", "fatal": false}));
-                    continue;
-                }
                 let limit = match request.get("limit") {
                     Some(pyjson::Value::Int(limit)) if *limit >= 0 => (*limit as u64).min(crate::frames::BODY_LIMIT),
                     _ => crate::frames::BODY_LIMIT,
                 };
-                let state = engine.lock().unwrap().conversation_state(limit);
-                match state {
-                    Ok(Some((mut header, bytes))) => {
-                        header["id"] = id.clone().into();
-                        header["event"] = "conversation_state".into();
-                        output.send_with_body(&header, &bytes);
-                    }
-                    Ok(None) => output.send(&json!({"id": id, "event": "conversation_state", "bytes": 0, "reason": "the model holds no conversation to keep"})),
-                    Err(message) => output.send(&json!({"id": id, "event": "conversation_state", "bytes": 0, "reason": message})),
+                if let Err(message) = sink.conversation_state(id.clone(), limit) {
+                    output.send(&json!({"id": id, "event": "conversation_state", "bytes": 0, "reason": message}));
                 }
             }
             Some("conversation_tokens") => {
-                let count = match request.get("bytes") {
-                    Some(pyjson::Value::Int(count)) if *count >= 0 => *count as u64,
-                    _ => break Err("Straydog conversation frame has no byte count".into()),
+                let ch = match crate::frames::ChunkHeader::from_pyjson(&request) {
+                    Ok(ch) => ch,
+                    Err(message) => break Err(message),
                 };
-                let body = match crate::frames::read_body(&mut reader, count) {
+                let body = match crate::frames::read_body(&mut reader, ch.bytes) {
                     Ok(body) => body,
                     Err(message) => break Err(message),
                 };
@@ -1986,83 +2289,209 @@ pub(crate) fn serve<S: Served + 'static>(engine: Arc<Mutex<S>>, text: Arc<Text>,
                     Some(pyjson::Value::Int(slot)) if *slot >= 0 => *slot as usize,
                     _ => 0,
                 };
-                if let Err(message) = keep_tokens(&body, slot) {
-                    eprintln!("Straydog conversation: not kept ({message})");
+                let key = format!("kept-tokens:{slot}");
+                let reason = request.get("reason").and_then(pyjson::Value::as_str).map(str::to_string);
+                match chunks.push(&key, ch, body, reason, Instant::now()) {
+                    Ok(Some(crate::frames::Assembled::Complete { data, .. })) => {
+                        if let Err(message) = keep_tokens(&data, slot) {
+                            eprintln!("Straydog conversation: not kept ({message})");
+                        }
+                    }
+                    Ok(Some(crate::frames::Assembled::Aborted { .. })) | Ok(None) => {}
+                    Err(message) => break Err(message),
                 }
             }
             Some("conversation") => {
-                let count = match request.get("bytes") {
-                    Some(pyjson::Value::Int(count)) if *count >= 0 => *count as u64,
-                    _ => break Err("Straydog conversation frame has no byte count".into()),
+                let ch = match crate::frames::ChunkHeader::from_pyjson(&request) {
+                    Ok(ch) => ch,
+                    Err(message) => break Err(message),
                 };
                 // (the body is read whatever it is for: the pipe stays in step)
-                let body = match crate::frames::read_body(&mut reader, count) {
+                let body = match crate::frames::read_body(&mut reader, ch.bytes) {
                     Ok(body) => body,
                     Err(message) => break Err(message),
                 };
-                let reason = request.get("reason").and_then(pyjson::Value::as_str).unwrap_or("the server sent no state").to_string();
+                let reason = request
+                    .get("reason")
+                    .and_then(pyjson::Value::as_str)
+                    .unwrap_or("the server sent no state")
+                    .to_string();
                 let read_seconds = match request.get("read_seconds") {
                     Some(pyjson::Value::Float(seconds)) => *seconds,
                     _ => 0.0,
                 };
-                if let Some(waiting) = kept().waiting.take() {
-                    let _ = waiting.send(if count > 0 { Ok((body, read_seconds)) } else { Err(reason) });
+                let for_id = request.get("for_id").and_then(pyjson::Value::as_str).map(str::to_string);
+                let transfer_key = format!("conversation:{}", for_id.as_deref().unwrap_or(&id));
+                if !ch.abort {
+                    sink.conversation_chunk(for_id.clone());
+                }
+                match chunks.push(&transfer_key, ch, body, Some(reason.clone()), Instant::now()) {
+                    Ok(Some(crate::frames::Assembled::Complete { data, .. })) => {
+                        let outcome = if !data.is_empty() { Ok((data, read_seconds)) } else { Err(reason) };
+                        sink.conversation_ready(for_id, outcome);
+                    }
+                    Ok(Some(crate::frames::Assembled::Aborted { reason })) => {
+                        sink.conversation_ready(for_id, Err(reason.unwrap_or_else(|| "the server aborted the transfer".into())));
+                    }
+                    Ok(None) => {}
+                    Err(message) => break Err(message),
                 }
             }
             Some("prefix") => {
                 let arrived = Instant::now();
-                let count = match request.get("bytes") {
-                    Some(pyjson::Value::Int(count)) if *count >= 0 => *count as u64,
-                    _ => break Err("Straydog prefix frame has no byte count".into()),
+                let ch = match crate::frames::ChunkHeader::from_pyjson(&request) {
+                    Ok(ch) => ch,
+                    Err(message) => break Err(message),
                 };
-                // (a body that is short or over its limit leaves the pipe out of step: the worker ends)
-                let state = match crate::frames::read_body(&mut reader, count) {
-                    Ok(state) => state,
+                let body = match crate::frames::read_body(&mut reader, ch.bytes) {
+                    Ok(body) => body,
                     Err(message) => break Err(message),
                 };
                 let read_seconds = match request.get("read_seconds") {
                     Some(pyjson::Value::Float(seconds)) => *seconds,
                     _ => 0.0,
                 };
-                S::prefix_in_background(&engine, state, read_seconds, arrived);
+                let reason = request.get("reason").and_then(pyjson::Value::as_str).map(str::to_string);
+                let transfer_key = format!("prefix:{id}");
+                match chunks.push(&transfer_key, ch, body, reason, arrived) {
+                    Ok(Some(crate::frames::Assembled::Complete { data, started })) => {
+                        let _ = sink.prefix(data, read_seconds, started);
+                    }
+                    Ok(Some(crate::frames::Assembled::Aborted { reason })) => {
+                        eprintln!("Straydog prefix: aborted ({})", reason.unwrap_or_else(|| "cancelled".into()));
+                    }
+                    Ok(None) => {}
+                    Err(message) => break Err(message),
+                }
             }
             Some("chat") if matches!(request.get("body"), Some(pyjson::Value::Object(_))) => {
-                // (the warm-up behind "ready" stops at its next pass and lets the request have the engine)
                 behind::arrive();
-                let mut current = active.lock().unwrap();
-                if current.is_some() {
-                    output.send(&json!({"id": id, "event": "error", "message": "Straydog is busy"}));
-                    continue;
-                }
-                // Join a finished predecessor before reusing the cancellation flag.
-                if let Some(previous) = thread.take() {
-                    let _ = previous.join();
-                }
-                *current = Some(id.clone());
-                cancel.store(false, Ordering::SeqCst);
-                let (engine, text, output, active, cancel) =
-                    (engine.clone(), text.clone(), output.clone(), active.clone(), cancel.clone());
+                let started = Instant::now();
+                let cancel = tracker.register(&id);
                 let body = request.get("body").unwrap().clone();
-                thread = Some(std::thread::Builder::new().name("straydog-generation".into()).spawn(move || {
-                    let terminal = generate(&engine, &text, &output, &id, &body, &cancel);
-                    *active.lock().unwrap() = None;
-                    output.send(&terminal);
-                    // (after what the runtime asks at once of a request that ended, as its prefix state, which takes the engine first;
-                    // a request that comes meanwhile waits for it: it costs nothing unless memory was freed)
-                    if terminal["event"] == "done" {
-                        if let Ok(mut engine) = engine.lock() {
-                            engine.after_request();
-                        }
-                    }
-                }).map_err(|exc| exc.to_string())?);
+                if let Err(message) = sink.chat(id.clone(), body, cancel, started) {
+                    tracker.finish(&id);
+                    output.send(&json!({"id": id, "event": "error", "message": message, "fatal": false}));
+                }
             }
             _ => break Err("unsupported Straydog command".into()),
         }
     };
-    cancel.store(true, Ordering::SeqCst);
-    if let Some(thread) = thread {
-        let _ = thread.join();
+    tracker.cancel_all();
+    hb_stop.store(true, Ordering::SeqCst);
+    drop(sink);
+    if let Some(hb) = hb_thread {
+        let _ = hb.join();
     }
+    result
+}
+
+enum ServedCmd {
+    Chat { id: String, body: pyjson::Value, cancel: Arc<AtomicBool>, started: Instant },
+    WarmState { id: String },
+    PrefixState { id: String, digest: Option<String> },
+    ConversationState { id: String, limit: u64 },
+}
+
+struct ServedSink<S: Served + 'static> {
+    tx: mpsc::Sender<ServedCmd>,
+    engine: Arc<Mutex<S>>,
+}
+
+impl<S: Served + 'static> WorkerSink for ServedSink<S> {
+    fn chat(&self, id: String, body: pyjson::Value, cancel: Arc<AtomicBool>, started: Instant) -> Result<(), String> {
+        self.tx.send(ServedCmd::Chat { id, body, cancel, started }).map_err(|_| "the Straydog model thread has stopped".into())
+    }
+    fn warm_state(&self, id: String) -> Result<(), String> {
+        self.tx.send(ServedCmd::WarmState { id }).map_err(|_| "the Straydog model thread has stopped".into())
+    }
+    fn warm(&self, state: Value) -> Result<(), String> {
+        S::warm_in_background(&self.engine, &state)
+    }
+    fn prefix_state(&self, id: String, digest: Option<String>) -> Result<(), String> {
+        self.tx.send(ServedCmd::PrefixState { id, digest }).map_err(|_| "the Straydog model thread has stopped".into())
+    }
+    fn conversation_state(&self, id: String, limit: u64) -> Result<(), String> {
+        self.tx.send(ServedCmd::ConversationState { id, limit }).map_err(|_| "the Straydog model thread has stopped".into())
+    }
+    fn prefix(&self, state: Vec<u8>, read_seconds: f64, arrived: Instant) -> Result<(), String> {
+        S::prefix_in_background(&self.engine, state, read_seconds, arrived);
+        Ok(())
+    }
+    fn conversation_chunk(&self, for_id: Option<String>) {
+        notify_kept_chunk(for_id.as_deref());
+    }
+    fn conversation_ready(&self, for_id: Option<String>, result: Result<(Vec<u8>, f64), String>) {
+        deliver_kept(for_id.as_deref(), result);
+    }
+}
+
+/// Drive a [`Served`] engine on a single dedicated model thread behind the lock-free stdin reader.
+pub(crate) fn serve<S: Served + 'static>(engine: Arc<Mutex<S>>, text: Arc<Text>, output: Output) -> Result<(), String> {
+    let tracker = JobTracker::new();
+    let (tx, rx) = mpsc::channel::<ServedCmd>();
+    let model_thread = {
+        let engine = Arc::clone(&engine);
+        let text = Arc::clone(&text);
+        let output = output.clone();
+        let tracker = Arc::clone(&tracker);
+        std::thread::Builder::new()
+            .name("straydog-model".into())
+            .spawn(move || {
+                for cmd in rx {
+                    match cmd {
+                        ServedCmd::Chat { id, body, cancel, started } => {
+                            let terminal = generate_at(&engine, &text, &output, &id, &body, &cancel, started);
+                            tracker.finish(&id);
+                            output.send(&terminal);
+                            if terminal["event"] == "done" {
+                                if let Ok(mut eng) = engine.lock() {
+                                    eng.after_request();
+                                }
+                            }
+                        }
+                        ServedCmd::WarmState { id } => {
+                            let mut eng = engine.lock().unwrap();
+                            match eng.warm_state() {
+                                Ok(state) => output.send(&json!({"id": id, "event": "warm_state", "state": state, "overview": eng.overview()})),
+                                Err(message) => output.send(&json!({"id": id, "event": "error", "message": message, "fatal": false})),
+                            }
+                        }
+                        ServedCmd::PrefixState { id, digest } => {
+                            let state = engine.lock().unwrap().prefix_state(digest.as_deref());
+                            match state {
+                                Ok(Some((_, bytes))) if bytes.len() as u64 > crate::frames::BODY_LIMIT => {
+                                    output.send(&json!({"id": id, "event": "prefix_state", "bytes": 0, "reason": "too large"}));
+                                }
+                                Ok(Some((mut header, bytes))) => {
+                                    header["id"] = id.clone().into();
+                                    header["event"] = "prefix_state".into();
+                                    output.send_with_body(&header, &bytes);
+                                }
+                                Ok(None) => output.send(&json!({"id": id, "event": "prefix_state", "bytes": 0})),
+                                Err(message) => output.send(&json!({"id": id, "event": "error", "message": message, "fatal": false})),
+                            }
+                        }
+                        ServedCmd::ConversationState { id, limit } => {
+                            let state = engine.lock().unwrap().conversation_state(limit);
+                            match state {
+                                Ok(Some((mut header, bytes))) => {
+                                    header["id"] = id.clone().into();
+                                    header["event"] = "conversation_state".into();
+                                    output.send_with_body(&header, &bytes);
+                                }
+                                Ok(None) => output.send(&json!({"id": id, "event": "conversation_state", "bytes": 0, "reason": "the model holds no conversation to keep"})),
+                                Err(message) => output.send(&json!({"id": id, "event": "conversation_state", "bytes": 0, "reason": message})),
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|exc| exc.to_string())?
+    };
+    let sink = ServedSink { tx, engine };
+    let result = serve_sink(sink, text, output, tracker);
+    let _ = model_thread.join();
     result
 }
 
@@ -2180,9 +2609,14 @@ impl From<TextError> for Failure {
 }
 
 /// Run one chat request; returns its terminal frame (`done` or `error`).
+#[cfg(test)]
 fn generate<S: Served>(engine: &Mutex<S>, text: &Arc<Text>, output: &Output, id: &str, body: &pyjson::Value,
                        cancel: &Arc<AtomicBool>) -> Value {
-    let started = Instant::now();
+    generate_at(engine, text, output, id, body, cancel, Instant::now())
+}
+
+fn generate_at<S: Served>(engine: &Mutex<S>, text: &Arc<Text>, output: &Output, id: &str, body: &pyjson::Value,
+                          cancel: &Arc<AtomicBool>, started: Instant) -> Value {
     let mut engine = engine.lock().unwrap();
     match engine.run(text, output, id, body, cancel, started) {
         Ok(done) => done,
@@ -2400,12 +2834,13 @@ fn run(engine: &mut Engine, text: &Text, output: &Output, id: &str, body: &pyjso
     if !spans.is_empty() && agreed.len() != ids.len() {
         eprintln!("Straydog: a reply read back moves this request's images by {} tokens", agreed.len() as i64 - ids.len() as i64);
     }
-    engine.model.set_images(placed.iter().map(|&(index, start)| ImageSpan {
-        start, grid: prepared[index].grid, rows: image_rows[index].clone().unwrap_or_default(),
-    }).collect());
     let max_new = max_new.min(context - agreed.len());
     // (a conversation an earlier run kept, which this prompt goes on from)
     let kept_seconds = take_kept(&mut engine.model, output, id, cancel, &agreed);
+    // Apply image spans immediately before generation (Phase C).
+    engine.model.set_images(placed.iter().map(|&(index, start)| ImageSpan {
+        start, grid: prepared[index].grid, rows: image_rows[index].clone().unwrap_or_default(),
+    }).collect());
     // A token's text and frame are made on a thread of their own, which the thread that drives the GPUs hands each token to and goes
     // on: a token is two decodes of the detokenizer's window, a frame's serialization and a write to the server's pipe, and they stood
     // between two passes (a tenth of the tokens-out and bookkeeping share of a pass on a host whose cores are shared and slow: 0.8 ms of
@@ -3085,8 +3520,11 @@ mod tests {
     }
 
     fn request(engine: &Mutex<TokenizerOnly>, text: &Arc<Text>, prompt: &str, id: &str) -> Value {
-        let output = Output(Arc::new(Mutex::new(std::io::stdout())));
-        generate(engine, text, &output, id, &pyjson::Value::Str(prompt.into()), &Arc::new(AtomicBool::new(false)))
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let output = Output::for_test_sink(sink);
+        let res = generate(engine, text, &output, id, &pyjson::Value::Str(prompt.into()), &Arc::new(AtomicBool::new(false)));
+        output.finish();
+        res
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! The server's ownership of the single isolated worker: startup, a bounded queue of
 //! generations run one at a time, interruption and cancellation, and failure reports.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -16,11 +16,11 @@ use straydog_api::{Engine, EngineState, Generation, SubmitError};
 use straydog_engine::pyjson;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::{Gemm, Settings, SplitMode};
 use crate::conversation::Keeper;
-use crate::prefix::{Cache, Due, Restored};
+use crate::prefix::{Cache, Restored};
 use crate::worker::FRAME_BYTES;
 
 /// Generations accepted at once: the running one and the rest waiting their turn. A client that runs helpers side by side sends several
@@ -30,9 +30,15 @@ const QUEUE: usize = 64;
 const STDERR_TAIL: usize = 8192;
 /// Finished generations the dashboard keeps.
 const RECENT: usize = 120;
-/// A client that takes none of its generation's events for this long has gone: the generation
-/// is cancelled (its events channel holds 64, so a reader that keeps up never waits this long).
+/// A client that takes none of its generation's unsent events for this long has gone: only that
+/// generation is cancelled (the timer runs only while unsent events are queued for that client).
 const SEND_PATIENCE: Duration = Duration::from_secs(30);
+/// Maximum unsent event bytes buffered per slow client before cancelling only that generation.
+const UNSENT_BYTES_LIMIT: usize = 4 << 20;
+/// Worker progress heartbeat warning (60 s without progress while jobs are active) and hang
+/// restart threshold (300 s without progress -> EngineLost).
+const HEARTBEAT_WARN: Duration = Duration::from_secs(60);
+const HEARTBEAT_HANG: Duration = Duration::from_secs(300);
 /// How long the worker has to end a cancelled generation before it counts as hung and is
 /// restarted (exceeding 3 worker failures within 10 minutes ends the server). It ends one when the
 /// pass it is in ends, and a fresh prefill's pass of 8192 rows takes
@@ -1217,44 +1223,303 @@ impl Process {
 }
 
 impl Process {
-    async fn send(&mut self, frame: &pyjson::Value) -> Result<(), String> {
-        let line = pyjson::dumps(frame).into_bytes();
-        if line.len() >= FRAME_BYTES {
-            return Err("Straydog request exceeds its IPC frame limit".into());
-        }
-        self.send_line(line).await
-    }
-
-    /// A frame already written (shorter than [`FRAME_BYTES`]).
-    async fn send_line(&mut self, mut line: Vec<u8>) -> Result<(), String> {
-        line.push(b'\n');
-        self.stdin.write_all(&line).await.map_err(|exc| exc.to_string())?;
-        self.stdin.flush().await.map_err(|exc| exc.to_string())
+    /// Split stdin/stdout pipes into dedicated async writer (urgent JSON + 4 MiB chunked bulk
+    /// interleaving) and reader (continuous JSON + chunked body reassembly) tasks.
+    fn split_io(self) -> (ChildProcess, WriterHandle, mpsc::UnboundedReceiver<Incoming>) {
+        let Process { child, tree, stdin, stdout, holders } = self;
+        let (urgent_tx, urgent_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (bulk_tx, bulk_rx) = mpsc::unbounded_channel::<BulkWrite>();
+        let writer_task = tokio::spawn(run_stdin_writer(stdin, urgent_rx, bulk_rx));
+        let (in_tx, in_rx) = mpsc::unbounded_channel::<Incoming>();
+        let reader_task = tokio::spawn(run_stdout_reader(stdout, in_tx));
+        (
+            ChildProcess { child, tree, holders, writer_task, reader_task },
+            WriterHandle { urgent: urgent_tx, bulk: bulk_tx },
+            in_rx,
+        )
     }
 
     async fn read(&mut self) -> Result<Value, String> {
         self.stdout.read().await
     }
+}
 
-    /// A frame that carries bytes ([`crate::frames`]): `header` (its `bytes` set to `body`'s length), then `body`.
-    async fn send_with_body(&mut self, header: &pyjson::Value, body: &[u8]) -> Result<(), String> {
-        let mut header = header.clone();
-        if let pyjson::Value::Object(entries) = &mut header {
-            entries.retain(|(key, _)| key != "bytes");
-            entries.push(("bytes".to_string(), pyjson::Value::Int(body.len() as i128)));
+struct ChildProcess {
+    child: Child,
+    tree: straydog_isolation::ProcessTree,
+    holders: Vec<u32>,
+    writer_task: tokio::task::JoinHandle<()>,
+    reader_task: tokio::task::JoinHandle<()>,
+}
+
+impl ChildProcess {
+    fn note_holders(&mut self) {
+        if let Some(root) = self.child.id() {
+            for pid in descendants(root) {
+                if !self.holders.contains(&pid) {
+                    self.holders.push(pid);
+                }
+            }
         }
-        let mut line = pyjson::dumps(&header).into_bytes();
-        line.push(b'\n');
-        self.stdin.write_all(&line).await.map_err(|exc| exc.to_string())?;
-        self.stdin.write_all(body).await.map_err(|exc| exc.to_string())?;
-        self.stdin.flush().await.map_err(|exc| exc.to_string())
     }
 
-    /// The `count` bytes that follow a header the worker sent. A body that is short or over its limit leaves the pipe out of step: the caller ends
-    /// the worker.
-    async fn read_body(&mut self, count: u64) -> Result<Vec<u8>, String> {
-        crate::frames::read_body_async(&mut self.stdout.reader, count).await
+    async fn end(&mut self, grace: Duration) {
+        self.writer_task.abort();
+        self.reader_task.abort();
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.tree.terminate();
+            if tokio::time::timeout(grace, self.child.wait()).await.is_err() {
+                let _ = self.tree.kill();
+                let _ = self.child.wait().await;
+            }
+        }
     }
+}
+
+struct BulkWrite {
+    header: pyjson::Value,
+    body: Vec<u8>,
+}
+
+/// Cloneable handle to the worker's dedicated stdin writer task.
+#[derive(Clone)]
+struct WriterHandle {
+    urgent: mpsc::UnboundedSender<Vec<u8>>,
+    bulk: mpsc::UnboundedSender<BulkWrite>,
+}
+
+impl WriterHandle {
+    fn send(&self, frame: &pyjson::Value) -> Result<(), String> {
+        let line = pyjson::dumps(frame).into_bytes();
+        if line.len() >= FRAME_BYTES {
+            return Err("Straydog request exceeds its IPC frame limit".into());
+        }
+        self.send_line(line)
+    }
+
+    fn send_line(&self, mut line: Vec<u8>) -> Result<(), String> {
+        line.push(b'\n');
+        self.urgent.send(line).map_err(|_| "Straydog worker stdin writer closed".to_string())
+    }
+
+    /// Queue a binary body transfer that streams in 4 MiB chunks, interleaving urgent control
+    /// frames (`cancel`, `chat`, etc.) between chunks.
+    fn send_with_body(&self, header: &pyjson::Value, body: Vec<u8>) -> Result<(), String> {
+        self.bulk
+            .send(BulkWrite { header: header.clone(), body })
+            .map_err(|_| "Straydog worker stdin writer closed".to_string())
+    }
+}
+
+async fn run_stdin_writer(
+    mut stdin: ChildStdin,
+    mut urgent_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut bulk_rx: mpsc::UnboundedReceiver<BulkWrite>,
+) {
+    let mut active_bulk: VecDeque<(pyjson::Value, Vec<u8>, usize, u64)> = VecDeque::new();
+    let mut urgent_closed = false;
+    let mut bulk_closed = false;
+    loop {
+        // Always drain all urgent JSON lines before sending another 4 MiB bulk chunk.
+        while let Ok(line) = urgent_rx.try_recv() {
+            if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
+                return;
+            }
+        }
+        while let Ok(item) = bulk_rx.try_recv() {
+            active_bulk.push_back((item.header, item.body, 0, 0));
+        }
+        if let Some((header, body, offset, seq)) = active_bulk.front_mut() {
+            let end = (*offset + crate::frames::CHUNK_BYTES).min(body.len());
+            let eof = end >= body.len();
+            let chunk = &body[*offset..end];
+            if crate::frames::write_chunk_async(&mut stdin, header, *seq, eof, chunk).await.is_err() {
+                return;
+            }
+            if eof {
+                active_bulk.pop_front();
+            } else {
+                *offset = end;
+                *seq += 1;
+            }
+            continue;
+        }
+        if urgent_closed && bulk_closed {
+            return;
+        }
+        tokio::select! {
+            biased;
+            msg = urgent_rx.recv(), if !urgent_closed => match msg {
+                Some(line) => {
+                    if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
+                        return;
+                    }
+                }
+                None => urgent_closed = true,
+            },
+            msg = bulk_rx.recv(), if !bulk_closed => match msg {
+                Some(item) => active_bulk.push_back((item.header, item.body, 0, 0)),
+                None => bulk_closed = true,
+            },
+        }
+    }
+}
+
+enum Incoming {
+    Frame { header: Value, body: Option<Vec<u8>> },
+    Error(String),
+}
+
+async fn run_stdout_reader(mut frames: Frames<BufReader<ChildStdout>>, tx: mpsc::UnboundedSender<Incoming>) {
+    let mut assembler = crate::frames::ChunkAssembler::new();
+    loop {
+        let header = match frames.read().await {
+            Ok(header) => header,
+            Err(message) => {
+                let _ = tx.send(Incoming::Error(message));
+                return;
+            }
+        };
+        let has_binary = header.get("bytes").is_some()
+            || header.get("seq").is_some()
+            || header.get("abort").is_some();
+        if !has_binary {
+            if tx.send(Incoming::Frame { header, body: None }).is_err() {
+                return;
+            }
+            continue;
+        }
+        let chunk_header = match crate::frames::ChunkHeader::from_json(&header) {
+            Ok(ch) => ch,
+            Err(message) => {
+                let _ = tx.send(Incoming::Error(message));
+                return;
+            }
+        };
+        let chunk_bytes = if chunk_header.bytes > 0 {
+            match crate::frames::read_body_async(&mut frames.reader, chunk_header.bytes).await {
+                Ok(data) => data,
+                Err(message) => {
+                    let _ = tx.send(Incoming::Error(message));
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let key = header["id"].as_str().unwrap_or("").to_string();
+        let reason = header.get("reason").and_then(Value::as_str).map(str::to_string);
+        match assembler.push(&key, chunk_header, chunk_bytes, reason, Instant::now()) {
+            Ok(Some(crate::frames::Assembled::Complete { data, .. })) => {
+                let mut done_header = header;
+                done_header["bytes"] = (data.len() as u64).into();
+                if tx.send(Incoming::Frame { header: done_header, body: Some(data) }).is_err() {
+                    return;
+                }
+            }
+            Ok(Some(crate::frames::Assembled::Aborted { reason })) => {
+                let mut aborted_header = header;
+                aborted_header["bytes"] = 0u64.into();
+                aborted_header["abort"] = true.into();
+                if let Some(reason) = reason {
+                    aborted_header["reason"] = reason.into();
+                }
+                if tx.send(Incoming::Frame { header: aborted_header, body: Some(Vec::new()) }).is_err() {
+                    return;
+                }
+            }
+            Ok(None) => {}
+            Err(message) => {
+                let _ = tx.send(Incoming::Error(message));
+                return;
+            }
+        }
+    }
+}
+
+/// Spawn a per-job delivery task that buffers up to [`UNSENT_BYTES_LIMIT`] (4 MiB) of unsent
+/// events and arms [`SEND_PATIENCE`] (30 s) ONLY while unsent events are sitting in the queue
+/// waiting for the client to consume them. If the client disconnects, stalls for 30 s with zero
+/// consumption progress, or exceeds 4 MiB buffered, only this job is cancelled via `control`.
+fn spawn_job_forwarder(
+    id: String,
+    client: mpsc::Sender<Value>,
+    control: mpsc::UnboundedSender<Control>,
+) -> mpsc::UnboundedSender<Value> {
+    spawn_job_forwarder_with_patience(id, client, control, SEND_PATIENCE)
+}
+
+fn spawn_job_forwarder_with_patience(
+    id: String,
+    client: mpsc::Sender<Value>,
+    control: mpsc::UnboundedSender<Control>,
+    patience: Duration,
+) -> mpsc::UnboundedSender<Value> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        let mut queue: VecDeque<(Value, usize)> = VecDeque::new();
+        let mut unsent_bytes = 0usize;
+        let mut stalled_since: Option<tokio::time::Instant> = None;
+        let mut closed = false;
+        loop {
+            if queue.is_empty() {
+                stalled_since = None;
+                if closed {
+                    return;
+                }
+                match rx.recv().await {
+                    Some(event) => {
+                        let size = event.to_string().len();
+                        if size > UNSENT_BYTES_LIMIT {
+                            tracing::warn!("Straydog client event exceeded {} MiB unsent buffer cap: cancelling its generation", UNSENT_BYTES_LIMIT >> 20);
+                            let _ = control.send(Control::Cancel(id));
+                            return;
+                        }
+                        unsent_bytes += size;
+                        queue.push_back((event, size));
+                    }
+                    None => return,
+                }
+            } else {
+                let deadline = *stalled_since.get_or_insert_with(tokio::time::Instant::now) + patience;
+                tokio::select! {
+                    biased;
+                    permit = client.reserve() => match permit {
+                        Ok(permit) => {
+                            let (event, size) = queue.pop_front().expect("queue non-empty");
+                            unsent_bytes = unsent_bytes.saturating_sub(size);
+                            permit.send(event);
+                            // Progress made: reset stall timer (cleared when queue drains).
+                            stalled_since = if queue.is_empty() { None } else { Some(tokio::time::Instant::now()) };
+                        }
+                        Err(_) => {
+                            let _ = control.send(Control::Cancel(id));
+                            return;
+                        }
+                    },
+                    next = rx.recv(), if !closed => match next {
+                        Some(event) => {
+                            let size = event.to_string().len();
+                            if unsent_bytes.saturating_add(size) > UNSENT_BYTES_LIMIT {
+                                tracing::warn!("Straydog client buffered over {} MiB of unsent events: cancelling its generation", UNSENT_BYTES_LIMIT >> 20);
+                                let _ = control.send(Control::Cancel(id));
+                                return;
+                            }
+                            unsent_bytes += size;
+                            queue.push_back((event, size));
+                        }
+                        None => closed = true,
+                    },
+                    () = tokio::time::sleep_until(deadline) => {
+                        tracing::warn!("Straydog client took no events for {} s: cancelling its generation", SEND_PATIENCE.as_secs());
+                        let _ = control.send(Control::Cancel(id));
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    tx
 }
 
 fn frame(entries: Vec<(&str, pyjson::Value)>) -> pyjson::Value {
@@ -1310,6 +1575,7 @@ impl Runtime {
         let (control, controls) = mpsc::unbounded_channel();
         let driver = Driver {
             shared: shared.clone(),
+            control_tx: control.clone(),
             timeout: Duration::from_secs_f64(settings.startup_timeout),
             expected: (settings.ctx_size as u64, settings.bundle),
             trees: (settings.model.clone(), settings.data_dir.clone()),
@@ -1393,6 +1659,7 @@ impl Runtime {
 
 struct Driver {
     shared: Arc<Shared>,
+    control_tx: mpsc::UnboundedSender<Control>,
     timeout: Duration,
     expected: (u64, straydog_engine::bundle::Id),
     /// The model's directory and the data directory its trees are in: where the marks of the files a worker read through and checked are kept.
@@ -1537,8 +1804,9 @@ impl Driver {
         // (a start that ran past --startup-timeout is made once more: on 2026-11-30 a start hung 165 s in its GPU warm-up and failed, and the
         // server stayed down until it was started again by hand, where the next start of the same build was ready in 27 s)
         let mut timed_out_once = false;
+        let mut pending_jobs: VecDeque<Job> = VecDeque::new();
         let holders = loop {
-            let mut process = match launched {
+            let process = match launched {
                 Ok(process) => process,
                 Err((message, holders)) if message.contains(STARTUP_TIMEOUT) && !timed_out_once && !jobs.is_closed() => {
                     timed_out_once = true;
@@ -1556,31 +1824,31 @@ impl Driver {
                     break holders;
                 }
             };
-            let warming = self.restore_warm_state(&mut process).await;
+            let (mut child, writer, mut incoming) = process.split_io();
+            let warming = self.restore_warm_state(&writer);
             let restoring = self.ready_frame().and_then(|ready| self.prefix.restore(&ready));
-            self.tell_kept_tokens(&mut process).await;
-            match self.serve(&mut process, &mut jobs, &mut controls, warming, restoring).await {
-                Served::Closed(changed) => {
-                    if changed {
-                        self.save_warm_state(&mut process).await;
-                    }
-                    // (the server stops on purpose: the conversation the worker holds is kept, once, with no request running)
-                    self.keep_conversation(&mut process).await;
-                    process.note_holders();
+            self.tell_kept_tokens(&writer).await;
+            match self.serve(&mut child, &writer, &mut incoming, &mut jobs, &mut pending_jobs, &mut controls, warming, restoring).await {
+                Served::Closed(_changed) => {
+                    child.note_holders();
                     let shutdown = frame(vec![("id", pyjson::Value::Str("shutdown".into())),
                                               ("command", pyjson::Value::Str("shutdown".into()))]);
-                    let _ = process.send(&shutdown).await;
-                    if tokio::time::timeout(Duration::from_secs(10), process.child.wait()).await.is_err() {
-                        process.end(Duration::from_secs(5)).await;
+                    let _ = writer.send(&shutdown);
+                    drop(writer);
+                    if tokio::time::timeout(Duration::from_secs(10), child.child.wait()).await.is_err() {
+                        child.end(Duration::from_secs(5)).await;
+                    } else {
+                        child.writer_task.abort();
+                        child.reader_task.abort();
                     }
-                    break process.holders;
+                    break child.holders;
                 }
                 Served::Failed(message) => {
                     // (the server is stopping, its queue closed, and the worker ended with it: a service's stop signals every process of the
                     // service, the worker too, and one started again here was loaded only to be ended, while the stop waited for it)
                     if jobs.is_closed() {
                         tracing::info!("{message}; the server is stopping, so its worker is not started again");
-                        break process.holders;
+                        break child.holders;
                     }
                     if !self.restart_allowed() {
                         // (the reason goes to the server's last line; other clients see that it failed, nothing of why)
@@ -1589,7 +1857,7 @@ impl Driver {
                         tracing::error!("{message}");
                         self.set(Phase::Failed(public));
                         self.shared.failure.send_replace(Some(message));
-                        break process.holders;
+                        break child.holders;
                     }
                     self.restarts.lock().unwrap().push(Instant::now());
                     tracing::warn!("{message}; Straydog starts its worker again ({} of {RESTARTS} within {} minutes)",
@@ -1597,7 +1865,7 @@ impl Driver {
                     self.fall_back_after(&message);
                     // (clients see it loading from now; the old worker's processes gone first, and with them what they held of the GPUs)
                     self.set(Phase::Loading(json!({"stage": "restarting"})));
-                    released(&process.holders).await;
+                    released(&child.holders).await;
                     if let (Some(relaunch), Ok(_)) = (&self.relaunch, &command) {
                         match relaunch() {
                             Ok(fresh) => command = Ok(fresh),
@@ -1617,6 +1885,10 @@ impl Driver {
             let _ = save.await;
         }
         // The worker is gone: every queued generation fails instead of waiting forever.
+        for job in pending_jobs.drain(..) {
+            let _ = job.events.send(json!({"event": "error", "message": self.failure(), "fatal": true})).await;
+            self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
+        }
         jobs.close();
         while let Some(job) = jobs.recv().await {
             let _ = job.events.send(json!({"event": "error", "message": self.failure(), "fatal": true})).await;
@@ -1681,165 +1953,583 @@ impl Driver {
         }
     }
 
-    /// Run queued generations until the runtime closes or the worker fails.
-    /// Serve generations until the runtime closes or the worker fails; whether the warm-up state
-    /// changed since it was last saved (it is saved meanwhile every [`WARM_SAVE`] it changed). A
-    /// worker that was handed a state to warm up with (`warming`) has changed the stores' contents
-    /// by itself: its state is saved at the end, whole (what it had not read yet kept), even when no
-    /// request came.
-    async fn serve(&self, process: &mut Process, jobs: &mut mpsc::UnboundedReceiver<Job>,
-                   controls: &mut mpsc::UnboundedReceiver<Control>, warming: bool,
-                   mut restoring: Option<tokio::task::JoinHandle<Option<Restored>>>) -> Served {
+    /// Serve generations until the runtime closes or the worker fails, using dedicated async
+    /// stdin-writer and stdout-reader tasks with correlated `active_jobs` / `control_waiters`,
+    /// per-job unsent-only `SEND_PATIENCE` (30 s / 4 MiB), and progress heartbeat (60 s warn /
+    /// 300 s hang).
+    #[allow(clippy::too_many_arguments)]
+    async fn serve(
+        &self,
+        child: &mut ChildProcess,
+        writer: &WriterHandle,
+        incoming: &mut mpsc::UnboundedReceiver<Incoming>,
+        jobs: &mut mpsc::UnboundedReceiver<Job>,
+        pending_jobs: &mut VecDeque<Job>,
+        controls: &mut mpsc::UnboundedReceiver<Control>,
+        warming: bool,
+        mut restoring: Option<tokio::task::JoinHandle<Option<Restored>>>,
+    ) -> Served {
+        struct ActiveJob {
+            body: pyjson::Value,
+            delivery: mpsc::UnboundedSender<Value>,
+            forwarding: bool,
+            cancel_deadline: Option<Instant>,
+        }
+
+        let max_parallel = self
+            .ready_frame()
+            .and_then(|r| r["parallel"].as_u64())
+            .map_or(1, |n| (n as usize).max(1));
+
         let mut changed = warming;
+        let mut closing = false;
+        let mut active_jobs: HashMap<String, ActiveJob> = HashMap::new();
+        let mut control_waiters: HashMap<String, oneshot::Sender<(Value, Option<Vec<u8>>)>> = HashMap::new();
+        let mut control_seq = 0u64;
         let mut save = tokio::time::interval(WARM_SAVE);
         save.tick().await;
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_progress = Instant::now();
+        let mut last_warned: Option<Instant> = None;
+
+        let fail_worker = |active_jobs: &mut HashMap<String, ActiveJob>, message: String| -> String {
+            let told = format!("{message}{}", self.after_failure());
+            for (_, job) in active_jobs.drain() {
+                if job.forwarding {
+                    let _ = job.delivery.send(json!({"event": "error", "message": told, "fatal": true}));
+                }
+                self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
+            }
+            self.shared.activity.lock().unwrap().live = None;
+            message
+        };
+
         loop {
-            let job = tokio::select! {
-                // (a request that is there goes first: the system block's state never holds one up)
+            // Dispatch ready jobs up to `max_parallel` when idle or slots available.
+            while active_jobs.len() < max_parallel {
+                let Some(job) = pending_jobs.pop_front() else { break };
+                if self.shared.cancelled.lock().unwrap().remove(&job.id) {
+                    self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
+                if let Some(pending) = restoring.take() {
+                    match tokio::time::timeout(PREFIX_WAIT, pending).await {
+                        Ok(Ok(Some(restored))) => self.hand_prefix(writer, restored),
+                        Ok(_) => {}
+                        Err(_) => tracing::info!(
+                            "Straydog prefix: not handed to the first request (still being read after {} s)",
+                            PREFIX_WAIT.as_secs()
+                        ),
+                    }
+                }
+                let chat = pyjson::dumps(&frame(vec![
+                    ("id", pyjson::Value::Str(job.id.clone())),
+                    ("command", pyjson::Value::Str("chat".into())),
+                    ("body", job.body.clone()),
+                ]))
+                .into_bytes();
+                if chat.len() >= FRAME_BYTES {
+                    let message = format!(
+                        "Straydog request too large for its worker ({} MiB; at most {} MiB)",
+                        chat.len() >> 20,
+                        FRAME_BYTES >> 20
+                    );
+                    let _ = job.events.send(json!({"event": "error", "message": message, "fatal": false})).await;
+                    self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
+                if let Err(message) = writer.send_line(chat) {
+                    let _ = job
+                        .events
+                        .send(json!({"event": "error", "message": format!("{message}{}", self.after_failure()), "fatal": true}))
+                        .await;
+                    self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
+                    let msg = fail_worker(&mut active_jobs, message);
+                    child.end(Duration::from_secs(5)).await;
+                    return Served::Failed(msg);
+                }
+                if active_jobs.is_empty() {
+                    last_progress = Instant::now();
+                    last_warned = None;
+                }
+                changed = true;
+                self.shared.activity.lock().unwrap().live = Some(Live {
+                    started: Instant::now(),
+                    prefill: (0, 0),
+                    tokens: 0,
+                    first_token: None,
+                });
+                let delivery = spawn_job_forwarder(job.id.clone(), job.events, self.control_tx.clone());
+                active_jobs.insert(
+                    job.id,
+                    ActiveJob {
+                        body: job.body,
+                        delivery,
+                        forwarding: true,
+                        cancel_deadline: None,
+                    },
+                );
+            }
+
+            if closing && active_jobs.is_empty() && pending_jobs.is_empty() {
+                if changed {
+                    self.save_warm_state_pipe(writer, incoming, &mut control_waiters, &mut control_seq).await;
+                }
+                self.keep_conversation_pipe(writer, incoming, &mut control_waiters, &mut control_seq).await;
+                return Served::Closed(changed);
+            }
+
+            // Compute earliest active cancel deadline so `start_with_cancel_patience` fires promptly.
+            let next_cancel = active_jobs
+                .values()
+                .filter_map(|j| j.cancel_deadline)
+                .min()
+                .map(|deadline| tokio::time::Instant::from_std(deadline));
+
+            tokio::select! {
                 biased;
-                job = jobs.recv() => match job { Some(job) => job, None => return Served::Closed(changed) },
-                status = process.child.wait() => {
+                Some(control) = controls.recv() => {
+                    match control {
+                        Control::Interrupt(id) => {
+                            if active_jobs.contains_key(&id) {
+                                let cancel_frame = frame(vec![
+                                    ("id", pyjson::Value::Str(id)),
+                                    ("command", pyjson::Value::Str("cancel".into())),
+                                ]);
+                                if let Err(message) = writer.send(&cancel_frame) {
+                                    let msg = fail_worker(&mut active_jobs, message);
+                                    child.end(Duration::from_secs(5)).await;
+                                    return Served::Failed(msg);
+                                }
+                            }
+                        }
+                        Control::Cancel(id) => {
+                            if let Some(active) = active_jobs.get_mut(&id) {
+                                if active.forwarding {
+                                    active.forwarding = false;
+                                    let cancel_frame = frame(vec![
+                                        ("id", pyjson::Value::Str(id)),
+                                        ("command", pyjson::Value::Str("cancel".into())),
+                                    ]);
+                                    if let Err(message) = writer.send(&cancel_frame) {
+                                        let msg = fail_worker(&mut active_jobs, message);
+                                        child.end(Duration::from_secs(5)).await;
+                                        return Served::Failed(msg);
+                                    }
+                                }
+                                active.cancel_deadline.get_or_insert(Instant::now() + self.cancel_patience);
+                            } else if let Some(pos) = pending_jobs.iter().position(|j| j.id == id) {
+                                // Waiting job cancelled immediately (< 100 ms) without touching worker.
+                                pending_jobs.remove(pos);
+                                self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
+                            } else {
+                                self.shared.cancelled.lock().unwrap().insert(id);
+                            }
+                        }
+                    }
+                }
+                msg = incoming.recv() => {
+                    let Some(msg) = msg else {
+                        let status = match child.child.try_wait() {
+                            Ok(Some(status)) => {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                format!("Straydog's worker exited ({}){}", exit_status(&status), worker_said(&self.shared.stderr_tail.lock().unwrap()))
+                            }
+                            _ => "Straydog worker ended".to_string(),
+                        };
+                        let msg = fail_worker(&mut active_jobs, status);
+                        child.end(Duration::from_secs(5)).await;
+                        return Served::Failed(msg);
+                    };
+                    match msg {
+                        Incoming::Error(message) => {
+                            let died = match child.child.try_wait() {
+                                Ok(Some(status)) => {
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    format!(" (the worker exited: {}{})", exit_status(&status), worker_said(&self.shared.stderr_tail.lock().unwrap()))
+                                }
+                                _ => String::new(),
+                            };
+                            let msg = fail_worker(&mut active_jobs, format!("{message}{died}"));
+                            child.end(Duration::from_secs(5)).await;
+                            return Served::Failed(msg);
+                        }
+                        Incoming::Frame { mut header, body } => {
+                            let kind = header["event"].as_str().unwrap_or("").to_string();
+                            if kind == "heartbeat" {
+                                last_progress = Instant::now();
+                                last_warned = None;
+                                continue;
+                            }
+                            let id = header["id"].as_str().unwrap_or("").to_string();
+                            if let Some(waiter) = control_waiters.remove(&id) {
+                                let _ = waiter.send((header, body));
+                                continue;
+                            }
+                            if is_late_warm_state(&header)
+                                || id.starts_with("warm-state-")
+                                || id.starts_with("prefix-state-")
+                                || id.starts_with("kept-state-")
+                            {
+                                continue;
+                            }
+                            if !active_jobs.contains_key(&id) {
+                                let msg = fail_worker(&mut active_jobs, "Straydog generation request id mismatch".into());
+                                child.end(Duration::from_secs(5)).await;
+                                return Served::Failed(msg);
+                            }
+                            last_progress = Instant::now();
+                            last_warned = None;
+                            if let Some(gpu) = header.get("gpu").filter(|gpu| gpu.is_object()) {
+                                if let Phase::Ready(ready) = &mut *self.shared.phase.lock().unwrap() {
+                                    ready["gpu"] = gpu.clone();
+                                }
+                            }
+                            if header.get("overview").is_some() {
+                                self.shared.overview.lock().unwrap().take(&mut header, false);
+                            }
+                            if kind == "conversation_wanted" {
+                                let slot = header["slot"].as_u64().unwrap_or(0) as usize;
+                                self.spawn_hand_conversation(writer.clone(), slot, id);
+                                continue;
+                            }
+                            let body_ref = &active_jobs[&id].body;
+                            if kind == "done" {
+                                tracing::info!("{}", request_summary(&header, client_request_id(body_ref)));
+                                self.prefix.note_done(&header);
+                            }
+                            self.observe(&kind, &header);
+                            let fatal = kind == "error" && header["fatal"] == true;
+                            let why: String = header["message"]
+                                .as_str()
+                                .unwrap_or("no message")
+                                .chars()
+                                .take(500)
+                                .flat_map(char::escape_debug)
+                                .collect();
+                            if fatal {
+                                let told = format!("{}{}", header["message"].as_str().unwrap_or("Straydog failed"), self.after_failure());
+                                header["message"] = told.into();
+                            }
+                            if kind == "error" {
+                                let message: String = header["message"].as_str().unwrap_or("no message").chars().take(500).collect();
+                                match client_request_id(body_ref) {
+                                    Some(req_id) => tracing::warn!("Straydog request failed: id {req_id}, {message:?}"),
+                                    None => tracing::warn!("Straydog request failed: {message:?}"),
+                                }
+                            }
+                            let terminal = kind == "done" || kind == "error";
+                            if let Some(active) = active_jobs.get(&id) {
+                                if active.forwarding {
+                                    let _ = active.delivery.send(header);
+                                }
+                            }
+                            if terminal {
+                                active_jobs.remove(&id);
+                                self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
+                                if active_jobs.is_empty() {
+                                    self.shared.activity.lock().unwrap().live = None;
+                                }
+                                if fatal {
+                                    let msg = fail_worker(
+                                        &mut active_jobs,
+                                        format!("Straydog reported a fatal inference error: {why}"),
+                                    );
+                                    child.end(Duration::from_secs(5)).await;
+                                    return Served::Failed(msg);
+                                }
+                                if kind == "done" {
+                                    if let Some(due) = self.ready_frame().and_then(|ready| self.prefix.due(&ready)) {
+                                        control_seq += 1;
+                                        let req_id = format!("prefix-state-{control_seq}");
+                                        let request = frame(vec![
+                                            ("id", pyjson::Value::Str(req_id.clone())),
+                                            ("command", pyjson::Value::Str("prefix_state".into())),
+                                            ("digest", pyjson::Value::Str(due.digest.clone())),
+                                        ]);
+                                        if writer.send(&request).is_ok() {
+                                            let (tx, rx) = oneshot::channel();
+                                            control_waiters.insert(req_id, tx);
+                                            let saves_ref = &self.saves;
+                                            let save_task = tokio::spawn(async move {
+                                                match tokio::time::timeout(Duration::from_secs(120), rx).await {
+                                                    Ok(Ok((header, body))) => {
+                                                        if header["event"] != "prefix_state" {
+                                                            tracing::warn!(
+                                                                "Straydog's worker gave no prefix state ({})",
+                                                                header["message"].as_str().unwrap_or("unexpected reply")
+                                                            );
+                                                            return;
+                                                        }
+                                                        let state = body.unwrap_or_default();
+                                                        if state.is_empty() {
+                                                            tracing::debug!("Straydog's worker holds no prefix state to give");
+                                                            return;
+                                                        }
+                                                        if header["digest"].as_str() != Some(due.digest.as_str()) {
+                                                            tracing::debug!("Straydog's worker gave the state of another block than the one asked for");
+                                                            return;
+                                                        }
+                                                        let _ = due.save(state).await;
+                                                    }
+                                                    Ok(Err(_)) => {}
+                                                    Err(_) => {
+                                                        tracing::warn!("Straydog's worker did not finish its prefix state within 120 s");
+                                                    }
+                                                }
+                                            });
+                                            saves_ref.lock().unwrap().push(save_task);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                job = jobs.recv(), if !closing => match job {
+                    Some(job) => pending_jobs.push_back(job),
+                    None => closing = true,
+                },
+                status = child.child.wait() => {
                     let status = status.map_or_else(|exc| exc.to_string(), |status| exit_status(&status));
-                    // (the worker's last lines, which name the cause, arrive after its exit)
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     let said = worker_said(&self.shared.stderr_tail.lock().unwrap());
-                    return Served::Failed(format!("Straydog's worker exited ({status}){said}"));
+                    let msg = fail_worker(&mut active_jobs, format!("Straydog's worker exited ({status}){said}"));
+                    child.end(Duration::from_secs(5)).await;
+                    return Served::Failed(msg);
                 }
-                _ = save.tick(), if changed => {
-                    self.save_warm_state(process).await;
+                () = async { tokio::time::sleep_until(next_cancel.unwrap()).await }, if next_cancel.is_some() => {
+                    let now = Instant::now();
+                    if active_jobs.values().any(|j| j.cancel_deadline.is_some_and(|d| d <= now)) {
+                        let msg = fail_worker(&mut active_jobs, "Straydog did not acknowledge cancellation".into());
+                        child.end(Duration::from_secs(5)).await;
+                        return Served::Failed(msg);
+                    }
+                }
+                _ = tick.tick(), if !active_jobs.is_empty() => {
+                    let silent = last_progress.elapsed();
+                    if silent >= HEARTBEAT_HANG {
+                        let msg = fail_worker(
+                            &mut active_jobs,
+                            format!("Straydog worker reported no progress for {} s", HEARTBEAT_HANG.as_secs()),
+                        );
+                        child.end(Duration::from_secs(5)).await;
+                        return Served::Failed(msg);
+                    }
+                    if silent >= HEARTBEAT_WARN && last_warned.is_none_or(|t| t.elapsed() >= HEARTBEAT_WARN) {
+                        tracing::warn!("Straydog worker has reported no progress for {:.0} s", silent.as_secs_f64());
+                        last_warned = Some(Instant::now());
+                    }
+                }
+                _ = save.tick(), if changed && active_jobs.is_empty() => {
+                    control_seq += 1;
+                    let req_id = format!("warm-state-{control_seq}");
+                    if let Some(path) = self.ready_frame().and_then(|_| self.warm_path()) {
+                        let request = frame(vec![
+                            ("id", pyjson::Value::Str(req_id.clone())),
+                            ("command", pyjson::Value::Str("warm_state".into())),
+                        ]);
+                        if writer.send(&request).is_ok() {
+                            let (tx, rx) = oneshot::channel();
+                            control_waiters.insert(req_id, tx);
+                            let shared = self.shared.clone();
+                            tokio::spawn(async move {
+                                if let Ok(Ok((mut reply, _))) = tokio::time::timeout(Duration::from_secs(30), rx).await {
+                                    if reply["event"] == "warm_state" {
+                                        shared.overview.lock().unwrap().take(&mut reply, false);
+                                        write_warm_state_file(&path, reply["state"].take());
+                                    }
+                                }
+                            });
+                        }
+                    }
                     changed = false;
-                    continue;
                 }
                 restored = async { restoring.as_mut().unwrap().await }, if restoring.is_some() => {
                     restoring = None;
                     if let Ok(Some(restored)) = restored {
-                        self.hand_prefix(process, restored).await;
+                        self.hand_prefix(writer, restored);
                     }
-                    continue;
                 }
-            };
-            // The first request after a start, while the system block's state is still being read: it waits for the read and the state goes to
-            // the worker ahead of it, whose first request takes it where its prompt begins with the block (worker.rs take_prefix). Dropped as
-            // before, it was read again: on an RTX 5070 Ti PC a request 0.1 s after ready had its first token in 8.9-9.6 s, where one 5 s after
-            // ready, the state handed by then, had it in 0.78 s. A read past PREFIX_WAIT is left, and the request goes on without it.
-            if let Some(pending) = restoring.take() {
-                match tokio::time::timeout(PREFIX_WAIT, pending).await {
-                    Ok(Ok(Some(restored))) => self.hand_prefix(process, restored).await,
-                    Ok(_) => {}
-                    Err(_) => tracing::info!("Straydog prefix: not handed to the first request (still being read after {} s)", PREFIX_WAIT.as_secs()),
-                }
-            }
-            changed = true;
-            let skipped = self.shared.cancelled.lock().unwrap().remove(&job.id);
-            let result = if skipped { Ok(()) } else { self.generation(process, &job, controls).await };
-            self.shared.activity.lock().unwrap().live = None;
-            if let Err(message) = result {
-                // (a worker that died mid-request, as one the system stopped for memory, says why only on its stderr)
-                let died = match process.child.try_wait() {
-                    Ok(Some(status)) => {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                        format!(" (the worker exited: {}{})", exit_status(&status), worker_said(&self.shared.stderr_tail.lock().unwrap()))
-                    }
-                    _ => String::new(),
-                };
-                let message = format!("{message}{died}");
-                let _ = job.events.send(json!({"event": "error", "message": format!("{message}{}", self.after_failure()), "fatal": true})).await;
-                self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
-                // (the reason goes to the client it failed for and to the server's log; whether the worker starts again is run's to say)
-                process.end(Duration::from_secs(5)).await;
-                return Served::Failed(message);
-            }
-            self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
-            // (the reply is with its client: what the run keeps of its system block is done after it, never ahead of it)
-            if let Err(message) = self.after_reply(process).await {
-                process.end(Duration::from_secs(5)).await;
-                return Served::Failed(message);
             }
         }
     }
 
-    /// Hand the worker the state of a system block an earlier run saved, which is opened by now: behind ready, or ahead of the first request
-    /// where that came while it was read ([`PREFIX_WAIT`]); the worker's own line says what became of it.
-    async fn hand_prefix(&self, process: &mut Process, restored: Restored) {
+    /// Hand the worker the state of a system block an earlier run saved, streamed in 4 MiB chunks.
+    fn hand_prefix(&self, writer: &WriterHandle, restored: Restored) {
         if restored.state().len() as u64 > crate::frames::BODY_LIMIT {
             return;
         }
         tracing::debug!("Straydog prefix: handing its worker {} MB, opened in {:.2} s", restored.state().len() >> 20, restored.seconds);
-        let header = frame(vec![("id", pyjson::Value::Str("prefix".into())), ("command", pyjson::Value::Str("prefix".into())),
-                                ("read_seconds", pyjson::Value::Float(restored.seconds))]);
-        if let Err(message) = process.send_with_body(&header, restored.state()).await {
+        let header = frame(vec![
+            ("id", pyjson::Value::Str("prefix".into())),
+            ("command", pyjson::Value::Str("prefix".into())),
+            ("read_seconds", pyjson::Value::Float(restored.seconds)),
+        ]);
+        if let Err(message) = writer.send_with_body(&header, restored.state().to_vec()) {
             tracing::warn!("Straydog could not hand its worker the system block's state: {message}");
         }
     }
 
-    /// Tell the worker which conversation the last run kept, if one is there: its tokens only, which are a part of the file's of their own. The state
-    /// stays on the drive until a request that begins with them asks for it ([`Driver::hand_conversation`]).
-    async fn tell_kept_tokens(&self, process: &mut Process) {
+    /// Tell the worker which conversation the last run kept, if one is there.
+    async fn tell_kept_tokens(&self, writer: &WriterHandle) {
         let Some(opening) = self.ready_frame().and_then(|ready| self.keeper.restore(&ready)) else { return };
         let Ok(kept) = opening.await else { return };
         for one in &kept {
-            let header = frame(vec![("id", pyjson::Value::Str("kept-tokens".into())), ("command", pyjson::Value::Str("conversation_tokens".into())),
-                                    ("slot", pyjson::Value::Int(one.slot as i128))]);
-            if let Err(message) = process.send_with_body(&header, &straydog_engine::prefix::token_bytes(&one.tokens)).await {
+            let header = frame(vec![
+                ("id", pyjson::Value::Str("kept-tokens".into())),
+                ("command", pyjson::Value::Str("conversation_tokens".into())),
+                ("slot", pyjson::Value::Int(one.slot as i128)),
+            ]);
+            if let Err(message) = writer.send_with_body(&header, straydog_engine::prefix::token_bytes(&one.tokens)) {
                 tracing::warn!("Straydog could not tell its worker a conversation an earlier run kept: {message}");
             }
         }
         *self.kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = kept;
     }
 
-    /// A request begins with the tokens of the kept conversation, and its worker asks for the state: read from the drive, opened, and sent. The worker
-    /// is told why when it cannot be (the request then goes on without it). Err only when the worker is unusable.
-    async fn hand_conversation(&self, process: &mut Process, slot: usize) -> Result<(), String> {
-        // (a conversation taken is one the person is in: the last a full set of slots gives up)
+    /// Spawn an async task to read a kept conversation from disk and stream it to the worker in
+    /// 4 MiB chunks tagged with `for_id` so the event loop is never blocked.
+    fn spawn_hand_conversation(&self, writer: WriterHandle, slot: usize, for_id: String) {
         for one in self.kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter_mut().filter(|one| one.slot == slot) {
             one.at = std::time::SystemTime::now();
         }
-        let state = match self.ready_frame() {
-            Some(ready) => {
-                let keeper = self.keeper.clone();
-                tokio::task::spawn_blocking(move || keeper.state(&ready, slot)).await.map_err(|error| error.to_string()).and_then(|state| state)
+        let ready = self.ready_frame();
+        let keeper = self.keeper.clone();
+        tokio::spawn(async move {
+            let state = match ready {
+                Some(ready) => tokio::task::spawn_blocking(move || keeper.state(&ready, slot))
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|state| state),
+                None => Err("the engine is not ready".to_string()),
+            };
+            let header = |seconds: f64, reason: &str| {
+                frame(vec![
+                    ("id", pyjson::Value::Str("kept-state".into())),
+                    ("for_id", pyjson::Value::Str(for_id.clone())),
+                    ("command", pyjson::Value::Str("conversation".into())),
+                    ("read_seconds", pyjson::Value::Float(seconds)),
+                    ("reason", pyjson::Value::Str(reason.into())),
+                ])
+            };
+            match state {
+                Ok((state, seconds)) if (state.len() as u64) <= crate::frames::BODY_LIMIT => {
+                    tracing::debug!("Straydog conversation: handing its worker {} MB, opened in {seconds:.2} s", state.len() >> 20);
+                    let _ = writer.send_with_body(&header(seconds, ""), state);
+                }
+                Ok(_) => {
+                    let _ = writer.send_with_body(&header(0.0, "the state is larger than a frame"), Vec::new());
+                }
+                Err(reason) => {
+                    let _ = writer.send_with_body(&header(0.0, &reason), Vec::new());
+                }
             }
-            None => Err("the engine is not ready".to_string()),
-        };
-        let header = |seconds: f64, reason: &str| frame(vec![("id", pyjson::Value::Str("kept-state".into())), ("command", pyjson::Value::Str("conversation".into())),
-                                                         ("read_seconds", pyjson::Value::Float(seconds)), ("reason", pyjson::Value::Str(reason.into()))]);
-        match state {
-            Ok((state, seconds)) if (state.len() as u64) <= crate::frames::BODY_LIMIT => {
-                tracing::debug!("Straydog conversation: handing its worker {} MB, opened in {seconds:.2} s", state.len() >> 20);
-                process.send_with_body(&header(seconds, ""), &state).await
+        });
+    }
+
+    /// Wait for one correlated control reply while draining any unrelated frames on `incoming`.
+    async fn await_control(
+        incoming: &mut mpsc::UnboundedReceiver<Incoming>,
+        control_waiters: &mut HashMap<String, oneshot::Sender<(Value, Option<Vec<u8>>)>>,
+        req_id: &str,
+        timeout: Duration,
+    ) -> Result<(Value, Option<Vec<u8>>), String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!("no reply within {} s", timeout.as_secs()));
             }
-            Ok(_) => process.send_with_body(&header(0.0, "the state is larger than a frame"), &[]).await,
-            Err(reason) => process.send_with_body(&header(0.0, &reason), &[]).await,
+            match tokio::time::timeout(remaining, incoming.recv()).await {
+                Ok(Some(Incoming::Frame { header, body })) => {
+                    let id = header["id"].as_str().unwrap_or("");
+                    if id == req_id {
+                        return Ok((header, body));
+                    }
+                    if let Some(waiter) = control_waiters.remove(id) {
+                        let _ = waiter.send((header, body));
+                    }
+                }
+                Ok(Some(Incoming::Error(msg))) => return Err(msg),
+                Ok(None) => return Err("Straydog worker ended".into()),
+                Err(_) => return Err(format!("no reply within {} s", timeout.as_secs())),
+            }
         }
     }
 
-    /// The server is stopping: ask the worker for the state of the conversation it holds, and seal it into the file. One line in the log says what was
-    /// kept, or why nothing was. Nothing is written while requests run: the loop that served them is over.
-    async fn keep_conversation(&self, process: &mut Process) {
+    /// Save warm-up state synchronously during graceful shutdown.
+    async fn save_warm_state_pipe(
+        &self,
+        writer: &WriterHandle,
+        incoming: &mut mpsc::UnboundedReceiver<Incoming>,
+        control_waiters: &mut HashMap<String, oneshot::Sender<(Value, Option<Vec<u8>>)>>,
+        control_seq: &mut u64,
+    ) {
+        let Some(path) = self.ready_frame().and_then(|_| self.warm_path()) else { return };
+        *control_seq += 1;
+        let req_id = format!("warm-state-{control_seq}");
+        let request = frame(vec![
+            ("id", pyjson::Value::Str(req_id.clone())),
+            ("command", pyjson::Value::Str("warm_state".into())),
+        ]);
+        if let Err(message) = writer.send(&request) {
+            tracing::warn!("Straydog's worker gave no warm-up state ({message})");
+            return;
+        }
+        match Self::await_control(incoming, control_waiters, &req_id, Duration::from_secs(30)).await {
+            Ok((mut reply, _)) if reply["event"] == "warm_state" => {
+                self.shared.overview.lock().unwrap().take(&mut reply, false);
+                write_warm_state_file(&path, reply["state"].take());
+            }
+            Ok((reply, _)) => {
+                tracing::warn!(
+                    "Straydog's worker gave no warm-up state ({})",
+                    reply["message"].as_str().unwrap_or("unexpected reply")
+                );
+            }
+            Err(message) => {
+                tracing::warn!("Straydog's worker gave no warm-up state ({message})");
+            }
+        }
+    }
+
+    /// Save kept conversation synchronously during graceful shutdown (`--keep-conversation`).
+    async fn keep_conversation_pipe(
+        &self,
+        writer: &WriterHandle,
+        incoming: &mut mpsc::UnboundedReceiver<Incoming>,
+        control_waiters: &mut HashMap<String, oneshot::Sender<(Value, Option<Vec<u8>>)>>,
+        control_seq: &mut u64,
+    ) {
         if !self.keeper.is_on() || !matches!(&*self.shared.phase.lock().unwrap(), Phase::Ready(_)) {
             return;
         }
         let Some(ready) = self.ready_frame() else { return };
         let started = Instant::now();
         let limit = self.keeper.room();
-        let request = frame(vec![("id", pyjson::Value::Str("kept-state".into())), ("command", pyjson::Value::Str("conversation_state".into())),
-                                 ("limit", pyjson::Value::Int(i128::from(limit)))]);
+        *control_seq += 1;
+        let req_id = format!("kept-state-{control_seq}");
+        let request = frame(vec![
+            ("id", pyjson::Value::Str(req_id.clone())),
+            ("command", pyjson::Value::Str("conversation_state".into())),
+            ("limit", pyjson::Value::Int(i128::from(limit))),
+        ]);
         let given = async {
-            process.send(&request).await?;
-            let header = tokio::time::timeout(Duration::from_secs(60), process.read()).await
-                .map_err(|_| "Straydog's worker gave no conversation state within 60 s".to_string())??;
-            if header["id"] != "kept-state" || header["event"] != "conversation_state" {
+            writer.send(&request)?;
+            let (header, body) = Self::await_control(incoming, control_waiters, &req_id, Duration::from_secs(120)).await?;
+            if header["event"] != "conversation_state" {
                 return Err(format!("the worker said {}", header["message"].as_str().unwrap_or("something else")));
             }
-            let bytes = header["bytes"].as_u64().unwrap_or(0);
-            if bytes == 0 {
+            let state = body.unwrap_or_default();
+            if state.is_empty() {
                 return Ok(Err(header["reason"].as_str().unwrap_or("it holds none").to_string()));
             }
             let held = held_tokens(&header);
-            let state = tokio::time::timeout(Duration::from_secs(120), process.read_body(bytes)).await
-                .map_err(|_| "Straydog's worker did not finish the conversation state within 120 s".to_string())??;
             Ok(Ok((state, held)))
-        }.await;
+        }
+        .await;
         let state = match given {
             Ok(Ok((state, held))) => {
                 let tokens = match crate::conversation::state_tokens(&state) {
@@ -1859,7 +2549,6 @@ impl Driver {
                 }
             }
             Ok(Err(reason)) => {
-                // (the memory or the drive it would take is the only thing a person may want to know of; a worker that holds none is the usual case)
                 if reason.contains("room for") {
                     tracing::info!("Straydog conversation: not kept ({reason})");
                 } else {
@@ -1879,42 +2568,6 @@ impl Driver {
             Ok(Err(message)) => tracing::warn!("Straydog conversation: not kept ({message})"),
             Err(error) => tracing::warn!("Straydog conversation: not kept ({error})"),
         }
-    }
-
-    /// After a reply: save the state of the system block its request made the root of, if it is due. Err only when the worker is unusable.
-    async fn after_reply(&self, process: &mut Process) -> Result<(), String> {
-        let Some(due) = self.ready_frame().and_then(|ready| self.prefix.due(&ready)) else { return Ok(()) };
-        self.save_prefix(process, due).await
-    }
-
-    /// Ask the worker for the state of the root `due` names, and have it sealed and written on a thread of its own. A worker that has none, or
-    /// another, is no failure; a frame that is short is: the pipe is out of step.
-    async fn save_prefix(&self, process: &mut Process, due: Due) -> Result<(), String> {
-        let request = frame(vec![("id", pyjson::Value::Str("prefix-state".into())), ("command", pyjson::Value::Str("prefix_state".into()))]);
-        process.send(&request).await?;
-        let header = tokio::time::timeout(Duration::from_secs(60), process.read()).await
-            .map_err(|_| "Straydog's worker gave no prefix state within 60 s".to_string())??;
-        if header["id"] != "prefix-state" {
-            return Err("Straydog prefix state reply id mismatch".into());
-        }
-        if header["event"] != "prefix_state" {
-            tracing::warn!("Straydog's worker gave no prefix state ({})", header["message"].as_str().unwrap_or("unexpected reply"));
-            return Ok(());
-        }
-        let bytes = header["bytes"].as_u64().unwrap_or(0);
-        if bytes == 0 {
-            tracing::debug!("Straydog's worker holds no prefix state to give");
-            return Ok(());
-        }
-        // (the body is read whatever the header names: the pipe stays in step)
-        let state = tokio::time::timeout(Duration::from_secs(120), process.read_body(bytes)).await
-            .map_err(|_| "Straydog's worker did not finish its prefix state within 120 s".to_string())??;
-        if header["digest"].as_str() != Some(due.digest.as_str()) {
-            tracing::debug!("Straydog's worker gave the state of another block than the one asked for");
-            return Ok(());
-        }
-        self.saves.lock().unwrap().push(due.save(state));
-        Ok(())
     }
 
     /// The file that keeps the model's warm-up state: one per model (its shards), whatever the
@@ -1954,7 +2607,7 @@ impl Driver {
 
     /// Hand the worker the state an earlier run saved for this model: it warms up with it in the
     /// background, never ahead of a request. Whether it was handed one.
-    async fn restore_warm_state(&self, process: &mut Process) -> bool {
+    fn restore_warm_state(&self, writer: &WriterHandle) -> bool {
         let Some(path) = self.ready_frame().and_then(|_| self.warm_source()) else { return false };
         let state = std::fs::File::open(&path).ok().and_then(|file| {
             let mut bytes = Vec::new();
@@ -1965,57 +2618,12 @@ impl Driver {
         tracing::info!("Straydog warming up with {}", path.display());
         let warm = frame(vec![("id", pyjson::Value::Str("warm".into())), ("command", pyjson::Value::Str("warm".into())),
                               ("state", state)]);
-        match process.send(&warm).await {
+        match writer.send(&warm) {
             Ok(()) => true,
             Err(message) => {
                 tracing::warn!("Straydog could not hand its worker the warm-up state: {message}");
                 false
             }
-        }
-    }
-
-    /// Ask the worker for its warm-up state and keep it in the data directory (written whole,
-    /// then renamed), for the next start with this model.
-    async fn save_warm_state(&self, process: &mut Process) {
-        let Some(path) = self.ready_frame().and_then(|_| self.warm_path()) else { return };
-        let request = frame(vec![("id", pyjson::Value::Str("warm-state".into())),
-                                 ("command", pyjson::Value::Str("warm_state".into()))]);
-        let reply = async {
-            process.send(&request).await?;
-            match tokio::time::timeout(Duration::from_secs(30), process.read()).await {
-                Ok(reply) => reply,
-                Err(_) => {
-                    process.stdout.late_warm_states += 1;
-                    Err("no reply".to_string())
-                }
-            }
-        }
-        .await;
-        let state = match reply {
-            Ok(mut reply) if reply["id"] == "warm-state" && reply["event"] == "warm_state" => {
-                self.shared.overview.lock().unwrap().take(&mut reply, false);
-                reply["state"].take()
-            }
-            Ok(reply) => {
-                tracing::warn!("Straydog's worker gave no warm-up state ({})", reply["message"].as_str().unwrap_or("unexpected reply"));
-                return;
-            }
-            Err(message) => {
-                tracing::warn!("Straydog's worker gave no warm-up state ({message})");
-                return;
-            }
-        };
-        if state.is_null() {
-            return;
-        }
-        let saved = json!({"state": state, "saved": SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |time| time.as_secs())});
-        let partial = path.with_extension("json.part");
-        let written = std::fs::create_dir_all(path.parent().unwrap())
-            .and_then(|()| std::fs::write(&partial, serde_json::to_vec(&saved).unwrap_or_default()))
-            .and_then(|()| std::fs::rename(&partial, &path));
-        match written {
-            Ok(()) => tracing::debug!("Straydog saved its warm-up state to {}", path.display()),
-            Err(error) => tracing::warn!("Straydog could not save its warm-up state to {}: {error}", path.display()),
         }
     }
 
@@ -2208,140 +2816,21 @@ impl Driver {
             _ => {}
         }
     }
-
-    /// Run one generation, forwarding its events; Err only when the worker is unusable.
-    async fn generation(&self, process: &mut Process, job: &Job, controls: &mut mpsc::UnboundedReceiver<Control>)
-                        -> Result<(), String> {
-        let chat = pyjson::dumps(&frame(vec![("id", pyjson::Value::Str(job.id.clone())), ("command", pyjson::Value::Str("chat".into())),
-                                             ("body", job.body.clone())])).into_bytes();
-        if chat.len() >= FRAME_BYTES {
-            // (the request's fault: refused, and the worker serves on)
-            let message = format!("Straydog request too large for its worker ({} MiB; at most {} MiB)", chat.len() >> 20, FRAME_BYTES >> 20);
-            let _ = job.events.send(json!({"event": "error", "message": message, "fatal": false})).await;
-            return Ok(());
-        }
-        process.send_line(chat).await?;
-        let cancel_frame = frame(vec![("id", pyjson::Value::Str(job.id.clone())),
-                                      ("command", pyjson::Value::Str("cancel".into()))]);
-        let mut forwarding = true;
-        let mut cancel_deadline: Option<Instant> = None;
-        self.shared.activity.lock().unwrap().live =
-            Some(Live { started: Instant::now(), prefill: (0, 0), tokens: 0, first_token: None });
-        loop {
-            let wait = cancel_deadline.map_or(Duration::from_secs(86400), |deadline| {
-                deadline.saturating_duration_since(Instant::now())
-            });
-            tokio::select! {
-                read = tokio::time::timeout(wait, process.read()) => {
-                    let mut event = read.map_err(|_| "Straydog did not acknowledge cancellation".to_string())??;
-                    if event["id"].as_str() != Some(job.id.as_str()) {
-                        return Err("Straydog generation request id mismatch".into());
-                    }
-                    if let Some(gpu) = event.get("gpu").filter(|gpu| gpu.is_object()) {
-                        if let Phase::Ready(ready) = &mut *self.shared.phase.lock().unwrap() {
-                            ready["gpu"] = gpu.clone();
-                        }
-                    }
-                    if event.get("overview").is_some() {
-                        self.shared.overview.lock().unwrap().take(&mut event, false);
-                    }
-                    let kind = event["event"].as_str().unwrap_or("").to_string();
-                    if kind == "conversation_wanted" {
-                        // (the request waits for it: the kept conversation is read from the drive and sent, and the events go on)
-                        let slot = event["slot"].as_u64().unwrap_or(0) as usize;
-                        self.hand_conversation(process, slot).await?;
-                        continue;
-                    }
-                    if kind == "done" {
-                        tracing::info!("{}", request_summary(&event, client_request_id(&job.body)));
-                        self.prefix.note_done(&event);
-                    }
-                    self.observe(&kind, &event);
-                    let fatal = kind == "error" && event["fatal"] == true;
-                    // (why the worker is ending: the server's log keeps it as the worker said it)
-                    let why: String = event["message"].as_str().unwrap_or("no message").chars().take(500).flat_map(char::escape_debug).collect();
-                    if fatal {
-                        // (the client it failed for is told what comes next: the worker started again, or the server to be restarted)
-                        let told = format!("{}{}", event["message"].as_str().unwrap_or("Straydog failed"), self.after_failure());
-                        event["message"] = told.into();
-                    }
-                    // (the failing client gets the event; the server log keeps why, escaped and cut short,
-                    // and nothing of it reaches the failure other clients are told)
-                    if kind == "error" {
-                        let message: String = event["message"].as_str().unwrap_or("no message").chars().take(500).collect();
-                        match client_request_id(&job.body) {
-                            Some(id) => tracing::warn!("Straydog request failed: id {id}, {message:?}"),
-                            None => tracing::warn!("Straydog request failed: {message:?}"),
-                        }
-                    }
-                    if forwarding {
-                        // Wait for room in the client's channel while still taking control
-                        // messages: a client that reads slowly must not hold up an interrupt, a
-                        // cancel or the queue.
-                        let patience = tokio::time::sleep(SEND_PATIENCE);
-                        tokio::pin!(patience);
-                        let mut pending = Some(event);
-                        while let Some(event) = pending.take() {
-                            tokio::select! {
-                                biased;
-                                permit = job.events.reserve() => match permit {
-                                    Ok(permit) => permit.send(event),
-                                    // The client went away: end the generation, keep reading until it ends.
-                                    Err(_) => stop_forwarding(process, &cancel_frame, &mut forwarding, &mut cancel_deadline, self.cancel_patience).await?,
-                                },
-                                Some(control) = controls.recv() => {
-                                    self.control(process, job, control, &cancel_frame, &mut forwarding, &mut cancel_deadline).await?;
-                                    if forwarding {
-                                        pending = Some(event);
-                                    }
-                                }
-                                () = &mut patience => {
-                                    tracing::warn!("Straydog client took no events for {} s: cancelling its generation",
-                                                   SEND_PATIENCE.as_secs());
-                                    stop_forwarding(process, &cancel_frame, &mut forwarding, &mut cancel_deadline, self.cancel_patience).await?;
-                                }
-                            }
-                        }
-                    }
-                    if kind == "done" || kind == "error" {
-                        if fatal {
-                            return Err(format!("Straydog reported a fatal inference error: {why}"));
-                        }
-                        return Ok(());
-                    }
-                }
-                Some(control) = controls.recv() => {
-                    self.control(process, job, control, &cancel_frame, &mut forwarding, &mut cancel_deadline).await?;
-                }
-            }
-        }
-    }
-
-    /// A control message during `job`'s generation.
-    async fn control(&self, process: &mut Process, job: &Job, control: Control, cancel_frame: &pyjson::Value,
-                     forwarding: &mut bool, cancel_deadline: &mut Option<Instant>) -> Result<(), String> {
-        match control {
-            Control::Interrupt(id) if id == job.id => process.send(cancel_frame).await?,
-            Control::Cancel(id) if id == job.id => stop_forwarding(process, cancel_frame, forwarding, cancel_deadline, self.cancel_patience).await?,
-            // A queued generation's client left: skip it when its turn comes.
-            Control::Cancel(id) => {
-                self.shared.cancelled.lock().unwrap().insert(id);
-            }
-            Control::Interrupt(_) => {}
-        }
-        Ok(())
-    }
 }
 
-/// Stop sending a generation's events and end it; the worker has `patience` to acknowledge.
-async fn stop_forwarding(process: &mut Process, cancel_frame: &pyjson::Value, forwarding: &mut bool,
-                         cancel_deadline: &mut Option<Instant>, patience: Duration) -> Result<(), String> {
-    if *forwarding {
-        *forwarding = false;
-        process.send(cancel_frame).await?;
+fn write_warm_state_file(path: &Path, state: Value) {
+    if state.is_null() {
+        return;
     }
-    cancel_deadline.get_or_insert(Instant::now() + patience);
-    Ok(())
+    let saved = json!({"state": state, "saved": SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |time| time.as_secs())});
+    let partial = path.with_extension("json.part");
+    let written = std::fs::create_dir_all(path.parent().unwrap())
+        .and_then(|()| std::fs::write(&partial, serde_json::to_vec(&saved).unwrap_or_default()))
+        .and_then(|()| std::fs::rename(&partial, path));
+    match written {
+        Ok(()) => tracing::debug!("Straydog saved its warm-up state to {}", path.display()),
+        Err(error) => tracing::warn!("Straydog could not save its warm-up state to {}: {error}", path.display()),
+    }
 }
 
 /// Cancels a generation whose events stream is dropped before it ended.
@@ -3068,5 +3557,38 @@ mod tests {
         worker.write_all(br#"{"id":"a""#).await.unwrap();
         drop(worker);
         assert_eq!(frames.read().await.unwrap_err(), "Straydog worker sent an invalid frame");
+    }
+
+    /// `SEND_PATIENCE` only counts while unsent events are queued for a slow client; a long quiet
+    /// prefill never cancels the job, while zero consumption past patience or > 4 MiB buffered
+    /// cancels only that job.
+    #[tokio::test]
+    async fn send_patience_only_ticks_with_unsent_bytes_and_caps_at_4_mib() {
+        let patience = Duration::from_millis(80);
+        // Case 1: quiet for 2x patience (no unsent events) -> NOT cancelled.
+        let (client_tx, mut client_rx) = mpsc::channel(1);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let fwd = spawn_job_forwarder_with_patience("j1".into(), client_tx, ctrl_tx, patience);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(ctrl_rx.try_recv().is_err(), "quiet prefill must not trigger SEND_PATIENCE");
+
+        // Fill channel (cap 1) + queue 1 unsent event -> after patience expires, cancelled.
+        fwd.send(json!({"event": "delta", "content": "a"})).unwrap();
+        fwd.send(json!({"event": "delta", "content": "b"})).unwrap();
+        let cancelled = tokio::time::timeout(Duration::from_secs(2), ctrl_rx.recv()).await.unwrap();
+        assert!(matches!(cancelled, Some(Control::Cancel(id)) if id == "j1"));
+        assert!(client_rx.recv().await.is_some());
+
+        // Case 2: > 4 MiB unsent bytes cancels immediately.
+        let (client_tx2, _client_rx2) = mpsc::channel(1);
+        let (ctrl_tx2, mut ctrl_rx2) = mpsc::unbounded_channel();
+        let fwd2 = spawn_job_forwarder_with_patience("j2".into(), client_tx2, ctrl_tx2, Duration::from_secs(30));
+        let big = "x".repeat(2 << 20);
+        fwd2.send(json!({"event": "delta", "content": big})).unwrap();
+        fwd2.send(json!({"event": "delta", "content": big})).unwrap();
+        fwd2.send(json!({"event": "delta", "content": big})).unwrap();
+        fwd2.send(json!({"event": "delta", "content": big})).unwrap();
+        let cancelled = tokio::time::timeout(Duration::from_secs(1), ctrl_rx2.recv()).await.unwrap();
+        assert!(matches!(cancelled, Some(Control::Cancel(id)) if id == "j2"));
     }
 }

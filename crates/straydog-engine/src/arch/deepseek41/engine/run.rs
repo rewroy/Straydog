@@ -429,6 +429,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         // A handed-over stream comes expanded, with the collapse coefficients of the layer before.
         let mut pre_previous = range.start.checked_sub(1).map(|layer| layer % 2);
         for layer in range.clone() {
+            if n >= 256 {
+                crate::progress::touch();
+            }
             self.stamp(layer, n, Stamp::LayerStart)?;
             self.layer(layer, tokens, n, pre_previous, layer > range.start)?;
             self.stamp(layer, n, Stamp::LayerEnd)?;

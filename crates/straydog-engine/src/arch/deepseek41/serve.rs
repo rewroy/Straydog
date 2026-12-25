@@ -705,7 +705,12 @@ impl Engines {
             let copied = self.engines.iter_mut().zip(snapshots.iter_mut())
                 .try_fold(0, |copied, (engine, snapshot)| Ok::<_, String>(copied + engine.finish_snapshot(snapshot, left - copied)?));
             match copied {
-                Ok(copied) => left -= copied,
+                Ok(copied) => {
+                    if copied > 0 {
+                        crate::progress::touch();
+                    }
+                    left -= copied;
+                }
                 Err(error) => {
                     self.checkpoints.take(slot);
                     if let Some(drafting) = self.drafting.as_mut() {

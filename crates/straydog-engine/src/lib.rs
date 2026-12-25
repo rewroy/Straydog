@@ -29,6 +29,7 @@ pub mod overview;
 pub mod pinned;
 pub mod pins;
 pub mod prefix;
+pub mod progress;
 pub mod pyjson;
 pub mod qwen_vision;
 pub mod reply;

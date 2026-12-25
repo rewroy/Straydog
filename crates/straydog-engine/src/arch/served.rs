@@ -898,6 +898,7 @@ impl PrefillState {
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<Option<Option<Vec<f32>>>, String> {
         let total = self.tokens.len();
+        crate::progress::touch();
         while self.seg_index < self.segments.len() {
             let seg = &self.segments[self.seg_index];
             let seg_len = seg.end - seg.start;
@@ -947,6 +948,7 @@ impl PrefillState {
                 }
             }
             session.history.extend_from_slice(piece);
+            crate::progress::touch();
             progress(session.history.len(), total);
             self.seg_offset += piece_len;
             if is_last_in_seg {
@@ -1073,6 +1075,7 @@ impl DecodeState {
         let sampling = &self.sampling;
         let max_new = self.max_new;
         let rows = self.rows;
+        crate::progress::touch();
         if cancelled() || self.end.contains(&self.next) {
             return Ok(false);
         }
@@ -2276,8 +2279,33 @@ impl<E: Engines> Session<E> {
     /// The system block's state for the next start: the newest root checkpoint the engines hold, as [`export_conversation`]'s bytes are
     /// (the tokens, then the engines' checkpoint), and its tokens. None without one.
     pub fn export_root(&mut self) -> Result<Option<(Vec<u32>, Vec<u8>)>, String> {
+        self.export_root_matching(None)
+    }
+
+    /// [`Session::export_root`] pinned to a specific root `digest` when provided (so a deferred
+    /// `prefix_state` save still exports the exact root requested even if another conversation
+    /// subsequently created a newer root).
+    pub fn export_root_matching(&mut self, digest: Option<&str>) -> Result<Option<(Vec<u32>, Vec<u8>)>, String> {
         let engines = &self.engines;
-        let Some(checkpoint) = self.checkpoints.iter().rev().find(|checkpoint| checkpoint.root && engines.holds(checkpoint.slot)) else {
+        let found = match digest {
+            Some(want) => self
+                .checkpoints
+                .iter()
+                .rev()
+                .find(|checkpoint| {
+                    checkpoint.root
+                        && engines.holds(checkpoint.slot)
+                        && crate::prefix::tokens_digest(&checkpoint.tokens) == want
+                })
+                .or_else(|| {
+                    self.checkpoints.iter().rev().find(|checkpoint| {
+                        engines.holds(checkpoint.slot)
+                            && crate::prefix::tokens_digest(&checkpoint.tokens) == want
+                    })
+                }),
+            None => self.checkpoints.iter().rev().find(|checkpoint| checkpoint.root && engines.holds(checkpoint.slot)),
+        };
+        let Some(checkpoint) = found else {
             return Ok(None);
         };
         let (slot, tokens) = (checkpoint.slot, checkpoint.tokens.clone());
