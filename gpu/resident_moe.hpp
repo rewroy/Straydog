@@ -29,7 +29,7 @@ template<class M>
 __global__ void resident_route(const float* scores,const float* mix,size_t experts,
                                int32_t* selected,float* probabilities,size_t row_stride=0,size_t mix_stride=1,
                                const float* q8_in=nullptr,size_t q8_stride=0,uint32_t* q8_rows=nullptr,
-                               const float* router_bias=nullptr) { SD_KERNEL_ACQUIRE;
+                               const float* router_bias=nullptr,const uint8_t* active_mask=nullptr) { SD_KERNEL_ACQUIRE;
     constexpr int K = int(M::top_k);
     constexpr size_t groups = M::hidden / 32, row_words = expert_q8_row_words(M::hidden);
     static_assert(8 * K <= 96 && groups <= 224, "wave 0's lanes hold the candidates in three runs; the quantizing threads are of waves 1..7");
@@ -39,8 +39,9 @@ __global__ void resident_route(const float* scores,const float* mix,size_t exper
     float v[2]; int ix[2];
     for (int j=0;j<2;++j) {
         const size_t i=wave*64+lane+32*j;
-        ix[j]=int(i);
-        v[j]=i<experts ? (scores[token*row_stride+i] + (router_bias ? router_bias[i] : 0.0f)) : -INFINITY;
+        const bool ok=i<experts && (!active_mask || active_mask[i]!=0);
+        ix[j]=ok ? int(i) : 0x7fffffff;
+        v[j]=ok ? (scores[token*row_stride+i] + (router_bias ? router_bias[i] : 0.0f)) : -INFINITY;
     }
     for (int round=0;round<K;++round) {
         const bool first=route_better(v[0],ix[0],v[1],ix[1]);
@@ -1853,7 +1854,7 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
         // (every pass up to eight rows, a verification's most: a row's sums are the same whatever the rows beside it, so a pass of drafts
         // or of a copy leaves the bits of one-token decoding; at four, passes of five to eight rows took the unfused router and shared
         // expert, whose sums are in another order, and a copy changed the next turn's answer)
-        if (together && pairs_q8 && moe_router_fused_enabled() && !plan.router_bias && tokens >= 1 && tokens <= 8 && experts == 256 &&
+        if (together && pairs_q8 && moe_router_fused_enabled() && !plan.router_bias && !plan.active_mask_dev && tokens >= 1 && tokens <= 8 && experts == 256 &&
             projections[0].kind == 30 && projections[1].kind == 30 && (sh_q8 || sh_q5k) &&
             sh_g.rows == F / 2 && sh_u.rows == F / 2 &&
             reinterpret_cast<uintptr_t>(projections[0].data) % 16 == 0 && reinterpret_cast<uintptr_t>(projections[1].data) % 16 == 0 &&
@@ -1898,16 +1899,16 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
 #if defined(__HIPCC__)
         resident_route<M><<<unsigned(tokens),256,0,d.stream>>>(gate_up+scores,gate_up+scores+experts,experts,moe.selected,
                                                                moe.probabilities,(K+1)*2*F,(K+1)*2*F,
-                                                               q8_rows ? input : nullptr, input_stride, q8_rows, plan.router_bias);
+                                                               q8_rows ? input : nullptr, input_stride, q8_rows, plan.router_bias, plan.active_mask_dev);
 #else
         resident_route<M><<<unsigned(tokens),256,0,d.stream>>>(gate_up+scores,gate_up+scores+experts,experts,moe.selected,
                                                                moe.probabilities,(K+1)*2*F,(K+1)*2*F,
-                                                               nullptr, 0, nullptr, plan.router_bias);
+                                                               nullptr, 0, nullptr, plan.router_bias, plan.active_mask_dev);
 #endif
     } else {
         gemv(d,projections,2,input,d.output,tokens,input_stride,experts+1);
         resident_route<M><<<unsigned(tokens),256,0,d.stream>>>(d.output,d.output+experts,experts,moe.selected,moe.probabilities,
-                                                               experts+1,experts+1, nullptr, 0, nullptr, plan.router_bias);
+                                                               experts+1,experts+1, nullptr, 0, nullptr, plan.router_bias, plan.active_mask_dev);
     }
     if (paired) {
         const unsigned shared_cols=router_shared_fused ? 0u : unsigned(plan.weights[experts*3].rows);
@@ -2174,7 +2175,7 @@ void moe_steps_route(Device& d,const StepMoe& moe,size_t steps,const float* sour
         resident_mix<M><<<unsigned(steps),256,0,d.stream>>>(mix,source,d.output+steps*experts);
     }
     resident_route<M><<<unsigned(steps),256,0,d.stream>>>(d.output,d.output+steps*experts,experts,moe.selected,moe.probabilities,
-                                                           0, 1, nullptr, 0, nullptr, plan.router_bias);
+                                                           0, 1, nullptr, 0, nullptr, plan.router_bias, plan.active_mask_dev);
     phase(d,"moe_router");
 }
 void moe_steps_route(Device& d,const StepMoe& moe,size_t steps,const float* source) {

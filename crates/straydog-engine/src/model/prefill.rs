@@ -981,10 +981,18 @@ impl Model {
     }
 
     /// The layer-order bank pool: the largest layer's three routed banks (the drafter's included).
+    /// Under hard `--expert-keep`, pruned layers (`0..48`) only require `keep` experts in VRAM, while the MTP layer (if active) keeps all 512.
     pub(super) fn layer_bank_bytes(&self) -> Result<u64> {
         let mut bank_bytes = 0;
+        let experts = self.weights.shape.experts as u64;
+        let hard_keep = self.expert_keep.as_ref().filter(|k| k.is_hard());
         for layer in 0..self.weights.shape.layers + usize::from(self.mtp_active()) {
-            let bytes = Self::host_banks(&self.weights, layer)?.iter().map(|bank| bank.len() as u64).sum::<u64>();
+            let full: u64 = Self::host_banks(&self.weights, layer)?.iter().map(|bank| bank.len() as u64).sum();
+            let bytes = if let Some(keep) = hard_keep.filter(|_| layer < ranking_qwen38::LAYERS && experts > 0) {
+                (full / experts) * keep.keep() as u64
+            } else {
+                full
+            };
             bank_bytes = bank_bytes.max(bytes);
         }
         Ok(bank_bytes)
@@ -1324,7 +1332,21 @@ impl Model {
         // (the pass's bank reads begin now, beside the device's preparation for it (the head lent, the slots let go, the buffers made: 55-78
         // ms of an RTX 5070 Ti PC's first request at 5.5 GiB), not after it)
         let kept = std::mem::take(&mut self.bank_pool);
-        let mut bank_reader = crate::layer_bank::Prefetch::new(&self.weights, self.weights.shape.layers + usize::from(self.mtp_active()), self.registered.clone(), kept);
+        let total_layers = self.weights.shape.layers + usize::from(self.mtp_active());
+        let allowed_per_layer: Option<Vec<Option<Vec<bool>>>> = self.expert_keep.as_ref().filter(|k| k.is_hard()).map(|keep| {
+            (0..total_layers)
+                .map(|layer| {
+                    (layer < ranking_qwen38::LAYERS).then(|| (0..ranking_qwen38::EXPERTS).map(|e| keep.allows(layer, e)).collect())
+                })
+                .collect()
+        });
+        let mut bank_reader = crate::layer_bank::Prefetch::new(
+            &self.weights,
+            total_layers,
+            self.registered.clone(),
+            kept,
+            allowed_per_layer.as_deref(),
+        );
         if let Some(reader) = &mut bank_reader { reader.start(0); }
         let preparing = Instant::now();
         let trace_prepare = crate::layer_trace::Span::new("prepare", None, position, tokens.len(), 0);

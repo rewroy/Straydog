@@ -84,6 +84,62 @@ impl Backend {
         Ok(targets.len())
     }
 
+    /// Attach (or overwrite) a per-expert uint8 hard-exclusion active mask (1 = active, 0 = pruned) on every MoE plan under `prefix`.
+    /// Returns the number of plans updated on this backend.
+    pub fn set_moe_active_mask(&mut self, prefix: &str, mask: &[u8]) -> Result<usize> {
+        let mut targets = Vec::new();
+        if let Some(&plan) = self.plans.get(prefix) {
+            targets.push(plan);
+        }
+        if let Some(&plan) = self.rows_plans.get(prefix) {
+            targets.push(plan);
+        }
+        if let Some(&plan) = self.helper_plans.get(prefix) {
+            targets.push(plan);
+        }
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        if mask.len() != self.shape.experts {
+            return Err(format!(
+                "invalid Straydog MoE active mask length {} (expected {})",
+                mask.len(),
+                self.shape.experts,
+            ));
+        }
+        let active_count = mask.iter().filter(|&&b| b != 0).count();
+        if active_count < self.shape.routes {
+            return Err(format!(
+                "Straydog MoE active mask keeps {active_count} experts (minimum {})",
+                self.shape.routes,
+            ));
+        }
+        let cols = mask.len().div_ceil(4);
+        let mut padded = vec![0u8; cols * 4];
+        padded[..mask.len()].copy_from_slice(mask);
+        let key = format!("{prefix}active_mask");
+        let entry = if let Some(&existing) = self.cache.get(&key) {
+            if (existing.rows, existing.cols) != (1, cols as u64) {
+                return Err("cached Straydog active mask shape mismatch".into());
+            }
+            // SAFETY: live device handle, existing allocation of exact byte length `padded.len()`.
+            check(unsafe { ffi::sd_write(self.handle, existing.pointer, padded.as_ptr().cast(), padded.len() as u64) })?;
+            existing
+        } else {
+            let operand = Operand::bytes(&key, &padded, 0, 1, cols as u64);
+            let entry = self.prepare(&operand)?;
+            self.resident.insert(key);
+            entry
+        };
+        for &plan in &targets {
+            // SAFETY: live device handle, registered MoE plan, and resident device + host buffers of `mask.len()` bytes.
+            check(unsafe {
+                ffi::sd_moe_active_mask(self.handle, plan, entry.pointer.cast_const(), mask.as_ptr(), mask.len() as u64)
+            })?;
+        }
+        Ok(targets.len())
+    }
+
     /// The routed experts a layer of this device's `layers` has beyond the slots, on average, with `stage` staging slots: what a wide read's layer
     /// has to bring over the bus, to size the staging slots for it ([`Group::create_expert_slots`]).
     /// The bytes of one expert slot as [`Backend::create_expert_slots`] makes them: the largest expert of the device's partially resident
@@ -172,6 +228,13 @@ impl Backend {
     #[allow(clippy::too_many_arguments)]
     pub fn route_check_with_bias(&mut self, router: (&[u8], u32), gate: (&[u8], u32), experts: u64, input: &[f32],
                                  router_bias: Option<&[f32]>, repeats: u32, assist: u32) -> Result<RouteCheck> {
+        self.route_check_with_mask(router, gate, experts, input, router_bias, None, repeats, assist)
+    }
+
+    /// Like [`Backend::route_check`], with optional per-expert `router_bias` and uint8 `active_mask` (1 = active, 0 = pruned).
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_check_with_mask(&mut self, router: (&[u8], u32), gate: (&[u8], u32), experts: u64, input: &[f32],
+                                 router_bias: Option<&[f32]>, active_mask: Option<&[u8]>, repeats: u32, assist: u32) -> Result<RouteCheck> {
         let hidden = self.hidden();
         if input.is_empty() || input.len() % hidden != 0 {
             return Err(format!("a router check takes whole rows of {hidden} values"));
@@ -179,6 +242,15 @@ impl Backend {
         if let Some(bias) = router_bias {
             if bias.len() as u64 != experts {
                 return Err(format!("router bias length {} does not match {experts} experts", bias.len()));
+            }
+        }
+        if let Some(mask) = active_mask {
+            if mask.len() as u64 != experts {
+                return Err(format!("active mask length {} does not match {experts} experts", mask.len()));
+            }
+            let active_count = mask.iter().filter(|&&b| b != 0).count();
+            if active_count < self.shape.routes {
+                return Err(format!("active mask keeps {active_count} experts (minimum {})", self.shape.routes));
             }
         }
         let rows = input.len() / hidden;
@@ -192,10 +264,11 @@ impl Backend {
             exported: vec![0.0; 2 * rows * ROUTE_ROW_FLOATS],
         };
         let bias_ptr = router_bias.map_or(std::ptr::null(), |b| b.as_ptr());
-        // SAFETY: a live handle; the buffers hold the sizes sd_hybrid_route_check_bias documents for these rows and experts.
+        let mask_ptr = active_mask.map_or(std::ptr::null(), |m| m.as_ptr());
+        // SAFETY: a live handle; the buffers hold the sizes sd_hybrid_route_check_mask documents for these rows and experts.
         check(unsafe {
-            ffi::sd_hybrid_route_check_bias(self.handle, router.0.as_ptr().cast(), router.1 as c_int, gate.0.as_ptr().cast(), gate.1 as c_int, experts,
-                                            rows as u64, input.as_ptr(), repeats, assist, bias_ptr, &mut fused, out.scores.as_mut_ptr(),
+            ffi::sd_hybrid_route_check_mask(self.handle, router.0.as_ptr().cast(), router.1 as c_int, gate.0.as_ptr().cast(), gate.1 as c_int, experts,
+                                            rows as u64, input.as_ptr(), repeats, assist, bias_ptr, mask_ptr, &mut fused, out.scores.as_mut_ptr(),
                                             out.selected.as_mut_ptr(), out.probabilities.as_mut_ptr(), out.exported.as_mut_ptr())
         })?;
         out.fused = fused != 0;

@@ -611,5 +611,16 @@ mod wave4_gpu_tests {
         assert_eq!(gpu.set_moe_router_bias("blk.0.", &bias256).unwrap(), 1);
         // Unknown prefix returns 0 attached plans.
         assert_eq!(gpu.set_moe_router_bias("blk.99.", &bias).unwrap(), 0);
+
+        // Active mask validation: attach valid 320-expert mask, reject wrong length, reject < top_k active, overwrite cleanly.
+        let mask320: Vec<u8> = (0..e).map(|ex| u8::from(keep.allows(0, ex))).collect();
+        assert_eq!(gpu.set_moe_active_mask("blk.0.", &mask320).unwrap(), 1);
+        assert!(gpu.set_moe_active_mask("blk.0.", &mask320[..e - 1]).is_err());
+        let mut too_few = vec![0u8; e];
+        for b in &mut too_few[..5] { *b = 1; }
+        assert!(gpu.set_moe_active_mask("blk.0.", &too_few).is_err());
+        let mask256: Vec<u8> = (0..e).map(|ex| u8::from(keep256.allows(0, ex))).collect();
+        assert_eq!(gpu.set_moe_active_mask("blk.0.", &mask256).unwrap(), 1);
+        assert_eq!(gpu.set_moe_active_mask("blk.99.", &mask256).unwrap(), 0);
     }
 }

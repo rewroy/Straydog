@@ -2337,8 +2337,13 @@ impl Model {
             }
             ranking_qwen38::verify_qwen38_routers(router_slices)?;
             for layer in 0..ranking_qwen38::LAYERS {
+                let prefix = format!("blk.{layer}.");
                 let bias = keep.router_bias(layer)?;
-                model.group.set_moe_router_bias(&format!("blk.{layer}."), &bias)?;
+                model.group.set_moe_router_bias(&prefix, &bias)?;
+                if keep.is_hard() {
+                    let mask: Vec<u8> = (0..ranking_qwen38::EXPERTS).map(|e| u8::from(keep.allows(layer, e))).collect();
+                    model.group.set_moe_active_mask(&prefix, &mask)?;
+                }
             }
             eprintln!(
                 "Straydog expert-keep: Qwen3.8-Flash-Next keeping {}/{} experts per layer (table {}, mode {})",

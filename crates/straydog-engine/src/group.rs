@@ -1697,6 +1697,19 @@ impl Group {
         Ok(attached)
     }
 
+    /// Attach a per-expert uint8 hard-exclusion active mask to every backend that holds an MoE plan for `prefix`.
+    /// Fails closed if no backend has a registered plan for `prefix`.
+    pub fn set_moe_active_mask(&mut self, prefix: &str, mask: &[u8]) -> Result<usize> {
+        let mut attached = 0usize;
+        for backend in &mut self.backends {
+            attached += backend.set_moe_active_mask(prefix, mask)?;
+        }
+        if attached == 0 {
+            return Err(format!("no MoE plan registered for {prefix} when attaching active mask"));
+        }
+        Ok(attached)
+    }
+
     pub fn create_expert_slots(&mut self) -> Result<u64> {
         let mut cache = 0;
         for index in 0..self.backends.len() {
