@@ -837,6 +837,21 @@ impl Model {
         self.active_slot
     }
 
+    pub fn last_switch_seconds(&self) -> f64 {
+        self.last_switch_seconds
+    }
+
+    /// Synchronize device RoPE delta and table with `self.images` and `self.history.len()`
+    /// without zeroing host-side mirrors (`self.rope_delta`/`self.rope_table`), so transitioning
+    /// from an image slot to a text slot always pushes the cleared delta/table to GPU (P0-2).
+    fn sync_rope(&mut self) -> Result<()> {
+        self.set_rope_delta(self.history.len())?;
+        if self.images.is_empty() && std::mem::take(&mut self.rope_table) {
+            self.group.rope_rows(0, &[])?;
+        }
+        Ok(())
+    }
+
     /// Tokens held by S1 slot `slot` without switching GPU state.
     pub fn held_slot(&self, slot: usize) -> &[u32] {
         if slot == self.active_slot {
@@ -859,6 +874,7 @@ impl Model {
         if target == self.active_slot {
             return Ok(());
         }
+        let started = Instant::now();
         // Multi-slot concurrent state supersedes single-slot `self.parked`.
         if let Some(parked) = self.parked.take() {
             self.discard(parked)?;
@@ -867,26 +883,40 @@ impl Model {
         // 1. Save outgoing active slot `prev` (only when non-empty).
         if !self.history.is_empty() {
             let len = self.history.len();
-            let positions = self.save_positions(0, len, true)?;
-            if let Err(err) = self.group.checkpoint(CONCURRENT_SLOT_BASE + prev, true) {
-                let _ = self.group.release_positions(positions);
-                return Err(err);
+            match self.save_positions(0, len, true) {
+                Ok(positions) => {
+                    if let Err(err) = self.group.checkpoint(CONCURRENT_SLOT_BASE + prev, true) {
+                        let _ = self.group.release_positions(positions);
+                        return Err(err);
+                    }
+                    self.slots[prev].state = Some(SlotState {
+                        tokens: std::mem::take(&mut self.history),
+                        final_hidden: self.final_hidden.take(),
+                        positions: Some(positions),
+                        images: std::mem::take(&mut self.images),
+                        has_recurrent: true,
+                    });
+                }
+                Err(err) if err.ends_with(HOST_NO_MEMORY) && self.slots[prev].status != SlotStatus::Active => {
+                    // Outgoing slot is Kept/Free, not Active: drop it gracefully so the incoming
+                    // request is never killed by an unrelated kept conversation (P1-4).
+                    eprintln!("Straydog: dropping kept S1 slot {prev} due to host memory pressure");
+                    self.history.clear();
+                    self.final_hidden = None;
+                    self.images.clear();
+                    self.slots[prev].state = None;
+                    self.slots[prev].status = SlotStatus::Free;
+                    self.slots[prev].planned_tokens = 0;
+                    if self.last_kept_slot == Some(prev) {
+                        self.last_kept_slot = None;
+                    }
+                }
+                Err(err) => return Err(err),
             }
-            self.slots[prev].state = Some(SlotState {
-                tokens: std::mem::take(&mut self.history),
-                final_hidden: self.final_hidden.take(),
-                positions: Some(positions),
-                images: std::mem::take(&mut self.images),
-                has_recurrent: true,
-            });
-            self.rope_delta = 0;
-            self.rope_table = false;
         } else {
             self.slots[prev].state = None;
             self.final_hidden = None;
             self.images.clear();
-            self.rope_delta = 0;
-            self.rope_table = false;
         }
         // 2. Restore incoming slot `target`.
         self.active_slot = target;
@@ -906,10 +936,8 @@ impl Model {
                     self.history = st.tokens;
                     self.final_hidden = st.final_hidden;
                     self.images = st.images;
-                    self.rope_delta = 0;
-                    self.rope_table = false;
                     let hist_len = self.history.len();
-                    self.set_rope_delta(hist_len)?;
+                    self.sync_rope()?;
                     self.reset_dflash2(hist_len)?;
                     let noted = self.history.clone();
                     self.draft_note(&noted);
@@ -919,7 +947,9 @@ impl Model {
                     if let Some(pos) = st.positions.take() {
                         let _ = self.group.release_positions(pos);
                     }
+                    self.images.clear();
                     let _ = self.reset();
+                    let _ = self.sync_rope();
                     return Err(err);
                 }
             }
@@ -929,9 +959,12 @@ impl Model {
                         let _ = self.group.release_positions(pos);
                     }
                 }
+                self.images.clear();
                 self.reset()?;
+                self.sync_rope()?;
             }
         }
+        self.last_switch_seconds = started.elapsed().as_secs_f64();
         Ok(())
     }
 
@@ -1007,7 +1040,7 @@ impl Model {
 
     /// Runtime RAM / parked-KV admission check for `qwen4exp` S1 concurrent slots.
     /// Clamps `effective_parallel` to `1` (`pressure = "ram"`) when available host RAM drops
-    /// below 4 GiB or total parked+expected positional copies would exceed `park_budget`.
+    /// below `TEND_FLOOR_BYTES` (3 GiB) or total active+kept+expected positional copies exceed `park_budget`.
     pub fn admission_check(&mut self, expected_new_tokens: usize) -> AdmissionState {
         if self.total_slots <= 1 {
             return AdmissionState {
@@ -1019,26 +1052,27 @@ impl Model {
         let avail = crate::host::available_bytes();
         let ram_low = avail > 0 && avail < crate::host::TEND_FLOOR_BYTES;
         let pos_bytes = self.group.position_bytes();
-        let active_tokens: usize = self
+        let held_tokens: usize = self
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, m)| m.status == SlotStatus::Active)
+            .filter(|(_, m)| m.status != SlotStatus::Free)
             .map(|(i, m)| self.held_slot(i).len().max(m.planned_tokens))
             .sum();
-        let projected_bytes = (active_tokens.saturating_add(expected_new_tokens) as u64).saturating_mul(pos_bytes);
+        let projected_bytes = (held_tokens.saturating_add(expected_new_tokens) as u64).saturating_mul(pos_bytes);
         let budget_pressured = self.park_budget > 0 && projected_bytes > self.park_budget;
         if ram_low || budget_pressured {
-            // Release oldest unprotected `Kept` slot immediately to recover parked copy memory.
-            let mut kept: Vec<(usize, Instant)> = self
+            // Release oldest Kept slot (preferring unprotected first, falling back to `last_kept_slot`
+            // if pressured with no other Kept candidate — P1-5).
+            let mut kept: Vec<(usize, usize, Instant)> = self
                 .slots
                 .iter()
                 .enumerate()
-                .filter(|(i, m)| m.status == SlotStatus::Kept && Some(*i) != self.last_kept_slot)
-                .map(|(i, m)| (i, m.last_used))
+                .filter(|(_, m)| m.status == SlotStatus::Kept)
+                .map(|(i, m)| (usize::from(Some(i) == self.last_kept_slot), i, m.last_used))
                 .collect();
-            kept.sort_by_key(|&(_, ts)| ts);
-            if let Some((evict, _)) = kept.first().copied() {
+            kept.sort_by_key(|&(prot, _, ts)| (prot, ts));
+            if let Some((_, evict, _)) = kept.first().copied() {
                 let _ = self.release_slot(evict);
             }
             return AdmissionState {
@@ -1436,16 +1470,21 @@ fn pick_qwen_slot_candidate(
     if let Some((slot, _)) = slots.iter().enumerate().find(|(_, (s, _, _))| *s == SlotStatus::Free) {
         return Some(slot);
     }
-    let mut best_kept: Option<(usize, usize)> = None;
-    for (idx, &(status, held, _)) in slots.iter().enumerate() {
+    let mut best_kept: Option<(usize, usize, usize, Instant)> = None;
+    for (idx, &(status, held, ts)) in slots.iter().enumerate() {
         if status == SlotStatus::Kept && !held.is_empty() {
             let common = shared(held, prompt);
-            if common > 0 && best_kept.is_none_or(|(_, best)| common > best) {
-                best_kept = Some((idx, common));
+            let prot = usize::from(last_kept_slot == Some(idx));
+            if common > 0
+                && best_kept.is_none_or(|(_, best_c, best_p, best_ts)| {
+                    common > best_c || (common == best_c && (prot, ts) < (best_p, best_ts))
+                })
+            {
+                best_kept = Some((idx, common, prot, ts));
             }
         }
     }
-    if let Some((slot, _)) = best_kept {
+    if let Some((slot, _, _, _)) = best_kept {
         return Some(slot);
     }
     slots

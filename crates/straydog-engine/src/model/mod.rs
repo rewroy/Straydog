@@ -220,17 +220,22 @@ pub(crate) fn plan_qwen_parallel(
                 let headroom = host_avail.saturating_sub(HOST_KEEP_FREE);
                 (headroom / recurrent_bytes.max(1)) as usize
             };
-            let chosen = cap.min(max_by_avail);
+            let max_by_state = if recurrent_bytes == 0 {
+                cap
+            } else {
+                (state_budget / recurrent_bytes.max(1)) as usize
+            };
+            let chosen = cap.min(max_by_avail).min(max_by_state);
             if chosen >= 2 {
                 let warn = (chosen < requested).then(|| {
-                    format!("explicit --parallel {requested} clamped to {chosen} due to host RAM headroom")
+                    format!("explicit --parallel {requested} clamped to {chosen} due to host RAM/state budget")
                 });
                 (chosen, SlotLayout::IndependentFull, warn)
             } else {
                 (
                     1,
                     SlotLayout::Single,
-                    Some(format!("explicit --parallel {requested} did not fit in host RAM; falling back to single slot")),
+                    Some(format!("explicit --parallel {requested} did not fit in host RAM/state budget; falling back to single slot")),
                 )
             }
         }
@@ -1840,6 +1845,8 @@ pub struct Model {
     last_kept_slot: Option<usize>,
     /// Per-S1-slot metadata and parked state (`slots[active_slot].state` is always `None`).
     slots: Vec<QwenSlotMeta>,
+    /// Wall-clock seconds of the most recent S1 slot switch (for adaptive quantum sizing, P1-6).
+    last_switch_seconds: f64,
 }
 
 /// A measurement of what a verification pass costs by its rows (examples/prefill --force-rows): the rows are the sequence's next
@@ -2216,6 +2223,7 @@ impl Model {
             active_slot: 0,
             last_kept_slot: None,
             slots,
+            last_switch_seconds: 0.0,
         };
         // Placement allocates every weight before any is read; reading then fills them.
         model.group.defer_uploads();

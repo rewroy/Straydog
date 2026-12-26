@@ -2673,6 +2673,26 @@ struct QwenQueuedRun {
     started: Instant,
     prompt_len: usize,
     max_new: usize,
+    skip_kept: bool,
+    kept_ready: Option<(usize, Result<(Vec<u8>, f64), String>, Instant)>,
+}
+
+struct QwenWaitingKept {
+    q: QwenQueuedRun,
+    kept_slot: usize,
+    prompt_len: usize,
+    encode_seconds: f64,
+    rx: mpsc::Receiver<KeptEvent>,
+    requested_at: Instant,
+    first_chunk_seen: bool,
+    last_chunk_at: Instant,
+}
+
+enum QwenStartOutcome<'t> {
+    Started(QwenActiveTask<'t>),
+    Cancelled,
+    WaitingKept(QwenWaitingKept),
+    Requeue(QwenQueuedRun),
 }
 
 struct QwenActiveTask<'t> {
@@ -2767,9 +2787,10 @@ fn start_qwen_active_task<'t>(
     text: &'t Text,
     output: &Output,
     q: QwenQueuedRun,
-) -> Result<Option<QwenActiveTask<'t>>, (String, Failure)> {
+    has_other_active: bool,
+) -> Result<QwenStartOutcome<'t>, (String, Failure)> {
     use pyjson::Value as Py;
-    let QwenQueuedRun { id, body, cancel, started, .. } = q;
+    let QwenQueuedRun { id, body, cancel, started, skip_kept, kept_ready, .. } = q;
     if cancel.load(Ordering::SeqCst) {
         let done = json!({
             "id": id, "event": "done", "finish_reason": "cancelled",
@@ -2778,7 +2799,7 @@ fn start_qwen_active_task<'t>(
             "timings": {"encode_seconds": started.elapsed().as_secs_f64()},
         });
         output.send(&done);
-        return Ok(None);
+        return Ok(QwenStartOutcome::Cancelled);
     }
     let fail = |f: Failure| (id.clone(), f);
     engine
@@ -2916,7 +2937,7 @@ fn start_qwen_active_task<'t>(
                 "timings": {"encode_seconds": encode_seconds, "images": spans.len()},
             });
             output.send(&done);
-            return Ok(None);
+            return Ok(QwenStartOutcome::Cancelled);
         };
         rows
     };
@@ -2926,6 +2947,81 @@ fn start_qwen_active_task<'t>(
         _ => true,
     };
     let max_new = max_new as usize;
+    // Align prompt tokens against the best candidate slot (read-only) and check whether a kept
+    // conversation state must be fetched BEFORE acquiring a slot or blocking under `engine.lock()` (P1-3).
+    let peek_slot = engine.model.peek_slot_for_prompt(&ids);
+    let align_for_slot = |model: &Model, slot_opt: Option<usize>| -> Result<Vec<u32>, Failure> {
+        let held = slot_opt.map_or(&[][..], |s| model.held_slot(s));
+        let mut aligned = if spans.is_empty() {
+            let sh = ids.iter().zip(held).take_while(|(a, b)| a == b).count();
+            let mut aligned = if sh < held.len() && sh < ids.len() {
+                let (count, at) = text.reach(held, &prompt);
+                if count > sh {
+                    let mut kept = held[..count].to_vec();
+                    let tail = text.encode(&prompt[at..]).map_err(Failure::from)?;
+                    kept.extend(tail);
+                    kept
+                } else {
+                    ids.clone()
+                }
+            } else {
+                ids.clone()
+            };
+            if let Some(s) = slot_opt {
+                aligned = model.agree_with_held_slot(s, &aligned, &text.token_bytes());
+            }
+            if aligned.len() >= context { ids.clone() } else { aligned }
+        } else if let Some(s) = slot_opt {
+            let aligned = model.agree_with_held_slot(s, &ids, &text.token_bytes());
+            if aligned.len() >= context { ids.clone() } else { aligned }
+        } else {
+            ids.clone()
+        };
+        for kept in kept_tokens() {
+            if !aligned.starts_with(&kept) {
+                let candidate = model.agree_with(&aligned, &kept, &text.token_bytes());
+                if candidate.len() > kept.len() && candidate.len() < context && candidate.starts_with(&kept) {
+                    aligned = candidate;
+                    break;
+                }
+            }
+        }
+        Ok(aligned)
+    };
+    let pre_agreed = align_for_slot(&engine.model, peek_slot).map_err(fail)?;
+    if !skip_kept && kept_ready.is_none() {
+        if let Some((kept_slot, wanted)) = check_kept_needed(&engine.model, &pre_agreed) {
+            let peek_held = peek_slot.map_or(&[][..], |s| engine.model.held_slot(s));
+            let peek_common = peek_held.iter().zip(&pre_agreed).take_while(|(a, b)| a == b).count();
+            if peek_common >= wanted {
+                drop_kept_slot(kept_slot);
+            } else {
+                let now = Instant::now();
+                let (sender, receiver) = mpsc::channel();
+                kept().waiting.insert(id.clone(), sender);
+                output.send(&json!({"id": id, "event": "conversation_wanted", "tokens": wanted, "slot": kept_slot}));
+                return Ok(QwenStartOutcome::WaitingKept(QwenWaitingKept {
+                    q: QwenQueuedRun {
+                        id,
+                        body,
+                        cancel,
+                        started,
+                        prompt_len: ids.len(),
+                        max_new,
+                        skip_kept: false,
+                        kept_ready: None,
+                    },
+                    kept_slot,
+                    prompt_len: ids.len(),
+                    encode_seconds,
+                    rx: receiver,
+                    requested_at: now,
+                    first_chunk_seen: false,
+                    last_chunk_at: now,
+                }));
+            }
+        }
+    }
     let slot = match engine.model.acquire_slot(&ids) {
         Ok(Some(slot)) => slot,
         Ok(None) => return Err(fail(refused("no free S1 slot available"))),
@@ -2933,49 +3029,38 @@ fn start_qwen_active_task<'t>(
     };
     if let Err(err) = engine.model.switch_slot(slot) {
         let _ = engine.model.finish_slot(slot, false);
+        if has_other_active && err.ends_with(straydog_engine::gpu::HOST_NO_MEMORY) {
+            // P1-4: Do not fail the incoming request when saving another Active slot hits host RAM
+            // limits; requeue it so active task(s) can finish and free memory.
+            return Ok(QwenStartOutcome::Requeue(QwenQueuedRun {
+                id,
+                body,
+                cancel,
+                started,
+                prompt_len: ids.len(),
+                max_new,
+                skip_kept,
+                kept_ready,
+            }));
+        }
         return Err(fail(engine_failed(err, "switch_slot")));
     }
     let _ = take_prefix(&mut engine.model, &ids);
-    let mut agreed = if spans.is_empty() {
-        let held = engine.model.held_slot(slot);
-        let sh = ids.iter().zip(held).take_while(|(a, b)| a == b).count();
-        let mut aligned = if sh < held.len() && sh < ids.len() {
-            let (count, at) = text.reach(held, &prompt);
-            if count > sh {
-                let mut kept = held[..count].to_vec();
-                kept.extend(text.encode(&prompt[at..]).unwrap_or_default());
-                kept
-            } else {
-                ids.clone()
-            }
-        } else {
-            ids.clone()
-        };
-        aligned = engine.model.agree_with_held_slot(slot, &aligned, &text.token_bytes());
-        if aligned.len() >= context {
-            ids.clone()
-        } else {
-            aligned
+    let agreed = match align_for_slot(&engine.model, Some(slot)) {
+        Ok(agreed) => agreed,
+        Err(failure) => {
+            let _ = engine.model.finish_slot(slot, false);
+            return Err(fail(failure));
         }
-    } else {
-        let aligned = engine.model.agree_with_held_slot(slot, &ids, &text.token_bytes());
-        if aligned.len() >= context { ids.clone() } else { aligned }
     };
-    for kept in kept_tokens() {
-        if !agreed.starts_with(&kept) {
-            let aligned = engine.model.agree_with(&agreed, &kept, &text.token_bytes());
-            if aligned.len() > kept.len() && aligned.len() < context && aligned.starts_with(&kept) {
-                agreed = aligned;
-                break;
-            }
-        }
-    }
     let (agreed, placed) = match images::spans_in(&spans, &ids, &agreed) {
         Some(placed) => (agreed, placed),
         None => (ids.clone(), spans.clone()),
     };
     let max_new = max_new.min(context - agreed.len());
-    let kept_seconds = take_kept(&mut engine.model, output, &id, &cancel, &agreed);
+    let kept_seconds = kept_ready.and_then(|(kept_slot, arrived, requested_at)| {
+        apply_kept_result(&mut engine.model, kept_slot, &agreed, arrived, requested_at)
+    });
     let image_spans: Vec<ImageSpan> = placed
         .iter()
         .map(|&(index, start)| ImageSpan {
@@ -2996,7 +3081,7 @@ fn start_qwen_active_task<'t>(
     let any_close = text.added_token(THINK_CLOSE);
     let tool_open = text.added_token(TOOL_OPEN);
     let tool_close = text.added_token(TOOL_CLOSE);
-    Ok(Some(QwenActiveTask {
+    Ok(QwenStartOutcome::Started(QwenActiveTask {
         id,
         slot,
         body,
@@ -3208,12 +3293,11 @@ fn step_qwen_active_task(
     }
 }
 
-fn build_qwen_active_done(engine: &Engine, mut active: QwenActiveTask<'_>, output: &Output) -> Value {
+fn build_qwen_active_done(engine: &Engine, mut active: QwenActiveTask<'_>, output: &Output) -> Result<Value, Failure> {
     if let Some(detok) = active.stream.take() {
-        if let Ok(rest) = detok.finish() {
-            if !rest.is_empty() {
-                output.send(&json!({"id": active.id, "event": "delta", "content": rest, "tokens": active.generated}));
-            }
+        let rest = detok.finish().map_err(|exc| session_lost(exc.to_string()))?;
+        if !rest.is_empty() {
+            output.send(&json!({"id": active.id, "event": "delta", "content": rest, "tokens": active.generated}));
         }
     }
     let finish_reason = if active.cancel.load(Ordering::SeqCst) {
@@ -3239,7 +3323,7 @@ fn build_qwen_active_done(engine: &Engine, mut active: QwenActiveTask<'_>, outpu
     timings.insert("first_text_seconds".into(), json!(active.first_text));
     timings.insert("request_seconds".into(), json!(active.started.elapsed().as_secs_f64()));
     let cached = timings.get("cached_tokens").and_then(Value::as_u64).unwrap_or(0);
-    json!({
+    Ok(json!({
         "id": active.id,
         "event": "done",
         "finish_reason": finish_reason,
@@ -3252,7 +3336,21 @@ fn build_qwen_active_done(engine: &Engine, mut active: QwenActiveTask<'_>, outpu
         "gpu": gpu_info_or_null(engine.model.info(), "qwen_multi.done"),
         "overview": engine.model.overview(false),
         "timings": timings,
-    })
+    }))
+}
+
+fn estimate_prompt_tokens(body: &pyjson::Value) -> usize {
+    fn count_chars(v: &pyjson::Value) -> usize {
+        match v {
+            pyjson::Value::Str(s) => s.len(),
+            pyjson::Value::Array(items) => items.iter().map(count_chars).sum(),
+            pyjson::Value::Object(map) => map.iter().map(|(_, v)| count_chars(v)).sum(),
+            _ => 0,
+        }
+    }
+    let msg_bytes = body.get("messages").map_or(0, count_chars);
+    let tool_bytes = body.get("tools").map_or(0, count_chars);
+    (msg_bytes.saturating_add(tool_bytes) / 3).saturating_add(64)
 }
 
 /// Multi-slot `SessionPool` loop for `qwen4exp` (`Qwen3.8-Flash-Next` / `Qwen4-35B-A3B`) when
@@ -3272,6 +3370,7 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                 let _panic_guard = ModelThreadGuard::new(Arc::clone(&tracker), output.clone());
                 let quantum = qwen_decode_quantum();
                 let mut deferred_cmds: VecDeque<ServedCmd> = VecDeque::new();
+                let mut waiting_kept: Vec<QwenWaitingKept> = Vec::new();
                 let mut queued_runs: VecDeque<QwenQueuedRun> = VecDeque::new();
                 let mut active_tasks: Vec<QwenActiveTask<'_>> = Vec::new();
                 let mut rr_cursor: usize = 0;
@@ -3323,9 +3422,99 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
 
                 loop {
                     if active_tasks.is_empty() && queued_runs.is_empty() && deferred_cmds.is_empty() {
-                        match rx.recv() {
-                            Ok(cmd) => deferred_cmds.push_back(cmd),
-                            Err(_) => break,
+                        if waiting_kept.is_empty() {
+                            match rx.recv() {
+                                Ok(cmd) => deferred_cmds.push_back(cmd),
+                                Err(_) => break,
+                            }
+                        } else {
+                            match rx.recv_timeout(Duration::from_millis(50)) {
+                                Ok(cmd) => deferred_cmds.push_back(cmd),
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    }
+                    // Poll non-blocking kept-conversation transfers so active tasks keep decoding (P1-3).
+                    if !waiting_kept.is_empty() {
+                        let mut idx = 0;
+                        while idx < waiting_kept.len() {
+                            let mut ready: Option<Result<(Vec<u8>, f64), String>> = None;
+                            let mut disconnected = false;
+                            loop {
+                                match waiting_kept[idx].rx.try_recv() {
+                                    Ok(KeptEvent::Chunk) => {
+                                        waiting_kept[idx].first_chunk_seen = true;
+                                        waiting_kept[idx].last_chunk_at = Instant::now();
+                                    }
+                                    Ok(KeptEvent::Ready(arrived)) => {
+                                        ready = Some(arrived);
+                                        break;
+                                    }
+                                    Err(mpsc::TryRecvError::Empty) => break,
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        disconnected = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(arrived) = ready {
+                                let mut w = waiting_kept.remove(idx);
+                                if w.q.cancel.load(Ordering::SeqCst) {
+                                    tracker.finish(&w.q.id);
+                                    output.send(&json!({
+                                        "id": w.q.id, "event": "done", "finish_reason": "cancelled",
+                                        "usage": {"prompt_tokens": w.prompt_len, "completion_tokens": 0, "total_tokens": w.prompt_len, "cached_tokens": 0},
+                                        "timings": {"encode_seconds": w.encode_seconds},
+                                    }));
+                                } else {
+                                    w.q.kept_ready = Some((w.kept_slot, arrived, w.requested_at));
+                                    queued_runs.push_front(w.q);
+                                }
+                                continue;
+                            }
+                            let w = &waiting_kept[idx];
+                            if w.q.cancel.load(Ordering::SeqCst) {
+                                let w = waiting_kept.remove(idx);
+                                kept().waiting.remove(&w.q.id);
+                                tracker.finish(&w.q.id);
+                                output.send(&json!({
+                                    "id": w.q.id, "event": "done", "finish_reason": "cancelled",
+                                    "usage": {"prompt_tokens": w.prompt_len, "completion_tokens": 0, "total_tokens": w.prompt_len, "cached_tokens": 0},
+                                    "timings": {"encode_seconds": w.encode_seconds},
+                                }));
+                                continue;
+                            }
+                            if disconnected {
+                                let mut w = waiting_kept.remove(idx);
+                                kept().waiting.remove(&w.q.id);
+                                w.q.skip_kept = true;
+                                queued_runs.push_front(w.q);
+                                continue;
+                            }
+                            if !w.first_chunk_seen && w.requested_at.elapsed() > KEPT_PATIENCE {
+                                let mut w = waiting_kept.remove(idx);
+                                kept().waiting.remove(&w.q.id);
+                                eprintln!(
+                                    "Straydog conversation: not loaded (the server sent nothing in {} s)",
+                                    KEPT_PATIENCE.as_secs()
+                                );
+                                w.q.skip_kept = true;
+                                queued_runs.push_front(w.q);
+                                continue;
+                            }
+                            if w.first_chunk_seen && w.last_chunk_at.elapsed() > KEPT_INTER_CHUNK_PATIENCE {
+                                let mut w = waiting_kept.remove(idx);
+                                kept().waiting.remove(&w.q.id);
+                                eprintln!(
+                                    "Straydog conversation: not loaded (chunk transfer stalled for {} s)",
+                                    KEPT_INTER_CHUNK_PATIENCE.as_secs()
+                                );
+                                w.q.skip_kept = true;
+                                queued_runs.push_front(w.q);
+                                continue;
+                            }
+                            idx += 1;
                         }
                     }
                     while let Ok(pending) = rx.try_recv() {
@@ -3337,13 +3526,16 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                                 Some(pyjson::Value::Int(v)) => (*v).clamp(1, 32768) as usize,
                                 _ => 512,
                             };
+                            let approx_prompt = estimate_prompt_tokens(&body);
                             queued_runs.push_back(QwenQueuedRun {
                                 id,
                                 body,
                                 cancel,
                                 started,
-                                prompt_len: 0,
+                                prompt_len: approx_prompt,
                                 max_new: approx_max,
+                                skip_kept: false,
+                                kept_ready: None,
                             });
                         }
                     }
@@ -3375,14 +3567,28 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                                 break;
                             }
                             let q = queued_runs.pop_front().unwrap();
+                            let q_id = q.id.clone();
+                            let has_other_active = !active_tasks.is_empty();
                             let started_task = {
                                 let mut eng = engine.lock().unwrap();
                                 let _running = straydog_engine::banks::RequestRunning::begin();
-                                start_qwen_active_task(&mut eng, &text, &output, q)
+                                start_qwen_active_task(&mut eng, &text, &output, q, has_other_active)
                             };
                             match started_task {
-                                Ok(Some(task)) => active_tasks.push(task),
-                                Ok(None) => {}
+                                Ok(QwenStartOutcome::Started(task)) => active_tasks.push(task),
+                                Ok(QwenStartOutcome::Cancelled) => {
+                                    // Cancelled before starting: release tracker/ACTIVE_LOAD (P1-1).
+                                    tracker.finish(&q_id);
+                                }
+                                Ok(QwenStartOutcome::WaitingKept(w)) => {
+                                    waiting_kept.push(w);
+                                }
+                                Ok(QwenStartOutcome::Requeue(q)) => {
+                                    queued_runs.push_front(q);
+                                    tracker.set_pressure_str("ram");
+                                    tracker.set_effective_parallel(1);
+                                    break;
+                                }
                                 Err((id, failure)) => {
                                     let fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
                                     tracker.finish(&id);
@@ -3406,13 +3612,24 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                     }
                     rr_cursor %= active_tasks.len();
                     let idx = rr_cursor;
+                    let adaptive_quantum = {
+                        let sw = engine.lock().unwrap().model.last_switch_seconds();
+                        // Keep slot-switch overhead <= 5% even on long concurrent conversations (P1-6).
+                        quantum.max((sw * 800.0) as usize).min(512)
+                    };
                     let budget = if active_tasks[idx].task.phase() == Some(StepPhase::Prefill) {
-                        StepBudget::Slice {
-                            prefill_passes: 1,
-                            decode_tokens: if active_tasks.len() > 1 { 1 } else { quantum },
+                        if active_tasks.len() == 1 && queued_runs.is_empty() {
+                            // Solo task with empty queue: unsplit prefill for N=1 parity, yielding
+                            // after 1 quantum if decode begins so arriving requests join promptly (P1-7).
+                            StepBudget::Tokens(quantum)
+                        } else {
+                            StepBudget::Slice {
+                                prefill_passes: 1,
+                                decode_tokens: if active_tasks.len() > 1 { 1 } else { adaptive_quantum },
+                            }
                         }
                     } else {
-                        StepBudget::Tokens(quantum)
+                        StepBudget::Tokens(adaptive_quantum)
                     };
                     let outcome = {
                         let mut eng = engine.lock().unwrap();
@@ -3428,22 +3645,38 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                             let keep = !finished.cancel.load(Ordering::SeqCst);
                             let slot = finished.slot;
                             let id = finished.id.clone();
-                            let (mut done, adm) = {
+                            let done_res = {
                                 let mut eng = engine.lock().unwrap();
                                 let done = build_qwen_active_done(&eng, finished, &output);
                                 let _ = eng.model.finish_slot(slot, keep);
                                 let adm = eng.model.admission_check(0);
-                                if active_tasks.is_empty() {
-                                    eng.after_request();
-                                }
                                 (done, adm)
                             };
+                            let (done_or_err, adm) = done_res;
                             tracker.set_pressure_str(adm.pressure);
                             tracker.set_effective_parallel(adm.effective_parallel);
-                            done["pressure"] = adm.pressure.into();
-                            done["effective_parallel"] = adm.effective_parallel.into();
-                            tracker.finish(&id);
-                            output.send(&done);
+                            match done_or_err {
+                                Ok(mut done) => {
+                                    done["pressure"] = adm.pressure.into();
+                                    done["effective_parallel"] = adm.effective_parallel.into();
+                                    tracker.finish(&id);
+                                    output.send(&done);
+                                    // Run after_request AFTER emitting `done` so client completion latency is not delayed (P2-4).
+                                    if active_tasks.is_empty() {
+                                        if let Ok(mut eng) = engine.lock() {
+                                            eng.after_request();
+                                        }
+                                    }
+                                }
+                                Err(failure) => {
+                                    let fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+                                    tracker.finish(&id);
+                                    output.send(&qwen_failure_event(&id, failure));
+                                    if fatal {
+                                        return;
+                                    }
+                                }
+                            }
                             if !active_tasks.is_empty() {
                                 rr_cursor = idx % active_tasks.len();
                             } else {
@@ -3451,10 +3684,29 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                             }
                         }
                         Err(failure) => {
+                            // P1-4: If switching away from another Active slot hit HOST_NO_MEMORY,
+                            // avoid killing the incoming slot; let the other active slot run first.
+                            if active_tasks.len() > 1
+                                && failure.message.ends_with(straydog_engine::gpu::HOST_NO_MEMORY)
+                            {
+                                tracker.set_pressure_str("ram");
+                                tracker.set_effective_parallel(1);
+                                rr_cursor = (idx + 1) % active_tasks.len();
+                                continue;
+                            }
                             let failed = active_tasks.remove(idx);
                             let slot = failed.slot;
                             let id = failed.id;
                             let mut fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+                            #[cfg(windows)]
+                            if !fatal && failure.message.ends_with(straydog_engine::gpu::HYBRID_WAIT_RECOVERED) {
+                                if let Ok(mut eng) = engine.lock() {
+                                    if let Err(err) = eng.backoff_vram() {
+                                        eprintln!("Straydog backoff_vram failed: {err}");
+                                        fatal = true;
+                                    }
+                                }
+                            }
                             {
                                 let mut eng = engine.lock().unwrap();
                                 if let Err(exc) = eng.model.finish_slot(slot, false) {
@@ -3477,6 +3729,16 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                             }
                         }
                     }
+                }
+                for w in waiting_kept.drain(..) {
+                    kept().waiting.remove(&w.q.id);
+                    tracker.finish(&w.q.id);
+                }
+                for q in queued_runs.drain(..) {
+                    tracker.finish(&q.id);
+                }
+                for a in active_tasks.drain(..) {
+                    tracker.finish(&a.id);
                 }
             })
             .map_err(|exc| exc.to_string())?
@@ -4698,6 +4960,34 @@ mod tests {
             events.iter().any(|e| e["id"] == "after-panic" && e["event"] == "error" && e["fatal"] == true),
             "subsequent chat must receive fatal: true when model thread is dead: {events:?}"
         );
+        assert_eq!(tracker.active_count(), 0);
+    }
+
+    #[test]
+    fn estimate_prompt_tokens_scales_with_messages_and_tools() {
+        let small = pyjson::parse(r#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+        let large_text = "x".repeat(9000);
+        let large = pyjson::parse(&format!(
+            r#"{{"messages":[{{"role":"user","content":"{large_text}"}}],"tools":[{{"name":"t","desc":"{large_text}"}}]}}"#
+        ))
+        .unwrap();
+        let est_small = super::estimate_prompt_tokens(&small);
+        let est_large = super::estimate_prompt_tokens(&large);
+        assert!(est_small >= 64 && est_small < 200, "small={est_small}");
+        assert!(est_large >= 6000, "large={est_large}");
+    }
+
+    #[test]
+    fn job_tracker_cancel_and_finish_is_idempotent_and_returns_to_zero() {
+        let tracker = JobTracker::new();
+        let flag = tracker.register("req-cancel");
+        assert_eq!(tracker.active_count(), 1);
+        tracker.cancel("req-cancel");
+        assert!(flag.load(Ordering::SeqCst));
+        tracker.finish("req-cancel");
+        assert_eq!(tracker.active_count(), 0);
+        // Double finish must not underflow.
+        tracker.finish("req-cancel");
         assert_eq!(tracker.active_count(), 0);
     }
 }

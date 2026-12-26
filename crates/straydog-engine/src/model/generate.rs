@@ -1255,13 +1255,30 @@ impl Model {
         }
         let started = Instant::now();
         self.group.ensure_slots()?;
+        let parking = Instant::now();
+        // Include any imported `prefix` / `kept` state in `self.parked` (P1-2).
         let agreed = [&self.history[..]]
             .into_iter()
+            .chain(self.parked.iter().map(|p| &p.tokens[..]))
             .chain(self.checkpoints.values().map(|c| &c.tokens[..]))
             .map(|held| shared(held, &tokens[..tokens.len() - 1]))
             .max()
             .unwrap_or(0);
+        let parked_origin = self.park_or_restore(tokens)?;
+        let park_seconds = parking.elapsed().as_secs_f64();
         let (reused, resumed) = self.resume(tokens)?;
+        let resumed = match parked_origin {
+            Some(origin @ ("prefix" | "kept")) => origin,
+            _ => resumed,
+        };
+        let recoverable = (
+            reused,
+            self.checkpoints
+                .values()
+                .filter(|c| c.tokens.len() <= reused && c.tokens[..] == tokens[..c.tokens.len()])
+                .map(|c| c.slot)
+                .collect(),
+        );
         if let Some(meta) = self.slots.get_mut(slot) {
             meta.planned_tokens = tokens.len();
         }
@@ -1271,8 +1288,8 @@ impl Model {
             "resumed_from": resumed,
             "agreed_tokens": agreed.max(reused),
             "prefill_tokens": tokens.len() - reused,
-            "parked": Value::Null,
-            "park_seconds": 0.0,
+            "parked": parked_origin,
+            "park_seconds": park_seconds,
             "park_copied_positions": 0,
             "decode_forward_tokens": 0,
             "decode_seconds": 0.0,
@@ -1296,6 +1313,7 @@ impl Model {
             rng: Rng::new(seed),
             checkpoint,
             mark_at: usize::MAX,
+            recoverable,
             metrics,
             stage: QwenTaskStage::Prefill(QwenPrefillState {
                 tokens: tokens.to_vec(),
@@ -1350,6 +1368,7 @@ pub struct QwenTask {
     rng: Rng,
     checkpoint: bool,
     mark_at: usize,
+    recoverable: (usize, Vec<usize>),
     metrics: Map<String, Value>,
     stage: QwenTaskStage,
 }
@@ -1404,6 +1423,7 @@ impl QwenTask {
 
         std::mem::swap(&mut model.last_metrics, &mut self.metrics);
         std::mem::swap(&mut model.mark_at, &mut self.mark_at);
+        std::mem::swap(&mut model.recoverable, &mut self.recoverable);
         let result = self.step_inner(
             model,
             prefill_pass_limit,
@@ -1414,10 +1434,15 @@ impl QwenTask {
             emit,
             constraint.as_deref_mut(),
         );
+        std::mem::swap(&mut model.recoverable, &mut self.recoverable);
         std::mem::swap(&mut model.mark_at, &mut self.mark_at);
         std::mem::swap(&mut model.last_metrics, &mut self.metrics);
         if result.as_ref().is_err_and(|error| error.ends_with(crate::gpu::HYBRID_WAIT_RECOVERED)) {
-            let _ = model.recover_hybrid_wait();
+            // Propagate recovery failure instead of swallowing it (P1-8).
+            std::mem::swap(&mut model.recoverable, &mut self.recoverable);
+            let rec = model.recover_hybrid_wait();
+            std::mem::swap(&mut model.recoverable, &mut self.recoverable);
+            rec?;
         }
         result
     }
@@ -1481,15 +1506,37 @@ impl QwenTask {
                     let mut scaled_progress = |done: usize, _slice_total: usize| {
                         progress(done.min(total_tokens), total_tokens);
                     };
-                    let out = model.prefill(
+                    // Use pipelined_prefill on unsplit single-call prefills for N=1 parity (P1-7).
+                    let pipelined = is_final && model.pipelined_prefill(chunk_end.saturating_sub(prefill.fed))?;
+                    if pipelined {
+                        model.group.prefill_defer(true)?;
+                        model.deferred = true;
+                        model.mtp_kept = 0;
+                    }
+                    let prefilled = model.prefill(
                         &prefill.tokens[..chunk_end],
                         prefill.fed,
                         &slice_plan,
                         cancelled,
                         &mut scaled_progress,
-                    )?;
+                    );
+                    if pipelined {
+                        let kept = if matches!(prefilled, Ok(None)) { model.kept_hidden() } else { Ok(None) };
+                        model.deferred = false;
+                        model.mtp_kept = 0;
+                        let settled = model.group.prefill_settle();
+                        if prefilled.is_ok() {
+                            settled?;
+                        }
+                        if let Some(row) = kept? {
+                            model.final_hidden = Some(row);
+                        }
+                    }
+                    let out = prefilled?;
                     prefill.prefill_seconds += began.elapsed().as_secs_f64();
                     prefill.fed = model.history.len();
+                    // Drop already-executed checkpoints from future slices (P2-1).
+                    prefill.plan.retain(|(pos, _)| *pos > prefill.fed);
                     prefill_slices_used += 1;
 
                     let Some(maybe_logits) = out else {
