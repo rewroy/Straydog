@@ -819,6 +819,241 @@ impl Model {
         same_text(tokens, reference, &|token| text.text_of(token))
     }
 
+    /// `tokens`, aligned to what S1 slot `slot` holds (live or parked).
+    pub fn agree_with_held_slot(&self, slot: usize, tokens: &[u32], text: &crate::constraint::TokenBytes) -> Vec<u32> {
+        let held = self.held_slot(slot);
+        same_text(tokens, held, &|token| text.text_of(token))
+    }
+
+    pub fn total_slots(&self) -> usize {
+        self.total_slots
+    }
+
+    pub fn slot_layout(&self) -> SlotLayout {
+        self.slot_layout
+    }
+
+    pub fn active_slot(&self) -> usize {
+        self.active_slot
+    }
+
+    /// Tokens held by S1 slot `slot` without switching GPU state.
+    pub fn held_slot(&self, slot: usize) -> &[u32] {
+        if slot == self.active_slot {
+            &self.history
+        } else {
+            self.slots
+                .get(slot)
+                .and_then(|m| m.state.as_ref())
+                .map_or(&[], |st| st.tokens.as_slice())
+        }
+    }
+
+    /// Switch the live GPU sequence state to S1 slot `target`, saving the outgoing slot's
+    /// positional K/V + indexer + recurrent state and restoring `target`'s state.
+    /// Strict no-op when `target == self.active_slot` (`N == 1` fast path pays zero overhead).
+    pub fn switch_slot(&mut self, target: usize) -> Result<()> {
+        if target >= self.slots.len() {
+            return Err(format!("invalid qwen4exp S1 slot {target} (total {})", self.slots.len()));
+        }
+        if target == self.active_slot {
+            return Ok(());
+        }
+        // Multi-slot concurrent state supersedes single-slot `self.parked`.
+        if let Some(parked) = self.parked.take() {
+            self.discard(parked)?;
+        }
+        let prev = self.active_slot;
+        // 1. Save outgoing active slot `prev` (only when non-empty).
+        if !self.history.is_empty() {
+            let len = self.history.len();
+            let positions = self.save_positions(0, len, true)?;
+            if let Err(err) = self.group.checkpoint(CONCURRENT_SLOT_BASE + prev, true) {
+                let _ = self.group.release_positions(positions);
+                return Err(err);
+            }
+            self.slots[prev].state = Some(SlotState {
+                tokens: std::mem::take(&mut self.history),
+                final_hidden: self.final_hidden.take(),
+                positions: Some(positions),
+                images: std::mem::take(&mut self.images),
+                has_recurrent: true,
+            });
+            self.rope_delta = 0;
+            self.rope_table = false;
+        } else {
+            self.slots[prev].state = None;
+            self.final_hidden = None;
+            self.images.clear();
+            self.rope_delta = 0;
+            self.rope_table = false;
+        }
+        // 2. Restore incoming slot `target`.
+        self.active_slot = target;
+        match self.slots[target].state.take() {
+            Some(mut st) if !st.tokens.is_empty() => {
+                let restore_res: Result<()> = (|| {
+                    self.ensure_kv(st.tokens.len())?;
+                    if let Some(mut pos) = st.positions.take() {
+                        let r = self.group.restore_positions(&mut pos);
+                        let rel = self.group.release_positions(pos);
+                        r?;
+                        rel?;
+                    }
+                    if st.has_recurrent {
+                        self.group.checkpoint(CONCURRENT_SLOT_BASE + target, false)?;
+                    }
+                    self.history = st.tokens;
+                    self.final_hidden = st.final_hidden;
+                    self.images = st.images;
+                    self.rope_delta = 0;
+                    self.rope_table = false;
+                    let hist_len = self.history.len();
+                    self.set_rope_delta(hist_len)?;
+                    self.reset_dflash2(hist_len)?;
+                    let noted = self.history.clone();
+                    self.draft_note(&noted);
+                    Ok(())
+                })();
+                if let Err(err) = restore_res {
+                    if let Some(pos) = st.positions.take() {
+                        let _ = self.group.release_positions(pos);
+                    }
+                    let _ = self.reset();
+                    return Err(err);
+                }
+            }
+            other => {
+                if let Some(mut st) = other {
+                    if let Some(pos) = st.positions.take() {
+                        let _ = self.group.release_positions(pos);
+                    }
+                }
+                self.reset()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-destructively pick the best available S1 slot for `prompt` (prefers genuine
+    /// continuation `Kept` slot, then `Free` slot, then longest-prefix / LRU `Kept` slot, never `Active`).
+    pub fn peek_slot_for_prompt(&self, prompt: &[u32]) -> Option<usize> {
+        let views: Vec<(SlotStatus, &[u32], Instant)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.status, self.held_slot(i), m.last_used))
+            .collect();
+        pick_qwen_slot_candidate(&views, self.last_kept_slot, prompt)
+    }
+
+    /// Acquire an S1 slot (`Free` / `Kept` -> `Active`), returning `Ok(None)` when all slots are `Active`.
+    pub fn acquire_slot(&mut self, prompt: &[u32]) -> Result<Option<usize>> {
+        let Some(slot) = self.peek_slot_for_prompt(prompt) else {
+            return Ok(None);
+        };
+        if self.slots[slot].status == SlotStatus::Active {
+            return Ok(None);
+        }
+        if self.slots[slot].status == SlotStatus::Kept {
+            let held = self.held_slot(slot);
+            let common = shared(held, prompt);
+            if common == 0 {
+                self.release_slot(slot)?;
+            }
+        }
+        self.slots[slot].status = SlotStatus::Active;
+        self.slots[slot].last_used = Instant::now();
+        Ok(Some(slot))
+    }
+
+    /// Release an S1 slot (`keep = true` -> `Kept`, `false` -> `Free` with parked buffers freed).
+    pub fn finish_slot(&mut self, slot: usize, keep: bool) -> Result<()> {
+        if slot >= self.slots.len() {
+            return Ok(());
+        }
+        self.slots[slot].planned_tokens = 0;
+        if keep {
+            self.slots[slot].status = SlotStatus::Kept;
+            self.slots[slot].last_used = Instant::now();
+            self.last_kept_slot = Some(slot);
+            Ok(())
+        } else {
+            self.release_slot(slot)
+        }
+    }
+
+    /// Reset and release S1 slot `slot` to `Free`, freeing any parked VRAM/host position copies
+    /// without disturbing other active or kept slots.
+    pub fn release_slot(&mut self, slot: usize) -> Result<()> {
+        if slot >= self.slots.len() {
+            return Ok(());
+        }
+        self.slots[slot].status = SlotStatus::Free;
+        self.slots[slot].planned_tokens = 0;
+        if self.last_kept_slot == Some(slot) {
+            self.last_kept_slot = None;
+        }
+        if let Some(mut st) = self.slots[slot].state.take() {
+            if let Some(pos) = st.positions.take() {
+                self.group.release_positions(pos)?;
+            }
+        }
+        if slot == self.active_slot {
+            self.reset()?;
+        }
+        Ok(())
+    }
+
+    /// Runtime RAM / parked-KV admission check for `qwen4exp` S1 concurrent slots.
+    /// Clamps `effective_parallel` to `1` (`pressure = "ram"`) when available host RAM drops
+    /// below 4 GiB or total parked+expected positional copies would exceed `park_budget`.
+    pub fn admission_check(&mut self, expected_new_tokens: usize) -> AdmissionState {
+        if self.total_slots <= 1 {
+            return AdmissionState {
+                effective_parallel: 1,
+                pressure: "none",
+                evict_kept_slot: None,
+            };
+        }
+        let avail = crate::host::available_bytes();
+        let ram_low = avail > 0 && avail < crate::host::TEND_FLOOR_BYTES;
+        let pos_bytes = self.group.position_bytes();
+        let active_tokens: usize = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.status == SlotStatus::Active)
+            .map(|(i, m)| self.held_slot(i).len().max(m.planned_tokens))
+            .sum();
+        let projected_bytes = (active_tokens.saturating_add(expected_new_tokens) as u64).saturating_mul(pos_bytes);
+        let budget_pressured = self.park_budget > 0 && projected_bytes > self.park_budget;
+        if ram_low || budget_pressured {
+            // Release oldest unprotected `Kept` slot immediately to recover parked copy memory.
+            let mut kept: Vec<(usize, Instant)> = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(i, m)| m.status == SlotStatus::Kept && Some(*i) != self.last_kept_slot)
+                .map(|(i, m)| (i, m.last_used))
+                .collect();
+            kept.sort_by_key(|&(_, ts)| ts);
+            if let Some((evict, _)) = kept.first().copied() {
+                let _ = self.release_slot(evict);
+            }
+            return AdmissionState {
+                effective_parallel: 1,
+                pressure: "ram",
+                evict_kept_slot: None,
+            };
+        }
+        AdmissionState {
+            effective_parallel: self.total_slots,
+            pressure: "none",
+            evict_kept_slot: None,
+        }
+    }
+
     /// Room in the K/V for `positions`. A parked sequence's copies have the old pitches and go; the
     /// live sequence and the checkpoints below it stay.
     ///
@@ -1179,9 +1414,81 @@ pub(super) fn root_checkpoint_position(tokens: &[u32]) -> Option<usize> {
     Some((end + 1) / 4 * 4)
 }
 
+/// Pure S1 slot candidate selection shared by `Model::peek_slot_for_prompt` and unit tests.
+fn pick_qwen_slot_candidate(
+    slots: &[(SlotStatus, &[u32], Instant)],
+    last_kept_slot: Option<usize>,
+    prompt: &[u32],
+) -> Option<usize> {
+    let mut best_cont: Option<(usize, usize)> = None;
+    for (idx, &(status, held, _)) in slots.iter().enumerate() {
+        if status == SlotStatus::Kept && !held.is_empty() {
+            let common = shared(held, prompt);
+            let genuine = common == held.len() || (common >= 64 && common.saturating_mul(2) >= held.len());
+            if genuine && best_cont.is_none_or(|(_, best)| common > best) {
+                best_cont = Some((idx, common));
+            }
+        }
+    }
+    if let Some((slot, _)) = best_cont {
+        return Some(slot);
+    }
+    if let Some((slot, _)) = slots.iter().enumerate().find(|(_, (s, _, _))| *s == SlotStatus::Free) {
+        return Some(slot);
+    }
+    let mut best_kept: Option<(usize, usize)> = None;
+    for (idx, &(status, held, _)) in slots.iter().enumerate() {
+        if status == SlotStatus::Kept && !held.is_empty() {
+            let common = shared(held, prompt);
+            if common > 0 && best_kept.is_none_or(|(_, best)| common > best) {
+                best_kept = Some((idx, common));
+            }
+        }
+    }
+    if let Some((slot, _)) = best_kept {
+        return Some(slot);
+    }
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(_, (s, _, _))| *s == SlotStatus::Kept)
+        .min_by_key(|(idx, (_, _, ts))| (usize::from(last_kept_slot == Some(*idx)), *ts))
+        .map(|(idx, _)| idx)
+}
+
 #[cfg(test)]
 mod root_tests {
     use super::*;
+
+    #[test]
+    fn plan_qwen_parallel_adapts_to_host_ram_and_state_budget() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let rec = 50 * MIB;
+        assert_eq!(plan_qwen_parallel(ParallelMode::Single, 100 * GIB, 14 * GIB, rec), (1, SlotLayout::Single, None));
+        assert_eq!(plan_qwen_parallel(ParallelMode::Auto, 100 * GIB, 14 * GIB, rec), (2, SlotLayout::IndependentFull, None));
+        // Low available RAM (< 11 GiB) clamps Auto to Single.
+        assert_eq!(plan_qwen_parallel(ParallelMode::Auto, 8 * GIB, 14 * GIB, rec), (1, SlotLayout::Single, None));
+        // Tight state budget (< 512 MiB) clamps Auto to Single.
+        assert_eq!(plan_qwen_parallel(ParallelMode::Auto, 100 * GIB, 256 * MIB, rec), (1, SlotLayout::Single, None));
+        // Explicit Fixed(2) works on ample RAM and clamps if RAM is exhausted.
+        assert_eq!(plan_qwen_parallel(ParallelMode::Fixed(2), 100 * GIB, 14 * GIB, rec), (2, SlotLayout::IndependentFull, None));
+        let (n_low, layout_low, warn_low) = plan_qwen_parallel(ParallelMode::Fixed(4), 6 * GIB, 14 * GIB, rec);
+        assert_eq!((n_low, layout_low), (1, SlotLayout::Single));
+        assert!(warn_low.is_some());
+    }
+
+    #[test]
+    fn qwen_slot_selection_prefers_free_over_weak_prefix_and_never_picks_active() {
+        let t0 = Instant::now();
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        let held = [1u32, 2, 3, 4, 5, 6];
+        let slots = [(SlotStatus::Kept, &held[..], t0), (SlotStatus::Free, &[][..], t1)];
+        assert_eq!(pick_qwen_slot_candidate(&slots, Some(0), &[1, 99, 100]), Some(1));
+        assert_eq!(pick_qwen_slot_candidate(&slots, Some(0), &[1, 2, 3, 4, 5, 6, 7]), Some(0));
+        let all_active = [(SlotStatus::Active, &held[..], t0), (SlotStatus::Active, &[][..], t1)];
+        assert_eq!(pick_qwen_slot_candidate(&all_active, None, &[1, 2, 3, 4, 5, 6, 7]), None);
+    }
 
     #[test]
     fn qwen4_root_checkpoint_spans_preamble_and_system_messages() {

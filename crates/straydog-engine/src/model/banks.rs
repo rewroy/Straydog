@@ -691,6 +691,12 @@ impl Model {
         if let Some(failure) = &self.layer_prefill_restore_failure { return Err(failure.clone()); }
         self.history.clear();
         self.final_hidden = None;
+        self.images.clear();
+        self.rope_delta = 0;
+        self.rope_table = false;
+        if let Some(meta) = self.slots.get_mut(self.active_slot) {
+            meta.planned_tokens = 0;
+        }
         self.reset_dflash2(0)?;
         self.group.reset_state()
     }

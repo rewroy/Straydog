@@ -1219,4 +1219,464 @@ impl Model {
         self.final_hidden = Some(hidden);
         Ok((picked, assist_layers))
     }
+
+    /// Prepare a resumable [`QwenTask`] bound to S1 slot `slot` (validates bounds, resumes from
+    /// the best held/checkpointed prefix on `slot`, and plans prefill checkpoints without running
+    /// any GPU pass yet).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_task_on_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        max_new: usize,
+        sampling: &Sampling,
+        seed: u64,
+        turn: bool,
+        checkpoint: bool,
+    ) -> Result<QwenTask> {
+        if let Some(failure) = &self.recovery_failure {
+            return Err(failure.clone());
+        }
+        if let Some(failure) = &self.layer_prefill_restore_failure {
+            return Err(failure.clone());
+        }
+        if let Some(failure) = &self.bank_failure {
+            return Err(failure.clone());
+        }
+        if tokens.is_empty() || max_new == 0 || max_new > self.context || tokens.len() + max_new > self.context {
+            return Err("Straydog prompt plus output exceeds the allocated context".into());
+        }
+        sampling.check()?;
+        self.weights.check_unchanged()?;
+        self.switch_slot(slot)?;
+        if let Some(meta) = self.slots.get_mut(slot) {
+            meta.status = SlotStatus::Active;
+            meta.last_used = Instant::now();
+        }
+        let started = Instant::now();
+        self.group.ensure_slots()?;
+        let agreed = [&self.history[..]]
+            .into_iter()
+            .chain(self.checkpoints.values().map(|c| &c.tokens[..]))
+            .map(|held| shared(held, &tokens[..tokens.len() - 1]))
+            .max()
+            .unwrap_or(0);
+        let (reused, resumed) = self.resume(tokens)?;
+        if let Some(meta) = self.slots.get_mut(slot) {
+            meta.planned_tokens = tokens.len();
+        }
+        let plan = self.checkpoint_plan(tokens, reused, agreed, turn, checkpoint);
+        let mut metrics = json!({
+            "cached_tokens": reused,
+            "resumed_from": resumed,
+            "agreed_tokens": agreed.max(reused),
+            "prefill_tokens": tokens.len() - reused,
+            "parked": Value::Null,
+            "park_seconds": 0.0,
+            "park_copied_positions": 0,
+            "decode_forward_tokens": 0,
+            "decode_seconds": 0.0,
+            "decode_tokens_per_second": Value::Null,
+            "generated_tokens": 0,
+            "ttft_seconds": Value::Null,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        if sampling.presence_penalty != 0.0 && sampling.target_read_top().is_some() {
+            metrics.insert("penalty_top_passes".into(), json!(0));
+            metrics.insert("penalty_top_fallback_passes".into(), json!(0));
+        }
+        Ok(QwenTask {
+            slot,
+            started,
+            max_new,
+            sampling: sampling.clone(),
+            seed,
+            rng: Rng::new(seed),
+            checkpoint,
+            mark_at: usize::MAX,
+            metrics,
+            stage: QwenTaskStage::Prefill(QwenPrefillState {
+                tokens: tokens.to_vec(),
+                reused,
+                fed: reused,
+                plan,
+                prefill_seconds: 0.0,
+            }),
+        })
+    }
+}
+
+struct QwenPrefillState {
+    tokens: Vec<u32>,
+    reused: usize,
+    fed: usize,
+    plan: Vec<(usize, Vec<&'static str>)>,
+    prefill_seconds: f64,
+}
+
+struct QwenPlainDecodeState {
+    generated: Generated,
+    logits: Vec<f32>,
+    next_token: Option<u32>,
+    produced: usize,
+    pending_assist: Option<Option<f64>>,
+}
+
+enum QwenDecodeInner {
+    Speculative {
+        logits: Option<Vec<f32>>,
+        hand: Option<pipeline::Hand>,
+    },
+    Plain(QwenPlainDecodeState),
+}
+
+enum QwenTaskStage {
+    Prefill(QwenPrefillState),
+    Decode(QwenDecodeInner),
+    Done,
+}
+
+/// Resumable multi-slot generation task for `qwen4exp` (`Qwen3.8-Flash-Next` / `Qwen4-35B-A3B`).
+/// Yields cleanly at prefill slice boundaries and speculative/plain decode pass boundaries,
+/// isolating per-task metrics (`last_metrics`), RNG, and MTP `Hand` across S1 slot switches.
+pub struct QwenTask {
+    slot: usize,
+    started: Instant,
+    max_new: usize,
+    sampling: Sampling,
+    seed: u64,
+    rng: Rng,
+    checkpoint: bool,
+    mark_at: usize,
+    metrics: Map<String, Value>,
+    stage: QwenTaskStage,
+}
+
+impl QwenTask {
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    pub fn phase(&self) -> Option<StepPhase> {
+        match self.stage {
+            QwenTaskStage::Prefill(_) => Some(StepPhase::Prefill),
+            QwenTaskStage::Decode(_) => Some(StepPhase::Decode),
+            QwenTaskStage::Done => None,
+        }
+    }
+
+    pub fn take_metrics(&mut self) -> Map<String, Value> {
+        std::mem::take(&mut self.metrics)
+    }
+
+    /// Advance this task by at most `budget`, switching GPU state to `self.slot` first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        model: &mut Model,
+        budget: StepBudget,
+        cancelled: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(usize, usize),
+        emit: &mut dyn FnMut(u32),
+        mut constraint: Option<&mut Constraint>,
+    ) -> Result<StepOutcome> {
+        if let Some(failure) = &model.recovery_failure {
+            return Err(failure.clone());
+        }
+        model.switch_slot(self.slot)?;
+        model.sample_seed = self.seed;
+        // Concurrent S1 timeslicing runs on the standard loop (pipeline stays exclusive to --parallel 1).
+        model.pipeline_live_for(false)?;
+
+        let prefill_pass_limit = match budget {
+            StepBudget::Passes(limit) => Some(limit.max(1)),
+            StepBudget::Slice { prefill_passes, .. } => Some(prefill_passes.max(1)),
+            _ => None,
+        };
+        let token_limit = match budget {
+            StepBudget::Tokens(limit) => Some(limit.max(1)),
+            StepBudget::Slice { decode_tokens, .. } => (decode_tokens > 0).then_some(decode_tokens),
+            _ => None,
+        };
+        let yield_before_decode = matches!(budget, StepBudget::Slice { decode_tokens: 0, .. });
+
+        std::mem::swap(&mut model.last_metrics, &mut self.metrics);
+        std::mem::swap(&mut model.mark_at, &mut self.mark_at);
+        let result = self.step_inner(
+            model,
+            prefill_pass_limit,
+            token_limit,
+            yield_before_decode,
+            cancelled,
+            progress,
+            emit,
+            constraint.as_deref_mut(),
+        );
+        std::mem::swap(&mut model.mark_at, &mut self.mark_at);
+        std::mem::swap(&mut model.last_metrics, &mut self.metrics);
+        if result.as_ref().is_err_and(|error| error.ends_with(crate::gpu::HYBRID_WAIT_RECOVERED)) {
+            let _ = model.recover_hybrid_wait();
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_inner(
+        &mut self,
+        model: &mut Model,
+        prefill_pass_limit: Option<usize>,
+        token_limit: Option<usize>,
+        yield_before_decode: bool,
+        cancelled: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(usize, usize),
+        emit: &mut dyn FnMut(u32),
+        mut constraint: Option<&mut Constraint>,
+    ) -> Result<StepOutcome> {
+        let mut prefill_slices_used = 0usize;
+        loop {
+            match std::mem::replace(&mut self.stage, QwenTaskStage::Done) {
+                QwenTaskStage::Prefill(mut prefill) => {
+                    if cancelled() {
+                        self.stage = QwenTaskStage::Done;
+                        return Ok(StepOutcome::Done);
+                    }
+                    let slice_max = (model.prefill_batch_size * 4).max(4096);
+                    let remaining = prefill.tokens.len().saturating_sub(prefill.fed);
+                    let can_chunk = prefill_pass_limit.is_some()
+                        && remaining > slice_max
+                        && model.images.is_empty();
+                    let chunk_end = if can_chunk {
+                        let mut end = (prefill.fed + slice_max).min(prefill.tokens.len() - 1) / 4 * 4;
+                        // Avoid cutting inside any checkpoint's CAPTURE_TAIL window.
+                        for &(cp_pos, _) in &prefill.plan {
+                            if cp_pos > prefill.fed && end > cp_pos && end < cp_pos + CAPTURE_TAIL {
+                                end = cp_pos;
+                            }
+                        }
+                        if end <= prefill.fed {
+                            prefill.tokens.len()
+                        } else {
+                            end
+                        }
+                    } else {
+                        prefill.tokens.len()
+                    };
+                    let is_final = chunk_end >= prefill.tokens.len();
+                    let slice_plan: Vec<(usize, Vec<&'static str>)> = prefill
+                        .plan
+                        .iter()
+                        .filter(|(pos, _)| *pos > prefill.fed && *pos <= chunk_end)
+                        .cloned()
+                        .collect();
+                    let began = Instant::now();
+                    if prefill.fed < chunk_end {
+                        model.prefetch_ple(
+                            &prefill.tokens[..prefill.fed],
+                            &prefill.tokens[prefill.fed..(prefill.fed + 2 * 4096).min(chunk_end)],
+                        )?;
+                    }
+                    let total_tokens = prefill.tokens.len();
+                    let mut scaled_progress = |done: usize, _slice_total: usize| {
+                        progress(done.min(total_tokens), total_tokens);
+                    };
+                    let out = model.prefill(
+                        &prefill.tokens[..chunk_end],
+                        prefill.fed,
+                        &slice_plan,
+                        cancelled,
+                        &mut scaled_progress,
+                    )?;
+                    prefill.prefill_seconds += began.elapsed().as_secs_f64();
+                    prefill.fed = model.history.len();
+                    prefill_slices_used += 1;
+
+                    let Some(maybe_logits) = out else {
+                        self.stage = QwenTaskStage::Done;
+                        return Ok(StepOutcome::Done);
+                    };
+                    if !is_final {
+                        self.stage = QwenTaskStage::Prefill(prefill);
+                        if prefill_pass_limit.is_some_and(|lim| prefill_slices_used >= lim) {
+                            return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+                        }
+                        continue;
+                    }
+                    if let Some((root, _)) = prefill.plan.iter().rev().find(|(_, kinds)| kinds.contains(&"root")) {
+                        model.last_metrics.insert("root_checkpoint".into(), json!(root));
+                        model.last_metrics.insert("root_digest".into(), json!(crate::prefix::tokens_digest(&prefill.tokens[..*root])));
+                    }
+                    let elapsed = prefill.prefill_seconds.max(1e-9);
+                    model.last_metrics.insert("prefill_seconds".into(), json!(prefill.prefill_seconds));
+                    model.last_metrics.insert("prefill_tokens_per_second".into(), json!((prefill.tokens.len() - prefill.reused) as f64 / elapsed));
+                    if model.partial {
+                        let rebalance = Instant::now();
+                        if std::mem::take(&mut model.slots_refill_ahead) {
+                            model.group.refresh_ahead_refill(REFRESH_AHEAD_REFILL_EVICTIONS)?;
+                        } else if prefill.tokens.len() - prefill.reused <= REFRESH_AHEAD_PROMPT {
+                            model.group.refresh_ahead_refill(REFRESH_AHEAD_SHORT_SWAPS)?;
+                        } else {
+                            model.group.rebalance(0)?;
+                        }
+                        model.last_metrics.insert("rebalance_seconds".into(), json!(rebalance.elapsed().as_secs_f64()));
+                    }
+                    model.set_rope_delta(model.history.len())?;
+                    let Some(logits) = maybe_logits else {
+                        self.stage = QwenTaskStage::Done;
+                        return Ok(StepOutcome::Done);
+                    };
+                    model.assist_request();
+                    model.mark_at = if self.checkpoint && model.reply_marks {
+                        model.history.len() + MARK_EVERY
+                    } else {
+                        usize::MAX
+                    };
+                    self.stage = if model.speculative > 0 {
+                        QwenTaskStage::Decode(QwenDecodeInner::Speculative { logits: Some(logits), hand: None })
+                    } else {
+                        QwenTaskStage::Decode(QwenDecodeInner::Plain(QwenPlainDecodeState {
+                            generated: Generated::new(VOCABULARY),
+                            logits,
+                            next_token: None,
+                            produced: 0,
+                            pending_assist: None,
+                        }))
+                    };
+                    if yield_before_decode {
+                        return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+                    }
+                }
+                QwenTaskStage::Decode(inner) => {
+                    if yield_before_decode {
+                        self.stage = QwenTaskStage::Decode(inner);
+                        return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Decode });
+                    }
+                    match inner {
+                        QwenDecodeInner::Speculative { logits, hand } => {
+                            let produced_before = hand.as_ref().map_or(0, |h| h.produced);
+                            let stretch = token_limit.map(|lim| produced_before.saturating_add(lim));
+                            let empty_logits = Vec::new();
+                            let logits_ref = logits.as_deref().unwrap_or(&empty_logits);
+                            let mut emitted_now = 0usize;
+                            let next_hand = model.generate_speculative(
+                                logits_ref,
+                                self.max_new,
+                                &self.sampling,
+                                &mut self.rng,
+                                cancelled,
+                                self.started,
+                                &mut |tok| {
+                                    emitted_now += 1;
+                                    emit(tok);
+                                },
+                                constraint.as_deref_mut(),
+                                hand,
+                                stretch,
+                            )?;
+                            match next_hand {
+                                Some(hand) => {
+                                    self.stage = QwenTaskStage::Decode(QwenDecodeInner::Speculative {
+                                        logits: None,
+                                        hand: Some(hand),
+                                    });
+                                    return Ok(StepOutcome::Yield {
+                                        emitted_tokens: emitted_now,
+                                        phase: StepPhase::Decode,
+                                    });
+                                }
+                                None => {
+                                    self.stage = QwenTaskStage::Done;
+                                    return Ok(StepOutcome::Done);
+                                }
+                            }
+                        }
+                        QwenDecodeInner::Plain(mut st) => {
+                            let can_chain = model.group.backends.len() == 1
+                                && model.group.chains_verification()
+                                && !model.group.parts()
+                                && !model.dflash2_active()
+                                && !model.mtp_active()
+                                && model.images.is_empty()
+                                && model.capture_back == 0
+                                && constraint.is_none();
+                            let mut emitted_now = 0usize;
+                            while st.produced < self.max_new {
+                                if cancelled() {
+                                    self.stage = QwenTaskStage::Done;
+                                    return Ok(StepOutcome::Done);
+                                }
+                                let token = match st.next_token.take() {
+                                    Some(tok) => tok,
+                                    None => constraint::pick(&st.logits, &self.sampling, &st.generated, &mut self.rng, &mut constraint)?,
+                                };
+                                st.generated.insert(token);
+                                if END_TOKENS.contains(&token) {
+                                    self.stage = QwenTaskStage::Done;
+                                    return Ok(StepOutcome::Done);
+                                }
+                                if model.last_metrics["ttft_seconds"].is_null() {
+                                    model.last_metrics.insert("ttft_seconds".into(), json!(self.started.elapsed().as_secs_f64()));
+                                }
+                                model.metric_count("generated_tokens", 1);
+                                st.produced += 1;
+                                emitted_now += 1;
+                                emit(token);
+                                if cfg!(feature = "cuda") {
+                                    if let Some(layers) = st.pending_assist.take() {
+                                        let applying = Instant::now();
+                                        let applied = model.assist_complete(layers, 1);
+                                        let seconds = applying.elapsed().as_secs_f64();
+                                        model.metric_add("decode_seconds", seconds);
+                                        model.update_rate();
+                                        applied?;
+                                    }
+                                }
+                                if st.produced < self.max_new {
+                                    let decode_started = Instant::now();
+                                    let assist_layers = if can_chain {
+                                        let (picked, assist_layers) = model.decode_step_chained(token, &self.sampling, &mut st.generated, &mut self.rng)?;
+                                        st.next_token = Some(picked);
+                                        assist_layers
+                                    } else {
+                                        let (next, assist_layers) = model.forward(&[token], true)?;
+                                        let next = next.ok_or("Straydog decode step returned no logits")?;
+                                        model.logits_spare = std::mem::replace(&mut st.logits, next);
+                                        assist_layers
+                                    };
+                                    if cfg!(feature = "cuda") {
+                                        st.pending_assist = Some(assist_layers);
+                                    }
+                                    let seconds = decode_started.elapsed().as_secs_f64();
+                                    model.metric_add("decode_seconds", seconds);
+                                    model.pass_counts[0] += 1;
+                                    model.pass_seconds[0] = if model.pass_seconds[0] > 0.0 {
+                                        model.pass_seconds[0] + (seconds.min(3.0 * model.pass_seconds[0]) - model.pass_seconds[0]) / 16.0
+                                    } else {
+                                        seconds
+                                    };
+                                    model.metric_count("decode_forward_tokens", 1);
+                                    if !cfg!(feature = "cuda") {
+                                        model.assist_complete(None, 1)?;
+                                    }
+                                    model.update_rate();
+                                    model.mark_reply()?;
+                                    if token_limit.is_some_and(|lim| emitted_now >= lim) {
+                                        self.stage = QwenTaskStage::Decode(QwenDecodeInner::Plain(st));
+                                        return Ok(StepOutcome::Yield {
+                                            emitted_tokens: emitted_now,
+                                            phase: StepPhase::Decode,
+                                        });
+                                    }
+                                }
+                            }
+                            self.stage = QwenTaskStage::Done;
+                            return Ok(StepOutcome::Done);
+                        }
+                    }
+                }
+                QwenTaskStage::Done => return Ok(StepOutcome::Done),
+            }
+        }
+    }
 }

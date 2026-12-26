@@ -18,6 +18,10 @@ use std::time::Instant;
 use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 
+use crate::arch::served::{
+    AdmissionState, ParallelMode, SlotLayout, SlotStatus, StepBudget, StepOutcome, StepPhase,
+    HOST_KEEP_FREE, MAX_AUTO_PARALLEL,
+};
 use crate::assist;
 use crate::banks::{BankLocks, Copies, GaveBack, LockMode, Locked, PinnedMemory, Refusal};
 use crate::constraint::{self, Constraint, Suppression};
@@ -175,6 +179,63 @@ fn stem_of(agreed: usize, reused: usize, root: usize) -> Option<usize> {
 /// Recurrent-state slots after the checkpoints' for parked sequences: one parked, one for the
 /// live sequence it trades places with.
 const PARK_SLOTS: [usize; 2] = [CHECKPOINTS.len(), CHECKPOINTS.len() + 1];
+/// First recurrent checkpoint slot reserved for S1 concurrent slots when `--parallel > 1`.
+const CONCURRENT_SLOT_BASE: usize = CHECKPOINTS.len() + PARK_SLOTS.len();
+
+/// Pure placement planner for `qwen4exp` (`Qwen3.8-Flash-Next` / `Qwen4-35B-A3B`) S1 slots.
+/// - `Single`: always `(1, Single, None)` (0 extra checkpoint slots, zero overhead).
+/// - `Auto`: selects `MAX_AUTO_PARALLEL` (`2`, `IndependentFull`) only when host memory and
+///   `state_budget` comfortably hold concurrent slot copies and recurrent checkpoints without
+///   risking OS pressure; otherwise clamps to `Single`.
+/// - `Fixed(n)`: honors explicit user request up to `16`, clamping if RAM cannot hold the
+///   recurrent checkpoint buffers.
+pub(crate) fn plan_qwen_parallel(
+    mode: ParallelMode,
+    host_avail: u64,
+    state_budget: u64,
+    recurrent_bytes: u64,
+) -> (usize, SlotLayout, Option<String>) {
+    match mode {
+        ParallelMode::Single => (1, SlotLayout::Single, None),
+        ParallelMode::Auto => {
+            let need_state = (512u64 << 20).max(recurrent_bytes.saturating_mul(4));
+            let need_avail = HOST_KEEP_FREE
+                .saturating_add(4u64 << 30)
+                .saturating_add(recurrent_bytes.saturating_mul(MAX_AUTO_PARALLEL as u64));
+            let avail_ok = host_avail == 0 || host_avail >= need_avail;
+            if state_budget >= need_state && avail_ok {
+                (MAX_AUTO_PARALLEL, SlotLayout::IndependentFull, None)
+            } else {
+                (1, SlotLayout::Single, None)
+            }
+        }
+        ParallelMode::Fixed(requested) => {
+            let cap = requested.clamp(1, 16);
+            if cap <= 1 {
+                return (1, SlotLayout::Single, None);
+            }
+            let max_by_avail = if host_avail == 0 || recurrent_bytes == 0 {
+                cap
+            } else {
+                let headroom = host_avail.saturating_sub(HOST_KEEP_FREE);
+                (headroom / recurrent_bytes.max(1)) as usize
+            };
+            let chosen = cap.min(max_by_avail);
+            if chosen >= 2 {
+                let warn = (chosen < requested).then(|| {
+                    format!("explicit --parallel {requested} clamped to {chosen} due to host RAM headroom")
+                });
+                (chosen, SlotLayout::IndependentFull, warn)
+            } else {
+                (
+                    1,
+                    SlotLayout::Single,
+                    Some(format!("explicit --parallel {requested} did not fit in host RAM; falling back to single slot")),
+                )
+            }
+        }
+    }
+}
 /// A live sequence is parked when a prompt departs from it at least this far below its end.
 const PARK_MINIMUM: usize = 1024;
 /// Only a system prompt this long is worth a copy.
@@ -1266,6 +1327,23 @@ impl Parked {
     }
 }
 
+/// Parked GPU+host sequence state for an inactive S1 concurrent slot (`slots[active_slot].state` is always `None`).
+struct SlotState {
+    tokens: Vec<u32>,
+    final_hidden: Option<Vec<f32>>,
+    positions: Option<Positions>,
+    images: Vec<ImageSpan>,
+    has_recurrent: bool,
+}
+
+/// Lifecycle metadata for one `qwen4exp` S1 concurrent slot.
+struct QwenSlotMeta {
+    status: SlotStatus,
+    last_used: Instant,
+    planned_tokens: usize,
+    state: Option<SlotState>,
+}
+
 /// `tokens` with `held`'s tokens over its text, as far as the two spell the same text: only the split into tokens differs there.
 fn same_text<'a>(tokens: &[u32], held: &[u32], bytes: &dyn Fn(u32) -> Option<&'a [u8]>) -> Vec<u32> {
     /// Tokens on either side of a difference: past them the two are taken to have parted.
@@ -1752,6 +1830,16 @@ pub struct Model {
     prompt_cold: Option<bool>,
     /// Set only while the warm-up behind "ready" runs its passes ([`Model::set_warm_stop`]): the flag a request's arrival sets.
     warm_stop: Option<&'static std::sync::atomic::AtomicBool>,
+    /// Total S1 concurrent slots (`1` for `Single`, `>= 2` for `IndependentFull`).
+    total_slots: usize,
+    /// Active S1 slot layout.
+    slot_layout: SlotLayout,
+    /// Currently active S1 slot whose sequence state resides live on the GPUs.
+    active_slot: usize,
+    /// Most recently completed `Kept` slot (protected against LRU eviction when another `Kept` slot exists).
+    last_kept_slot: Option<usize>,
+    /// Per-S1-slot metadata and parked state (`slots[active_slot].state` is always `None`).
+    slots: Vec<QwenSlotMeta>,
 }
 
 /// A measurement of what a verification pass costs by its rows (examples/prefill --force-rows): the rows are the sequence's next
@@ -1806,7 +1894,18 @@ impl Model {
 
     /// Place the model on the group's GPUs, then read and authenticate the weights into the
     /// placement (see `crate::load`); `progress` follows the reading.
-    pub fn new(weights: Weights, mut group: Group, settings: &Settings, progress: Progress) -> Result<Model> {
+    pub fn new(weights: Weights, group: Group, settings: &Settings, progress: Progress) -> Result<Model> {
+        Self::new_with_parallel(weights, group, settings, ParallelMode::Single, progress)
+    }
+
+    /// [`Model::new`] with explicit concurrent S1 slot planning (`--parallel <1|N|auto>`).
+    pub fn new_with_parallel(
+        weights: Weights,
+        mut group: Group,
+        settings: &Settings,
+        parallel: ParallelMode,
+        progress: Progress,
+    ) -> Result<Model> {
         let mut clock = Instant::now();
         let context = settings.context;
         if !(1..=weights.shape.context).contains(&context) {
@@ -1951,9 +2050,36 @@ impl Model {
         if state_bytes > settings.state_budget_bytes {
             return Err(format!("Straydog context state needs {state_bytes} bytes, over its RAM budget"));
         }
+        let (total_slots, slot_layout, parallel_warn) = plan_qwen_parallel(
+            parallel,
+            crate::host::available_bytes(),
+            settings.state_budget_bytes,
+            recurrent_bytes,
+        );
+        if let Some(warn) = parallel_warn {
+            eprintln!("WARN Straydog qwen4exp parallel: {warn}");
+        }
+        if total_slots > 1 {
+            eprintln!(
+                "Straydog qwen4exp S1 slots: {} ({}, mode {:?})",
+                total_slots,
+                slot_layout.as_str(),
+                parallel
+            );
+        }
         let reserve_context = if spill_kv { start as u64 } else { context64 };
         group.reserve_model_state(reserve_context, batch.max(wide) as u64, drafting, host)?;
-        let checkpoint_bytes = group.reserve_checkpoints(CHECKPOINTS.len() + PARK_SLOTS.len())?;
+        let checkpoint_slots_count = CONCURRENT_SLOT_BASE + if total_slots > 1 { total_slots } else { 0 };
+        let checkpoint_bytes = group.reserve_checkpoints(checkpoint_slots_count)?;
+        let now = Instant::now();
+        let slots: Vec<QwenSlotMeta> = (0..total_slots)
+            .map(|_| QwenSlotMeta {
+                status: SlotStatus::Free,
+                last_used: now,
+                planned_tokens: 0,
+                state: None,
+            })
+            .collect();
         let mut load_seconds = vec![("state", lap(&mut clock))];
         crate::host::commit_note("states and checkpoints");
         let devices = group.backends.len();
@@ -2085,6 +2211,11 @@ impl Model {
             rope_table: false,
             prompt_cold: None,
             warm_stop: None,
+            total_slots,
+            slot_layout,
+            active_slot: 0,
+            last_kept_slot: None,
+            slots,
         };
         // Placement allocates every weight before any is read; reading then fills them.
         model.group.defer_uploads();
@@ -2991,6 +3122,8 @@ mod checkpoint;
 mod dflash2;
 mod generate;
 mod prefill;
+
+pub use generate::QwenTask;
 
 #[cfg(all(test, feature = "prefill-observer", any(feature = "hip", feature = "cuda")))]
 #[path = "../layer_prefill_diagnostics.rs"]

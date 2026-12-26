@@ -21,8 +21,11 @@ use straydog_engine::constraint::Constraint;
 use straydog_engine::reply::THINK_CLOSE;
 
 use crate::loop_guard::{self, LoopGuard, Seen};
+use straydog_engine::arch::served::{
+    ParallelMode, StepBudget, StepOutcome, StepPhase, DEFAULT_DECODE_QUANTUM,
+};
 use straydog_engine::group::{Group, SplitMode};
-use straydog_engine::model::{routed, Model, Settings, WarmStart, END_TOKENS};
+use straydog_engine::model::{routed, Model, QwenTask, Settings, WarmStart, END_TOKENS};
 use straydog_engine::pyjson;
 use straydog_engine::qwen_vision::{Encoder, ImageSpan};
 use straydog_engine::routes::{self, Routes};
@@ -1791,10 +1794,11 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
         cpu_threads: 0,
         row_cache_bytes: args.row_cache_bytes,
     };
+    let parallel_mode = ParallelMode::parse(&args.parallel)?;
     // The tokenizer builds while the model loads.
     let (text, model) = std::thread::scope(|scope| {
         let text = scope.spawn(move || Text::new(&tokenizer).map_err(|exc| exc.to_string()));
-        let model = Model::new(weights, group, &settings, &report);
+        let model = Model::new_with_parallel(weights, group, &settings, parallel_mode, &report);
         (text.join().unwrap(), model)
     });
     #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -1842,10 +1846,17 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
         seconds.insert(step.to_string(), (*value).into());
     }
     seconds.insert("warm".into(), warming.elapsed().as_secs_f64().into());
+    let total_slots = model.total_slots();
+    let slot_layout = model.slot_layout();
     let ready = json!({
         "event": "ready", "protocol": 1, "engine": "Straydog", "model": id.model, "provider": id.provider,
         "architecture": straydog_engine::bundle::architecture_of(id).unwrap_or_else(|_| "qwen4exp".into()),
         "quantization": id.quant, "context": model.context, "state_bytes": model.state_bytes,
+        "parallel": total_slots,
+        "effective_parallel": total_slots,
+        "slot_layout": slot_layout.as_str(),
+        "slot_context": model.context,
+        "concurrency_mode": if total_slots > 1 { "timeslice" } else { "serial" },
         "speculative_drafts": model.speculative,
         "speculation": if model.speculative > 0 {
             json!([{"kind": if model.weights.dflash2 { "dflash2" } else { "mtp" }, "drafts": model.speculative}])
@@ -1889,7 +1900,11 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
     output.send(&ready);
     let ready_at = Instant::now();
     behind_ready(&engine, ready_at);
-    let result = serve(engine, text, output.clone());
+    let result = if total_slots > 1 {
+        serve_qwen_multi(engine, text, output.clone())
+    } else {
+        serve(engine, text, output.clone())
+    };
     output.finish();
     result
 }
@@ -2631,6 +2646,834 @@ pub(crate) fn serve<S: Served + 'static>(engine: Arc<Mutex<S>>, text: Arc<Text>,
                                 }
                                 Ok(None) => output.send(&json!({"id": id, "event": "conversation_state", "bytes": 0, "reason": "the model holds no conversation to keep"})),
                                 Err(message) => output.send(&json!({"id": id, "event": "conversation_state", "bytes": 0, "reason": message})),
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|exc| exc.to_string())?
+    };
+    let sink = ServedSink { tx, engine };
+    let result = serve_sink(sink, text, output, tracker);
+    let _ = model_thread.join();
+    result
+}
+
+fn qwen_decode_quantum() -> usize {
+    std::env::var("STRAYDOG_DECODE_QUANTUM")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_DECODE_QUANTUM, |n| n.clamp(1, 1024))
+}
+
+struct QwenQueuedRun {
+    id: String,
+    body: pyjson::Value,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+    prompt_len: usize,
+    max_new: usize,
+}
+
+struct QwenActiveTask<'t> {
+    id: String,
+    slot: usize,
+    body: pyjson::Value,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+    encode_seconds: f64,
+    image_seconds: f64,
+    kept_seconds: Option<f64>,
+    prompt_len: usize,
+    image_count: usize,
+    agreed: Vec<u32>,
+    image_spans: Vec<ImageSpan>,
+    max_new: usize,
+    sampling: Sampling,
+    seed: u64,
+    checkpoint: bool,
+    thinking: bool,
+    think_close: Option<u32>,
+    any_close: Option<u32>,
+    tool_open: Option<u32>,
+    tool_close: Option<u32>,
+    stream: Option<straydog_engine::text::Detokenizer<'t>>,
+    generated: usize,
+    first_text: Option<f64>,
+    decode_error: Option<Failure>,
+    read: (usize, usize),
+    guarding: bool,
+    guard: LoopGuard,
+    reply: Vec<u32>,
+    waiting: Vec<u32>,
+    sent: usize,
+    found_loop: Option<(usize, usize)>,
+    loops: usize,
+    loop_dropped: usize,
+    constraint: Option<Constraint>,
+    task: QwenTask,
+    first_metrics: Option<serde_json::Map<String, Value>>,
+}
+
+fn emit_qwen_live_token(
+    id: &str,
+    started: Instant,
+    generated: &mut usize,
+    first_text: &mut Option<f64>,
+    think_close: &mut Option<u32>,
+    any_close: Option<u32>,
+    stream: &mut Option<straydog_engine::text::Detokenizer<'_>>,
+    decode_error: &mut Option<Failure>,
+    output: &Output,
+    token: u32,
+) {
+    *generated += 1;
+    let Some(detok) = stream.as_mut() else { return };
+    match detok.push(token) {
+        Ok(delta) => {
+            let ended = *think_close == Some(token);
+            let delta = reply_text(delta, token, any_close);
+            if !delta.is_empty() {
+                first_text.get_or_insert_with(|| started.elapsed().as_secs_f64());
+                output.send(&json!({"id": id, "event": "delta", "content": delta, "tokens": *generated}));
+            }
+            if ended {
+                *think_close = None;
+                output.send(&json!({"id": id, "event": "reasoning_end", "tokens": *generated}));
+            }
+        }
+        Err(exc) => {
+            decode_error.get_or_insert_with(|| session_lost(exc.to_string()));
+        }
+    }
+}
+
+fn qwen_failure_event(id: &str, failure: Failure) -> Value {
+    let fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+    let mut event = json!({
+        "id": id,
+        "event": "error",
+        "message": failure.message.chars().take(500).collect::<String>(),
+        "fatal": fatal,
+    });
+    if let Some(kind) = failure.kind.filter(|_| !fatal) {
+        event["kind"] = kind.into();
+    }
+    event
+}
+
+fn start_qwen_active_task<'t>(
+    engine: &mut Engine,
+    text: &'t Text,
+    output: &Output,
+    q: QwenQueuedRun,
+) -> Result<Option<QwenActiveTask<'t>>, (String, Failure)> {
+    use pyjson::Value as Py;
+    let QwenQueuedRun { id, body, cancel, started, .. } = q;
+    if cancel.load(Ordering::SeqCst) {
+        let done = json!({
+            "id": id, "event": "done", "finish_reason": "cancelled",
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached_tokens": 0},
+            "gpu": gpu_info_or_null(engine.model.info(), "qwen_multi.cancel"),
+            "timings": {"encode_seconds": started.elapsed().as_secs_f64()},
+        });
+        output.send(&done);
+        return Ok(None);
+    }
+    let fail = |f: Failure| (id.clone(), f);
+    engine
+        .vram_ready()
+        .map_err(|message| fail(engine_lost(format!("{message}. Restart the worker before retrying."))))?;
+    engine.requests += 1;
+    engine
+        .more_vram(false, "request")
+        .map_err(|message| fail(engine_failed(message, "adjusting the GPU memory budget")))?;
+
+    let messages = body.get("messages").ok_or_else(|| fail(refused("'messages'")))?;
+    let (messages, images) = images::take(messages).map_err(|e| fail(refused(e)))?;
+    if !images.is_empty() {
+        if let Err(reason) = &engine.vision {
+            return Err(fail(refused(format!("this model reads no images: {reason}"))));
+        }
+        if engine.model.prefill_batch_size < 2 {
+            return Err(fail(refused("this model reads no images with a prefill batch of one token: raise --batch-size")));
+        }
+    }
+    let tools = body.get("tools").cloned().unwrap_or(Py::Null);
+    let thinking = body.get("thinking").is_some_and(Py::truthy);
+    let effort = match body.get("reasoning_effort") {
+        None => "medium",
+        Some(Py::Str(effort)) => effort.as_str(),
+        Some(_) => return Err(fail(refused("invalid Straydog reasoning effort"))),
+    };
+    let defuse = |own: &str, assistant: bool| text.defuse_own(own, assistant).into_owned();
+    let (messages_defused, tools_defused) = (chat::defuse_messages(&messages, &defuse), chat::defuse_tools(&tools, &defuse));
+    let prompt = if images.is_empty() {
+        engine.template.render(&messages_defused, &tools_defused, thinking, effort)
+    } else {
+        engine.template.render_parts(&messages_defused, &tools_defused, thinking, effort)
+    }
+    .map_err(|exc| fail(refused(exc.0)))?;
+    let unreasoned = thinking && matches!(body.get("reasoning"), Some(Py::Bool(false)));
+    let (prompt, thinking) = match unreasoned.then(|| reasoning_closed(&prompt)).flatten() {
+        Some(closed) => (closed, false),
+        None => (prompt, thinking),
+    };
+    let (ids, prepared, spans) = if images.is_empty() {
+        let ids = text.encode(&prompt).map_err(|e| fail(Failure::from(e)))?;
+        (ids, Vec::new(), Vec::new())
+    } else {
+        let pieces = images::pieces(&prompt, images.len()).map_err(|e| fail(refused(e)))?;
+        let kept_grid = |digest: &[u8; 32]| engine.encoded.iter().find(|(kept, _, _)| kept == digest).map(|&(_, _, grid)| grid);
+        let gone: Vec<[u8; 32]> = images
+            .iter()
+            .filter_map(|image| match image {
+                images::Taken::Held(digest) if kept_grid(digest).is_none() => Some(*digest),
+                _ => None,
+            })
+            .collect();
+        if !gone.is_empty() {
+            return Err(fail(not_held(&gone)));
+        }
+        let prepared: Vec<images::QwenImage> = images
+            .iter()
+            .map(|image| match image {
+                images::Taken::Held(digest) => Ok(images::known_qwen(*digest, kept_grid(digest).expect("a kept image"))),
+                images::Taken::Bytes(bytes) => {
+                    let digest = images::digest(bytes);
+                    match kept_grid(&digest) {
+                        Some(grid) => Ok(images::known_qwen(digest, grid)),
+                        None => images::prepare_qwen(bytes),
+                    }
+                }
+            })
+            .collect::<Result<_, _>>()
+            .map_err(|e| fail(refused(e)))?;
+        let (ids, spans) = images::qwen_ids(text, &pieces, &prepared).map_err(|e| fail(Failure::from(e)))?;
+        (ids, prepared, spans)
+    };
+    let encode_seconds = started.elapsed().as_secs_f64();
+    let context = engine.model.context;
+    let max_new = match body.get("max_tokens") {
+        None => 512,
+        Some(Py::Null) => context as i128 - ids.len() as i128,
+        Some(Py::Int(value)) => *value,
+        Some(_) => return Err(fail(refused("Straydog max_tokens must be an integer"))),
+    };
+    let checkpoint = match body.get("checkpoint") {
+        None => true,
+        Some(Py::Bool(value)) => *value,
+        Some(_) => return Err(fail(refused("Straydog checkpoint must be a boolean"))),
+    };
+    let temperature = match body.get("temperature") {
+        None => 0.0,
+        Some(Py::Int(value)) => *value as f64,
+        Some(Py::Float(value)) => *value,
+        Some(Py::Bool(value)) => f64::from(u8::from(*value)),
+        Some(_) => return Err(fail(refused("invalid Straydog temperature"))),
+    };
+    let number = |key: &str, neutral: f64| match body.get(key) {
+        None | Some(Py::Null) => Ok(neutral),
+        Some(Py::Int(value)) => Ok(*value as f64),
+        Some(Py::Float(value)) => Ok(*value),
+        Some(_) => Err(fail(refused(format!("invalid Straydog {key}")))),
+    };
+    let top_k = match body.get("top_k") {
+        None | Some(Py::Null) => 0,
+        Some(Py::Int(value)) if (0..=1_000_000).contains(value) => *value as usize,
+        Some(_) => return Err(fail(refused("invalid Straydog top_k"))),
+    };
+    let sampling = Sampling {
+        temperature,
+        top_k,
+        top_p: number("top_p", 1.0)?,
+        min_p: number("min_p", 0.0)?,
+        presence_penalty: number("presence_penalty", 0.0)?,
+    };
+    let seed = match body.get("seed") {
+        None => 0,
+        Some(Py::Int(value)) if *value >= 0 => *value as u64,
+        Some(_) => return Err(fail(refused("invalid Straydog seed"))),
+    };
+    let max_new = fitted_max_new(ids.len(), max_new, context);
+    if ids.is_empty() || max_new < 1 || max_new > context as i128 || ids.len() as i128 + max_new > context as i128 {
+        return Err(fail(refused("Straydog prompt plus output exceeds the allocated context")));
+    }
+    sampling.check().map_err(|e| fail(refused(e)))?;
+    let constraint = Constraint::from_request(body.get("constraint").unwrap_or(&Py::Null), text.token_bytes(), &END_TOKENS, thinking)
+        .map_err(|e| fail(refused(e)))?;
+    let constraint = Constraint::suppressing(constraint, body.get("suppress").unwrap_or(&Py::Null), text.token_bytes())
+        .map_err(|e| fail(refused(e)))?;
+    let image_started = Instant::now();
+    let image_rows = if spans.is_empty() {
+        Vec::new()
+    } else {
+        let Some(rows) = engine.image_rows(&prepared, &spans, &cancel).map_err(fail)? else {
+            let done = json!({
+                "id": id, "event": "done", "finish_reason": "cancelled",
+                "usage": {"prompt_tokens": ids.len(), "completion_tokens": 0, "total_tokens": ids.len(), "cached_tokens": 0},
+                "gpu": gpu_info_or_null(engine.model.info(), "qwen_multi.image_cancel"),
+                "timings": {"encode_seconds": encode_seconds, "images": spans.len()},
+            });
+            output.send(&done);
+            return Ok(None);
+        };
+        rows
+    };
+    let image_seconds = image_started.elapsed().as_secs_f64();
+    let turn = match &messages_defused {
+        Py::Array(items) => items.last().and_then(|last| last.get("role")).and_then(Py::as_str) != Some("tool"),
+        _ => true,
+    };
+    let max_new = max_new as usize;
+    let slot = match engine.model.acquire_slot(&ids) {
+        Ok(Some(slot)) => slot,
+        Ok(None) => return Err(fail(refused("no free S1 slot available"))),
+        Err(err) => return Err(fail(engine_failed(err, "acquire_slot"))),
+    };
+    if let Err(err) = engine.model.switch_slot(slot) {
+        let _ = engine.model.finish_slot(slot, false);
+        return Err(fail(engine_failed(err, "switch_slot")));
+    }
+    let _ = take_prefix(&mut engine.model, &ids);
+    let mut agreed = if spans.is_empty() {
+        let held = engine.model.held_slot(slot);
+        let sh = ids.iter().zip(held).take_while(|(a, b)| a == b).count();
+        let mut aligned = if sh < held.len() && sh < ids.len() {
+            let (count, at) = text.reach(held, &prompt);
+            if count > sh {
+                let mut kept = held[..count].to_vec();
+                kept.extend(text.encode(&prompt[at..]).unwrap_or_default());
+                kept
+            } else {
+                ids.clone()
+            }
+        } else {
+            ids.clone()
+        };
+        aligned = engine.model.agree_with_held_slot(slot, &aligned, &text.token_bytes());
+        if aligned.len() >= context {
+            ids.clone()
+        } else {
+            aligned
+        }
+    } else {
+        let aligned = engine.model.agree_with_held_slot(slot, &ids, &text.token_bytes());
+        if aligned.len() >= context { ids.clone() } else { aligned }
+    };
+    for kept in kept_tokens() {
+        if !agreed.starts_with(&kept) {
+            let aligned = engine.model.agree_with(&agreed, &kept, &text.token_bytes());
+            if aligned.len() > kept.len() && aligned.len() < context && aligned.starts_with(&kept) {
+                agreed = aligned;
+                break;
+            }
+        }
+    }
+    let (agreed, placed) = match images::spans_in(&spans, &ids, &agreed) {
+        Some(placed) => (agreed, placed),
+        None => (ids.clone(), spans.clone()),
+    };
+    let max_new = max_new.min(context - agreed.len());
+    let kept_seconds = take_kept(&mut engine.model, output, &id, &cancel, &agreed);
+    let image_spans: Vec<ImageSpan> = placed
+        .iter()
+        .map(|&(index, start)| ImageSpan {
+            start,
+            grid: prepared[index].grid,
+            rows: image_rows[index].clone().unwrap_or_default(),
+        })
+        .collect();
+    engine.model.set_images(image_spans.clone());
+    let task = match engine.model.start_task_on_slot(slot, &agreed, max_new, &sampling, seed, turn, checkpoint) {
+        Ok(task) => task,
+        Err(err) => {
+            let _ = engine.model.finish_slot(slot, false);
+            return Err(fail(engine_failed(err, "start_task_on_slot")));
+        }
+    };
+    let think_close = if thinking { text.added_token(THINK_CLOSE) } else { None };
+    let any_close = text.added_token(THINK_CLOSE);
+    let tool_open = text.added_token(TOOL_OPEN);
+    let tool_close = text.added_token(TOOL_CLOSE);
+    Ok(Some(QwenActiveTask {
+        id,
+        slot,
+        body,
+        cancel,
+        started,
+        encode_seconds,
+        image_seconds,
+        kept_seconds,
+        prompt_len: ids.len(),
+        image_count: spans.len(),
+        agreed,
+        image_spans,
+        max_new,
+        sampling,
+        seed,
+        checkpoint,
+        thinking,
+        think_close,
+        any_close,
+        tool_open,
+        tool_close,
+        stream: Some(text.stream()),
+        generated: 0,
+        first_text: None,
+        decode_error: None,
+        read: (0, 0),
+        guarding: loop_guarding(),
+        guard: LoopGuard::new(),
+        reply: Vec::new(),
+        waiting: Vec::new(),
+        sent: 0,
+        found_loop: None,
+        loops: 0,
+        loop_dropped: 0,
+        constraint,
+        task,
+        first_metrics: None,
+    }))
+}
+
+fn step_qwen_active_task(
+    engine: &mut Engine,
+    text: &Text,
+    output: &Output,
+    active: &mut QwenActiveTask<'_>,
+    budget: StepBudget,
+) -> Result<bool, Failure> {
+    if active.cancel.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    engine
+        .model
+        .switch_slot(active.slot)
+        .map_err(|e| engine_failed(e, "switch_slot"))?;
+    engine.model.set_images(active.image_spans.clone());
+
+    let token_bytes = text.token_bytes();
+    let looped_flag = AtomicBool::new(active.found_loop.is_some());
+    let cancel_ref = &active.cancel;
+    let stop = || cancel_ref.load(Ordering::SeqCst) || looped_flag.load(Ordering::SeqCst);
+    let (mut reasoning, mut in_tool) = reply_places(&active.reply, active.think_close, active.tool_open, active.tool_close);
+
+    let step_res = {
+        let QwenActiveTask {
+            ref id,
+            started,
+            ref mut think_close,
+            any_close,
+            tool_open,
+            tool_close,
+            ref mut stream,
+            ref mut generated,
+            ref mut first_text,
+            ref mut decode_error,
+            ref mut read,
+            guarding,
+            ref mut guard,
+            ref mut reply,
+            ref mut waiting,
+            ref mut sent,
+            ref mut found_loop,
+            ref mut constraint,
+            ref mut task,
+            ..
+        } = *active;
+        let reasoning_close = *think_close;
+        let mut on_progress = |done: usize, total: usize| {
+            *read = (done, total);
+            output.send(&json!({"id": id, "event": "progress", "done": done, "total": total}));
+        };
+        let mut on_token = |token: u32| {
+            if found_loop.is_some() || decode_error.is_some() {
+                return;
+            }
+            reply.push(token);
+            let bounds = if reasoning { loop_guard::REASONING } else { loop_guard::ANSWER };
+            let seen = guard.push(token, bounds, loop_guard::word(token_bytes.bytes_of(token)));
+            if Some(token) == reasoning_close {
+                reasoning = false;
+            }
+            if Some(token) == tool_open {
+                in_tool = true;
+            } else if Some(token) == tool_close {
+                in_tool = false;
+            }
+            match seen {
+                Seen::Loop { keep, period } if guarding && !in_tool => {
+                    *found_loop = Some((keep, period));
+                    looped_flag.store(true, Ordering::SeqCst);
+                }
+                Seen::Repeating if guarding && !in_tool => {
+                    waiting.push(token);
+                }
+                _ => {
+                    for waited in waiting.drain(..).chain([token]) {
+                        *sent += 1;
+                        emit_qwen_live_token(
+                            id, started, generated, first_text, think_close, any_close,
+                            stream, decode_error, output, waited,
+                        );
+                    }
+                }
+            }
+        };
+        task.step(&mut engine.model, budget, &stop, &mut on_progress, &mut on_token, constraint.as_mut())
+    };
+    if let Some(failure) = active.decode_error.take() {
+        return Err(failure);
+    }
+    let outcome = match step_res {
+        Ok(outcome) => outcome,
+        Err(message) => {
+            let failure = engine_failed(message, concat!(file!(), ":", line!(), " model.step"));
+            if failure.fatal {
+                eprintln!("Straydog failure place: {}", failure_place(active.read, active.generated, active.agreed.len(), &engine.model));
+            }
+            return Err(failure);
+        }
+    };
+    if let Some((keep, period)) = active.found_loop.take() {
+        if active.first_metrics.is_none() {
+            active.first_metrics = Some(active.task.take_metrics());
+        }
+        let cut = keep.max(active.sent);
+        let refused_tok = active.reply.get(cut).copied();
+        active.loops += 1;
+        active.loop_dropped += active.reply.len().saturating_sub(cut);
+        eprintln!(
+            "Straydog loop guard: a loop of {period}-token blocks from token {} of the reply; {} tokens let go{}",
+            keep.saturating_sub(period),
+            active.reply.len().saturating_sub(cut),
+            if active.loops == LOOPS_ENDING { ", the reply ends" } else { "" }
+        );
+        active.reply.truncate(cut);
+        active.waiting.clear();
+        active.guard.truncate(cut);
+        if active.loops == LOOPS_ENDING || cut >= active.max_new || active.cancel.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        use pyjson::Value as Py;
+        let rebuilt = Constraint::from_request(
+            active.body.get("constraint").unwrap_or(&Py::Null),
+            text.token_bytes(),
+            &END_TOKENS,
+            active.thinking,
+        )
+        .and_then(|held| Constraint::suppressing(held, active.body.get("suppress").unwrap_or(&Py::Null), text.token_bytes()))
+        .map_err(refused)?;
+        active.constraint = rebuilt;
+        if let Some(held) = active.constraint.as_mut() {
+            for &tok in &active.reply {
+                held.advance(tok);
+            }
+        }
+        if let Some(tok) = refused_tok {
+            let steps = (2 * period).max(32) as u32;
+            match active.constraint.as_mut() {
+                Some(held) => held.ban(tok, steps),
+                None => active.constraint = Some(Constraint::banning(text.token_bytes(), tok, steps)),
+            }
+        }
+        let next_prompt: Vec<u32> = active.agreed.iter().chain(&active.reply).copied().collect();
+        let remaining = active.max_new.saturating_sub(active.reply.len());
+        if remaining == 0 {
+            return Ok(false);
+        }
+        active.task = engine
+            .model
+            .start_task_on_slot(active.slot, &next_prompt, remaining, &active.sampling, active.seed, false, active.checkpoint)
+            .map_err(|e| engine_failed(e, "loop_restart"))?;
+        return Ok(true);
+    }
+    match outcome {
+        StepOutcome::Yield { .. } => Ok(true),
+        StepOutcome::Done => {
+            for waited in active.waiting.drain(..) {
+                active.sent += 1;
+                emit_qwen_live_token(
+                    &active.id, active.started, &mut active.generated, &mut active.first_text,
+                    &mut active.think_close, active.any_close, &mut active.stream, &mut active.decode_error,
+                    output, waited,
+                );
+            }
+            if let Some(failure) = active.decode_error.take() {
+                return Err(failure);
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn build_qwen_active_done(engine: &Engine, mut active: QwenActiveTask<'_>, output: &Output) -> Value {
+    if let Some(detok) = active.stream.take() {
+        if let Ok(rest) = detok.finish() {
+            if !rest.is_empty() {
+                output.send(&json!({"id": active.id, "event": "delta", "content": rest, "tokens": active.generated}));
+            }
+        }
+    }
+    let finish_reason = if active.cancel.load(Ordering::SeqCst) {
+        "cancelled"
+    } else if active.generated == active.max_new {
+        "length"
+    } else {
+        "stop"
+    };
+    let mut timings = active.first_metrics.take().unwrap_or_else(|| active.task.take_metrics());
+    timings.insert("encode_seconds".into(), json!(active.encode_seconds));
+    if active.image_count > 0 {
+        timings.insert("images".into(), json!(active.image_count));
+        timings.insert("image_seconds".into(), json!(active.image_seconds));
+    }
+    if let Some(seconds) = active.kept_seconds {
+        timings.insert("kept_seconds".into(), json!(seconds));
+    }
+    if active.loops > 0 {
+        timings.insert("loops".into(), json!(active.loops));
+        timings.insert("loop_dropped_tokens".into(), json!(active.loop_dropped));
+    }
+    timings.insert("first_text_seconds".into(), json!(active.first_text));
+    timings.insert("request_seconds".into(), json!(active.started.elapsed().as_secs_f64()));
+    let cached = timings.get("cached_tokens").and_then(Value::as_u64).unwrap_or(0);
+    json!({
+        "id": active.id,
+        "event": "done",
+        "finish_reason": finish_reason,
+        "usage": {
+            "prompt_tokens": active.prompt_len,
+            "completion_tokens": active.generated,
+            "total_tokens": active.prompt_len + active.generated,
+            "cached_tokens": cached,
+        },
+        "gpu": gpu_info_or_null(engine.model.info(), "qwen_multi.done"),
+        "overview": engine.model.overview(false),
+        "timings": timings,
+    })
+}
+
+/// Multi-slot `SessionPool` loop for `qwen4exp` (`Qwen3.8-Flash-Next` / `Qwen4-35B-A3B`) when
+/// `total_slots > 1`. Supports prefill slice preemption and round-robin decode timeslicing while
+/// preserving lock-free cancellation and immediate control command handling.
+fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output) -> Result<(), String> {
+    let tracker = JobTracker::new();
+    let (tx, rx) = mpsc::channel::<ServedCmd>();
+    let model_thread = {
+        let engine = Arc::clone(&engine);
+        let text = Arc::clone(&text);
+        let output = output.clone();
+        let tracker = Arc::clone(&tracker);
+        std::thread::Builder::new()
+            .name("straydog-model".into())
+            .spawn(move || {
+                let _panic_guard = ModelThreadGuard::new(Arc::clone(&tracker), output.clone());
+                let quantum = qwen_decode_quantum();
+                let mut deferred_cmds: VecDeque<ServedCmd> = VecDeque::new();
+                let mut queued_runs: VecDeque<QwenQueuedRun> = VecDeque::new();
+                let mut active_tasks: Vec<QwenActiveTask<'_>> = Vec::new();
+                let mut rr_cursor: usize = 0;
+
+                let handle_control = |cmd: ServedCmd| {
+                    match cmd {
+                        ServedCmd::WarmState { id } => {
+                            let mut eng = engine.lock().unwrap();
+                            match eng.warm_state() {
+                                Ok(state) => output.send(&json!({"id": id, "event": "warm_state", "state": state, "overview": eng.overview()})),
+                                Err(message) => output.send(&json!({"id": id, "event": "error", "message": message, "fatal": false})),
+                            }
+                        }
+                        ServedCmd::Warm(state) => {
+                            if let Err(message) = Engine::warm_in_background(&engine, &state) {
+                                eprintln!("Straydog cannot warm up: {message}");
+                            }
+                        }
+                        ServedCmd::PrefixState { id, digest } => {
+                            let state = engine.lock().unwrap().prefix_state(digest.as_deref());
+                            match state {
+                                Ok(Some((_, bytes))) if bytes.len() as u64 > crate::frames::BODY_LIMIT => {
+                                    output.send(&json!({"id": id, "event": "prefix_state", "bytes": 0, "reason": "too large"}));
+                                }
+                                Ok(Some((mut header, bytes))) => {
+                                    header["id"] = id.clone().into();
+                                    header["event"] = "prefix_state".into();
+                                    output.send_with_body(&header, bytes);
+                                }
+                                Ok(None) => output.send(&json!({"id": id, "event": "prefix_state", "bytes": 0})),
+                                Err(message) => output.send(&json!({"id": id, "event": "error", "message": message, "fatal": false})),
+                            }
+                        }
+                        ServedCmd::ConversationState { id, limit } => {
+                            let state = engine.lock().unwrap().conversation_state(limit);
+                            match state {
+                                Ok(Some((mut header, bytes))) => {
+                                    header["id"] = id.clone().into();
+                                    header["event"] = "conversation_state".into();
+                                    output.send_with_body(&header, bytes);
+                                }
+                                Ok(None) => output.send(&json!({"id": id, "event": "conversation_state", "bytes": 0, "reason": "the model holds no conversation to keep"})),
+                                Err(message) => output.send(&json!({"id": id, "event": "conversation_state", "bytes": 0, "reason": message})),
+                            }
+                        }
+                        ServedCmd::Chat { .. } => {}
+                    }
+                };
+
+                loop {
+                    if active_tasks.is_empty() && queued_runs.is_empty() && deferred_cmds.is_empty() {
+                        match rx.recv() {
+                            Ok(cmd) => deferred_cmds.push_back(cmd),
+                            Err(_) => break,
+                        }
+                    }
+                    while let Ok(pending) = rx.try_recv() {
+                        deferred_cmds.push_back(pending);
+                    }
+                    while matches!(deferred_cmds.front(), Some(ServedCmd::Chat { .. })) {
+                        if let Some(ServedCmd::Chat { id, body, cancel, started }) = deferred_cmds.pop_front() {
+                            let approx_max = match body.get("max_tokens") {
+                                Some(pyjson::Value::Int(v)) => (*v).clamp(1, 32768) as usize,
+                                _ => 512,
+                            };
+                            queued_runs.push_back(QwenQueuedRun {
+                                id,
+                                body,
+                                cancel,
+                                started,
+                                prompt_len: 0,
+                                max_new: approx_max,
+                            });
+                        }
+                    }
+                    // Sweep cancelled queued runs and admit into S1 slots up to `effective_parallel`.
+                    if !queued_runs.is_empty() {
+                        let mut keep = VecDeque::with_capacity(queued_runs.len());
+                        while let Some(q) = queued_runs.pop_front() {
+                            if q.cancel.load(Ordering::SeqCst) {
+                                tracker.finish(&q.id);
+                                output.send(&json!({
+                                    "id": q.id, "event": "done", "finish_reason": "cancelled",
+                                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached_tokens": 0},
+                                    "timings": {"encode_seconds": q.started.elapsed().as_secs_f64()},
+                                }));
+                            } else {
+                                keep.push_back(q);
+                            }
+                        }
+                        queued_runs = keep;
+                        while let Some(front) = queued_runs.front() {
+                            let expected = front.prompt_len.saturating_add(front.max_new);
+                            let adm = {
+                                let mut eng = engine.lock().unwrap();
+                                eng.model.admission_check(expected)
+                            };
+                            tracker.set_pressure_str(adm.pressure);
+                            tracker.set_effective_parallel(adm.effective_parallel);
+                            if active_tasks.len() >= adm.effective_parallel {
+                                break;
+                            }
+                            let q = queued_runs.pop_front().unwrap();
+                            let started_task = {
+                                let mut eng = engine.lock().unwrap();
+                                let _running = straydog_engine::banks::RequestRunning::begin();
+                                start_qwen_active_task(&mut eng, &text, &output, q)
+                            };
+                            match started_task {
+                                Ok(Some(task)) => active_tasks.push(task),
+                                Ok(None) => {}
+                                Err((id, failure)) => {
+                                    let fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+                                    tracker.finish(&id);
+                                    output.send(&qwen_failure_event(&id, failure));
+                                    if fatal {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Process any waiting non-Chat control command immediately at this safe boundary.
+                    if deferred_cmds.front().is_some_and(|c| !matches!(c, ServedCmd::Chat { .. })) {
+                        if let Some(cmd) = deferred_cmds.pop_front() {
+                            handle_control(cmd);
+                        }
+                        continue;
+                    }
+                    if active_tasks.is_empty() {
+                        continue;
+                    }
+                    rr_cursor %= active_tasks.len();
+                    let idx = rr_cursor;
+                    let budget = if active_tasks[idx].task.phase() == Some(StepPhase::Prefill) {
+                        StepBudget::Slice {
+                            prefill_passes: 1,
+                            decode_tokens: if active_tasks.len() > 1 { 1 } else { quantum },
+                        }
+                    } else {
+                        StepBudget::Tokens(quantum)
+                    };
+                    let outcome = {
+                        let mut eng = engine.lock().unwrap();
+                        let _running = straydog_engine::banks::RequestRunning::begin();
+                        step_qwen_active_task(&mut eng, &text, &output, &mut active_tasks[idx], budget)
+                    };
+                    match outcome {
+                        Ok(true) => {
+                            rr_cursor = idx + 1;
+                        }
+                        Ok(false) => {
+                            let finished = active_tasks.remove(idx);
+                            let keep = !finished.cancel.load(Ordering::SeqCst);
+                            let slot = finished.slot;
+                            let id = finished.id.clone();
+                            let (mut done, adm) = {
+                                let mut eng = engine.lock().unwrap();
+                                let done = build_qwen_active_done(&eng, finished, &output);
+                                let _ = eng.model.finish_slot(slot, keep);
+                                let adm = eng.model.admission_check(0);
+                                if active_tasks.is_empty() {
+                                    eng.after_request();
+                                }
+                                (done, adm)
+                            };
+                            tracker.set_pressure_str(adm.pressure);
+                            tracker.set_effective_parallel(adm.effective_parallel);
+                            done["pressure"] = adm.pressure.into();
+                            done["effective_parallel"] = adm.effective_parallel.into();
+                            tracker.finish(&id);
+                            output.send(&done);
+                            if !active_tasks.is_empty() {
+                                rr_cursor = idx % active_tasks.len();
+                            } else {
+                                rr_cursor = 0;
+                            }
+                        }
+                        Err(failure) => {
+                            let failed = active_tasks.remove(idx);
+                            let slot = failed.slot;
+                            let id = failed.id;
+                            let mut fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+                            {
+                                let mut eng = engine.lock().unwrap();
+                                if let Err(exc) = eng.model.finish_slot(slot, false) {
+                                    eprintln!("Straydog could not release slot {slot} after failed generation: {exc}");
+                                    fatal = true;
+                                }
+                                let adm = eng.model.admission_check(0);
+                                tracker.set_pressure_str(adm.pressure);
+                                tracker.set_effective_parallel(adm.effective_parallel);
+                            }
+                            tracker.finish(&id);
+                            output.send(&qwen_failure_event(&id, failure));
+                            if fatal {
+                                return;
+                            }
+                            if !active_tasks.is_empty() {
+                                rr_cursor = idx % active_tasks.len();
+                            } else {
+                                rr_cursor = 0;
                             }
                         }
                     }
