@@ -931,6 +931,9 @@ impl DFlashDrafter {
                 let replayed = Backend::graph_run_all(&mut gpus, key)?;
                 if !replayed {
                     self.run_ingest_body(shards, linked, part_linked, tap_off, keep, half)?;
+                    // Re-arm capture if backend cleared graphs (e.g. after weight repack).
+                    self.e2_ingest_graphs.insert(key, 2);
+                    self.e2_ingest_captured = self.e2_ingest_captured.saturating_sub(1);
                 }
             } else if state >= 2 && self.e2_ingest_captured < MAX_E2_INGEST_GRAPHS {
                 // Capture only shapes seen at least twice so one-off tail lengths never consume graph slots (P1-3).

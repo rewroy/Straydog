@@ -2239,6 +2239,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     let replayed = Backend::graph_run_all(&mut gpus, key)?;
                     if !replayed {
                         self.run_body_batched(&specs, total_rows)?;
+                        // Re-arm capture if backend cleared graphs (e.g. after weight repack).
+                        self.e2_graphs.insert(key, 2);
+                        self.e2_graphs_captured = self.e2_graphs_captured.saturating_sub(1);
                     }
                 } else if state >= 2 && self.e2_graphs_captured < MAX_E2_GRAPHS {
                     let mut begun = 0usize;
