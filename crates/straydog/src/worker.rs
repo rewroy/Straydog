@@ -3128,6 +3128,7 @@ fn step_qwen_active_task(
     output: &Output,
     active: &mut QwenActiveTask<'_>,
     budget: StepBudget,
+    has_waiters: &dyn Fn() -> bool,
 ) -> Result<bool, Failure> {
     if active.cancel.load(Ordering::SeqCst) {
         return Ok(false);
@@ -3206,7 +3207,7 @@ fn step_qwen_active_task(
                 }
             }
         };
-        task.step(&mut engine.model, budget, &stop, &mut on_progress, &mut on_token, constraint.as_mut())
+        task.step(&mut engine.model, budget, &stop, has_waiters, &mut on_progress, &mut on_token, constraint.as_mut())
     };
     if let Some(failure) = active.decode_error.take() {
         return Err(failure);
@@ -3631,10 +3632,12 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                     } else {
                         StepBudget::Tokens(adaptive_quantum)
                     };
+                    let active_now = active_tasks.len();
+                    let has_waiters = || tracker.active_count() > active_now;
                     let outcome = {
                         let mut eng = engine.lock().unwrap();
                         let _running = straydog_engine::banks::RequestRunning::begin();
-                        step_qwen_active_task(&mut eng, &text, &output, &mut active_tasks[idx], budget)
+                        step_qwen_active_task(&mut eng, &text, &output, &mut active_tasks[idx], budget, &has_waiters)
                     };
                     match outcome {
                         Ok(true) => {

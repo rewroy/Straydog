@@ -800,6 +800,15 @@ impl Model {
     /// recurrence in chunks of tokens on every device (the same sums in another order), a shorter read token by token.
     pub(super) fn prefill(&mut self, tokens: &[u32], position: usize, plan: &[(usize, Vec<&'static str>)],
                cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(usize, usize)) -> Result<Option<Option<Vec<f32>>>> {
+        self.prefill_preemptible(tokens, position, plan, cancelled, None, progress)
+    }
+
+    /// Same as [`Model::prefill`], with an optional `preempt` predicate checked between batches
+    /// (after at least one batch has committed and any checkpoint at that boundary has been saved).
+    /// When `preempt` returns `true` before the final batch, returns `Ok(None)` cleanly with
+    /// `self.history.len()` advanced to the last completed batch boundary.
+    pub(super) fn prefill_preemptible(&mut self, tokens: &[u32], position: usize, plan: &[(usize, Vec<&'static str>)],
+               cancelled: &dyn Fn() -> bool, preempt: Option<&dyn Fn() -> bool>, progress: &mut dyn FnMut(usize, usize)) -> Result<Option<Option<Vec<f32>>>> {
         let new_tokens = tokens.len().saturating_sub(position);
         self.group.prompt_scan(new_tokens >= self.chunked_scan_from, new_tokens >= self.hc_fused_from)?;
         // (Windows: a read's experts are copied from the mapping where the banks' pages may stay in the working set: layer_bank::mapped_copies)
@@ -810,7 +819,7 @@ impl Model {
             for cpu in self.cpu.iter().chain(self.cpu_second.iter()) { cpu.gather_mapped(on)?; }
             on
         };
-        let output = self.prefill_read(tokens, position, plan, cancelled, progress);
+        let output = self.prefill_read(tokens, position, plan, cancelled, preempt, progress);
         if self.partial && new_tokens >= crate::layer_bank::WARMING_TOKENS && output.is_ok() {
             crate::layer_bank::WARM.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -826,7 +835,7 @@ impl Model {
 
     #[allow(clippy::type_complexity)]
     pub(super) fn prefill_read(&mut self, tokens: &[u32], position: usize, plan: &[(usize, Vec<&'static str>)],
-                    cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(usize, usize)) -> Result<Option<Option<Vec<f32>>>> {
+                    cancelled: &dyn Fn() -> bool, preempt: Option<&dyn Fn() -> bool>, progress: &mut dyn FnMut(usize, usize)) -> Result<Option<Option<Vec<f32>>>> {
         // A long prompt's batches take the slots' VRAM until its end, however it ends.
         let mut batch = self.prefill_batch_size;
         // (a pass over an image's rows is one of at least two)
@@ -906,7 +915,7 @@ impl Model {
             }
             None => { self.last_metrics.insert("prefill_batch_rows".into(), json!(batch)); }
         }
-        let output = self.prefill_batches(tokens, position, plan, batch, empty_before_prepare, cancelled, progress);
+        let output = self.prefill_batches(tokens, position, plan, batch, empty_before_prepare, cancelled, preempt, progress);
         (self.prepared, self.prepare_next) = (None, None);
         let restoring = Instant::now();
         let restored = if long { self.end_long_prefill() } else { Ok(()) };
@@ -1854,7 +1863,8 @@ impl Model {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prefill_batches(&mut self, tokens: &[u32], mut position: usize, plan: &[(usize, Vec<&'static str>)], batch: usize,
-                       empty_before_prepare: bool, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(usize, usize)) -> Result<Option<Option<Vec<f32>>>> {
+                       empty_before_prepare: bool, cancelled: &dyn Fn() -> bool, preempt: Option<&dyn Fn() -> bool>,
+                       progress: &mut dyn FnMut(usize, usize)) -> Result<Option<Option<Vec<f32>>>> {
         let mut output = None;
         let beginning = position;
         let mut fill_empty_slots = if self.partial && !self.deferred && tokens.len() - position > batch {
@@ -1877,10 +1887,13 @@ impl Model {
                 if cancelled() {
                     return Ok(None);
                 }
+                if position > beginning && preempt.is_some_and(|p| p()) {
+                    return Ok(None);
+                }
                 if !fill_empty_slots && !declined && self.history.len() == position {
                     // (eligibility first: where the overlap cannot be taken the list of what remains is not built at each step)
                     if let Some(overlapped) = overlap_segment(eligible, position, stop, batch) {
-                        match self.prefill_overlapped(tokens, &overlapped, batch, cancelled, progress)? {
+                        match self.prefill_overlapped(tokens, &overlapped, batch, cancelled, preempt, progress)? {
                             Overlapped::Cancelled => return Ok(None),
                             Overlapped::Declined => declined = true,
                             Overlapped::Read(logits) => {
@@ -1999,9 +2012,9 @@ impl Model {
     /// holds meanwhile differs. The caller drains it (this returns after the second device has finished every batch) where the serial code must
     /// run: a checkpoint, the end of the read, a cancellation. The rows between the devices travel in two buffers made once for the segment and
     /// handed back and forth. Where the buffers cannot be had the read is declined and the caller reads serially.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub(super) fn prefill_overlapped(&mut self, tokens: &[u32], batches: &[(usize, usize)], batch: usize, cancelled: &dyn Fn() -> bool,
-                          progress: &mut dyn FnMut(usize, usize)) -> Result<Overlapped> {
+                          preempt: Option<&dyn Fn() -> bool>, progress: &mut dyn FnMut(usize, usize)) -> Result<Overlapped> {
         let (position, stop) = (batches[0].0, batches[batches.len() - 1].1);
         if stop > self.context || tokens[position..stop].iter().any(|token| *token as usize >= VOCABULARY) {
             return Err("Straydog token or context is out of range".into());
@@ -2095,7 +2108,7 @@ impl Model {
                 }
             });
             for &(start, end) in batches {
-                if cancelled() {
+                if cancelled() || (dispatched > position && preempt.is_some_and(|p| p())) {
                     cut = true;
                     break;
                 }

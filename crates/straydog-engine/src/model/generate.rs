@@ -1391,12 +1391,16 @@ impl QwenTask {
     }
 
     /// Advance this task by at most `budget`, switching GPU state to `self.slot` first.
+    /// `has_waiters` is checked between prefill batches so a solo long prefill stays 100%
+    /// pipelined when no other request is waiting, yet yields at the very next batch boundary
+    /// as soon as another request arrives.
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
         model: &mut Model,
         budget: StepBudget,
         cancelled: &dyn Fn() -> bool,
+        has_waiters: &dyn Fn() -> bool,
         progress: &mut dyn FnMut(usize, usize),
         emit: &mut dyn FnMut(u32),
         mut constraint: Option<&mut Constraint>,
@@ -1430,6 +1434,7 @@ impl QwenTask {
             token_limit,
             yield_before_decode,
             cancelled,
+            has_waiters,
             progress,
             emit,
             constraint.as_deref_mut(),
@@ -1455,11 +1460,11 @@ impl QwenTask {
         token_limit: Option<usize>,
         yield_before_decode: bool,
         cancelled: &dyn Fn() -> bool,
+        has_waiters: &dyn Fn() -> bool,
         progress: &mut dyn FnMut(usize, usize),
         emit: &mut dyn FnMut(u32),
         mut constraint: Option<&mut Constraint>,
     ) -> Result<StepOutcome> {
-        let mut prefill_slices_used = 0usize;
         loop {
             match std::mem::replace(&mut self.stage, QwenTaskStage::Done) {
                 QwenTaskStage::Prefill(mut prefill) => {
@@ -1467,57 +1472,35 @@ impl QwenTask {
                         self.stage = QwenTaskStage::Done;
                         return Ok(StepOutcome::Done);
                     }
-                    let slice_max = (model.prefill_batch_size * 4).max(4096);
                     let remaining = prefill.tokens.len().saturating_sub(prefill.fed);
-                    let can_chunk = prefill_pass_limit.is_some()
-                        && remaining > slice_max
-                        && model.images.is_empty();
-                    let chunk_end = if can_chunk {
-                        let mut end = (prefill.fed + slice_max).min(prefill.tokens.len() - 1) / 4 * 4;
-                        // Avoid cutting inside any checkpoint's CAPTURE_TAIL window.
-                        for &(cp_pos, _) in &prefill.plan {
-                            if cp_pos > prefill.fed && end > cp_pos && end < cp_pos + CAPTURE_TAIL {
-                                end = cp_pos;
-                            }
-                        }
-                        if end <= prefill.fed {
-                            prefill.tokens.len()
-                        } else {
-                            end
-                        }
-                    } else {
-                        prefill.tokens.len()
-                    };
-                    let is_final = chunk_end >= prefill.tokens.len();
-                    let slice_plan: Vec<(usize, Vec<&'static str>)> = prefill
-                        .plan
-                        .iter()
-                        .filter(|(pos, _)| *pos > prefill.fed && *pos <= chunk_end)
-                        .cloned()
-                        .collect();
                     let began = Instant::now();
-                    if prefill.fed < chunk_end {
+                    if prefill.fed < prefill.tokens.len() {
                         model.prefetch_ple(
                             &prefill.tokens[..prefill.fed],
-                            &prefill.tokens[prefill.fed..(prefill.fed + 2 * 4096).min(chunk_end)],
+                            &prefill.tokens[prefill.fed..(prefill.fed + 2 * 4096).min(prefill.tokens.len())],
                         )?;
                     }
                     let total_tokens = prefill.tokens.len();
                     let mut scaled_progress = |done: usize, _slice_total: usize| {
                         progress(done.min(total_tokens), total_tokens);
                     };
-                    // Use pipelined_prefill on unsplit single-call prefills for N=1 parity (P1-7).
-                    let pipelined = is_final && model.pipelined_prefill(chunk_end.saturating_sub(prefill.fed))?;
+                    // Preempt between batches whenever another slot/waiter needs the GPU:
+                    // - When `prefill_pass_limit` is `Some` (concurrent mode), yield after 1 batch (~0.5s).
+                    // - When solo (`prefill_pass_limit` is `None`), keep 100% continuous pipelined
+                    //   prefill unless `has_waiters()` flips true mid-prefill.
+                    let preempt = || prefill_pass_limit.is_some() || has_waiters();
+                    let pipelined = model.pipelined_prefill(remaining)?;
                     if pipelined {
                         model.group.prefill_defer(true)?;
                         model.deferred = true;
                         model.mtp_kept = 0;
                     }
-                    let prefilled = model.prefill(
-                        &prefill.tokens[..chunk_end],
+                    let prefilled = model.prefill_preemptible(
+                        &prefill.tokens,
                         prefill.fed,
-                        &slice_plan,
+                        &prefill.plan,
                         cancelled,
+                        Some(&preempt),
                         &mut scaled_progress,
                     );
                     if pipelined {
@@ -1535,21 +1518,17 @@ impl QwenTask {
                     let out = prefilled?;
                     prefill.prefill_seconds += began.elapsed().as_secs_f64();
                     prefill.fed = model.history.len();
-                    // Drop already-executed checkpoints from future slices (P2-1).
-                    prefill.plan.retain(|(pos, _)| *pos > prefill.fed);
-                    prefill_slices_used += 1;
 
                     let Some(maybe_logits) = out else {
-                        self.stage = QwenTaskStage::Done;
-                        return Ok(StepOutcome::Done);
-                    };
-                    if !is_final {
-                        self.stage = QwenTaskStage::Prefill(prefill);
-                        if prefill_pass_limit.is_some_and(|lim| prefill_slices_used >= lim) {
-                            return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+                        if cancelled() || prefill.fed >= prefill.tokens.len() {
+                            self.stage = QwenTaskStage::Done;
+                            return Ok(StepOutcome::Done);
                         }
-                        continue;
-                    }
+                        // Drop already-executed checkpoints before resuming on the next slice (P2-1).
+                        prefill.plan.retain(|(pos, _)| *pos > prefill.fed);
+                        self.stage = QwenTaskStage::Prefill(prefill);
+                        return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+                    };
                     if let Some((root, _)) = prefill.plan.iter().rev().find(|(_, kinds)| kinds.contains(&"root")) {
                         model.last_metrics.insert("root_checkpoint".into(), json!(root));
                         model.last_metrics.insert("root_digest".into(), json!(crate::prefix::tokens_digest(&prefill.tokens[..*root])));
