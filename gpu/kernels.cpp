@@ -1021,6 +1021,21 @@ int sd_output_head(void* handle,void* const* pointers,const int* kinds,uint64_t 
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
+int sd_output_head_z(void* handle,void* const* pointers,const int* kinds,uint64_t steps,uint64_t vocabulary,
+                     const float* input,int32_t* tokens,uint64_t top,float* best,float inv_temp,float* z_out,
+                     uint64_t layer,float* rows) {
+    try {
+        if (!pointers || !kinds || !top || top > head_top_max || !best || !z_out || (!input && !rows))
+            throw std::runtime_error("invalid Straydog output head");
+        Device& d=device(handle);
+        with_qwen_model(d.qwen_model,[&](auto m) {
+            using M=decltype(m);
+            output_head<M>(d,pointers,kinds,size_t(steps),size_t(vocabulary),input,tokens,nullptr,nullptr,head_source<M>(d,input,layer),
+                           unsigned(top),best,input ? nullptr : rows,0,false,nullptr,0,nullptr,inv_temp,z_out);
+        });
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
 // The head with rows [0, split) evaluated by the linked peer from its copy `peer_head`.
 int sd_output_head_split(void* handle,void* const* pointers,const int* kinds,uint64_t steps,uint64_t vocabulary,
                          uint64_t split,void* peer_head,const float* input,int32_t* tokens,float* logits,
@@ -1042,6 +1057,30 @@ int sd_output_head_split(void* handle,void* const* pointers,const int* kinds,uin
             output_head_split<M>(d,pointers,kinds,size_t(steps),size_t(vocabulary),size_t(split),peer_head,input,
                                  tokens,logits,confidence,head_source<M>(d,input,layer),unsigned(top),best,input ? nullptr : rows,
                                  HeadRows{},false,peer_rows ? peer_hc : nullptr,peer_rows);
+        });
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
+int sd_output_head_split_z(void* handle,void* const* pointers,const int* kinds,uint64_t steps,uint64_t vocabulary,
+                           uint64_t split,void* peer_head,const float* input,int32_t* tokens,
+                           uint64_t top,float* best,float inv_temp,float* z_out,uint64_t layer,float* rows,void* const* peer_hc) {
+    try {
+        if (!pointers || !kinds || !top || top > head_top_max || !best || !z_out || (!input && !rows))
+            throw std::runtime_error("invalid Straydog output head");
+        Device& d=device(handle);
+        with_qwen_model(d.qwen_model,[&](auto m) {
+            using M=decltype(m);
+            const float* peer_rows=nullptr;
+            if (peer_hc && !input && d.link.peer) {
+                auto own=d.decoder.find(size_t(layer));
+                auto other=d.link.peer->decoder.find(size_t(layer));
+                if (own!=d.decoder.end() && other!=d.link.peer->decoder.end() && own->second.parts==2 && other->second.parts==2 &&
+                    own->second.verified==steps && other->second.verified==steps)
+                    peer_rows=verify_layout<M>(other->second.workspace).hidden;
+            }
+            output_head_split<M>(d,pointers,kinds,size_t(steps),size_t(vocabulary),size_t(split),peer_head,input,
+                                 tokens,nullptr,nullptr,head_source<M>(d,input,layer),unsigned(top),best,input ? nullptr : rows,
+                                 HeadRows{},false,peer_rows ? peer_hc : nullptr,peer_rows,inv_temp,z_out);
         });
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }

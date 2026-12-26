@@ -1668,6 +1668,29 @@ pub fn draw_top(row: &[(f32, u32)], sampling: &Sampling, rng: &mut Rng) -> (u32,
     (proposal.draw(rng), proposal.probability(row[0].1) as f32)
 }
 
+/// Sparse proposal distribution `(token, probability)` matching [`draw_top`] over a drafter's
+/// top candidate `(logit, token)` pairs, for exact speculative acceptance (`try_accept_top_p_sparse`
+/// / `accept_sparse`). Returns `None` if `row` is empty or the distribution cannot be represented sparsely.
+pub fn sparse_proposal(row: &[(f32, u32)], sampling: &Sampling) -> Option<Vec<(u32, f64)>> {
+    if row.is_empty() {
+        return None;
+    }
+    if sampling.temperature == 0.0 {
+        return Some(vec![(row[0].1, 1.0)]);
+    }
+    match cut(row.iter().map(|&(logit, token)| (f64::from(logit), token)).collect(), sampling) {
+        Distribution::Sparse(pairs) if !pairs.is_empty() => {
+            let total: f64 = pairs.iter().map(|&(_, w)| w).sum();
+            if total.is_finite() && total > 0.0 {
+                Some(pairs.into_iter().map(|(t, w)| (t, w / total)).collect())
+            } else {
+                Some(vec![(row[0].1, 1.0)])
+            }
+        }
+        _ => None,
+    }
+}
+
 /// [`Constraint::accept_rows`]'s accept rule over raw top rows filtered by `row_allows(row_index, token)`.
 /// Proves every row's filtered top-k (or greedy winner) is complete against all unread tokens before drawing
 /// or mutating `generated` / `rng`; returns `None` to fall back to whole logits without side effects.
@@ -3686,5 +3709,77 @@ mod tests {
         assert!(try_accept_tree_top_p(&tokens, &children, &topp, &bad_totals, vocab, &samp_p, &mut g_test, &mut r_test).is_none());
         assert_eq!(g_test.0, g_before.0);
         assert_eq!(r_test.random().to_bits(), r_ref.random().to_bits());
+    }
+
+    #[test]
+    fn sparse_proposal_matches_draw_top_and_top_p_sparse_matches_full() {
+        let vocab = 64usize;
+        let sampling = Sampling { temperature: 0.85, top_k: 0, top_p: 0.95, min_p: 0.01, presence_penalty: 0.0 };
+        let prop0 = vec![(5.2f32, 3u32), (4.7, 9), (4.1, 14), (2.0, 21), (-1.0, 30)];
+        let prop1 = vec![(6.0f32, 7u32), (5.5, 2), (3.9, 11), (1.2, 18), (-2.0, 40)];
+
+        // Verify sparse_proposal matches draw_top's cut distribution exactly.
+        let sp0 = sparse_proposal(&prop0, &sampling).unwrap();
+        let sp1 = sparse_proposal(&prop1, &sampling).unwrap();
+        assert!((sp0.iter().map(|&(_, p)| p).sum::<f64>() - 1.0).abs() < 1e-12);
+        assert!(sparse_proposal(&[], &sampling).is_none());
+        assert_eq!(sparse_proposal(&prop0, &Sampling::GREEDY), Some(vec![(3, 1.0)]));
+
+        let mut rng_a = Rng::new(42);
+        let mut rng_b = Rng::new(42);
+        let (tok_a, top_prob) = draw_top(&prop0, &sampling, &mut rng_a);
+        let tok_b = Distribution::Sparse(sp0.clone()).draw(&mut rng_b);
+        assert_eq!(tok_a, tok_b);
+        assert!((f64::from(top_prob) - sp0[0].1).abs() < 1e-6);
+
+        // Build 3 target rows (2 draft positions + 1 bonus) and compare try_accept_top_p_sparse vs accept_sparse.
+        let mut flat = vec![-20.0f32; 3 * vocab];
+        let specs = [
+            vec![(3usize, 5.0f32), (9, 4.8), (14, 3.6), (5, 2.5)],
+            vec![(7, 5.4), (2, 5.1), (11, 3.2), (12, 2.0)],
+            vec![(19, 6.2), (4, 4.9), (8, 3.4)],
+        ];
+        let mut top_rows = Vec::new();
+        let mut totals = Vec::new();
+        let read_k = sampling.target_read_top_p().unwrap().min(vocab);
+        for (r, spec) in specs.iter().enumerate() {
+            for &(tok, val) in spec {
+                flat[r * vocab + tok] = val;
+            }
+            let row = &flat[r * vocab..(r + 1) * vocab];
+            let mut pairs: Vec<(f32, u32)> = row.iter().enumerate().map(|(i, &v)| (v, i as u32)).collect();
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            let peak = f64::from(pairs[0].0);
+            let z: f64 = row.iter().map(|&v| ((f64::from(v) - peak) / sampling.temperature).exp()).sum();
+            pairs.truncate(read_k);
+            top_rows.push(pairs);
+            totals.push(z);
+        }
+
+        let drafts = [3u32, 7u32];
+        let sparse = vec![sp0, sp1];
+        for seed in 1..=30u64 {
+            let mut g1 = Generated::new(vocab);
+            let mut g2 = Generated::new(vocab);
+            let mut r1 = Rng::new(seed);
+            let mut r2 = Rng::new(seed);
+            let fast = try_accept_top_p_sparse(&drafts, &sparse, &top_rows, &totals, vocab, &sampling, &mut g1, &mut r1).unwrap();
+            let full = accept_sparse(&drafts, &sparse, &flat, vocab, &sampling, &mut g2, &mut r2);
+            assert_eq!(fast, full, "seed={seed}");
+            assert_eq!(g1.0, g2.0);
+            assert_eq!(r1.random().to_bits(), r2.random().to_bits());
+        }
+
+        // NaN total must return None without touching rng or generated.
+        let mut bad_totals = totals.clone();
+        bad_totals[1] = f64::NAN;
+        let mut g_ref = Generated::new(vocab);
+        g_ref.insert(1);
+        let mut g_chk = g_ref.clone();
+        let mut r_ref = Rng::new(123);
+        let mut r_chk = r_ref.clone();
+        assert!(try_accept_top_p_sparse(&drafts, &sparse, &top_rows, &bad_totals, vocab, &sampling, &mut g_chk, &mut r_chk).is_none());
+        assert_eq!(g_chk.0, g_ref.0);
+        assert_eq!(r_chk.random().to_bits(), r_ref.random().to_bits());
     }
 }

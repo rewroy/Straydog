@@ -818,6 +818,65 @@ void row_exp_sum(Device& d, const float* values, size_t rows, size_t count, size
     row_exp_sum_chunks<<<dim3(argmax_chunks, unsigned(rows)),256,0,d.stream>>>(values, count, stride, chosen, scratch);
     row_exp_sum_finish<<<unsigned(rows),32,0,d.stream>>>(values, stride, chosen, scratch, result);
 }
+// Temperature-scaled partition sum per row: (peak_logit, sum_j exp((logit_j - peak_logit) * inv_temp))
+// stored as two floats at result[2 * row]. Reads `inv_temp` from device memory (`inv_temp_dev`) when non-null
+// so CUDA graph replays remain temperature-agnostic; otherwise uses scalar `inv_temp`.
+__global__ void row_exp_sum_temp_chunks(const float* values, size_t count, size_t stride, const int32_t* chosen,
+                                        float inv_temp_val, const float* inv_temp_dev, float* sums) { SD_KERNEL_ACQUIRE;
+    const float* row = values + size_t(blockIdx.y) * stride;
+    const float inv_temp = inv_temp_dev ? *inv_temp_dev : inv_temp_val;
+    const int32_t pick = chosen[blockIdx.y];
+    const float best = (pick >= 0 && size_t(pick) < count) ? row[pick] : NAN;
+    const size_t per = (count + argmax_chunks - 1) / argmax_chunks, first = blockIdx.x * per, last = std::min(count, first + per);
+    float sum = isfinite(best) ? 0.0f : NAN;
+    if (isfinite(best)) {
+        for (size_t i = first + threadIdx.x; i < last; i += blockDim.x) {
+            const float v = row[i];
+            if (isnan(v) || v > best) { sum = NAN; break; }
+            sum += expf((v - best) * inv_temp);
+        }
+    }
+    __shared__ float shared[256];
+    shared[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned offset = 128; offset; offset /= 2) {
+        if (threadIdx.x < offset) shared[threadIdx.x] += shared[threadIdx.x + offset];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) sums[blockIdx.y * argmax_chunks + blockIdx.x] = shared[0];
+}
+__global__ void row_exp_sum_temp_finish(const float* values, size_t count, size_t stride, const int32_t* chosen, const float* sums, float* result) { SD_KERNEL_ACQUIRE;
+    if (threadIdx.x) return;
+    double sum = 0.0;
+    for (unsigned i = 0; i < argmax_chunks; ++i) sum += double(sums[blockIdx.x * argmax_chunks + i]);
+    const int32_t pick = chosen[blockIdx.x];
+    const float best = (pick >= 0 && size_t(pick) < count) ? values[size_t(blockIdx.x) * stride + pick] : NAN;
+    result[2 * blockIdx.x] = best;
+    result[2 * blockIdx.x + 1] = (isfinite(best) && isfinite(sum) && sum > 0.0) ? float(sum) : NAN;
+}
+void row_exp_sum_temp(Device& d, const float* values, size_t rows, size_t count, size_t stride, const int32_t* chosen,
+                      float inv_temp_val, const float* inv_temp_dev, float* scratch, float* result) {
+    row_exp_sum_temp_chunks<<<dim3(argmax_chunks, unsigned(rows)),256,0,d.stream>>>(values, count, stride, chosen, inv_temp_val, inv_temp_dev, scratch);
+    row_exp_sum_temp_finish<<<unsigned(rows),32,0,d.stream>>>(values, count, stride, chosen, scratch, result);
+}
+// Merge per-shard (peak_logit, z_sum) pairs into global softmax partition sum Z at temperature `inv_temp` (in FP64).
+__global__ void head_z_merge(const float* own, const float* other, size_t steps, float inv_temp_val, const float* inv_temp_dev, float* result) { SD_KERNEL_ACQUIRE;
+    const size_t row = threadIdx.x;
+    if (row >= steps) return;
+    const double inv_temp = double(inv_temp_dev ? *inv_temp_dev : inv_temp_val);
+    const double m0 = double(own[2 * row]), z0 = double(own[2 * row + 1]);
+    double total = z0;
+    if (other) {
+        const double m1 = double(other[2 * row]), z1 = double(other[2 * row + 1]);
+        const double mg = fmax(m0, m1);
+        total = (isfinite(m0) && isfinite(m1) && isfinite(z0) && isfinite(z1))
+            ? (z0 * exp((m0 - mg) * inv_temp) + z1 * exp((m1 - mg) * inv_temp))
+            : double(NAN);
+    } else if (!isfinite(m0) || !isfinite(z0)) {
+        total = double(NAN);
+    }
+    result[row] = (isfinite(total) && total > 0.0) ? float(total) : NAN;
+}
 // The `top` greatest of each row of `count` values, the lower index first on a tie (the order of sampling's candidates: a draw
 // among them is the draw among the whole row's when its cut keeps at most `top`), as (value, index) pairs most likely
 // first: every chunk's `top` (argmax_chunks blocks a row), then one block a row the chunks'. A wave takes its share's `top`
@@ -1387,7 +1446,8 @@ template<class M>
 void output_head(Device& d, void* const* pointers, const int* kinds, size_t steps, size_t vocabulary,
                  const float* input, int32_t* tokens, float* logits, float* confidence, const float* source = nullptr,
                  unsigned top_count = 0, float* best = nullptr, float* rows_out = nullptr, size_t allocated = 0,
-                 bool draft_timing = false, const uint8_t* extras = nullptr, size_t extra_count = 0, const int32_t* extra_tokens = nullptr) {
+                 bool draft_timing = false, const uint8_t* extras = nullptr, size_t extra_count = 0, const int32_t* extra_tokens = nullptr,
+                 float inv_temp = 0.0f, float* z_out = nullptr) {
     constexpr size_t H = M::hidden, S = 4 * M::hidden;
 #if !defined(__HIPCC__)
     // Bucket extra rows to 1024-row steps on CUDA so growing dynamic draft vocabulary tokens does not
@@ -1400,9 +1460,13 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
     const size_t extra_read = extra_count;
 #endif
     const size_t read = vocabulary + extra_read;
+    const bool want_z = z_out != nullptr;
     if (!steps || steps > verify_max || (!input && !source) || !tokens || !vocabulary || steps * read > d.output_capacity ||
         steps * (S + H + 4) + 2 * verify_max * argmax_chunks + 4 * verify_max + head_top_floats > d.input_capacity ||
-        top_count > head_top_max || (top_count && !best) || (extra_count && (!extras || !extra_tokens || logits)))
+        top_count > head_top_max || (top_count && !best) || (extra_count && (!extras || !extra_tokens || logits)) ||
+        extra_read > 0x7fffu ||
+        (want_z && (!top_count || confidence || logits || extra_count || !(inv_temp > 0.0f) || !std::isfinite(inv_temp))) ||
+        (!want_z && inv_temp != 0.0f))
         throw std::runtime_error("invalid Straydog output head");
     Matrix hc[4];
     hc_operands<M>(pointers, kinds, hc);
@@ -1421,6 +1485,8 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
     const float* hc_in = input ? rows : source;
     if (input) upload(d, rows, input, steps * S * 4);
     float* top = reinterpret_cast<float*>(chosen + verify_max);
+    float* inv_temp_dev = top + 3 * verify_max;
+    if (want_z) upload(d, inv_temp_dev, &inv_temp, sizeof(float));
     float* ranked = top + 4 * verify_max;
     const Matrix own[2] = {head, {extras, head.row_bytes, extra_read, H, 0, vocabulary, 0, kinds[3]}};
     auto launches = [&]() {
@@ -1434,6 +1500,10 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
 #endif
         if (top_count && !confidence) {
             row_top(d, d.output, steps, read, read, top_count, ranked + verify_max * 2 * head_top_max, ranked, chosen);
+            if (want_z) {
+                row_exp_sum_temp(d, d.output, steps, read, read, chosen, 0.0f, inv_temp_dev, partial, top);
+                head_z_merge<<<1, 32, 0, d.stream>>>(top, nullptr, steps, 0.0f, inv_temp_dev, top + 2 * verify_max);
+            }
         } else {
             row_argmax(d, d.output, steps, read, read, partial, chosen);
             if (confidence) {
@@ -1452,7 +1522,9 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
         // (what the launches hold beside the operands: the rows read, the extra rows, the rows of the pass, the pairs asked for)
         void* dependencies[9] = {pointers[0], pointers[1], pointers[2], pointers[3], const_cast<uint8_t*>(extras), const_cast<int32_t*>(extra_tokens),
                                  d.input, d.output, const_cast<float*>(hc_in)};
-        const size_t variant = steps + 32 * top_count + 32 * 128 * size_t(confidence != nullptr) + output_head_extras_at * extra_read +
+        static_assert(((size_t(1) << 28) & output_head_extras_bits) == 0 && (size_t(1) << 28) < (size_t(1) << 32),
+                      "want_z variant bit must not collide with output_head_extras_bits or vocabulary");
+        const size_t variant = steps + 32 * top_count + 32 * 128 * size_t(confidence != nullptr) + (size_t(want_z) << 28) + output_head_extras_at * extra_read +
                                (vocabulary << 32);
         if (extra_read && extra_read != d.head_graph_extras) {
             output_head_forget(d, variant);
@@ -1461,10 +1533,11 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
         run_small_graph(d, "output-head", dependencies, 9, variant, launches);
     }
     total_time.end();
-    Piece pieces[5]; size_t count = 0;
+    Piece pieces[6]; size_t count = 0;
     if (rows_out) pieces[count++] = {rows_out, hc_in, steps * S * 4};
     pieces[count++] = {tokens, chosen, steps * 4};
     if (confidence) pieces[count++] = {confidence, top + 2 * verify_max, steps * 4};
+    if (want_z) pieces[count++] = {z_out, top + 2 * verify_max, steps * 4};
     if (logits) pieces[count++] = {logits, d.output, steps * vocabulary * 4};
     if (top_count) pieces[count++] = {best, ranked, steps * 2 * top_count * 4};
     download_pieces(d, pieces, count);
@@ -1478,10 +1551,11 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
 void output_head(Device& d, void* const* pointers, const int* kinds, size_t steps, size_t vocabulary,
                  const float* input, int32_t* tokens, float* logits, float* confidence, const float* source = nullptr,
                  unsigned top_count = 0, float* best = nullptr, float* rows_out = nullptr, size_t allocated = 0,
-                 bool draft_timing = false, const uint8_t* extras = nullptr, size_t extra_count = 0, const int32_t* extra_tokens = nullptr) {
+                 bool draft_timing = false, const uint8_t* extras = nullptr, size_t extra_count = 0, const int32_t* extra_tokens = nullptr,
+                 float inv_temp = 0.0f, float* z_out = nullptr) {
     with_qwen_model(d.qwen_model, [&](auto m) {
         output_head<decltype(m)>(d, pointers, kinds, steps, vocabulary, input, tokens, logits, confidence, source, top_count, best, rows_out,
-                                 allocated, draft_timing, extras, extra_count, extra_tokens);
+                                 allocated, draft_timing, extras, extra_count, extra_tokens, inv_temp, z_out);
     });
 }
 
@@ -1540,8 +1614,9 @@ void decode_head(Device& d, void* const* pointers, const int* kinds, size_t voca
 __global__ void head_part(const float* logits, size_t width, const int32_t* chosen, size_t steps, float* result) { SD_KERNEL_ACQUIRE;
     const size_t row = threadIdx.x;
     if (row >= steps) return;
-    result[2 * row] = logits[row * width + chosen[row]];
-    result[2 * row + 1] = __int_as_float(chosen[row]);
+    const int32_t pick = chosen[row];
+    result[2 * row] = (pick >= 0 && size_t(pick) < width) ? logits[row * width + pick] : NAN;
+    result[2 * row + 1] = __int_as_float(pick);
 }
 // (rows past `own_rows`: the tokens of `extra_tokens`, a draft's vocabulary)
 __global__ void head_choose(const float* logits, size_t width, size_t split, const int32_t* chosen, const float* peer,
@@ -1550,8 +1625,10 @@ __global__ void head_choose(const float* logits, size_t width, size_t split, con
     const size_t row = threadIdx.x;
     if (packed_out && row < 8) packed_out[row] = counters[row];
     if (row >= steps) return;
-    const float own = logits[row * width + chosen[row]];
-    const int32_t token = size_t(chosen[row]) < own_rows ? int32_t(split) + chosen[row] : extra_tokens[size_t(chosen[row]) - own_rows];
+    const int32_t c = chosen[row];
+    const float own = (c >= 0 && size_t(c) < width) ? logits[row * width + c] : NAN;
+    const int32_t token = (c < 0 || size_t(c) >= width) ? -1
+        : (size_t(c) < own_rows ? int32_t(split) + c : extra_tokens[size_t(c) - own_rows]);
     const int32_t pick = peer[2 * row] >= own ? __float_as_int(peer[2 * row + 1]) : token;
     tokens[row] = pick;
     if (packed_out) packed_out[8 + row] = uint32_t(pick);
@@ -1565,13 +1642,18 @@ template<class M>
 void output_head_split(Device& d, void* const* pointers, const int* kinds, size_t steps, size_t vocabulary, size_t split,
                        void* peer_head, const float* input, int32_t* tokens, float* logits, float* confidence,
                        const float* source = nullptr, unsigned top_count = 0, float* best_out = nullptr, float* rows_out = nullptr,
-                       HeadRows rows_of = {}, bool draft_timing = false, void* const* peer_hc = nullptr, const float* peer_source = nullptr) {
+                       HeadRows rows_of = {}, bool draft_timing = false, void* const* peer_hc = nullptr, const float* peer_source = nullptr,
+                       float inv_temp = 0.0f, float* z_out = nullptr) {
     constexpr size_t H = M::hidden, S = 4 * M::hidden;
     Device* peer = d.link.peer;
+    const bool want_z = z_out != nullptr;
     if (!rows_of.end) rows_of = {split, split, vocabulary};
     if (rows_of.low > split || !rows_of.low || rows_of.first >= rows_of.end || rows_of.end > vocabulary ||
         (logits && (rows_of.low != split || rows_of.first != split || rows_of.end != vocabulary || rows_of.extra_count)) ||
-        (rows_of.extra_count && (!rows_of.extras || !rows_of.extra_tokens)))
+        (rows_of.extra_count && (!rows_of.extras || !rows_of.extra_tokens)) ||
+        (want_z && (!top_count || confidence || logits || rows_of.low != split || rows_of.first != split ||
+                    rows_of.end != vocabulary || rows_of.extra_count || !(inv_temp > 0.0f) || !std::isfinite(inv_temp))) ||
+        (!want_z && inv_temp != 0.0f))
         throw std::runtime_error("invalid Straydog split output head rows");
     const size_t low_rows = rows_of.low, high_rows = rows_of.end - rows_of.first, own_rows = high_rows + rows_of.extra_count;
     if (steps * own_rows > d.output_capacity) throw std::runtime_error("invalid Straydog split output head rows");
@@ -1663,6 +1745,13 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
                 draft_argmax_exp_chunks<<<argmax_chunks, 256, 0, h.stream>>>(h.output, low_rows, scratch, reinterpret_cast<uint32_t*>(scratch + argmax_chunks), scratch + 2 * argmax_chunks);
                 draft_argmax_exp_finish<<<1, argmax_chunks, 0, h.stream>>>(scratch, reinterpret_cast<uint32_t*>(scratch + argmax_chunks), scratch + 2 * argmax_chunks, peer_remote_partials(h.link), true);
             }
+        } else if (top_count && !confidence && !logits) {
+            static_assert(4 * verify_max <= 64, "peer_remote_partials layout: head_part [0,2*V) + Z [2*V,4*V) < 64");
+            float* ranked = scratch + 2 * verify_max * argmax_chunks + verify_max;
+            row_top(h, h.output, steps, low_rows, low_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked, best);
+            head_part<<<1, 32, 0, h.stream>>>(h.output, low_rows, best, steps, peer_remote_partials(h.link));
+            if (want_z) row_exp_sum_temp(h, h.output, steps, low_rows, low_rows, best, inv_temp, nullptr, scratch, peer_remote_partials(h.link) + 2 * verify_max);
+            peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, ranked, 1, steps * 2 * top_count, 0);
         } else {
             row_argmax(h, h.output, steps, low_rows, low_rows, scratch, best);
             head_part<<<1, 32, 0, h.stream>>>(h.output, low_rows, best, steps, peer_remote_partials(h.link));
@@ -1707,6 +1796,15 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
         }
         peer_receive(d, sums);
         draft_head_merge<<<1, 32, 0, d.stream>>>(top, received, rows_of.first, high_rows, rows_of.extra_tokens, d.link.counters, packed_dev);
+    } else if (top_count && !confidence && !logits) {
+        row_top(d, d.output, steps, own_rows, own_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked, chosen);
+        if (want_z) row_exp_sum_temp(d, d.output, steps, own_rows, own_rows, chosen, inv_temp, nullptr, partial, top);
+        peer_receive(d, sums);
+        head_choose<<<1, 32, 0, d.stream>>>(d.output, own_rows, rows_of.first, chosen, received, steps, final_tokens, high_rows,
+                                            rows_of.extra_tokens, nullptr, nullptr);
+        if (want_z) head_z_merge<<<1, 32, 0, d.stream>>>(top, received + 2 * verify_max, steps, inv_temp, nullptr, top + 2 * verify_max);
+        head_top_merge<<<unsigned(steps), 32, 0, d.stream>>>(ranked, received + 64, uint32_t(rows_of.first), uint32_t(high_rows), rows_of.extra_tokens,
+                                                             top_count, merged);
     } else {
         row_argmax(d, d.output, steps, own_rows, own_rows, partial, chosen);
         peer_receive(d, sums);
@@ -1734,7 +1832,7 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
         peer_counters = io_slot(*peer, 32);
         check(hipMemcpyAsync(peer_counters, peer->link.counters, 32, hipMemcpyDeviceToHost, peer->stream));
     });
-    Piece pieces[5 + 2 * verify_max]; size_t count = 0;
+    Piece pieces[6 + 2 * verify_max]; size_t count = 0;
     if (fast_draft) {
         pieces[count++] = {packed_host, packed_dev, 10 * 4};
         if (rows_out) pieces[count++] = {rows_out, hc_in, steps * S * 4};
@@ -1745,6 +1843,7 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
         if (rows_out) pieces[count++] = {rows_out, hc_in, steps * S * 4};
         pieces[count++] = {tokens, final_tokens, steps * 4};
         if (confidence) pieces[count++] = {confidence, top + 2 * verify_max, steps * 4};
+        if (want_z) pieces[count++] = {z_out, top + 2 * verify_max, steps * 4};
         if (top_count) pieces[count++] = {best_out, merged, steps * 2 * top_count * 4};
         if (logits)
             for (size_t row = 0; row < steps; ++row) {
@@ -1788,10 +1887,11 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
 void output_head_split(Device& d, void* const* pointers, const int* kinds, size_t steps, size_t vocabulary, size_t split,
                        void* peer_head, const float* input, int32_t* tokens, float* logits, float* confidence,
                        const float* source = nullptr, unsigned top_count = 0, float* best_out = nullptr, float* rows_out = nullptr,
-                       HeadRows rows_of = {}, bool draft_timing = false, void* const* peer_hc = nullptr, const float* peer_source = nullptr) {
+                       HeadRows rows_of = {}, bool draft_timing = false, void* const* peer_hc = nullptr, const float* peer_source = nullptr,
+                       float inv_temp = 0.0f, float* z_out = nullptr) {
     with_qwen_model(d.qwen_model, [&](auto m) {
         output_head_split<decltype(m)>(d, pointers, kinds, steps, vocabulary, split, peer_head, input, tokens, logits, confidence, source,
-                                       top_count, best_out, rows_out, rows_of, draft_timing, peer_hc, peer_source);
+                                       top_count, best_out, rows_out, rows_of, draft_timing, peer_hc, peer_source, inv_temp, z_out);
     });
 }
 

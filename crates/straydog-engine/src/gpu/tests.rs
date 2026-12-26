@@ -370,3 +370,80 @@ mod reserve_stage_retry_tests {
         assert_eq!(stage_only_minimum(fixed, 2, 65536, 4096, true), raw_floor + 32768 + (2 << 20));
     }
 }
+
+#[cfg(test)]
+mod output_head_z_tests {
+    use super::{bytemuck_bytes, Backend, Operand, Scores, VERIFY_MAX};
+
+    #[test]
+    fn output_head_z_matches_cpu_and_handles_temp_replay_and_nan() {
+        let Ok(mut gpu) = Backend::new(0, 512 << 20) else { return };
+        let shape = crate::shape::QWEN38;
+        gpu.set_shape(shape).unwrap();
+        let h = shape.hidden;
+        let s = shape.hc_width();
+        let r = shape.hc_rank;
+        let vocab = 1024usize;
+
+        let norm = vec![1.0f32; s];
+        let down: Vec<f32> = (0..r * s).map(|i| (((i * 37) % 19) as f32 - 9.0) * 1e-3).collect();
+        let up: Vec<f32> = (0..s * r).map(|i| (((i * 29) % 17) as f32 - 8.0) * 1e-3).collect();
+        let head: Vec<f32> = (0..vocab * h).map(|i| (((i * 53) % 23) as f32 - 11.0) * 2e-3).collect();
+        let operands = vec![
+            Operand::bytes("test.hc_norm", bytemuck_bytes(&norm), 0, 1, s as u64),
+            Operand::bytes("test.hc_down", bytemuck_bytes(&down), 0, r as u64, s as u64),
+            Operand::bytes("test.hc_up", bytemuck_bytes(&up), 0, s as u64, r as u64),
+            Operand::bytes("test.output", bytemuck_bytes(&head), 0, vocab as u64, h as u64),
+        ];
+
+        // Build VERIFY_MAX distinct rows; test both steps=1 and steps=VERIFY_MAX, plus two temperatures
+        // (verifying CUDA graph replay reads updated inv_temp from device memory).
+        let rows_all: Vec<f32> = (0..VERIFY_MAX * s)
+            .map(|i| (((i * 41 + 7) % 31) as f32 - 15.0) * 0.05)
+            .collect();
+
+        for &steps in &[1usize, VERIFY_MAX] {
+            let input = &rows_all[..steps * s];
+            let (full_tokens, full_scores, _) = gpu.output_head(&operands, input, true, 0, false, None, None).unwrap();
+            let Some(Scores::Logits(full_logits)) = full_scores else { panic!("expected full logits") };
+            for &temp in &[0.8f64, 1.4f64] {
+                let inv_temp = (1.0 / temp) as f32;
+                let (z_tokens, z_scores, _) =
+                    gpu.output_head(&operands, input, true, 32, false, None, Some(inv_temp)).unwrap();
+                assert_eq!(z_tokens, full_tokens);
+                let Some(Scores::TopZ { rows, totals }) = z_scores else { panic!("expected TopZ") };
+                assert_eq!(rows.len(), steps);
+                assert_eq!(totals.len(), steps);
+                for row_idx in 0..steps {
+                    let row = &full_logits[row_idx * vocab..(row_idx + 1) * vocab];
+                    let mut pairs: Vec<(f32, u32)> = row.iter().enumerate().map(|(i, &v)| (v, i as u32)).collect();
+                    pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                    assert_eq!(rows[row_idx], pairs[..32]);
+                    let peak = f64::from(pairs[0].0);
+                    let ref_z: f64 = row.iter().map(|&v| ((f64::from(v) - peak) * f64::from(inv_temp)).exp()).sum();
+                    let rel = (totals[row_idx] - ref_z).abs() / ref_z;
+                    assert!(rel < 1e-4, "steps={steps} temp={temp} row={row_idx}: gpu={} ref={} rel={rel}", totals[row_idx], ref_z);
+                }
+            }
+        }
+
+        // Invalid inv_temp values must be rejected explicitly (never silently downgraded to Top).
+        let one_row = &rows_all[..s];
+        assert!(gpu.output_head(&operands, one_row, true, 32, false, None, Some(0.0)).is_err());
+        assert!(gpu.output_head(&operands, one_row, true, 32, false, None, Some(f32::NAN)).is_err());
+        assert!(gpu.output_head(&operands, one_row, true, 32, false, None, Some(f32::INFINITY)).is_err());
+        assert!(gpu.output_head(&operands, one_row, true, 32, true, None, Some(1.0)).is_err());
+
+        // Non-finite host input is rejected upfront; GPU-produced NaN logits (e.g. NaN head weight)
+        // must not read out-of-bounds and must yield NaN Z.
+        let nan_row = vec![f32::NAN; s];
+        assert!(gpu.output_head(&operands, &nan_row, true, 16, false, None, Some(1.0)).is_err());
+
+        let nan_head = vec![f32::NAN; vocab * h];
+        let mut nan_operands = operands.clone();
+        nan_operands[3] = Operand::bytes("test.output_nan", bytemuck_bytes(&nan_head), 0, vocab as u64, h as u64);
+        let (_toks, nan_scores, _) = gpu.output_head(&nan_operands, one_row, true, 16, false, None, Some(1.0)).unwrap();
+        let Some(Scores::TopZ { totals, .. }) = nan_scores else { panic!("expected TopZ") };
+        assert!(totals[0].is_nan(), "expected NaN Z on NaN logits, got {}", totals[0]);
+    }
+}

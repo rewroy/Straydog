@@ -778,22 +778,24 @@ impl Backend {
 
     /// The head's mixing and vocabulary rows: each row's first maximum, and when asked its
     /// logits (`top` 0) or its `top` greatest (at most 64), and its probability.
+    /// When `inv_temp` is `Some(1.0 / T)` with `top > 0` (and `confidence == false`), also computes
+    /// exact GPU softmax partition sums `Z` per row (`Scores::TopZ`) for zero-copy `top_p`/`min_p`.
     #[allow(clippy::too_many_arguments)]
     pub fn output_head(&mut self, operands: &[Operand], values: &[f32], logits: bool, top: usize, confidence: bool,
-                       split: Option<(u64, *mut c_void)>) -> Result<Head> {
+                       split: Option<(u64, *mut c_void)>, inv_temp: Option<f32>) -> Result<Head> {
         let steps = Self::rows(values, self.width())?;
-        self.output_head_rows(operands, Rows::Host(values), steps, logits, top, confidence, split, None).map(|(head, _)| head)
+        self.output_head_rows(operands, Rows::Host(values), steps, logits, top, confidence, split, None, inv_temp).map(|(head, _)| head)
     }
 
     /// [`Backend::output_head`] of `steps` rows from the host or from a layer's workspace ([`Rows::Layer`]: the last span of a
     /// chained verification), those rows handed back with the head's, in its one wait.
-    #[allow(clippy::too_many_arguments)]
     /// `peer_hc`: the head's three HyperConnection operands on the other device, the rows a layer's in parts (both hold them): the other
     /// mixes them itself for its half of a split head instead of waiting for this device's (see
     /// [`Group::output_head_chained`](crate::group::Group::output_head_chained)).
     #[allow(clippy::too_many_arguments)]
     pub fn output_head_rows(&mut self, operands: &[Operand], rows: Rows, steps: usize, logits: bool, top: usize, confidence: bool,
-                            split: Option<(u64, *mut c_void)>, peer_hc: Option<[*mut c_void; 3]>) -> Result<(Head, Vec<f32>)> {
+                            split: Option<(u64, *mut c_void)>, peer_hc: Option<[*mut c_void; 3]>,
+                            inv_temp: Option<f32>) -> Result<(Head, Vec<f32>)> {
         if !(1..=VERIFY_MAX).contains(&steps) || matches!(rows, Rows::Host(values) if values.len() != steps * self.width()) {
             return Err("invalid Straydog output head rows".into());
         }
@@ -809,9 +811,15 @@ impl Backend {
         }
         let mut tokens = vec![0i32; steps];
         let top = if logits { top } else { 0 };
+        if let Some(t) = inv_temp {
+            if top == 0 || confidence || !(t > 0.0 && t.is_finite()) {
+                return Err("invalid Straydog output head inv_temp".into());
+            }
+        }
         let mut scores = (logits && top == 0).then(|| vec![0f32; steps * vocabulary as usize]);
         let target = scores.as_mut().map_or(std::ptr::null_mut(), |scores| scores.as_mut_ptr());
         let mut best = vec![0f32; steps * 2 * top];
+        let mut z_out = inv_temp.map(|_| vec![0f32; steps]);
         let mut chosen = confidence.then(|| vec![0f32; steps]);
         let probabilities = chosen.as_mut().map_or(std::ptr::null_mut(), |chosen| chosen.as_mut_ptr());
         let (input, layer) = match rows {
@@ -819,21 +827,34 @@ impl Backend {
             Rows::Layer(layer) => (std::ptr::null(), layer as u64),
         };
         let mut hidden = if matches!(rows, Rows::Layer(_)) { vec![0f32; steps * self.width()] } else { Vec::new() };
-        // SAFETY: four operands; `steps` rows in; tokens and optional logits and probabilities sized above.
+        // SAFETY: four operands; `steps` rows in; tokens and optional logits, z_out and probabilities sized above.
         check(unsafe {
-            match split {
-                None => ffi::sd_output_head(self.handle, pointers.as_ptr(), kinds.as_ptr(), steps as u64, vocabulary,
-                                            input, tokens.as_mut_ptr(), target, probabilities, top as u64,
-                                            best.as_mut_ptr(), layer, hidden.as_mut_ptr()),
-                Some((split, peer)) => ffi::sd_output_head_split(self.handle, pointers.as_ptr(), kinds.as_ptr(),
-                                                                 steps as u64, vocabulary, split, peer,
-                                                                 input, tokens.as_mut_ptr(), target,
-                                                                 probabilities, top as u64, best.as_mut_ptr(), layer,
-                                                                 hidden.as_mut_ptr(),
-                                                                 peer_hc.as_ref().map_or(std::ptr::null(), |hc| hc.as_ptr())),
+            match (split, inv_temp) {
+                (None, Some(it)) => ffi::sd_output_head_z(self.handle, pointers.as_ptr(), kinds.as_ptr(), steps as u64, vocabulary,
+                                                          input, tokens.as_mut_ptr(), top as u64, best.as_mut_ptr(),
+                                                          it, z_out.as_mut().unwrap().as_mut_ptr(), layer, hidden.as_mut_ptr()),
+                (Some((split, peer)), Some(it)) => ffi::sd_output_head_split_z(self.handle, pointers.as_ptr(), kinds.as_ptr(),
+                                                                               steps as u64, vocabulary, split, peer,
+                                                                               input, tokens.as_mut_ptr(), top as u64, best.as_mut_ptr(),
+                                                                               it, z_out.as_mut().unwrap().as_mut_ptr(), layer,
+                                                                               hidden.as_mut_ptr(),
+                                                                               peer_hc.as_ref().map_or(std::ptr::null(), |hc| hc.as_ptr())),
+                (None, None) => ffi::sd_output_head(self.handle, pointers.as_ptr(), kinds.as_ptr(), steps as u64, vocabulary,
+                                                    input, tokens.as_mut_ptr(), target, probabilities, top as u64,
+                                                    best.as_mut_ptr(), layer, hidden.as_mut_ptr()),
+                (Some((split, peer)), None) => ffi::sd_output_head_split(self.handle, pointers.as_ptr(), kinds.as_ptr(),
+                                                                         steps as u64, vocabulary, split, peer,
+                                                                         input, tokens.as_mut_ptr(), target,
+                                                                         probabilities, top as u64, best.as_mut_ptr(), layer,
+                                                                         hidden.as_mut_ptr(),
+                                                                         peer_hc.as_ref().map_or(std::ptr::null(), |hc| hc.as_ptr())),
             }
         })?;
-        let scores = if top > 0 {
+        let scores = if let Some(z) = z_out {
+            let rows = best.chunks_exact(2 * top).map(|row| top_pairs(row, top)).collect();
+            let totals = z.into_iter().map(f64::from).collect();
+            Some(Scores::TopZ { rows, totals })
+        } else if top > 0 {
             Some(Scores::Top(best.chunks_exact(2 * top).map(|row| top_pairs(row, top)).collect()))
         } else {
             scores.map(Scores::Logits)

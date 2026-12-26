@@ -2,14 +2,15 @@ use super::*;
 
 impl Model {
     /// The rows through every layer and the head: with `sampling`, each row's logits for the draw, or its `top` greatest
-    /// when the draw can use those (Sampling::target_read_top: penalty candidates still need a host-side completeness proof).
-    pub(super) fn verify(&mut self, tokens: &[u32], sampling: bool, top: usize) -> Result<Verified> {
+    /// when the draw can use those (Sampling::target_read_top / target_read_top_p: penalty or top_p candidates still need a
+    /// host-side completeness proof).
+    pub(super) fn verify(&mut self, tokens: &[u32], sampling: bool, top: usize, inv_temp: Option<f32>) -> Result<Verified> {
         let last = self.weights.shape.layers - 1;
         if !self.partial && self.group.chains_verification() {
             let embeddings = self.verify_chained(tokens)?;
             let mut clock = Instant::now();
             let ((targets, scores, _), hidden) = self.with_operands(Model::head_operands, |group, operands| {
-                group.output_head_chained(operands, last, tokens.len(), sampling, top, false)
+                group.output_head_chained(operands, last, tokens.len(), sampling, top, false, inv_temp)
             })?;
             self.phase("verify: head", &mut clock);
             return Ok((Vec::new(), embeddings, hidden, targets, scores, None));
@@ -21,7 +22,8 @@ impl Model {
         let (targets, scores, hidden) = match rows {
             Some(hidden) => {
                 let (targets, scores, _) = self.with_operands(Model::head_operands, |group, operands| {
-                    if alone { group.output_head_alone(operands, &hidden, sampling, top, false) } else { group.output_head(operands, &hidden, sampling, top, false) }
+                    if alone { group.output_head_alone(operands, &hidden, sampling, top, false, inv_temp) }
+                    else { group.output_head(operands, &hidden, sampling, top, false, inv_temp) }
                 })?;
                 (targets, scores, hidden)
             }
@@ -29,9 +31,9 @@ impl Model {
             None => {
                 let ((targets, scores, _), hidden) = self.with_operands(Model::head_operands, |group, operands| {
                     if alone {
-                        group.output_head_chained_alone(operands, last, tokens.len(), sampling, top, false)
+                        group.output_head_chained_alone(operands, last, tokens.len(), sampling, top, false, inv_temp)
                     } else {
-                        group.output_head_chained(operands, last, tokens.len(), sampling, top, false)
+                        group.output_head_chained(operands, last, tokens.len(), sampling, top, false, inv_temp)
                     }
                 })?;
                 (targets, scores, hidden)
@@ -47,8 +49,8 @@ impl Model {
         let chained = !self.partial && self.group.chains_verification();
         let alone = !chained && self.frozen_now() && self.group.backends.len() == 2;
         let (_, scores, _) = self.with_operands(Model::head_operands, |group, operands| {
-            if alone { group.output_head_alone(operands, hidden, true, 0, false) }
-            else { group.output_head(operands, hidden, true, 0, false) }
+            if alone { group.output_head_alone(operands, hidden, true, 0, false, None) }
+            else { group.output_head(operands, hidden, true, 0, false, None) }
         })?;
         match scores {
             Some(scores @ Scores::Logits(_)) => Ok(scores),
@@ -292,6 +294,7 @@ impl Model {
         let scores = match scores.filter(|_| sampling.needs_logits()) {
             Some(Scores::Top(top)) if proposed.len() == drafts.len() => return sampling::accept_top_drawn(drafts, proposed, top, sampling, generated, rng),
             Some(Scores::Top(top)) => return sampling::accept_top(drafts, top, sampling, generated, rng),
+            Some(Scores::TopZ { .. }) => unreachable!("Scores::TopZ is resolved via try_accept_top_p before Model::accept"),
             Some(Scores::Logits(logits)) => Some(logits.as_slice()),
             None => None,
         };
@@ -302,6 +305,15 @@ impl Model {
             }
             return (accepted, targets[accepted] as u32);
         };
+        if !drafts.is_empty() && proposed.len() == drafts.len() {
+            if let Some(sparse) = proposed
+                .iter()
+                .map(|p| sampling::sparse_proposal(p, sampling))
+                .collect::<Option<Vec<_>>>()
+            {
+                return sampling::accept_sparse(drafts, &sparse, scores, VOCABULARY, sampling, generated, rng);
+            }
+        }
         sampling::accept(drafts, scores, VOCABULARY, sampling, generated, rng)
     }
 
@@ -617,26 +629,57 @@ impl Model {
             }
             let position = self.history.len() as u64;
             let read_logits = self.forced_rows.as_ref().is_some_and(|forced| forced.read_logits);
-            let top = if read_logits {
-                if held.is_some() || sampling.presence_penalty != 0.0 { 0 } else { sampling.target_read_top().unwrap_or(0) }
-            } else if let Some(held) = held.as_deref() {
-                if held.takes_drafts() { sampling.constrained_read_top().unwrap_or(0) } else { 0 }
-            } else {
-                sampling.target_read_top().unwrap_or(0)
+            let top_p_req = || -> Option<(usize, f32)> {
+                let k = sampling.target_read_top_p().filter(|_| !self.frozen_now())?;
+                let inv = (1.0 / sampling.temperature) as f32;
+                (inv > 0.0 && inv.is_finite()).then_some((k, inv))
             };
-            let (first, embeddings, hidden, targets, mut scores, assist_layers) = self.verify(&rows, sampling.needs_logits() || held.is_some() || read_logits, top)?;
+            let (top, inv_temp) = if read_logits {
+                if held.is_some() || sampling.presence_penalty != 0.0 {
+                    (0, None)
+                } else if let Some(k) = sampling.target_read_top() {
+                    (k, None)
+                } else if let Some((k, inv)) = top_p_req() {
+                    (k, Some(inv))
+                } else {
+                    (0, None)
+                }
+            } else if let Some(held) = held.as_deref() {
+                if held.takes_drafts() { (sampling.constrained_read_top().unwrap_or(0), None) } else { (0, None) }
+            } else if let Some(k) = sampling.target_read_top() {
+                (k, None)
+            } else if let Some((k, inv)) = top_p_req() {
+                (k, Some(inv))
+            } else {
+                (0, None)
+            };
+            let (first, embeddings, hidden, targets, mut scores, assist_layers) = self.verify(&rows, sampling.needs_logits() || held.is_some() || read_logits, top, inv_temp)?;
             let mut clock = Instant::now();
             let held_top = held.is_some() && matches!(scores.as_ref(), Some(Scores::Top(_)));
+            let top_p_z = !held_top && matches!(scores.as_ref(), Some(Scores::TopZ { .. }));
             let penalty_top = !held_top
+                && !top_p_z
                 && (sampling.presence_penalty != 0.0 || (self.frozen_now() && proposed.is_empty()))
                 && matches!(scores.as_ref(), Some(Scores::Top(_)));
             let certified = if let Some(Scores::Top(top)) = scores.as_ref().filter(|_| held_top) {
                 held.as_deref_mut().and_then(|held| held.try_accept_top(&drafts, &proposed, top, VOCABULARY, sampling, &mut generated, rng))
+            } else if let Some(Scores::TopZ { rows: top_rows, totals }) = scores.as_ref().filter(|_| top_p_z) {
+                if !drafts.is_empty() && proposed.len() == drafts.len() {
+                    proposed
+                        .iter()
+                        .map(|p| sampling::sparse_proposal(p, sampling))
+                        .collect::<Option<Vec<_>>>()
+                        .and_then(|sparse| {
+                            sampling::try_accept_top_p_sparse(&drafts, &sparse, top_rows, totals, VOCABULARY, sampling, &mut generated, rng)
+                        })
+                } else {
+                    sampling::try_accept_top_p(&drafts, top_rows, totals, VOCABULARY, sampling, &mut generated, rng)
+                }
             } else if let Some(Scores::Top(top)) = scores.as_ref().filter(|_| penalty_top) {
                 let keyed = self.frozen_now() && proposed.is_empty();
                 self.try_penalty_top(&drafts, &proposed, top, sampling, &mut generated, rng, position, keyed)
             } else { None };
-            if (held_top || penalty_top) && certified.is_none() {
+            if (held_top || top_p_z || penalty_top) && certified.is_none() {
                 self.phase("accept", &mut clock);
                 scores = Some(self.verified_full_scores(&hidden)?);
                 self.phase("verify: head", &mut clock);
@@ -1064,9 +1107,9 @@ impl Model {
         // CUDA credits the previous forward only after its next token is emitted.
         // Some(None) is an outside-round token; None is the initial prefill token.
         let mut pending_assist: Option<Option<f64>> = None;
-        let can_chain = self.group.backends.len() == 1
-            && self.group.chains_verification()
-            && !self.group.parts()
+        let can_chain = self.group.chains_verification()
+            && ((self.group.backends.len() == 1 && !self.group.parts())
+                || (!self.partial && self.group.parts()))
             && !self.dflash2_active()
             && !self.mtp_active()
             && self.images.is_empty()
@@ -1139,8 +1182,9 @@ impl Model {
         Ok(())
     }
 
-    /// Plain single-token decode chained on one device: layer 0 -> PLE -> layers 1..N -> output_head_chained,
-    /// avoiding three host round-trips and full-vocabulary logit download when argmax or top-k suffices.
+    /// Plain single-token decode chained on one device (or TP=2 resident parts):
+    /// layer 0 -> PLE -> layers 1..N -> output_head_chained, avoiding host round-trips
+    /// and full-vocabulary logit download when argmax, top-k, or top-p+Z suffices.
     fn decode_step_chained(&mut self, token: u32, sampling: &Sampling, generated: &mut Generated,
                            rng: &mut Rng) -> Result<(u32, Option<f64>)> {
         let mut assist_layers = None;
@@ -1152,38 +1196,59 @@ impl Model {
         self.set_rope(start, 1)?;
         self.ensure_kv(start + 1)?;
         self.protect(start, start + 1)?;
-        self.prefetch_ple(&self.history, &[token])?;
-        let token_rows = self.rows_at(start, &[token])?;
         let position = start as u64;
-        let mut clock = Instant::now();
-        self.group.decode_span_queue(0, 1, Some(&tile(&token_rows, self.weights.shape)), position)?;
-        self.phase("step: first layer", &mut clock);
-        let embeddings = self.ple_embeddings(&[token])?;
-        self.phase("step: PLE rows wait", &mut clock);
-        self.with_operands(Model::ple_operands, |group, operands| {
-            group.ple_decode_queue("blk.1.", &embeddings, operands)
-        })?;
-        self.phase("step: PLE layer", &mut clock);
-        let layers = Instant::now();
-        for (index, (begin, end)) in self.group.decoder_spans(1).into_iter().enumerate() {
-            self.group.decode_span_queue(begin, end, None, position)?;
-            self.phase(["step: layers (first device)", "step: layers (second device)"][index.min(1)], &mut clock);
-        }
-        let seconds = layers.elapsed().as_secs_f64();
-        if !cfg!(feature = "cuda") || self.assist_script.is_some() {
-            self.assist_pass(seconds)?;
-        } else if self.assist_probing() {
-            assist_layers = Some(seconds);
-        }
-        self.history.push(token);
-        self.draft_note(&[token]);
-        let last = self.weights.shape.layers - 1;
         let record_logits = self.logits_digests.is_some() || self.logits_capture.is_some();
-        let top = if record_logits { 0 } else { sampling.target_read_top().unwrap_or(0) };
-        let ((targets, scores, _), hidden) = self.with_operands(Model::head_operands, |group, operands| {
-            group.output_head_chained(operands, last, 1, sampling.needs_logits() || record_logits, top, false)
-        })?;
-        self.phase("step: head", &mut clock);
+        let (top, inv_temp) = if record_logits {
+            (0, None)
+        } else if let Some(k) = sampling.target_read_top() {
+            (k, None)
+        } else if let Some(k) = sampling.target_read_top_p() {
+            let inv = (1.0 / sampling.temperature) as f32;
+            if inv > 0.0 && inv.is_finite() {
+                (k, Some(inv))
+            } else {
+                (0, None)
+            }
+        } else {
+            (0, None)
+        };
+        let mut clock = Instant::now();
+        let (targets, scores, hidden) = if self.group.parts() {
+            let (first, embeddings, hidden, targets, scores, _) =
+                self.verify(&[token], sampling.needs_logits() || record_logits, top, inv_temp)?;
+            self.commit(&[token], 1, &first, &embeddings)?;
+            (targets, scores, hidden)
+        } else {
+            self.prefetch_ple(&self.history, &[token])?;
+            let token_rows = self.rows_at(start, &[token])?;
+            self.group.decode_span_queue(0, 1, Some(&tile(&token_rows, self.weights.shape)), position)?;
+            self.phase("step: first layer", &mut clock);
+            let embeddings = self.ple_embeddings(&[token])?;
+            self.phase("step: PLE rows wait", &mut clock);
+            self.with_operands(Model::ple_operands, |group, operands| {
+                group.ple_decode_queue("blk.1.", &embeddings, operands)
+            })?;
+            self.phase("step: PLE layer", &mut clock);
+            let layers = Instant::now();
+            for (index, (begin, end)) in self.group.decoder_spans(1).into_iter().enumerate() {
+                self.group.decode_span_queue(begin, end, None, position)?;
+                self.phase(["step: layers (first device)", "step: layers (second device)"][index.min(1)], &mut clock);
+            }
+            let seconds = layers.elapsed().as_secs_f64();
+            if !cfg!(feature = "cuda") || self.assist_script.is_some() {
+                self.assist_pass(seconds)?;
+            } else if self.assist_probing() {
+                assist_layers = Some(seconds);
+            }
+            self.history.push(token);
+            self.draft_note(&[token]);
+            let last = self.weights.shape.layers - 1;
+            let ((targets, scores, _), hidden) = self.with_operands(Model::head_operands, |group, operands| {
+                group.output_head_chained(operands, last, 1, sampling.needs_logits() || record_logits, top, false, inv_temp)
+            })?;
+            self.phase("step: head", &mut clock);
+            (targets, scores, hidden)
+        };
         if let Some(profile) = self.profile.as_mut() {
             profile.end_pass(1, 0.0);
         }
@@ -1198,7 +1263,18 @@ impl Model {
                 }
             }
         }
-        let picked = if sampling.presence_penalty != 0.0 {
+        let picked = if let Some(Scores::TopZ { rows: top_rows, totals }) = scores.as_ref() {
+            match sampling::try_accept_top_p(&[], top_rows, totals, VOCABULARY, sampling, generated, rng) {
+                Some((_, picked)) => picked,
+                None => {
+                    let full = self.verified_full_scores(&hidden)?;
+                    let Scores::Logits(full_logits) = full else {
+                        return Err("Straydog decode head returned no full logits".into());
+                    };
+                    constraint::pick(&full_logits, sampling, generated, rng, &mut None)?
+                }
+            }
+        } else if sampling.presence_penalty != 0.0 {
             if let Some(Scores::Top(top_rows)) = scores.as_ref() {
                 match self.try_penalty_top(&[], &[], top_rows, sampling, generated, rng, position + 1, false) {
                     Some((_, picked)) => picked,
@@ -1626,9 +1702,9 @@ impl QwenTask {
                             }
                         }
                         QwenDecodeInner::Plain(mut st) => {
-                            let can_chain = model.group.backends.len() == 1
-                                && model.group.chains_verification()
-                                && !model.group.parts()
+                            let can_chain = model.group.chains_verification()
+                                && ((model.group.backends.len() == 1 && !model.group.parts())
+                                    || (!model.partial && model.group.parts()))
                                 && !model.dflash2_active()
                                 && !model.mtp_active()
                                 && model.images.is_empty()

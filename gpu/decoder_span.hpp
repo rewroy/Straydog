@@ -158,6 +158,19 @@ void register_decoder_layer(Device& d,size_t layer,size_t context,void* const* p
         allocation(states[0],context*4/parts*d.kv_row); room(states[1],((context/4+1)*128+qsa_history*128)*4);
         room(states[2],256*(context/4+1)*4);
     }
+    // Repack Q8_0 dense projections (non-HC) in-place into 16-row SoA on RDNA4 (0 extra VRAM)
+    // only after all operand and state validations pass, and only when Q8 decode kernels are enabled.
+    if (d.q8_decode || d.q8_wide) {
+        const size_t dense_slots = linear ? 5u : 6u;
+        for (size_t slot = 0; slot < dense_slots; ++slot) {
+            const size_t i = 4 + slot;
+            if (kinds[i] == 8 && pointers[i]) {
+                const size_t rows = linear ? gd_rows[slot] : qs_rows[slot];
+                const size_t cols = linear ? gd_cols[slot] : qs_cols[slot];
+                q8_maybe_repack_soa_min(d, static_cast<const uint8_t*>(pointers[i]), rows, cols, 16);
+            }
+        }
+    }
     DecoderLayer plan{}; plan.index=layer; plan.context=context; plan.capacity=capacity; plan.moe=moe;
     plan.parts=parts; plan.part=part;
     plan.workspace=static_cast<float*>(workspace);

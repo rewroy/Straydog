@@ -81,6 +81,10 @@ pub const HYBRID_WAIT_RECOVERED: &str = "the GPU wait timed out; the interrupted
 pub enum Scores {
     Logits(Vec<f32>),
     Top(Vec<Vec<(f32, u32)>>),
+    TopZ {
+        rows: Vec<Vec<(f32, u32)>>,
+        totals: Vec<f64>,
+    },
 }
 pub type Head = (Vec<i32>, Option<Scores>, Option<Vec<f32>>);
 /// The floats a row of the host exchange holds before its CPU result (gpu/hybrid_slots.hpp hybrid_row_floats).
