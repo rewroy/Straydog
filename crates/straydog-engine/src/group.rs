@@ -231,10 +231,16 @@ impl Group {
         for backend in &mut backends {
             backend.set_shape(shape)?;
         }
-        // A decode row's projections take INT8 activations (STRAYDOG_Q8=0 keeps them F32)
+        // A decode row's projections take INT8 activations + bitwise-exact lanes-wave INT8 WMMA
+        // for 5..=16-vector verify/head GEMVs (STRAYDOG_Q8=0 keeps them F32; STRAYDOG_Q8_WMMA=0 disables WMMA).
         if std::env::var("STRAYDOG_Q8").map_or(true, |value| value != "0") {
+            let wmma = std::env::var("STRAYDOG_Q8_WMMA").map_or(true, |value| value != "0");
             for backend in &backends {
-                backend.wide_q8_decode()?;
+                if wmma {
+                    backend.wide_q8_wmma_decode()?;
+                } else {
+                    backend.wide_q8_decode()?;
+                }
             }
         }
         let baseline = backends.iter().map(|backend| backend.memory().map(|(used, _)| used)).collect::<Result<_>>()?;
@@ -255,7 +261,10 @@ impl Group {
                 backend.expert_parallel = parallel;
             }
             self.backends[1].keeps_mtp_rows = true;
-        } else if self.backends.len() == 1 && cfg!(feature = "hip") && self.shape.model == crate::bundle::QWEN4 {
+        } else if self.backends.len() == 1
+            && cfg!(feature = "hip")
+            && matches!(self.shape.model, crate::bundle::QWEN4 | crate::bundle::MODEL)
+        {
             self.backends[0].keeps_mtp_rows = true;
             self.backends[0].keeps_mtp_rows_alone = true;
         }
@@ -1001,7 +1010,7 @@ impl Group {
     /// with the head's in its one wait.
     #[allow(clippy::too_many_arguments)]
     pub fn output_head_chained(&mut self, operands: &[Operand], layer: usize, steps: usize, logits: bool, top: usize,
-                               confidence: bool) -> Result<(Head, Vec<f32>)> {
+                               confidence: bool, inv_temp: Option<f32>) -> Result<(Head, Vec<f32>)> {
         let last = self.backends.len() - 1;
         if self.owner(layer) != last && !self.parts {
             return Err("Straydog chained head is not on the last layer's device".into());
@@ -1023,7 +1032,7 @@ impl Group {
             }
             _ => None,
         };
-        let head = self.backends[last].output_head_rows(operands, crate::gpu::Rows::Layer(layer), steps, logits, top, confidence, lower, peer_hc)?;
+        let head = self.backends[last].output_head_rows(operands, crate::gpu::Rows::Layer(layer), steps, logits, top, confidence, lower, peer_hc, inv_temp)?;
         // (the next pass's drafting step is queued on both shortly)
         if let Some(queuer) = &self.queuer {
             queuer.wake();
@@ -1039,13 +1048,13 @@ impl Group {
     /// [`Group::output_head_chained`] with the head's rows read on the last device alone (as [`Group::output_head_alone`]).
     #[allow(clippy::too_many_arguments)]
     pub fn output_head_chained_alone(&mut self, operands: &[Operand], layer: usize, steps: usize, logits: bool, top: usize,
-                                     confidence: bool) -> Result<(Head, Vec<f32>)> {
+                                     confidence: bool, inv_temp: Option<f32>) -> Result<(Head, Vec<f32>)> {
         let last = self.backends.len() - 1;
         if self.owner(layer) != last {
             return Err("Straydog chained head is not on the last layer's device".into());
         }
         self.backends[last].pin(std::slice::from_ref(&operands[3]))?;
-        self.backends[last].output_head_rows(operands, crate::gpu::Rows::Layer(layer), steps, logits, top, confidence, None, None)
+        self.backends[last].output_head_rows(operands, crate::gpu::Rows::Layer(layer), steps, logits, top, confidence, None, None, inv_temp)
     }
 
     /// The PLE layer replayed over the first rows [`Group::ple_front`] kept, after a partial acceptance (queued).
@@ -1097,11 +1106,11 @@ impl Group {
 
     /// The vocabulary head and its mixing on the last GPU. In the two-GPU mode the first GPU
     /// evaluates the lower half of the vocabulary rows from its own copy at the same time.
-    pub fn output_head(&mut self, operands: &[Operand], values: &[f32], logits: bool, top: usize, confidence: bool)
-                       -> Result<Head> {
+    pub fn output_head(&mut self, operands: &[Operand], values: &[f32], logits: bool, top: usize, confidence: bool,
+                       inv_temp: Option<f32>) -> Result<Head> {
         let last = self.backends.len() - 1;
         let lower = self.pin_head(&operands[3])?;
-        self.backends[last].output_head(operands, values, logits, top, confidence, lower)
+        self.backends[last].output_head(operands, values, logits, top, confidence, lower, inv_temp)
     }
 
     /// Every device's expert slots held as they are (no swaps at the end of a span), or let swap (pipelined verification, whose passes are run
@@ -1112,10 +1121,11 @@ impl Group {
 
     /// [`Group::output_head`] on the last GPU alone (its whole vocabulary, nothing on the first: pipelined verification, whose first device is
     /// busy with the next pass).
-    pub fn output_head_alone(&mut self, operands: &[Operand], values: &[f32], logits: bool, top: usize, confidence: bool) -> Result<Head> {
+    pub fn output_head_alone(&mut self, operands: &[Operand], values: &[f32], logits: bool, top: usize, confidence: bool,
+                             inv_temp: Option<f32>) -> Result<Head> {
         let last = self.backends.len() - 1;
         self.backends[last].pin(std::slice::from_ref(&operands[3]))?;
-        self.backends[last].output_head(operands, values, logits, top, confidence, None)
+        self.backends[last].output_head(operands, values, logits, top, confidence, None, inv_temp)
     }
 
     /// Pin the vocabulary head on the last GPU and, in the two-GPU mode, its lower half of the

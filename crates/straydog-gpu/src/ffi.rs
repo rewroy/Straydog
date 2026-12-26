@@ -2384,6 +2384,23 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_output_head_z(
+        handle: *mut ::std::os::raw::c_void,
+        pointers: *const *mut ::std::os::raw::c_void,
+        kinds: *const ::std::os::raw::c_int,
+        steps: u64,
+        vocabulary: u64,
+        input: *const f32,
+        tokens: *mut i32,
+        top: u64,
+        best: *mut f32,
+        inv_temp: f32,
+        z_out: *mut f32,
+        layer: u64,
+        rows: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_output_head_split(
         handle: *mut ::std::os::raw::c_void,
         pointers: *const *mut ::std::os::raw::c_void,
@@ -2398,6 +2415,26 @@ unsafe extern "C" {
         confidence: *mut f32,
         top: u64,
         best: *mut f32,
+        layer: u64,
+        rows: *mut f32,
+        peer_hc: *const *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_output_head_split_z(
+        handle: *mut ::std::os::raw::c_void,
+        pointers: *const *mut ::std::os::raw::c_void,
+        kinds: *const ::std::os::raw::c_int,
+        steps: u64,
+        vocabulary: u64,
+        split: u64,
+        peer_head: *mut ::std::os::raw::c_void,
+        input: *const f32,
+        tokens: *mut i32,
+        top: u64,
+        best: *mut f32,
+        inv_temp: f32,
+        z_out: *mut f32,
         layer: u64,
         rows: *mut f32,
         peer_hc: *const *mut ::std::os::raw::c_void,
