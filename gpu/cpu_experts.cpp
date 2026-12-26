@@ -1426,14 +1426,19 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
             engine->products_int.resize(count * (inter / 64));
             Q8S* quantized = engine->products_int.data();
             const QuantizeS quantize = quantize_s(engine->int_level);
-            engine->workers->run_blocks(product_count / 64, 2, [&](size_t begin, size_t last) {
-                float values[64];
+            const size_t total_blocks = product_count / 64;
+            auto run_block_range = [&](size_t begin, size_t last) {
+                alignas(64) float values[64];
                 for (size_t block = begin; block < last; ++block) {
                     const float* g = gate_up + (block * 64 / inter) * 2 * inter + (block * 64) % inter;
-                    for (size_t i = 0; i < 64; ++i) values[i] = silu(g[i]) * g[inter + i];
+                    silu_mul_slice(level, g, g + inter, values, 64);
                     quantize(values, 1, quantized + block);
                 }
-            });
+            };
+            // Avoid an 8-core barrier for decode-sized route counts (AVX-512 SIMD SiLU: up to 16 routes * 8 blocks; AVX2 scalar exp: 2 routes).
+            const size_t inline_limit = level == 2 ? 128 : 16;
+            if (total_blocks <= inline_limit) run_block_range(0, total_blocks);
+            else engine->workers->run_blocks(total_blocks, 2, run_block_range);
         } else if (down_int_k) {
             engine->products_int_k.resize(count * (inter / 256));
             Q8K* quantized = engine->products_int_k.data();
@@ -1447,8 +1452,9 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
                     quantize(values, 1, quantized + block);
                 }
             };
-            // Avoid an 8-core barrier for decode-sized route counts (e.g. 2..16 routes * 2 blocks take ~0.4-3 us inline).
-            if (total_blocks <= 32) run_block_range(0, total_blocks);
+            // Avoid an 8-core barrier for decode-sized route counts (AVX-512 SIMD SiLU: up to 16 routes * 2 blocks; AVX2 scalar exp: 2 routes).
+            const size_t inline_limit = level == 2 ? 32 : 4;
+            if (total_blocks <= inline_limit) run_block_range(0, total_blocks);
             else engine->workers->run_blocks(total_blocks, 1, run_block_range);
         } else {
             engine->workers->run_blocks(product_count, 128, [&](size_t begin, size_t last) {

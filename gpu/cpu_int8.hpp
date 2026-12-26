@@ -492,7 +492,9 @@ inline void prepare_iq2_xs(const uint8_t* b, IntPrepared& p, __m512i low, __m512
     _mm256_store_si256(reinterpret_cast<__m256i*>(p.sign),
                        _mm512_castsi512_si256(_mm512_permutex2var_epi8(low, _mm512_castsi256_si512(fields), high)));
     const __m256i nibbles = _mm256_cvtepu8_epi16(nibbles16(b + 66));
-    _mm256_store_si256(reinterpret_cast<__m256i*>(p.scale), _mm256_add_epi16(_mm256_slli_epi16(nibbles, 1), _mm256_set1_epi16(1)));
+    const __m256i sc = _mm256_add_epi16(_mm256_slli_epi16(nibbles, 1), _mm256_set1_epi16(1));
+    // Full 64-byte zero-extended store prevents 32B->64B store-to-load forwarding stalls in chunk_weights.
+    _mm512_store_si512(p.scale, _mm512_zextsi256_si512(sc));
     p.signs = p.sign;
 }
 SD_TARGET("avx512f,avx512bw,avx512vbmi,avx2")
@@ -506,7 +508,9 @@ inline void prepare_iq2_s(const uint8_t* b, IntPrepared& p) {
                                           _mm512_and_si512(high, _mm512_set1_epi16(0x300)));
     _mm512_store_si512(p.offset, _mm512_slli_epi16(index, 3));
     const __m256i nibbles = _mm256_cvtepu8_epi16(nibbles16(b + 74));
-    _mm256_store_si256(reinterpret_cast<__m256i*>(p.scale), _mm256_add_epi16(_mm256_slli_epi16(nibbles, 1), _mm256_set1_epi16(1)));
+    const __m256i sc = _mm256_add_epi16(_mm256_slli_epi16(nibbles, 1), _mm256_set1_epi16(1));
+    // Full 64-byte zero-extended store prevents 32B->64B store-to-load forwarding stalls in chunk_weights.
+    _mm512_store_si512(p.scale, _mm512_zextsi256_si512(sc));
     p.signs = b + 34;
 }
 // One 64-value chunk c of a prepared row against x's chunk q: its sixteen lanes added to `lanes`. With VNNI, vpdpwssd takes the
