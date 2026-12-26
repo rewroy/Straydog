@@ -229,7 +229,7 @@ pub struct Options {
     #[arg(long)]
     #[serde(skip)]
     pub stop_on_stdin: bool,
-    /// Concurrent request slots: `1` (strict single-request serial), `auto` (dynamic hardware fit, never splits context), or explicit integer `N` (2..=16) [default: 1]
+    /// Concurrent request slots: `auto` (dynamic hardware fit, never splits context), `1` (strict single-request serial), or explicit integer `N` (2..=16) [default: auto]
     #[arg(long, env = "STRAYDOG_PARALLEL", value_name = "MODE")]
     #[serde(default, deserialize_with = "deserialize_parallel")]
     pub parallel: Option<String>,
@@ -824,7 +824,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         stop_on_stdin: options.stop_on_stdin,
         parallel: match options.parallel.as_deref() {
             Some(text) => straydog_engine::arch::served::ParallelMode::parse(text)?,
-            None => straydog_engine::arch::served::ParallelMode::Single,
+            None => straydog_engine::arch::served::ParallelMode::Auto,
         },
     })
 }
@@ -1530,9 +1530,15 @@ stop_on_stdin = true
             (settings.parallel, sources, wargs)
         };
         let (p_default, _, w_default) = load_and_resolve(&[], None);
-        assert_eq!(p_default, ParallelMode::Single);
+        assert_eq!(p_default, ParallelMode::Auto);
         let idx = w_default.iter().position(|a| a == "--parallel").expect("worker_args must pass --parallel");
-        assert_eq!(w_default.get(idx + 1).and_then(|s| s.to_str()), Some("1"));
+        assert_eq!(w_default.get(idx + 1).and_then(|s| s.to_str()), Some("auto"));
+
+        let (p_single, src_single, w_single) = load_and_resolve(&["--parallel", "1"], None);
+        assert_eq!(p_single, ParallelMode::Single);
+        assert!(src_single.iter().any(|(k, s)| *k == "parallel" && s == "option --parallel"));
+        let idx = w_single.iter().position(|a| a == "--parallel").expect("worker_args must pass --parallel");
+        assert_eq!(w_single.get(idx + 1).and_then(|s| s.to_str()), Some("1"));
 
         let (p_auto, src_auto, w_auto) = load_and_resolve(&["--parallel", "auto"], None);
         assert_eq!(p_auto, ParallelMode::Auto);
@@ -1545,7 +1551,7 @@ stop_on_stdin = true
         let idx = w_fixed.iter().position(|a| a == "--parallel").expect("worker_args must pass --parallel");
         assert_eq!(w_fixed.get(idx + 1).and_then(|s| s.to_str()), Some("2"));
 
-        let (p_toml, _, _) = load_and_resolve(&[], Some("parallel = \"auto\"\n"));
-        assert_eq!(p_toml, ParallelMode::Auto);
+        let (p_toml, _, _) = load_and_resolve(&[], Some("parallel = 1\n"));
+        assert_eq!(p_toml, ParallelMode::Single);
     }
 }
