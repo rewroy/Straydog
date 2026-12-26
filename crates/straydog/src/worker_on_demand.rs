@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use straydog_engine::arch::served::{
-    Engines, ParallelMode, Session, SessionTask, Settings, SlotLayout, StepBudget, StepOutcome, StepPhase,
-    VisionInput, Warmed, DEFAULT_DECODE_QUANTUM, PART_LINK_VOID_SUFFIX,
+    BatchDecodeEntry, BatchTaskOutcome, Engines, ParallelMode, Session, SessionTask, Settings, SlotLayout, StepBudget,
+    StepOutcome, StepPhase, VisionInput, Warmed, DEFAULT_DECODE_QUANTUM, PART_LINK_VOID_SUFFIX,
 };
 use straydog_engine::arch::deepseek41;
 use straydog_engine::bundle;
@@ -1005,6 +1005,51 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                         let _running_guard = straydog_engine::banks::RequestRunning::begin();
                         rr_cursor %= active_tasks.len();
                         let idx = rr_cursor;
+                        let decode_ready_count = active_tasks
+                            .iter()
+                            .filter(|t| t.session_task.phase() == Some(StepPhase::Decode) && !t.combined_single)
+                            .count();
+                        if served.model.supports_batch_decode()
+                            && decode_ready_count >= 2
+                            && active_tasks[idx].session_task.phase() == Some(StepPhase::Decode)
+                        {
+                            let fatal_exit = step_batch_decode_tasks(
+                                &mut served,
+                                &text,
+                                &model_output,
+                                &model_tracker,
+                                &mut active_tasks,
+                                quantum,
+                                &queue,
+                                &mut deferred_jobs,
+                                &mut rooming,
+                            );
+                            if warming.is_some() {
+                                paused += running.elapsed();
+                            }
+                            if fatal_exit {
+                                break;
+                            }
+                            if !active_tasks.is_empty() {
+                                rr_cursor = (idx + 1) % active_tasks.len();
+                            } else {
+                                rr_cursor = 0;
+                            }
+                            if active_tasks.is_empty() {
+                                if let Err(err) = served.model.set_hold_prefill_arena(false) {
+                                    eprintln!("WARN Straydog: release prefill arena on idle failed: {err}");
+                                }
+                                arena_held = false;
+                                if let Err(error) = served.model.tend_memory() {
+                                    eprintln!("Straydog could not give host memory back: {error}");
+                                }
+                                let adm = served.model.enforce_admission(0);
+                                model_tracker.set_pressure_str(adm.pressure);
+                                model_tracker.set_effective_parallel(adm.effective_parallel);
+                                last_tend_memory = Instant::now();
+                            }
+                            continue;
+                        }
                         let budget = task_step_budget(
                             active_tasks[idx].session_task.phase(),
                             active_tasks.len(),
@@ -2364,6 +2409,435 @@ fn step_active_task<E: Engines>(
         }
         Err(message) => Err(engine_failed(message, concat!(file!(), ":", line!(), " model.step"))),
     }
+}
+
+/// Drive 2+ decode-ready tasks simultaneously via E2 continuous slot batching (`Muse-Glimmer`).
+/// Runs batched rounds up to `quantum` tokens per task (matching E1 fairness during concurrent
+/// prefill, P1-1), yielding immediately when a control/chat job arrives on `queue` or when any
+/// participating task finishes, cancels, hits loop guard, or fails. Returns `true` on fatal `EngineLost`.
+#[allow(clippy::too_many_arguments)]
+fn step_batch_decode_tasks<E: Engines>(
+    served: &mut Loaded<E>,
+    text: &Text,
+    output: &Output,
+    tracker: &JobTracker,
+    active_tasks: &mut Vec<ActiveTask>,
+    quantum: usize,
+    queue: &mpsc::Receiver<Job>,
+    deferred_jobs: &mut VecDeque<Job>,
+    rooming: &mut bool,
+) -> bool {
+    let mut batch_tasks: Vec<ActiveTask> = Vec::with_capacity(active_tasks.len());
+    let mut other_tasks: Vec<ActiveTask> = Vec::new();
+    for task in active_tasks.drain(..) {
+        if task.session_task.phase() == Some(StepPhase::Decode) && !task.combined_single {
+            batch_tasks.push(task);
+        } else {
+            other_tasks.push(task);
+        }
+    }
+    let start_counts: Vec<usize> = batch_tasks.iter().map(|t| t.generated).collect();
+    let mut fatal_exit = false;
+
+    while batch_tasks.len() >= 2 {
+        // Yield promptly whenever a new request or control command arrives.
+        let mut saw_incoming = false;
+        while let Ok(pending) = queue.try_recv() {
+            deferred_jobs.push_back(pending);
+            saw_incoming = true;
+        }
+        if saw_incoming {
+            break;
+        }
+        let looped_flags: Vec<AtomicBool> = batch_tasks
+            .iter()
+            .map(|t| AtomicBool::new(t.found_loop.is_some()))
+            .collect();
+        let closed_flags: Vec<AtomicBool> = batch_tasks
+            .iter()
+            .map(|t| AtomicBool::new(t.closed_again))
+            .collect();
+
+        // Build per-task stop predicates (cloning Arc<AtomicBool> so batch_tasks can be mutably borrowed).
+        let cancels: Vec<Arc<AtomicBool>> = batch_tasks.iter().map(|t| Arc::clone(&t.cancel)).collect();
+        let stop_fns: Vec<_> = cancels
+            .iter()
+            .enumerate()
+            .map(|(i, cancel_ref)| {
+                let lf = &looped_flags[i];
+                let cf = &closed_flags[i];
+                move || {
+                    cancel_ref.load(Ordering::SeqCst)
+                        || lf.load(Ordering::SeqCst)
+                        || cf.load(Ordering::SeqCst)
+                }
+            })
+            .collect();
+
+        let round_res = {
+            let mut callbacks: Vec<Box<dyn FnMut(u32) + '_>> = Vec::with_capacity(batch_tasks.len());
+            let mut task_refs: Vec<(&mut SessionTask, Option<&mut Constraint>)> = Vec::with_capacity(batch_tasks.len());
+            for (i, task) in batch_tasks.iter_mut().enumerate() {
+                let lf = &looped_flags[i];
+                let cf = &closed_flags[i];
+                let ActiveTask {
+                    ref id,
+                    started,
+                    ref mut think_close,
+                    any_close,
+                    ref control_tokens,
+                    ref mut stream,
+                    ref mut generated,
+                    ref mut first_text,
+                    ref mut decode_error,
+                    ref mut guarded,
+                    ref mut places,
+                    ref mut answered,
+                    ref mut found_loop,
+                    ref mut closed_again,
+                    ref mut session_task,
+                    ..
+                } = *task;
+                let GuardedState {
+                    ref mut reply,
+                    ref mut waiting,
+                    ref mut sent,
+                    ref mut guard,
+                    guarding,
+                    ref token_bytes,
+                    close_ends,
+                    ref mut constraint,
+                    ..
+                } = *guarded;
+                let on_token = move |token: u32| {
+                    if lf.load(Ordering::SeqCst) || cf.load(Ordering::SeqCst) || decode_error.is_some() {
+                        return;
+                    }
+                    if close_ends == Some(token) && !places.reasoning {
+                        if *answered > 0 && !places.in_tool {
+                            *closed_again = true;
+                            cf.store(true, Ordering::SeqCst);
+                        }
+                        return;
+                    }
+                    let worded = !token_bytes.bytes_of(token).iter().all(u8::is_ascii_whitespace);
+                    if !places.reasoning && worded {
+                        *answered += 1;
+                    }
+                    reply.push(token);
+                    let bounds = if places.reasoning { loop_guard::REASONING } else { loop_guard::ANSWER };
+                    let seen = guard.push(token, bounds, loop_guard::word(token_bytes.bytes_of(token)));
+                    places.push(token, token_bytes);
+                    match seen {
+                        Seen::Loop { keep, period } if guarding && !places.in_tool => {
+                            *found_loop = Some((keep, period));
+                            lf.store(true, Ordering::SeqCst);
+                        }
+                        Seen::Repeating if guarding && !places.in_tool => {
+                            waiting.push(token);
+                        }
+                        _ => {
+                            for held in waiting.drain(..) {
+                                *sent += 1;
+                                emit_token_live(
+                                    id, started, generated, first_text, think_close, any_close, control_tokens,
+                                    stream, decode_error, output, held,
+                                );
+                            }
+                            *sent += 1;
+                            emit_token_live(
+                                id, started, generated, first_text, think_close, any_close, control_tokens,
+                                stream, decode_error, output, token,
+                            );
+                        }
+                    }
+                };
+                callbacks.push(Box::new(on_token));
+                task_refs.push((session_task, constraint.as_mut()));
+            }
+            let mut entries: Vec<BatchDecodeEntry<'_>> = task_refs
+                .into_iter()
+                .zip(callbacks.iter_mut())
+                .enumerate()
+                .map(|(i, ((task, constraint), cb))| BatchDecodeEntry {
+                    task,
+                    cancelled: &stop_fns[i],
+                    emit: cb.as_mut(),
+                    constraint,
+                })
+                .collect();
+            served.model.step_batch_decode_round(&mut entries)
+        };
+
+        let outcomes = match round_res {
+            Ok(outcomes) => outcomes,
+            Err(err) => {
+                // Fatal pre-forward error (e.g. switch_slot / draft fault): fail all participating tasks cleanly.
+                let failure = engine_failed(err, "step_batch_decode_round");
+                let is_fatal = failure.class == ErrorClass::EngineLost;
+                for task in batch_tasks.drain(..) {
+                    let slot = task.slot;
+                    let id = task.id;
+                    let _ = served.model.finish_slot(slot, false);
+                    tracker.finish(&id);
+                    output.send(&failure_event(&id, engine_failed(failure.message.clone(), "batch_decode")));
+                }
+                if is_fatal {
+                    fatal_exit = true;
+                }
+                break;
+            }
+        };
+
+        // Post-round handling AFTER all slots committed and 3-layer active_slot is synced (P1-6).
+        let mut survivors: Vec<ActiveTask> = Vec::with_capacity(batch_tasks.len());
+        let mut any_transition = false;
+        for (mut task, outcome) in batch_tasks.into_iter().zip(outcomes) {
+            if let Some(failure) = task.decode_error.take() {
+                let slot = task.slot;
+                let id = task.id;
+                let is_fatal = failure.class == ErrorClass::EngineLost;
+                let _ = served.model.finish_slot(slot, false);
+                tracker.finish(&id);
+                output.send(&failure_event(&id, failure));
+                any_transition = true;
+                if is_fatal {
+                    fatal_exit = true;
+                }
+                continue;
+            }
+            match outcome {
+                BatchTaskOutcome::Continue => {
+                    if let Some((keep, period)) = task.found_loop.take() {
+                        any_transition = true;
+                        match handle_active_loop_retry(served, text, output, &mut task, keep, period) {
+                            Ok(true) => other_tasks.push(task),
+                            Ok(false) => {
+                                let keep_slot = !task.cancel.load(Ordering::SeqCst);
+                                let slot = task.slot;
+                                let id = task.id.clone();
+                                let mut done = build_active_done(served, task);
+                                let _ = served.model.finish_slot(slot, keep_slot);
+                                let adm = served.model.enforce_admission(0);
+                                tracker.set_pressure_str(adm.pressure);
+                                tracker.set_effective_parallel(adm.effective_parallel);
+                                done["pressure"] = adm.pressure.into();
+                                done["effective_parallel"] = adm.effective_parallel.into();
+                                tracker.finish(&id);
+                                output.send(&done);
+                                *rooming = true;
+                            }
+                            Err(failure) => {
+                                let slot = task.slot;
+                                let id = task.id;
+                                let is_fatal = failure.class == ErrorClass::EngineLost;
+                                let _ = served.model.finish_slot(slot, false);
+                                tracker.finish(&id);
+                                output.send(&failure_event(&id, failure));
+                                if is_fatal {
+                                    fatal_exit = true;
+                                }
+                            }
+                        }
+                    } else if task.closed_again || task.cancel.load(Ordering::SeqCst) {
+                        any_transition = true;
+                        match finish_active_stream(&mut task, output) {
+                            Ok(_) => {
+                                let keep_slot = !task.cancel.load(Ordering::SeqCst);
+                                let slot = task.slot;
+                                let id = task.id.clone();
+                                let mut done = build_active_done(served, task);
+                                let _ = served.model.finish_slot(slot, keep_slot);
+                                let adm = served.model.enforce_admission(0);
+                                tracker.set_pressure_str(adm.pressure);
+                                tracker.set_effective_parallel(adm.effective_parallel);
+                                done["pressure"] = adm.pressure.into();
+                                done["effective_parallel"] = adm.effective_parallel.into();
+                                tracker.finish(&id);
+                                output.send(&done);
+                                *rooming = true;
+                            }
+                            Err(failure) => {
+                                let slot = task.slot;
+                                let id = task.id;
+                                let is_fatal = failure.class == ErrorClass::EngineLost;
+                                let _ = served.model.finish_slot(slot, false);
+                                tracker.finish(&id);
+                                output.send(&failure_event(&id, failure));
+                                if is_fatal {
+                                    fatal_exit = true;
+                                }
+                            }
+                        }
+                    } else {
+                        survivors.push(task);
+                    }
+                }
+                BatchTaskOutcome::Done => {
+                    any_transition = true;
+                    let metrics = task.session_task.take_metrics();
+                    accumulate_task_metrics(&mut task, metrics);
+                    if let Some((keep, period)) = task.found_loop.take() {
+                        match handle_active_loop_retry(served, text, output, &mut task, keep, period) {
+                            Ok(true) => {
+                                other_tasks.push(task);
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(failure) => {
+                                let slot = task.slot;
+                                let id = task.id;
+                                let is_fatal = failure.class == ErrorClass::EngineLost;
+                                let _ = served.model.finish_slot(slot, false);
+                                tracker.finish(&id);
+                                output.send(&failure_event(&id, failure));
+                                if is_fatal {
+                                    fatal_exit = true;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let flush: Vec<u32> = task.guarded.waiting.drain(..).collect();
+                    for tok in flush {
+                        task.guarded.sent += 1;
+                        emit_active_token(&mut task, output, tok);
+                    }
+                    match finish_active_stream(&mut task, output) {
+                        Ok(_) => {
+                            let keep_slot = !task.cancel.load(Ordering::SeqCst);
+                            let slot = task.slot;
+                            let id = task.id.clone();
+                            let mut done = build_active_done(served, task);
+                            let _ = served.model.finish_slot(slot, keep_slot);
+                            let adm = served.model.enforce_admission(0);
+                            tracker.set_pressure_str(adm.pressure);
+                            tracker.set_effective_parallel(adm.effective_parallel);
+                            done["pressure"] = adm.pressure.into();
+                            done["effective_parallel"] = adm.effective_parallel.into();
+                            tracker.finish(&id);
+                            output.send(&done);
+                            *rooming = true;
+                        }
+                        Err(failure) => {
+                            let slot = task.slot;
+                            let id = task.id;
+                            let is_fatal = failure.class == ErrorClass::EngineLost;
+                            let _ = served.model.finish_slot(slot, false);
+                            tracker.finish(&id);
+                            output.send(&failure_event(&id, failure));
+                            if is_fatal {
+                                fatal_exit = true;
+                            }
+                        }
+                    }
+                }
+                BatchTaskOutcome::Failed(message) => {
+                    any_transition = true;
+                    if message.ends_with(PART_LINK_VOID_SUFFIX)
+                        && !task.void_retried
+                        && !task.cancel.load(Ordering::SeqCst)
+                    {
+                        task.void_retried = true;
+                        eprintln!(
+                            "Straydog: a batched pass was void on slot {} ({message}); resuming from {} tokens sent",
+                            task.slot, task.guarded.sent
+                        );
+                        if task.guarded.reply.len() >= task.guarded.max_new {
+                            if let Ok(_) = finish_active_stream(&mut task, output) {
+                                let slot = task.slot;
+                                let id = task.id.clone();
+                                let mut done = build_active_done(served, task);
+                                let _ = served.model.finish_slot(slot, true);
+                                let adm = served.model.enforce_admission(0);
+                                done["pressure"] = adm.pressure.into();
+                                done["effective_parallel"] = adm.effective_parallel.into();
+                                tracker.finish(&id);
+                                output.send(&done);
+                                *rooming = true;
+                            }
+                            continue;
+                        }
+                        let resume_prompt: Vec<u32> = task
+                            .guarded
+                            .prompt_ids
+                            .iter()
+                            .chain(&task.guarded.reply)
+                            .copied()
+                            .collect();
+                        let remaining = task.guarded.max_new.saturating_sub(task.guarded.reply.len());
+                        let attempt_seed = task.seed.wrapping_add(task.guarded.reply.len() as u64);
+                        match served
+                            .model
+                            .switch_slot(task.slot)
+                            .and_then(|()| {
+                                served.model.reset_active_slot();
+                                served.model.start_task_on_slot(
+                                    task.slot,
+                                    &resume_prompt,
+                                    remaining,
+                                    &task.sampling,
+                                    attempt_seed,
+                                    &mut |_, _| {},
+                                )
+                            }) {
+                            Ok(restarted) => {
+                                task.session_task = restarted;
+                                other_tasks.push(task);
+                                continue;
+                            }
+                            Err(err) => {
+                                let slot = task.slot;
+                                let id = task.id;
+                                let failure = engine_failed(err, "batch_void_retry");
+                                let is_fatal = failure.class == ErrorClass::EngineLost;
+                                let _ = served.model.finish_slot(slot, false);
+                                tracker.finish(&id);
+                                output.send(&failure_event(&id, failure));
+                                if is_fatal {
+                                    fatal_exit = true;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let slot = task.slot;
+                    let id = task.id;
+                    let failure = engine_failed(message, "step_batch_decode");
+                    let is_fatal = failure.class == ErrorClass::EngineLost;
+                    let _ = served.model.finish_slot(slot, false);
+                    let adm = served.model.enforce_admission(0);
+                    tracker.set_pressure_str(adm.pressure);
+                    tracker.set_effective_parallel(adm.effective_parallel);
+                    tracker.finish(&id);
+                    output.send(&failure_event(&id, failure));
+                    if is_fatal {
+                        fatal_exit = true;
+                    }
+                    *rooming = true;
+                }
+            }
+        }
+        batch_tasks = survivors;
+        if fatal_exit || any_transition {
+            break;
+        }
+        // Run up to `quantum` tokens per batch wave so decode gets full E1-equivalent share even
+        // when another slot is in long prefill (P1-1).
+        let max_emitted_delta = batch_tasks
+            .iter()
+            .zip(&start_counts)
+            .map(|(t, &s0)| t.generated.saturating_sub(s0))
+            .max()
+            .unwrap_or(0);
+        if max_emitted_delta >= quantum {
+            break;
+        }
+    }
+
+    active_tasks.extend(other_tasks);
+    active_tasks.extend(batch_tasks);
+    fatal_exit
 }
 
 fn accumulate_task_metrics(task: &mut ActiveTask, metrics: serde_json::Map<String, Value>) {

@@ -259,6 +259,66 @@ impl served::Engines for Engines {
         self.engine.rewind_verify_tree(path)
     }
 
+    fn supports_batch_decode(&self) -> bool {
+        self.engine.supports_e2_batch()
+    }
+
+    fn batch_max_total_rows(&self) -> usize {
+        self.engine.e2_max_total_rows()
+    }
+
+    fn forward_batch(
+        &mut self,
+        inputs: &[served::BatchForwardSlot<'_>],
+    ) -> Result<Vec<served::BatchForwardOutput>, String> {
+        let mapped: Vec<super::engine::BatchSlotInput<'_>> = inputs
+            .iter()
+            .map(|inp| super::engine::BatchSlotInput {
+                slot: inp.slot,
+                tokens: inp.tokens,
+                tree: inp.tree,
+                top_k: inp.top_k,
+            })
+            .collect();
+        let outs = self.engine.forward_batch(&mapped)?;
+        Ok(outs
+            .into_iter()
+            .map(|o| served::BatchForwardOutput {
+                slot: o.slot,
+                row_off: o.row_off,
+                rows: o.rows,
+                pos0: o.pos0,
+                read: match o.read {
+                    super::engine::BatchSlotRead::TopK { rows, totals } => {
+                        served::BatchReadPayload::TopK { rows, totals }
+                    }
+                    super::engine::BatchSlotRead::FullLogits(v) => served::BatchReadPayload::FullLogits(v),
+                },
+            })
+            .collect())
+    }
+
+    fn read_batch_logits_slice(&mut self, row_off: usize, rows: usize) -> Result<Vec<f32>, String> {
+        self.engine.read_batch_logits_slice(row_off, rows)
+    }
+
+    fn commit_batch_slot(
+        &mut self,
+        slot: usize,
+        row_off: usize,
+        rows_fed: usize,
+        pos0: usize,
+        path: &[usize],
+        accepted_tokens: &[u32],
+    ) -> Result<(), String> {
+        self.engine
+            .commit_batch_slot(slot, row_off, rows_fed, pos0, path, accepted_tokens)
+    }
+
+    fn sync_batch_slot(&mut self) {
+        self.engine.sync_dflash_slot();
+    }
+
     fn counts(&self) -> (u64, u64, u64) {
         (0, 0, 0)
     }

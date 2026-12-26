@@ -174,6 +174,8 @@ pub(super) struct DFlashDrafter {
     combined_single: bool,
     combined_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
     combined_ingest_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+    /// Bounded E2 ingest graph warm table keyed by `(slot_tag, tap_off, keep)` when `tap_off > 0` (P0-2).
+    e2_ingest_graphs: std::collections::HashMap<u64, bool>,
 }
 
 fn promote_dense_f16(gpu: &mut Backend, m: Dense) -> Result<Dense> {
@@ -341,6 +343,7 @@ impl DFlashDrafter {
             combined_single: false,
             combined_graph_warm: [false; MAX_VERIFY_ROWS + 1],
             combined_ingest_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            e2_ingest_graphs: std::collections::HashMap::new(),
         })
     }
 
@@ -392,6 +395,7 @@ impl DFlashDrafter {
             combined_single: false,
             combined_graph_warm: [false; MAX_VERIFY_ROWS + 1],
             combined_ingest_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            e2_ingest_graphs: std::collections::HashMap::new(),
         })
     }
 
@@ -880,6 +884,96 @@ impl DFlashDrafter {
         Ok(())
     }
 
+    /// Ingest `keep` target tap rows starting at `tap_off` inside `df.tap` into the active slot's
+    /// DFlash2 KV ring at `base_pos..base_pos + keep`. Uses a distinct graph key carrying `tap_off`
+    /// whenever `tap_off > 0` so E2 never aliases E1's `tap_off == 0` graph (P0-2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_at(
+        &mut self,
+        shards: &mut [Shard],
+        linked: bool,
+        part_linked: bool,
+        tap_off: usize,
+        base_pos: usize,
+        keep: usize,
+        half: bool,
+    ) -> Result<()> {
+        if keep == 0 {
+            return Ok(());
+        }
+        if tap_off == 0 {
+            return self.ingest(shards, linked, part_linked, base_pos, keep, half);
+        }
+        if tap_off + keep > self.tap_cap || keep > MAX_VERIFY_ROWS {
+            return Err(format!(
+                "DFlash2 ingest_at out of bounds: tap_off={tap_off}, keep={keep}, tap_cap={}",
+                self.tap_cap
+            ));
+        }
+        let positions: Vec<i32> = (0..keep).map(|i| (base_pos + i) as i32).collect();
+        for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
+            shard.gpu.write_buffer(&df.ingest_pos, 0, &positions)?;
+        }
+        const MAX_E2_INGEST_GRAPHS: usize = 16;
+        let key = (1u64 << 63)
+            | (self.graph_slot_tag() << 40)
+            | ((tap_off as u64) << 16)
+            | (300u64 + keep as u64);
+        let can_graph = (!self.fc_split || shards.len() == 1 || linked || part_linked)
+            && (self.e2_ingest_graphs.contains_key(&key) || self.e2_ingest_graphs.len() < MAX_E2_INGEST_GRAPHS);
+        if can_graph {
+            let warm = self.e2_ingest_graphs.get(&key).copied().unwrap_or(false);
+            if !warm {
+                self.run_ingest_body(shards, linked, part_linked, tap_off, keep, half)?;
+                self.e2_ingest_graphs.insert(key, true);
+            } else {
+                let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
+                let replayed = Backend::graph_run_all(&mut gpus, key)?;
+                if !replayed {
+                    let mut begun = 0usize;
+                    let mut begin_err = None;
+                    for shard in shards.iter_mut() {
+                        match shard.gpu.graph_begin() {
+                            Ok(()) => begun += 1,
+                            Err(err) => {
+                                begin_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = begin_err {
+                        for shard in shards[..begun].iter_mut() {
+                            let _ = shard.gpu.graph_end(key, false);
+                        }
+                        return Err(err);
+                    }
+                    let recorded = self.run_ingest_body(shards, linked, part_linked, tap_off, keep, half);
+                    let keep_graph = recorded.is_ok();
+                    for shard in shards.iter_mut() {
+                        shard.gpu.graph_end(key, keep_graph)?;
+                    }
+                    recorded?;
+                    let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
+                    if !Backend::graph_run_all(&mut gpus, key)? {
+                        return Err("recorded Muse-Glimmer E2 DFlash2 ingest graph went missing".into());
+                    }
+                }
+            }
+        } else {
+            self.run_ingest_body(shards, linked, part_linked, tap_off, keep, half)?;
+        }
+        if self.ring_begin == self.ring_end || base_pos > self.ring_end {
+            self.ring_begin = base_pos;
+        } else {
+            self.ring_begin = self.ring_begin.min(base_pos);
+        }
+        self.ring_end = base_pos + keep;
+        if self.ring_end > self.ring_begin + self.hp.sliding_window {
+            self.ring_begin = self.ring_end - self.hp.sliding_window;
+        }
+        Ok(())
+    }
+
     fn run_ingest_body(&mut self, shards: &mut [Shard], linked: bool, part_linked: bool, skip: usize, keep: usize, half: bool) -> Result<()> {
         let w = self.hp.width as u64;
         let head_dim = self.hp.head_dim as u64;
@@ -1040,13 +1134,36 @@ impl DFlashDrafter {
     /// Compact the winning tree path `path[0..keep]` (`0 == path[0] < path[1] < ... < tap_cap`)
     /// in-place inside every shard's `df.tap` buffer before calling [`ingest`](Self::ingest).
     pub fn compact_tap(&mut self, shards: &mut [Shard], path: &[usize]) -> Result<()> {
+        self.compact_tap_at(shards, 0, self.tap_cap, path)
+    }
+
+    /// Compact `path[0..keep]` inside the disjoint sub-slice `df.tap[row_off .. row_off + slot_max_rows]`
+    /// using per-shard `feat_dim` and bounded `slot_max_rows` so `op_span` stays strictly in-bounds (P0-1).
+    pub fn compact_tap_at(
+        &mut self,
+        shards: &mut [Shard],
+        row_off: usize,
+        slot_max_rows: usize,
+        path: &[usize],
+    ) -> Result<()> {
         if path.len() <= 1 || path.iter().enumerate().all(|(m, &p)| m == p) {
             return Ok(());
         }
+        if row_off + slot_max_rows > self.tap_cap {
+            return Err(format!(
+                "DFlash2 compact_tap_at out of bounds: row_off={row_off}, slot_max_rows={slot_max_rows}, tap_cap={}",
+                self.tap_cap
+            ));
+        }
         let path_u32: Vec<u32> = path.iter().map(|&p| p as u32).collect();
         for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
-            let feat_dim = (df.tap_share * self.hp.width) as u64;
-            shard.gpu.muse_tap_compact(df.tap.base(), self.tap_cap as u64, feat_dim, &path_u32)?;
+            let feat_dim = df.tap_share * self.hp.width;
+            let ptr = if row_off == 0 {
+                df.tap.base()
+            } else {
+                df.tap.at(row_off * feat_dim)
+            };
+            shard.gpu.muse_tap_compact(ptr, slot_max_rows as u64, feat_dim as u64, &path_u32)?;
         }
         Ok(())
     }

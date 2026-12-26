@@ -397,6 +397,196 @@ pub fn read_sharded_topk_z(
     Ok((rows, totals, part_failed))
 }
 
+/// Per-slot Top-K / Top-P readback specification within a batched multi-slot verify pass (P0-4).
+#[derive(Clone, Copy, Debug)]
+pub struct BatchTopkSlice {
+    pub row_off: usize,
+    pub rows: usize,
+    pub top_k: usize,
+    /// `Some(T)` runs GPU partition-sum `Z` with `inv_temp = 1/T`; `None` runs plain Top-K.
+    pub temperature: Option<f64>,
+}
+
+/// Merged per-slot result from [`read_sharded_topk_batch`].
+pub struct BatchTopkResult {
+    pub rows: Vec<Vec<(f32, u32)>>,
+    pub totals: Option<Vec<f64>>,
+}
+
+/// Run per-slot GPU Top-K / Top-K+Z across vocabulary-sharded GPUs in a SINGLE packed readback
+/// with per-slot temperature and a single fixed-tail `part_status` word (never overwriting logits, P0-4).
+pub fn read_sharded_topk_batch(
+    shards: &mut [TopkShard<'_>],
+    slices: &[BatchTopkSlice],
+    check_part: bool,
+    softcap: Option<LogitSoftcap>,
+) -> Result<(Vec<BatchTopkResult>, bool)> {
+    let sc = softcap.unwrap_or(LogitSoftcap::NONE);
+    let mut shard_layouts: Vec<(Vec<(usize, usize, usize, Option<usize>)>, usize)> = Vec::with_capacity(shards.len());
+    for shard in shards.iter_mut() {
+        let mut cursor = 0usize;
+        let mut layout = Vec::with_capacity(slices.len());
+        for sl in slices {
+            let k_shard = sl.top_k.min(shard.vocab_rows);
+            let vals_off = cursor;
+            let ids_off = vals_off + sl.rows * k_shard;
+            let (z_off, next_cursor) = if sl.temperature.is_some() {
+                let z = ids_off + sl.rows * k_shard;
+                (Some(z), z + sl.rows)
+            } else {
+                (None, ids_off + sl.rows * k_shard)
+            };
+            let logits_ptr = shard.logits.at(sl.row_off * shard.vocab_rows);
+            if let Some(temp) = sl.temperature {
+                let inv_temp = (1.0 / temp) as f32;
+                let z_at = z_off.unwrap();
+                if softcap.is_some() {
+                    shard.gpu.muse_topk_rows_z_softcap(
+                        logits_ptr,
+                        sl.rows as u64,
+                        shard.vocab_rows as u64,
+                        k_shard as u64,
+                        shard.vocab_first as u32,
+                        inv_temp,
+                        sc.scale,
+                        sc.softcap,
+                        shard.topk_scratch,
+                        shard.topk_out.at(vals_off),
+                        shard.topk_out.at(ids_off),
+                        shard.topk_out.at(z_at),
+                    )?;
+                } else {
+                    shard.gpu.muse_topk_rows_z(
+                        logits_ptr,
+                        sl.rows as u64,
+                        shard.vocab_rows as u64,
+                        k_shard as u64,
+                        shard.vocab_first as u32,
+                        inv_temp,
+                        shard.topk_scratch,
+                        shard.topk_out.at(vals_off),
+                        shard.topk_out.at(ids_off),
+                        shard.topk_out.at(z_at),
+                    )?;
+                }
+            } else {
+                shard.gpu.muse_topk_rows(
+                    logits_ptr,
+                    sl.rows as u64,
+                    shard.vocab_rows as u64,
+                    k_shard as u64,
+                    shard.vocab_first as u32,
+                    shard.topk_scratch,
+                    shard.topk_out.at(vals_off),
+                    shard.topk_out.at(ids_off),
+                )?;
+            }
+            layout.push((k_shard, vals_off, ids_off, z_off));
+            cursor = next_cursor;
+        }
+        let status_off = cursor;
+        let read_words = if check_part {
+            shard.gpu.part_status(shard.topk_out.at(status_off))?;
+            status_off + 1
+        } else {
+            status_off
+        };
+        if read_words > shard.topk_host.len() {
+            return Err(format!(
+                "batched topk readback {read_words} words exceeds host buffer {}",
+                shard.topk_host.len()
+            ));
+        }
+        if read_words > 0 {
+            shard.gpu.read_start(shard.topk_out, 0, (read_words * 4) as u64)?;
+        }
+        shard_layouts.push((layout, status_off));
+    }
+
+    let mut per_slice_rows: Vec<Vec<Vec<(f32, u32)>>> = slices
+        .iter()
+        .map(|sl| vec![Vec::with_capacity(sl.top_k * shards.len()); sl.rows])
+        .collect();
+    let mut per_slice_mz: Vec<Vec<Vec<(f32, f32)>>> = slices
+        .iter()
+        .map(|sl| {
+            if sl.temperature.is_some() {
+                vec![Vec::with_capacity(shards.len()); sl.rows]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    let mut part_failed = false;
+
+    for (shard, (layout, status_off)) in shards.iter_mut().zip(&shard_layouts) {
+        let words = *status_off + usize::from(check_part);
+        if words == 0 {
+            continue;
+        }
+        let pack = &mut shard.topk_host[..words];
+        shard.gpu.read_finish(pack)?;
+        if check_part && pack[*status_off] != 0 {
+            part_failed = true;
+        }
+        for (si, (sl, &(k_shard, vals_off, ids_off, z_off))) in slices.iter().zip(layout).enumerate() {
+            for r in 0..sl.rows {
+                if let Some(z_at) = z_off {
+                    per_slice_mz[si][r].push((f32::from_bits(pack[vals_off + r * k_shard]), f32::from_bits(pack[z_at + r])));
+                }
+                for j in 0..k_shard {
+                    let id = pack[ids_off + r * k_shard + j];
+                    if id != u32::MAX {
+                        per_slice_rows[si][r].push((f32::from_bits(pack[vals_off + r * k_shard + j]), id));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(slices.len());
+    for (si, sl) in slices.iter().enumerate() {
+        let mut rows = std::mem::take(&mut per_slice_rows[si]);
+        let totals = if let Some(temp) = sl.temperature {
+            let mut totals = vec![0.0f64; sl.rows];
+            if !part_failed {
+                for r in 0..sl.rows {
+                    rows[r].sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    rows[r].truncate(sl.top_k);
+                    let m_global = rows[r].first().map_or(f32::NEG_INFINITY, |&(v, _)| v);
+                    let mut total_z = 0.0f64;
+                    for &(m_s, z_s) in &per_slice_mz[si][r] {
+                        if !z_s.is_finite() || !m_s.is_finite() {
+                            total_z = f64::NAN;
+                            break;
+                        }
+                        if m_global.is_finite() {
+                            total_z += f64::from(z_s) * ((f64::from(m_s) - f64::from(m_global)) / temp).exp();
+                        }
+                    }
+                    totals[r] = total_z;
+                }
+            }
+            Some(totals)
+        } else {
+            if !part_failed {
+                for row in &mut rows {
+                    row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    row.truncate(sl.top_k);
+                    if let Some(sc_val) = softcap {
+                        for (logit, _) in row.iter_mut() {
+                            *logit = sc_val.apply(*logit);
+                        }
+                    }
+                }
+            }
+            None
+        };
+        out.push(BatchTopkResult { rows, totals });
+    }
+    Ok((out, part_failed))
+}
+
 /// Bounds-checked little-endian binary reader for snapshot deserialization.
 pub struct BinReader<'a> {
     data: &'a [u8],

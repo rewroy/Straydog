@@ -573,6 +573,79 @@ pub trait Engines {
     fn set_hold_prefill_arena(&mut self, _hold: bool) -> Result<(), String> {
         Ok(())
     }
+    /// Whether this engine supports E2 continuous slot batching (shared GEMM/Head + per-slot KV/Attn).
+    fn supports_batch_decode(&self) -> bool {
+        false
+    }
+    /// Maximum combined rows across all slots in a single E2 batched forward pass.
+    fn batch_max_total_rows(&self) -> usize {
+        0
+    }
+    /// Execute one E2 batched forward pass across 2+ distinct S1 slots.
+    fn forward_batch(&mut self, _inputs: &[BatchForwardSlot<'_>]) -> Result<Vec<BatchForwardOutput>, String> {
+        Err("these engines do not support E2 batched decode".into())
+    }
+    /// Read full `[rows * vocab]` logits for one slot's slice from the last [`Engines::forward_batch`].
+    fn read_batch_logits_slice(&mut self, _row_off: usize, _rows: usize) -> Result<Vec<f32>, String> {
+        Err("these engines do not support E2 batched decode".into())
+    }
+    /// Commit one slot's accepted tokens, KV/tap compaction, and drafter ingest after [`Engines::forward_batch`].
+    #[allow(clippy::too_many_arguments)]
+    fn commit_batch_slot(
+        &mut self,
+        _slot: usize,
+        _row_off: usize,
+        _rows_fed: usize,
+        _pos0: usize,
+        _path: &[usize],
+        _accepted_tokens: &[u32],
+    ) -> Result<(), String> {
+        Err("these engines do not support E2 batched decode".into())
+    }
+    /// Synchronize internal drafter active-slot cursor back to `Engine.active_slot` after an E2 round.
+    fn sync_batch_slot(&mut self) {}
+}
+
+/// Per-slot input to [`Engines::forward_batch`].
+pub struct BatchForwardSlot<'a> {
+    pub slot: usize,
+    pub tokens: &'a [u32],
+    pub tree: Option<(&'a [u32], &'a [u8])>,
+    pub top_k: Option<(usize, Option<f64>)>,
+}
+
+/// Per-slot readback payload returned by [`Engines::forward_batch`].
+pub enum BatchReadPayload {
+    TopK {
+        rows: Vec<Vec<(f32, u32)>>,
+        totals: Option<Vec<f64>>,
+    },
+    FullLogits(Vec<f32>),
+}
+
+/// Per-slot output returned by [`Engines::forward_batch`].
+pub struct BatchForwardOutput {
+    pub slot: usize,
+    pub row_off: usize,
+    pub rows: usize,
+    pub pos0: usize,
+    pub read: BatchReadPayload,
+}
+
+/// One decode-ready task participating in [`Session::step_batch_decode_round`].
+pub struct BatchDecodeEntry<'a> {
+    pub task: &'a mut SessionTask,
+    pub cancelled: &'a dyn Fn() -> bool,
+    pub emit: &'a mut dyn FnMut(u32),
+    pub constraint: Option<&'a mut Constraint>,
+}
+
+/// Per-task outcome of [`Session::step_batch_decode_round`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchTaskOutcome {
+    Continue,
+    Done,
+    Failed(String),
 }
 
 /// Per GPU: VRAM kept beside what a placement counts (dense weights, sequence state, a pass's rows,
@@ -2519,67 +2592,547 @@ impl SessionTask {
                         return Ok(StepOutcome::Yield { emitted_tokens: tokens_emitted, phase: StepPhase::Decode });
                     }
                     let decoded = state.into_decoded();
-                    // (the engines keep the last marks taken, this reply's after an earlier one's)
-                    session.marks.extend(&decoded.marked);
-                    let surplus = session.marks.len().saturating_sub(MARKS);
-                    session.marks.drain(..surplus);
-                    if let Some(prefill) = self.prefill.take() {
-                        let emitted = decoded.emitted;
-                        let steps = emitted.saturating_sub(1);
-                        let decode_profile: Map<String, Value> = self.decode.decode_profile.iter()
-                            .map(|(phase, &seconds)| (phase.clone(), json!(1e3 * seconds / steps.max(1) as f64))).collect();
-                        let per = |value: u64| if steps > 0 { json!(value as f64 / steps as f64) } else { Value::Null };
-                        let decode_seconds = self.decode.decode_seconds;
-                        session.last_metrics = json!({
-                            "cached_tokens": prefill.reused, "resumed_from": prefill.resumed_from, "agreed_tokens": prefill.agreed,
-                            "prefill_tokens": prefill.total - prefill.reused, "prefill_seconds": prefill.prefill_seconds,
-                            "prefill_tokens_per_second": (prefill.total - prefill.reused) as f64 / prefill.prefill_seconds.max(1e-9),
-                            "resume_seconds": prefill.resume_seconds,
-                            "checkpoint_seconds": prefill.checkpoint_seconds,
-                            // (store events of every device's share, a prefetched expert counted again when used;
-                            // the drive bytes are what the wait for the first token read)
-                            "prefill_experts": {"vram": prefill.prefill_vram, "host": prefill.prefill_host, "drive": prefill.prefill_drive},
-                            "prefill_drive_bytes": prefill.prefill_drive_bytes,
-                            "prefill_tail": prefill.prefill_tail,
-                            "prefill_profile": prefill.prefill_profile,
-                            "prefill_store": prefill.prefill_store,
-                            "ttft_seconds": self.decode.ttft, "generated_tokens": emitted, "decode_forward_tokens": decoded.fed, "decode_passes": decoded.passes,
-                            "draft_tokens": decoded.drafted, "accepted_drafts": decoded.accepted, "decode_seconds": decode_seconds,
-                            "engine_drafter": session.engines.drafter_name(),
-                            "engine_draft_tokens": decoded.engine_drafted, "accepted_engine_drafts": decoded.engine_accepted,
-                            "wide_lookup": [decoded.wide.0, decoded.wide.1, decoded.wide.2],
-                            "wide_lookup_runs": decoded.wide_runs,
-                            "decode_tokens_per_second": if steps > 0 { json!(steps as f64 / decode_seconds) } else { Value::Null },
-                            "experts_per_token": {"vram": per(self.decode.vram_hits), "host": per(self.decode.host_hits), "drive": per(self.decode.drive_reads), "cpu": per(self.decode.cpu_routes)},
-                            "decode_profile": decode_profile,
-                            "marks": decoded.marks, "mark_seconds": decoded.mark_seconds, "marked_tokens": decoded.marked,
-                        })
-                        .as_object()
-                        .unwrap()
-                        .clone();
-                        if let Some(root) = prefill.made_root {
-                            session.last_metrics.insert("root_checkpoint".into(), json!(root));
-                            if let Some(digest) = prefill.root_digest {
-                                session.last_metrics.insert("root_digest".into(), json!(digest));
-                            }
-                        }
-                        if let Some((runs, widths, draft_ms)) = self.decode.draft_stats.take() {
-                            session.last_metrics.insert("engine_draft_runs".into(), json!(runs));
-                            session.last_metrics.insert("engine_draft_widths".into(), json!(widths));
-                            session.last_metrics.insert("engine_draft_ms".into(), json!(draft_ms));
-                        }
-                        self.metrics = Some(session.last_metrics.clone());
-                    }
-                    self.stage = TaskStage::Done;
+                    self.finalize_decoded(session, decoded);
                     return Ok(StepOutcome::Done);
                 }
                 TaskStage::Done => return Ok(StepOutcome::Done),
             }
         }
     }
+
+    fn finalize_decoded<E: Engines>(&mut self, session: &mut Session<E>, decoded: Decoded) {
+        session.marks.extend(&decoded.marked);
+        let surplus = session.marks.len().saturating_sub(MARKS);
+        session.marks.drain(..surplus);
+        if let Some(prefill) = self.prefill.take() {
+            let emitted = decoded.emitted;
+            let steps = emitted.saturating_sub(1);
+            let decode_profile: Map<String, Value> = self
+                .decode
+                .decode_profile
+                .iter()
+                .map(|(phase, &seconds)| (phase.clone(), json!(1e3 * seconds / steps.max(1) as f64)))
+                .collect();
+            let per = |value: u64| if steps > 0 { json!(value as f64 / steps as f64) } else { Value::Null };
+            let decode_seconds = self.decode.decode_seconds;
+            session.last_metrics = json!({
+                "cached_tokens": prefill.reused, "resumed_from": prefill.resumed_from, "agreed_tokens": prefill.agreed,
+                "prefill_tokens": prefill.total - prefill.reused, "prefill_seconds": prefill.prefill_seconds,
+                "prefill_tokens_per_second": (prefill.total - prefill.reused) as f64 / prefill.prefill_seconds.max(1e-9),
+                "resume_seconds": prefill.resume_seconds,
+                "checkpoint_seconds": prefill.checkpoint_seconds,
+                "prefill_experts": {"vram": prefill.prefill_vram, "host": prefill.prefill_host, "drive": prefill.prefill_drive},
+                "prefill_drive_bytes": prefill.prefill_drive_bytes,
+                "prefill_tail": prefill.prefill_tail,
+                "prefill_profile": prefill.prefill_profile,
+                "prefill_store": prefill.prefill_store,
+                "ttft_seconds": self.decode.ttft, "generated_tokens": emitted, "decode_forward_tokens": decoded.fed, "decode_passes": decoded.passes,
+                "draft_tokens": decoded.drafted, "accepted_drafts": decoded.accepted, "decode_seconds": decode_seconds,
+                "engine_drafter": session.engines.drafter_name(),
+                "engine_draft_tokens": decoded.engine_drafted, "accepted_engine_drafts": decoded.engine_accepted,
+                "wide_lookup": [decoded.wide.0, decoded.wide.1, decoded.wide.2],
+                "wide_lookup_runs": decoded.wide_runs,
+                "decode_tokens_per_second": if steps > 0 { json!(steps as f64 / decode_seconds.max(1e-9)) } else { Value::Null },
+                "experts_per_token": {"vram": per(self.decode.vram_hits), "host": per(self.decode.host_hits), "drive": per(self.decode.drive_reads), "cpu": per(self.decode.cpu_routes)},
+                "decode_profile": decode_profile,
+                "marks": decoded.marks, "mark_seconds": decoded.mark_seconds, "marked_tokens": decoded.marked,
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            if let Some(root) = prefill.made_root {
+                session.last_metrics.insert("root_checkpoint".into(), json!(root));
+                if let Some(digest) = prefill.root_digest {
+                    session.last_metrics.insert("root_digest".into(), json!(digest));
+                }
+            }
+            if let Some((runs, widths, draft_ms)) = self.decode.draft_stats.take() {
+                session.last_metrics.insert("engine_draft_runs".into(), json!(runs));
+                session.last_metrics.insert("engine_draft_widths".into(), json!(widths));
+                session.last_metrics.insert("engine_draft_ms".into(), json!(draft_ms));
+            }
+            self.metrics = Some(session.last_metrics.clone());
+        }
+        self.stage = TaskStage::Done;
+    }
+}
+
+fn linear_draft_tree(anchor: u32, drafts: &[u32]) -> DraftTree {
+    let n = 1 + drafts.len();
+    let mut tokens = Vec::with_capacity(n);
+    tokens.push(anchor);
+    tokens.extend_from_slice(drafts);
+    let parents: Vec<i32> = (0..n).map(|r| if r == 0 { -1 } else { (r - 1) as i32 }).collect();
+    let depths: Vec<u32> = (0..n as u32).collect();
+    let mut ancestors = vec![0u8; n * 16];
+    let mut children = vec![Vec::new(); n];
+    for r in 0..n {
+        for j in 0..=r {
+            ancestors[r * 16 + j] = 1;
+        }
+        if r + 1 < n {
+            children[r].push(r + 1);
+        }
+    }
+    DraftTree { tokens, parents, depths, ancestors, children }
 }
 
 impl<E: Engines> Session<E> {
+    /// Whether E2 continuous slot batching is available on this session right now.
+    pub fn supports_batch_decode(&self) -> bool {
+        self.total_slots() > 1 && !self.combined_single && self.engines.supports_batch_decode()
+    }
+
+    /// Execute one E2 continuous-batch decode round across 2+ decode-ready tasks:
+    /// 1. Check cancellation/EOS and emit each task's pending `next` token.
+    /// 2. Draft per slot (DFlash2 tree, prompt-lookup linear chain, constrained linear chain, or plain 1-row).
+    /// 3. Execute ONE shared `forward_batch` + single packed readback (with 1x inline `PartLink` void retry).
+    /// 4. Per-slot verify/sample, emit accepted tokens, commit KV/tap/DFlash2/history/swa_valid_from.
+    /// 5. Synchronize 3-layer `active_slot` (`Session`, `Engine`, `DFlash`).
+    pub fn step_batch_decode_round(&mut self, entries: &mut [BatchDecodeEntry<'_>]) -> Result<Vec<BatchTaskOutcome>, String> {
+        let mut outcomes = vec![BatchTaskOutcome::Continue; entries.len()];
+        if entries.len() < 2 || !self.supports_batch_decode() {
+            return Ok(outcomes);
+        }
+        crate::progress::touch();
+        let round_started = Instant::now();
+
+        // Step 1: Extract (or initialize from DecodeInit) DecodeState, check cancel/end, emit `self.next`.
+        let mut live: Vec<(usize, usize, DecodeState)> = Vec::with_capacity(entries.len());
+        for (i, entry) in entries.iter_mut().enumerate() {
+            let mut state = match std::mem::replace(&mut entry.task.stage, TaskStage::Done) {
+                TaskStage::DecodeInit(logits) => {
+                    if (entry.cancelled)() {
+                        entry.task.finalize_decoded(self, Decoded::default());
+                        outcomes[i] = BatchTaskOutcome::Done;
+                        continue;
+                    }
+                    let hist = self.held_slot(entry.task.slot);
+                    match DecodeState::new(
+                        &self.engines,
+                        hist,
+                        &logits,
+                        self.vocabulary,
+                        &self.end,
+                        entry.task.max_new,
+                        &entry.task.sampling,
+                        entry.task.seed,
+                        entry.constraint.as_deref_mut(),
+                    ) {
+                        Ok(st) => st,
+                        Err(err) => {
+                            outcomes[i] = BatchTaskOutcome::Failed(err);
+                            continue;
+                        }
+                    }
+                }
+                TaskStage::Decode(st) => st,
+                other => {
+                    entry.task.stage = other;
+                    outcomes[i] = BatchTaskOutcome::Done;
+                    continue;
+                }
+            };
+            if (entry.cancelled)() || state.end.contains(&state.next) {
+                let decoded = state.into_decoded();
+                entry.task.finalize_decoded(self, decoded);
+                outcomes[i] = BatchTaskOutcome::Done;
+                continue;
+            }
+            state.generated.insert(state.next);
+            if entry.task.decode.ttft.is_none() {
+                entry.task.decode.ttft = Some(entry.task.started.elapsed().as_secs_f64());
+            }
+            (entry.emit)(state.next);
+            state.done.emitted += 1;
+            if state.done.emitted == state.max_new || (entry.cancelled)() {
+                let decoded = state.into_decoded();
+                entry.task.finalize_decoded(self, decoded);
+                outcomes[i] = BatchTaskOutcome::Done;
+                continue;
+            }
+            live.push((i, entry.task.slot, state));
+        }
+        if live.len() < 2 {
+            for (i, _, state) in live {
+                entries[i].task.stage = TaskStage::Decode(state);
+            }
+            return Ok(outcomes);
+        }
+
+        // Canonical ascending slot order keeps E2 Graph keys compact and deterministic.
+        live.sort_by_key(|&(_, slot, _)| slot);
+
+        // Step 2: Per-slot drafting (supports DFlash2 tree, LONG_MATCH lookup, constrained linear, or plain).
+        let cap_total = self.engines.batch_max_total_rows().max(live.len());
+        let per_slot_cap = (cap_total / live.len()).max(1);
+        let slot_ctx = self.slot_context();
+        struct PreparedBatchSlot {
+            entry_idx: usize,
+            slot: usize,
+            state: DecodeState,
+            tree: Option<DraftTree>,
+            plain_tok: [u32; 1],
+            engine_draft: bool,
+            top_k: Option<(usize, Option<f64>)>,
+            draft_secs: f64,
+        }
+        let mut prepared: Vec<PreparedBatchSlot> = Vec::with_capacity(live.len());
+        let mut prep_err: Option<(usize, String)> = None;
+        for (i, slot, mut state) in live {
+            if prep_err.is_some() {
+                entries[i].task.stage = TaskStage::Decode(state);
+                continue;
+            }
+            let held_len = self.held_slot(slot).len();
+            let room = slot_ctx.saturating_sub(held_len);
+            let rem_out = state.max_new.saturating_sub(state.done.emitted);
+            let slot_cap = per_slot_cap.min(room).min(rem_out.saturating_add(1)).max(1);
+            if state.rows > 1 {
+                state.ngrams.push(state.next);
+            }
+            let constraint_ref = entries[i].constraint.as_deref();
+            let takes_drafts = constraint_ref.is_none_or(Constraint::takes_drafts);
+            let draft_t0 = Instant::now();
+            let mut tree: Option<DraftTree> = None;
+            let mut engine_draft = false;
+
+            if slot_cap >= 2 && state.rows > 1 && takes_drafts {
+                let (proposal, matched) = state.ngrams.propose(slot_cap - 1);
+                let mut lookup = None;
+                if matched >= LONG_MATCH {
+                    lookup = Some(state.policy.width(matched).min(proposal.len()).min(slot_cap - 1));
+                    if state.probe.is_none() {
+                        let (wide, _) = state.ngrams.propose(WIDE_PROBE);
+                        state.probe = (!wide.is_empty()).then_some(Probe { drafts: wide, after: Vec::new(), passes: 0 });
+                    }
+                }
+                if let Some(width) = lookup.filter(|&w| w > 0) {
+                    let mut drafts = proposal[..width.min(rem_out)].to_vec();
+                    if let Some(held) = constraint_ref {
+                        drafts.truncate(held.allowed_prefix(&drafts));
+                    }
+                    if !drafts.is_empty() {
+                        tree = Some(linear_draft_tree(state.next, &drafts));
+                    }
+                } else {
+                    if let Err(err) = self.switch_slot(slot) {
+                        prep_err = Some((i, err));
+                        entries[i].task.stage = TaskStage::Done;
+                        continue;
+                    }
+                    if constraint_ref.is_none() {
+                        match self.engines.draft_tree(state.next, slot_cap, slot_cap - 1, &state.sampling) {
+                            Ok(Some(t)) if t.tokens.len() >= 2 => {
+                                if t.tokens.iter().any(|&tok| tok as usize >= self.vocabulary) {
+                                    prep_err = Some((i, "Straydog engine drafted a tree token out of range".into()));
+                                    entries[i].task.stage = TaskStage::Done;
+                                    continue;
+                                }
+                                tree = Some(t);
+                                engine_draft = true;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                prep_err = Some((i, err));
+                                entries[i].task.stage = TaskStage::Done;
+                                continue;
+                            }
+                        }
+                    } else {
+                        match self.engines.draft(state.next, slot_cap - 1, None) {
+                            Ok(Some(mut prop)) => {
+                                prop.tokens.truncate((slot_cap - 1).min(rem_out));
+                                if let Some(held) = constraint_ref {
+                                    prop.tokens.truncate(held.allowed_prefix(&prop.tokens));
+                                }
+                                if !prop.tokens.is_empty() {
+                                    if prop.tokens.iter().any(|&tok| tok as usize >= self.vocabulary) {
+                                        prep_err = Some((i, "Straydog engine drafted a token out of range".into()));
+                                        entries[i].task.stage = TaskStage::Done;
+                                        continue;
+                                    }
+                                    tree = Some(linear_draft_tree(state.next, &prop.tokens));
+                                    engine_draft = true;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                prep_err = Some((i, err));
+                                entries[i].task.stage = TaskStage::Done;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            let draft_secs = draft_t0.elapsed().as_secs_f64();
+            let top_k = if constraint_ref.is_some() {
+                None
+            } else if !state.sampling.needs_logits() {
+                Some((1usize, None))
+            } else if let Some(k) = state.sampling.target_read_top() {
+                Some((k, None))
+            } else if let Some(k) = state.sampling.target_read_top_p() {
+                Some((k, Some(state.sampling.temperature)))
+            } else {
+                None
+            };
+            let plain_tok = [state.next];
+            prepared.push(PreparedBatchSlot {
+                entry_idx: i,
+                slot,
+                state,
+                tree,
+                plain_tok,
+                engine_draft,
+                top_k,
+                draft_secs,
+            });
+        }
+        if let Some((_fail_idx, err)) = prep_err {
+            for p in prepared {
+                entries[p.entry_idx].task.stage = TaskStage::Decode(p.state);
+            }
+            self.engines.sync_batch_slot();
+            return Err(err);
+        }
+
+        // Step 3: Execute ONE shared batched forward pass across all prepared slots.
+        let batch_inputs: Vec<BatchForwardSlot<'_>> = prepared
+            .iter()
+            .map(|p| match &p.tree {
+                Some(t) => BatchForwardSlot {
+                    slot: p.slot,
+                    tokens: &t.tokens,
+                    tree: Some((&t.depths, &t.ancestors)),
+                    top_k: p.top_k,
+                },
+                None => BatchForwardSlot {
+                    slot: p.slot,
+                    tokens: &p.plain_tok,
+                    tree: None,
+                    top_k: p.top_k,
+                },
+            })
+            .collect();
+        let fwd_started = Instant::now();
+        let batch_outputs = match self.engines.forward_batch(&batch_inputs) {
+            Ok(out) => out,
+            Err(err) => {
+                // Reset ONLY participating slots (never uninvolved Kept slots, P0-3).
+                drop(self.engines.take_profile());
+                drop(self.engines.take_draft_stats());
+                for p in &prepared {
+                    self.reset_slot(p.slot);
+                    entries[p.entry_idx].task.stage = TaskStage::Done;
+                    outcomes[p.entry_idx] = BatchTaskOutcome::Failed(err.clone());
+                }
+                self.engines.sync_batch_slot();
+                return Ok(outcomes);
+            }
+        };
+        let fwd_secs = fwd_started.elapsed().as_secs_f64();
+
+        // Step 4: Per-slot verification, acceptance, emit, KV/tap compaction, DFlash2 ingest, and state commit.
+        let vocabulary = self.vocabulary;
+        let active_slot_now = self.active_slot;
+        for (mut p, out) in prepared.into_iter().zip(batch_outputs) {
+            let entry = &mut entries[p.entry_idx];
+            let rows_fed = out.rows;
+            let drafts_count = rows_fed.saturating_sub(1);
+            p.state.done.passes += 1;
+            p.state.done.fed += rows_fed;
+            p.state.done.drafted += drafts_count;
+            if p.engine_draft {
+                p.state.done.engine_drafted += drafts_count;
+            }
+            let verify_res: Result<(Vec<usize>, Vec<u32>, u32), String> = match (&p.tree, out.read) {
+                (Some(tree), BatchReadPayload::TopK { rows, totals }) => {
+                    let resolved = if let Some(tots) = totals {
+                        sampling::try_accept_tree_top_p(
+                            &tree.tokens,
+                            &tree.children,
+                            &rows,
+                            &tots,
+                            vocabulary,
+                            &p.state.sampling,
+                            &mut p.state.generated,
+                            &mut p.state.rng,
+                        )
+                    } else {
+                        sampling::try_accept_tree_top(
+                            &tree.tokens,
+                            &tree.children,
+                            &rows,
+                            vocabulary,
+                            &p.state.sampling,
+                            &mut p.state.generated,
+                            &mut p.state.rng,
+                        )
+                    };
+                    match resolved {
+                        Some(res) => Ok(res),
+                        None => {
+                            let full = self.engines.read_batch_logits_slice(out.row_off, rows_fed)?;
+                            Ok(sampling::accept_tree(
+                                &tree.tokens,
+                                &tree.children,
+                                &full,
+                                vocabulary,
+                                &p.state.sampling,
+                                &mut p.state.generated,
+                                &mut p.state.rng,
+                            ))
+                        }
+                    }
+                }
+                (Some(tree), BatchReadPayload::FullLogits(mut full)) => {
+                    if let Some(held) = entry.constraint.as_deref() {
+                        // Linear-as-tree with constraint: mask draft rows and settle token cleanly.
+                        let drafts = &tree.tokens[1..];
+                        held.mask_rows(&mut full, vocabulary, drafts);
+                    }
+                    let (path, accepted_tokens, mut tok) = sampling::accept_tree(
+                        &tree.tokens,
+                        &tree.children,
+                        &full,
+                        vocabulary,
+                        &p.state.sampling,
+                        &mut p.state.generated,
+                        &mut p.state.rng,
+                    );
+                    if let Some(held) = entry.constraint.as_deref_mut() {
+                        let last_node = *path.last().unwrap_or(&0);
+                        tok = held.settle(
+                            &accepted_tokens,
+                            tok,
+                            &full[last_node * vocabulary..(last_node + 1) * vocabulary],
+                            &p.state.sampling,
+                            &p.state.generated,
+                            &mut p.state.rng,
+                        )?;
+                    }
+                    Ok((path, accepted_tokens, tok))
+                }
+                (None, BatchReadPayload::TopK { rows, totals }) => {
+                    let picked = if !p.state.sampling.needs_logits() {
+                        rows.first()
+                            .and_then(|r| r.first())
+                            .filter(|&&(logit, tok)| logit.is_finite() && (tok as usize) < vocabulary)
+                            .map(|&(_, tok)| tok)
+                    } else if let Some(tots) = totals {
+                        sampling::try_accept_top_p(
+                            &[],
+                            &rows,
+                            &tots,
+                            vocabulary,
+                            &p.state.sampling,
+                            &mut p.state.generated,
+                            &mut p.state.rng,
+                        )
+                        .map(|(_, tok)| tok)
+                    } else {
+                        sampling::try_accept_top(
+                            &[],
+                            &rows,
+                            vocabulary,
+                            &p.state.sampling,
+                            &mut p.state.generated,
+                            &mut p.state.rng,
+                        )
+                        .map(|(_, tok)| tok)
+                    };
+                    match picked {
+                        Some(tok) => Ok((vec![0usize], Vec::new(), tok)),
+                        None => {
+                            let full = self.engines.read_batch_logits_slice(out.row_off, 1)?;
+                            let tok = pick(&full, &p.state.sampling, &p.state.generated, &mut p.state.rng, &mut entry.constraint)?;
+                            Ok((vec![0usize], Vec::new(), tok))
+                        }
+                    }
+                }
+                (None, BatchReadPayload::FullLogits(full)) => {
+                    let tok = pick(&full, &p.state.sampling, &p.state.generated, &mut p.state.rng, &mut entry.constraint)?;
+                    Ok((vec![0usize], Vec::new(), tok))
+                }
+            };
+            let (path, accepted_tokens, next_tok) = match verify_res {
+                Ok(v) => v,
+                Err(err) => {
+                    self.reset_slot(p.slot);
+                    entry.task.stage = TaskStage::Done;
+                    outcomes[p.entry_idx] = BatchTaskOutcome::Failed(err);
+                    continue;
+                }
+            };
+            if !p.engine_draft && drafts_count > 0 {
+                p.state.policy.record(drafts_count, accepted_tokens.len());
+            }
+            let (mut kept, mut stop) = (accepted_tokens.len(), false);
+            for (idx, &draft) in accepted_tokens.iter().enumerate() {
+                if p.state.end.contains(&draft) {
+                    (kept, stop) = (idx, true);
+                    break;
+                }
+                (entry.emit)(draft);
+                p.state.done.emitted += 1;
+                if p.state.done.emitted == p.state.max_new || (entry.cancelled)() {
+                    (kept, stop) = (idx, true);
+                    break;
+                }
+            }
+            let mut committed = Vec::with_capacity(1 + kept);
+            committed.push(p.state.next);
+            committed.extend_from_slice(&accepted_tokens[..kept]);
+            if let Err(err) = self.engines.commit_batch_slot(
+                p.slot,
+                out.row_off,
+                rows_fed,
+                out.pos0,
+                &path[..1 + kept],
+                &committed,
+            ) {
+                self.reset_slot(p.slot);
+                entry.task.stage = TaskStage::Done;
+                outcomes[p.entry_idx] = BatchTaskOutcome::Failed(err);
+                continue;
+            }
+            // Update Session's own history for this slot cleanly (P0-3).
+            if p.slot == active_slot_now {
+                self.history.extend_from_slice(&committed);
+            } else if let Some(st) = self.slots.get_mut(p.slot) {
+                st.history.extend_from_slice(&committed);
+            }
+            p.state.done.accepted += kept;
+            if p.engine_draft {
+                p.state.done.engine_accepted += kept;
+            }
+            p.state.ngrams.extend(&accepted_tokens[..kept]);
+            Probe::passed(
+                &mut p.state.probe,
+                &accepted_tokens[..kept].iter().copied().chain([next_tok]).collect::<Vec<_>>(),
+                &mut p.state.done,
+            );
+            entry.task.decode.decode_seconds += p.draft_secs + fwd_secs;
+            if stop {
+                let decoded = p.state.into_decoded();
+                entry.task.finalize_decoded(self, decoded);
+                outcomes[p.entry_idx] = BatchTaskOutcome::Done;
+            } else {
+                p.state.next = next_tok;
+                entry.task.stage = TaskStage::Decode(p.state);
+                outcomes[p.entry_idx] = BatchTaskOutcome::Continue;
+            }
+        }
+
+        // Step 5: Sync 3-layer active_slot (`Session`, `Engine`, `DFlash`) and clear shared engine counters (P0-3, P1-8).
+        self.engines.sync_batch_slot();
+        drop(self.engines.take_profile());
+        drop(self.engines.take_draft_stats());
+        let _ = round_started;
+        Ok(outcomes)
+    }
     /// Prepare a resumable [`SessionTask`] on the currently active slot.
     pub fn start_task(
         &mut self,
@@ -4448,5 +5001,215 @@ mod tests {
         let adm_idle = sess.enforce_admission(10);
         assert_eq!(sess.engines.last_expected_new, 10);
         assert_eq!(adm_idle.effective_parallel, 2);
+    }
+
+    #[test]
+    fn e2_batch_decode_matches_solo_with_non_contiguous_tree_and_isolates_failure() {
+        struct BatchToy {
+            slots: Vec<Toy>,
+            active: usize,
+            synced_count: usize,
+            batch_calls: usize,
+            last_commits: Vec<(usize, usize, usize, Vec<usize>)>,
+            fail_next_batch: Option<String>,
+        }
+        impl BatchToy {
+            fn logits_for(vocab: usize, tok: u32) -> Vec<f32> {
+                let mut l = vec![-5.0f32; vocab];
+                let next = ((tok + 1) % (vocab as u32 - 1)) + 1;
+                l[next as usize] = 10.0;
+                l
+            }
+        }
+        impl Engines for BatchToy {
+            fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+                self.slots[self.active].forward(tokens)?;
+                let last = *tokens.last().unwrap_or(&1);
+                Ok(Self::logits_for(self.slots[self.active].vocabulary, last))
+            }
+            fn reset(&mut self) { self.slots[self.active].reset(); }
+            fn counts(&self) -> (u64, u64, u64) { (0, 0, 0) }
+            fn contents(&self) -> Contents { (Vec::new(), Vec::new()) }
+            fn warm(&mut self, _: &[(usize, usize)], _: &[(usize, usize)]) -> Result<(usize, usize, usize), String> { Ok((0, 0, 0)) }
+            fn poll(&mut self) -> Result<usize, String> { Ok(0) }
+            fn devices_per_expert(&self) -> usize { 1 }
+            fn gpus(&self) -> Vec<&Backend> { Vec::new() }
+            fn settle(&mut self) -> Result<(), String> { Ok(()) }
+            fn verify_rows(&self) -> usize { 16 }
+            fn total_slots(&self) -> usize { self.slots.len() }
+            fn slot_layout(&self) -> SlotLayout { SlotLayout::IndependentFull }
+            fn select_slot(&mut self, slot: usize) -> Result<(), String> { self.active = slot; Ok(()) }
+            fn reset_slot(&mut self, slot: usize) { self.slots[slot].reset(); }
+            fn supports_batch_decode(&self) -> bool { true }
+            fn batch_max_total_rows(&self) -> usize { 16 }
+            fn draft_tree(&mut self, anchor: u32, max_nodes: usize, _max_depth: usize, _sampling: &Sampling) -> Result<Option<DraftTree>, String> {
+                if max_nodes < 3 {
+                    return Ok(None);
+                }
+                // Branching tree where node 1 is WRONG and node 2 is RIGHT -> tests non-contiguous path [0, 2]!
+                let vocab = self.slots[self.active].vocabulary as u32;
+                let right = ((anchor + 1) % (vocab - 1)) + 1;
+                let wrong = ((right + 1) % (vocab - 1)) + 1;
+                let tokens = vec![anchor, wrong, right];
+                let parents = vec![-1, 0, 0];
+                let depths = vec![0, 1, 1];
+                let mut ancestors = vec![0u8; 3 * 16];
+                ancestors[0] = 1;
+                ancestors[16] = 1; ancestors[17] = 1;
+                ancestors[32] = 1; ancestors[34] = 1;
+                let children = vec![vec![1, 2], vec![], vec![]];
+                Ok(Some(DraftTree { tokens, parents, depths, ancestors, children }))
+            }
+            fn verify_tree_into(&mut self, tree: &DraftTree, into: &mut Vec<f32>) -> Result<(), String> {
+                into.clear();
+                let vocab = self.slots[self.active].vocabulary;
+                for &tok in &tree.tokens {
+                    into.extend_from_slice(&Self::logits_for(vocab, tok));
+                }
+                self.slots[self.active].held.extend_from_slice(&tree.tokens);
+                Ok(())
+            }
+            fn rewind_tree(&mut self, path: &[usize]) -> Result<(), String> {
+                let len = self.slots[self.active].held.len();
+                let base = len.saturating_sub(3);
+                let toks: Vec<u32> = path.iter().map(|&idx| self.slots[self.active].held[base + idx]).collect();
+                self.slots[self.active].held.truncate(base);
+                self.slots[self.active].held.extend_from_slice(&toks);
+                Ok(())
+            }
+            fn forward_batch(&mut self, inputs: &[BatchForwardSlot<'_>]) -> Result<Vec<BatchForwardOutput>, String> {
+                self.batch_calls += 1;
+                if let Some(err) = self.fail_next_batch.take() {
+                    return Err(err);
+                }
+                let mut out = Vec::with_capacity(inputs.len());
+                let mut row_off = 0usize;
+                for inp in inputs {
+                    let vocab = self.slots[inp.slot].vocabulary;
+                    let pos0 = self.slots[inp.slot].held.len();
+                    let rows = inp.tokens.len();
+                    let read = match inp.top_k {
+                        Some((k, temp)) => {
+                            let mut top_rows = Vec::with_capacity(rows);
+                            for &tok in inp.tokens {
+                                let logits = Self::logits_for(vocab, tok);
+                                let mut pairs: Vec<(f32, u32)> = logits.into_iter().enumerate().map(|(i, v)| (v, i as u32)).collect();
+                                pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+                                pairs.truncate(k);
+                                top_rows.push(pairs);
+                            }
+                            let totals = temp.map(|_| vec![1.0f64; rows]);
+                            BatchReadPayload::TopK { rows: top_rows, totals }
+                        }
+                        None => {
+                            let mut full = Vec::with_capacity(rows * vocab);
+                            for &tok in inp.tokens {
+                                full.extend_from_slice(&Self::logits_for(vocab, tok));
+                            }
+                            BatchReadPayload::FullLogits(full)
+                        }
+                    };
+                    out.push(BatchForwardOutput { slot: inp.slot, row_off, rows, pos0, read });
+                    row_off += rows;
+                }
+                Ok(out)
+            }
+            fn commit_batch_slot(&mut self, slot: usize, row_off: usize, rows_fed: usize, pos0: usize, path: &[usize], accepted: &[u32]) -> Result<(), String> {
+                assert_eq!(self.slots[slot].held.len(), pos0);
+                self.slots[slot].held.extend_from_slice(accepted);
+                self.last_commits.push((slot, row_off, rows_fed, path.to_vec()));
+                Ok(())
+            }
+            fn sync_batch_slot(&mut self) { self.synced_count += 1; }
+        }
+
+        let files: &'static Pinned = Box::leak(Box::new(Pinned::empty_for_tests()));
+        let make_sess = || Session::new(Placed {
+            engines: BatchToy {
+                slots: vec![
+                    Toy { vocabulary: 12, rows: 16, ..Toy::default() },
+                    Toy { vocabulary: 12, rows: 16, ..Toy::default() },
+                    Toy { vocabulary: 12, rows: 16, ..Toy::default() },
+                ],
+                active: 0,
+                synced_count: 0,
+                batch_calls: 0,
+                last_commits: Vec::new(),
+                fail_next_batch: None,
+            },
+            files,
+            vocabulary: 12,
+            layers: 1,
+            experts: 1,
+            context: 64,
+            batch: 8,
+            end: Vec::new(),
+            turn_start: None,
+            root_end: Vec::new(),
+            card: Sampling::GREEDY,
+            placement: Value::Null,
+            state_bytes: 0,
+            load_seconds: Vec::new(),
+        });
+
+        let mut sess = make_sess();
+        // Keep slot 2 as an uninvolved Kept slot to verify failure isolation.
+        let kept_prompt = vec![9, 10];
+        let mut kept_task = sess.start_task_on_slot(2, &kept_prompt, 2, &Sampling::GREEDY, 7, &mut |_, _| {}).unwrap();
+        let _ = kept_task.step(&mut sess, StepBudget::Unlimited, &|| false, &mut |_, _| {}, &mut |_| {}, None).unwrap();
+        sess.finish_slot(2, true).unwrap();
+        let kept_hist_before = sess.held_slot(2).to_vec();
+
+        let p0 = vec![1, 2];
+        let p1 = vec![4, 5];
+        let mut t0 = sess.start_task_on_slot(0, &p0, 8, &Sampling::GREEDY, 1, &mut |_, _| {}).unwrap();
+        let mut t1 = sess.start_task_on_slot(1, &p1, 8, &Sampling::GREEDY, 2, &mut |_, _| {}).unwrap();
+        // Prefill both slots to enter Decode stage.
+        let mut o0 = Vec::new();
+        let mut o1 = Vec::new();
+        assert_eq!(t0.step(&mut sess, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |t| o0.push(t), None).unwrap(), StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+        assert_eq!(t1.step(&mut sess, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |t| o1.push(t), None).unwrap(), StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+
+        // Run E2 batched decode rounds until both finish.
+        for _ in 0..10 {
+            if t0.phase().is_none() && t1.phase().is_none() { break; }
+            let mut entries = [
+                BatchDecodeEntry { task: &mut t0, cancelled: &|| false, emit: &mut |t| o0.push(t), constraint: None },
+                BatchDecodeEntry { task: &mut t1, cancelled: &|| false, emit: &mut |t| o1.push(t), constraint: None },
+            ];
+            let outcomes = sess.step_batch_decode_round(&mut entries).unwrap();
+            assert!(!outcomes.iter().any(|o| matches!(o, BatchTaskOutcome::Failed(_))), "unexpected failure: {outcomes:?}");
+        }
+        assert!(sess.engines.batch_calls >= 2, "must execute batched forward passes: batch_calls={}, t0={:?}, t1={:?}, o0={:?}, o1={:?}", sess.engines.batch_calls, t0.phase(), t1.phase(), o0, o1);
+        assert!(sess.engines.synced_count >= 2, "must sync 3-layer active_slot every round");
+        // Verify non-contiguous path [0, 2] was committed on BOTH slot 0 (row_off=0) and slot 1 (row_off=3)!
+        assert!(sess.engines.last_commits.iter().any(|(s, off, _, path)| *s == 0 && *off == 0 && path == &[0, 2]));
+        assert!(sess.engines.last_commits.iter().any(|(s, off, _, path)| *s == 1 && *off == 3 && path == &[0, 2]));
+        // Compare E2 batched output directly against exact solo execution on both prompts!
+        let mut solo_sess = make_sess();
+        let mut solo_o0 = Vec::new();
+        let mut solo_o1 = Vec::new();
+        let mut st0 = solo_sess.start_task_on_slot(0, &p0, 8, &Sampling::GREEDY, 1, &mut |_, _| {}).unwrap();
+        let _ = st0.step(&mut solo_sess, StepBudget::Unlimited, &|| false, &mut |_, _| {}, &mut |t| solo_o0.push(t), None).unwrap();
+        let mut st1 = solo_sess.start_task_on_slot(1, &p1, 8, &Sampling::GREEDY, 2, &mut |_, _| {}).unwrap();
+        let _ = st1.step(&mut solo_sess, StepBudget::Unlimited, &|| false, &mut |_, _| {}, &mut |t| solo_o1.push(t), None).unwrap();
+        assert_eq!(o0, solo_o0, "slot 0 E2 batched output must match solo output bit-for-bit");
+        assert_eq!(o1, solo_o1, "slot 1 E2 batched output must match solo output bit-for-bit");
+        assert_eq!(sess.held_slot(2), kept_hist_before.as_slice(), "uninvolved Kept slot 2 must remain intact");
+
+        // Now verify forward_batch failure resets ONLY participating slots 0 & 1, leaving Kept slot 2 intact!
+        let mut t0b = sess.start_task_on_slot(0, &p0, 4, &Sampling::GREEDY, 1, &mut |_, _| {}).unwrap();
+        let mut t1b = sess.start_task_on_slot(1, &p1, 4, &Sampling::GREEDY, 2, &mut |_, _| {}).unwrap();
+        let _ = t0b.step(&mut sess, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |_| {}, None).unwrap();
+        let _ = t1b.step(&mut sess, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |_| {}, None).unwrap();
+        sess.engines.fail_next_batch = Some(format!("simulated {}", PART_LINK_VOID_SUFFIX));
+        let mut entries = [
+            BatchDecodeEntry { task: &mut t0b, cancelled: &|| false, emit: &mut |_| {}, constraint: None },
+            BatchDecodeEntry { task: &mut t1b, cancelled: &|| false, emit: &mut |_| {}, constraint: None },
+        ];
+        let outcomes = sess.step_batch_decode_round(&mut entries).unwrap();
+        assert!(matches!(&outcomes[0], BatchTaskOutcome::Failed(m) if m.ends_with(PART_LINK_VOID_SUFFIX)));
+        assert!(matches!(&outcomes[1], BatchTaskOutcome::Failed(m) if m.ends_with(PART_LINK_VOID_SUFFIX)));
+        assert_eq!(sess.held_slot(2), kept_hist_before.as_slice(), "Kept slot 2 must survive batch failure");
     }
 }
