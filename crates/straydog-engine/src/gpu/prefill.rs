@@ -39,6 +39,7 @@ impl Backend {
         if self.slot_stage == 0 || self.parts != 1 || self.long_prefill.is_some() || (keep_cache && self.prefill_capacity >= LONG_PREFILL_ROWS) {
             return Ok(self.prefill_capacity);
         }
+        self.release_vision_resident()?;
         // SAFETY: a live handle, between batches.
         check(unsafe { ffi::sd_expert_slots_release(self.handle) })?;
         self.long_prefill = Some(self.prefill_capacity);
@@ -66,6 +67,13 @@ impl Backend {
         let (used, budget) = self.budget_memory()?;
         if used.saturating_add(self.slot_margin).saturating_add(bytes) <= budget {
             return Ok(false);
+        }
+        // Drop any cached resident vision weights first before ever touching expert slots.
+        if self.release_vision_resident()? {
+            let (used, budget) = self.budget_memory()?;
+            if used.saturating_add(self.slot_margin).saturating_add(bytes) <= budget {
+                return Ok(false);
+            }
         }
         if self.slot_stage == 0 || self.parts != 1 || self.long_prefill.is_some() {
             return Err(format!("no room for {} MB more in this device's budget", bytes >> 20));
@@ -517,6 +525,7 @@ impl Backend {
 
     /// The pool, at what fits, with the experts that use it most.
     pub(super) fn slots_back(&mut self) -> Result<()> {
+        self.release_vision_resident()?;
         let cache = self.slots_that_fit(self.slot_stage, self.slot_margin, self.slot_size)?;
         self.restore_slots(cache)?;
         self.rebalance(0)
@@ -561,6 +570,7 @@ impl Backend {
     /// state's `context` positions: decode attention reads the positions past a layer's mirror over the bus (at 60K some
     /// 4 to 8 ms a four-row pass where the sixteenth of the budget mirrors 37K to 43K of them).
     pub fn grow_kv_stage(&mut self, context: u64) -> Result<()> {
+        self.release_vision_resident()?;
         let Some(stage) = self.states.get("@kv:stage").copied() else { return Ok(()) };
         // (in the stage's rows of 1024 floats: a position takes a row of kv_row_floats() a plane, four planes for a whole layer, a part's two)
         let needed: u64 = self.states.keys().filter(|key| key.starts_with("@qsa:"))

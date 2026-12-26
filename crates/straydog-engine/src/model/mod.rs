@@ -1339,6 +1339,7 @@ struct SlotState {
     positions: Option<Positions>,
     images: Vec<ImageSpan>,
     has_recurrent: bool,
+    dflash2_ring: Option<Vec<crate::gpu::DFlash2RingSnapshot>>,
 }
 
 /// Lifecycle metadata for one `qwen4exp` S1 concurrent slot.

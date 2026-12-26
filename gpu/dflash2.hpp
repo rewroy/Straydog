@@ -1963,4 +1963,111 @@ int sd_dflash2_head(void* handle, const void* head_weight, int head_kind, uint64
     } catch (const std::exception& e) { sdgpu::last_error = e.what(); return -1; }
 }
 
+int sd_dflash2_ring_info(void* handle, uint64_t* ring_begin, uint64_t* ring_end, uint64_t* bytes_out) {
+    try {
+        sdgpu::Device& d = sdgpu::device(handle);
+        if (!d.dflash2) throw std::runtime_error("DFlash2 is not initialized on this device");
+        const auto& s = *d.dflash2;
+        const size_t end = s.ring_end;
+        const size_t begin = end > s.ring_begin + sdgpu::dflash2_window ? end - sdgpu::dflash2_window : std::min(s.ring_begin, end);
+        const size_t count = end - begin;
+        const size_t row_bytes = s.kv_heads * sdgpu::dflash2_head_dim * sizeof(__half);
+        const size_t total = sdgpu::dflash2_layers * 2 * count * row_bytes;
+        if (ring_begin) *ring_begin = uint64_t(begin);
+        if (ring_end) *ring_end = uint64_t(end);
+        if (bytes_out) *bytes_out = uint64_t(total);
+        return 0;
+    } catch (const std::exception& e) { sdgpu::last_error = e.what(); return -1; }
+}
+
+int sd_dflash2_save_ring(void* handle, void* dst, uint64_t bytes, uint64_t* ring_begin, uint64_t* ring_end) {
+    sdgpu::Device* d_ptr = nullptr;
+    try {
+        sdgpu::Device& d = sdgpu::device(handle);
+        d_ptr = &d;
+        if (!d.dflash2) throw std::runtime_error("DFlash2 is not initialized on this device");
+        const auto& s = *d.dflash2;
+        const size_t end = s.ring_end;
+        const size_t begin = end > s.ring_begin + sdgpu::dflash2_window ? end - sdgpu::dflash2_window : std::min(s.ring_begin, end);
+        const size_t count = end - begin;
+        const size_t kv_dim = s.kv_heads * sdgpu::dflash2_head_dim;
+        const size_t row_bytes = kv_dim * sizeof(__half);
+        const size_t need = sdgpu::dflash2_layers * 2 * count * row_bytes;
+        if (bytes != need || (need && !dst)) throw std::runtime_error("invalid DFlash2 ring save buffer");
+        if (need) {
+            const size_t first_slot = begin % sdgpu::dflash2_window;
+            const size_t chunk1 = std::min(count, sdgpu::dflash2_window - first_slot);
+            const size_t chunk2 = count - chunk1;
+            uint8_t* out = static_cast<uint8_t*>(dst);
+            for (size_t l = 0; l < sdgpu::dflash2_layers; ++l) {
+                const size_t layer_off = l * sdgpu::dflash2_window * kv_dim;
+                for (const __half* ring : {s.k_ring, s.v_ring}) {
+                    const __half* base = ring + layer_off;
+                    sdgpu::check(hipMemcpyAsync(out, base + first_slot * kv_dim, chunk1 * row_bytes, hipMemcpyDeviceToHost, d.stream));
+                    out += chunk1 * row_bytes;
+                    if (chunk2) {
+                        sdgpu::check(hipMemcpyAsync(out, base, chunk2 * row_bytes, hipMemcpyDeviceToHost, d.stream));
+                        out += chunk2 * row_bytes;
+                    }
+                }
+            }
+            sdgpu::check(hipStreamSynchronize(d.stream));
+        }
+        if (ring_begin) *ring_begin = uint64_t(begin);
+        if (ring_end) *ring_end = uint64_t(end);
+        return 0;
+    } catch (const std::exception& e) {
+        if (d_ptr) (void)hipStreamSynchronize(d_ptr->stream);
+        sdgpu::last_error = e.what();
+        return -1;
+    }
+}
+
+int sd_dflash2_restore_ring(void* handle, const void* src, uint64_t bytes, uint64_t ring_begin, uint64_t ring_end) {
+    sdgpu::Device* d_ptr = nullptr;
+    try {
+        sdgpu::Device& d = sdgpu::device(handle);
+        d_ptr = &d;
+        if (!d.dflash2) throw std::runtime_error("DFlash2 is not initialized on this device");
+        auto& s = *d.dflash2;
+        if (ring_begin > ring_end || ring_end - ring_begin > sdgpu::dflash2_window)
+            throw std::runtime_error("invalid DFlash2 ring bounds");
+        const size_t count = size_t(ring_end - ring_begin);
+        const size_t kv_dim = s.kv_heads * sdgpu::dflash2_head_dim;
+        const size_t row_bytes = kv_dim * sizeof(__half);
+        const size_t need = sdgpu::dflash2_layers * 2 * count * row_bytes;
+        if (bytes != need || (need && !src)) throw std::runtime_error("invalid DFlash2 ring restore buffer");
+        // Invalidate existing ring bounds before touching device memory so any partial copy failure
+        // leaves the ring safely empty instead of pointing at corrupted data.
+        s.ring_begin = 0;
+        s.ring_end = 0;
+        if (need) {
+            const size_t first_slot = size_t(ring_begin) % sdgpu::dflash2_window;
+            const size_t chunk1 = std::min(count, sdgpu::dflash2_window - first_slot);
+            const size_t chunk2 = count - chunk1;
+            const uint8_t* in = static_cast<const uint8_t*>(src);
+            for (size_t l = 0; l < sdgpu::dflash2_layers; ++l) {
+                const size_t layer_off = l * sdgpu::dflash2_window * kv_dim;
+                for (__half* ring : {s.k_ring, s.v_ring}) {
+                    __half* base = ring + layer_off;
+                    sdgpu::check(hipMemcpyAsync(base + first_slot * kv_dim, in, chunk1 * row_bytes, hipMemcpyHostToDevice, d.stream));
+                    in += chunk1 * row_bytes;
+                    if (chunk2) {
+                        sdgpu::check(hipMemcpyAsync(base, in, chunk2 * row_bytes, hipMemcpyHostToDevice, d.stream));
+                        in += chunk2 * row_bytes;
+                    }
+                }
+            }
+            sdgpu::check(hipStreamSynchronize(d.stream));
+        }
+        s.ring_begin = size_t(ring_begin);
+        s.ring_end = size_t(ring_end);
+        return 0;
+    } catch (const std::exception& e) {
+        if (d_ptr) (void)hipStreamSynchronize(d_ptr->stream);
+        sdgpu::last_error = e.what();
+        return -1;
+    }
+}
+
 } // extern "C"

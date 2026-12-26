@@ -889,12 +889,25 @@ impl Model {
                         let _ = self.group.release_positions(positions);
                         return Err(err);
                     }
+                    let dflash2_ring = if self.dflash2_active() {
+                        match self.group.dflash2_save_ring() {
+                            Ok(ring) => Some(ring),
+                            Err(err) if err.ends_with(HOST_NO_MEMORY) => None,
+                            Err(err) => {
+                                eprintln!("WARN Straydog: DFlash2 ring save failed ({err}); will reset on resume");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     self.slots[prev].state = Some(SlotState {
                         tokens: std::mem::take(&mut self.history),
                         final_hidden: self.final_hidden.take(),
                         positions: Some(positions),
                         images: std::mem::take(&mut self.images),
                         has_recurrent: true,
+                        dflash2_ring,
                     });
                 }
                 Err(err) if err.ends_with(HOST_NO_MEMORY) && self.slots[prev].status != SlotStatus::Active => {
@@ -938,7 +951,23 @@ impl Model {
                     self.images = st.images;
                     let hist_len = self.history.len();
                     self.sync_rope()?;
-                    self.reset_dflash2(hist_len)?;
+                    if self.dflash2_active() {
+                        let ring_matches = |ring: &[crate::gpu::DFlash2RingSnapshot]| -> bool {
+                            let Some(first) = ring.first() else { return false };
+                            first.ring_end == hist_len as u64
+                                && ring.iter().all(|s| s.ring_begin == first.ring_begin && s.ring_end == first.ring_end)
+                        };
+                        if let Some(ring) = st.dflash2_ring.take().filter(|r| ring_matches(r)) {
+                            if let Err(err) = self.group.dflash2_restore_ring(&ring) {
+                                eprintln!("WARN Straydog: DFlash2 ring restore failed ({err}); resetting ring");
+                                self.reset_dflash2(hist_len)?;
+                            }
+                        } else {
+                            self.reset_dflash2(hist_len)?;
+                        }
+                    } else {
+                        self.reset_dflash2(hist_len)?;
+                    }
                     let noted = self.history.clone();
                     self.draft_note(&noted);
                     Ok(())

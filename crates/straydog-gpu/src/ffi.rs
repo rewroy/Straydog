@@ -3439,6 +3439,32 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_dflash2_ring_info(
+        handle: *mut ::std::os::raw::c_void,
+        ring_begin: *mut u64,
+        ring_end: *mut u64,
+        bytes_out: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_save_ring(
+        handle: *mut ::std::os::raw::c_void,
+        dst: *mut ::std::os::raw::c_void,
+        bytes: u64,
+        ring_begin: *mut u64,
+        ring_end: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_restore_ring(
+        handle: *mut ::std::os::raw::c_void,
+        src: *const ::std::os::raw::c_void,
+        bytes: u64,
+        ring_begin: u64,
+        ring_end: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_dflash2_ingest(
         handle: *mut ::std::os::raw::c_void,
         source_kind: ::std::os::raw::c_int,
