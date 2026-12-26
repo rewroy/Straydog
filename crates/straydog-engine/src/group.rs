@@ -1491,6 +1491,53 @@ impl Group {
         self.backends[last].dflash2_rewind(pos)
     }
 
+    /// Save the active DFlash2 KV ring from the device(s) hosting DFlash2 (parallelized across 2 GPUs in TP=2).
+    pub fn dflash2_save_ring(&mut self) -> Result<Vec<crate::gpu::DFlash2RingSnapshot>> {
+        if self.dflash2_parts() && self.backends.len() == 2 {
+            let mut first = None;
+            let second = self.on_both(
+                |backend| {
+                    first = Some(backend.dflash2_save_ring()?);
+                    Ok(())
+                },
+                |backend| backend.dflash2_save_ring(),
+            )?;
+            return Ok(vec![first.unwrap(), second]);
+        }
+        if self.dflash2_parts() {
+            return self.backends.iter().map(Backend::dflash2_save_ring).collect();
+        }
+        let last = self.backends.len() - 1;
+        Ok(vec![self.backends[last].dflash2_save_ring()?])
+    }
+
+    /// Restore previously saved DFlash2 KV ring snapshot(s) onto the device(s) hosting DFlash2.
+    pub fn dflash2_restore_ring(&mut self, snaps: &[crate::gpu::DFlash2RingSnapshot]) -> Result<()> {
+        if self.dflash2_parts() && self.backends.len() == 2 {
+            if snaps.len() != 2 {
+                return Err("DFlash2 TP=2 ring snapshot count mismatch".into());
+            }
+            return self.on_both(
+                |backend| backend.dflash2_restore_ring(&snaps[0]),
+                |backend| backend.dflash2_restore_ring(&snaps[1]),
+            );
+        }
+        if self.dflash2_parts() {
+            if snaps.len() != self.backends.len() {
+                return Err("DFlash2 ring snapshot count mismatch".into());
+            }
+            for (backend, snap) in self.backends.iter().zip(snaps) {
+                backend.dflash2_restore_ring(snap)?;
+            }
+            return Ok(());
+        }
+        let Some(snap) = snaps.first() else {
+            return Err("empty DFlash2 ring snapshot".into());
+        };
+        let last = self.backends.len() - 1;
+        self.backends[last].dflash2_restore_ring(snap)
+    }
+
     /// Ingest `rows` (`1..=8`) committed verify-pass target features into DFlash2's sliding KV ring.
     pub fn dflash2_ingest_verify(&self, base_pos: u64, rows: usize) -> Result<()> {
         if rows == 0 {
@@ -1936,6 +1983,9 @@ impl Group {
     }
 
     pub fn checkpoint(&mut self, slot: usize, save: bool) -> Result<()> {
+        if self.backends.len() == 2 {
+            return self.on_both(|backend| backend.checkpoint(slot, save), |backend| backend.checkpoint(slot, save));
+        }
         self.backends.iter_mut().try_for_each(|backend| backend.checkpoint(slot, save))
     }
 

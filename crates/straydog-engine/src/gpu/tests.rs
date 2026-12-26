@@ -447,3 +447,132 @@ mod output_head_z_tests {
         assert!(totals[0].is_nan(), "expected NaN Z on NaN logits, got {}", totals[0]);
     }
 }
+
+#[cfg(test)]
+mod wave4_gpu_tests {
+    use super::{bytemuck_bytes, Backend, Operand, VisionResident};
+    use crate::formats;
+
+    #[test]
+    fn vision_resident_releases_on_explicit_release_and_make_room() {
+        let Ok(mut gpu) = Backend::new(0, 64 << 20) else { return };
+        let used0 = gpu.memory().unwrap().0;
+        let buf = gpu.buffer_unset(16 << 20).unwrap();
+        gpu.vision_resident = Some(VisionResident {
+            key: (1, None, 2560, "test".into()),
+            buffer: buf,
+            block_offsets: Vec::new(),
+            merger_offsets: ([0; 2], [0; 4]),
+        });
+        assert!(gpu.memory().unwrap().0 >= used0 + (16 << 20));
+        assert!(gpu.release_vision_resident().unwrap());
+        assert!(gpu.vision_resident.is_none());
+        assert_eq!(gpu.memory().unwrap().0, used0);
+        assert!(!gpu.release_vision_resident().unwrap());
+
+        // Re-attach and verify make_room drops resident cache when free VRAM is tight.
+        let buf2 = gpu.buffer_unset(32 << 20).unwrap();
+        gpu.vision_resident = Some(VisionResident {
+            key: (2, None, 2560, "test2".into()),
+            buffer: buf2,
+            block_offsets: Vec::new(),
+            merger_offsets: ([0; 2], [0; 4]),
+        });
+        let let_go = gpu.make_room(40 << 20).unwrap();
+        assert!(!let_go, "evicting vision_resident alone should satisfy make_room");
+        assert!(gpu.vision_resident.is_none());
+    }
+
+    #[test]
+    fn dflash2_ring_save_restore_roundtrip_including_wraparound() {
+        let Ok(mut gpu) = Backend::new(0, 512 << 20) else { return };
+        gpu.set_shape(crate::shape::QWEN38).unwrap();
+
+        let q8_bytes = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+            let mut vals = vec![0.0f32; rows * cols];
+            for (i, v) in vals.iter_mut().enumerate().step_by(97) {
+                *v = (((i + seed) % 13) as f32 - 6.0) * 0.05;
+            }
+            formats::quantize_q8_0(&vals)
+        };
+        let f32_bytes = |len: usize, val: f32| -> Vec<u8> {
+            bytemuck_bytes(&vec![val; len]).to_vec()
+        };
+
+        let hidden = 2560usize;
+        let feat = 5 * hidden;
+        let q_dim = 4096usize;
+        let kv_dim = 1024usize;
+        let inter = 7680usize;
+        let conv_proj = 640usize;
+
+        let b_fc = q8_bytes(hidden, feat, 1);
+        let b_hnorm = f32_bytes(hidden, 1.0);
+        let b_norm = f32_bytes(hidden, 1.0);
+        let b_hproj = q8_bytes(256, hidden, 2);
+        let b_cbase = f32_bytes(4 * hidden, 0.25);
+        let b_kproj = q8_bytes(conv_proj, hidden, 3);
+        let b_q = q8_bytes(q_dim, hidden, 4);
+        let b_k = q8_bytes(kv_dim, hidden, 5);
+        let b_v = q8_bytes(kv_dim, hidden, 6);
+        let b_o = q8_bytes(hidden, q_dim, 7);
+        let b_qknorm = f32_bytes(128, 1.0);
+        let b_gate = q8_bytes(inter, hidden, 8);
+        let b_down = q8_bytes(hidden, inter, 9);
+
+        let op_fc = Operand::bytes("df2.fc", &b_fc, 8, hidden as u64, feat as u64);
+        let op_hnorm = Operand::bytes("df2.hnorm", &b_hnorm, 0, 1, hidden as u64);
+        let op_norm = Operand::bytes("df2.norm", &b_norm, 0, 1, hidden as u64);
+        let op_hproj = Operand::bytes("df2.hproj", &b_hproj, 8, 256, hidden as u64);
+        let op_conv_base = Operand::bytes("df2.cbase", &b_cbase, 0, 1, (4 * hidden) as u64);
+        let op_kproj = Operand::bytes("df2.kproj", &b_kproj, 8, conv_proj as u64, hidden as u64);
+        let op_q = Operand::bytes("df2.q", &b_q, 8, q_dim as u64, hidden as u64);
+        let op_k = Operand::bytes("df2.k", &b_k, 8, kv_dim as u64, hidden as u64);
+        let op_v = Operand::bytes("df2.v", &b_v, 8, kv_dim as u64, hidden as u64);
+        let op_o = Operand::bytes("df2.o", &b_o, 8, hidden as u64, q_dim as u64);
+        let op_qknorm = Operand::bytes("df2.qknorm", &b_qknorm, 0, 1, 128);
+        let op_gate = Operand::bytes("df2.gate", &b_gate, 8, inter as u64, hidden as u64);
+        let op_down = Operand::bytes("df2.down", &b_down, 8, hidden as u64, inter as u64);
+
+        let mut ops = Vec::with_capacity(crate::gpu::DFLASH2_GPU_OPERANDS);
+        ops.extend([op_fc, op_hnorm.clone(), op_norm, op_hproj]);
+        for _ in 0..crate::dflash2::LAYERS {
+            ops.extend([
+                op_hnorm.clone(), op_conv_base.clone(), op_kproj.clone(),
+                op_q.clone(), op_k.clone(), op_v.clone(), op_o.clone(),
+                op_qknorm.clone(), op_qknorm.clone(),
+                op_hnorm.clone(), op_conv_base.clone(), op_kproj.clone(),
+                op_gate.clone(), op_gate.clone(), op_down.clone(),
+            ]);
+        }
+        gpu.dflash2_create(&ops).unwrap();
+
+        // 1. Empty ring save/restore roundtrip.
+        let empty = gpu.dflash2_save_ring().unwrap();
+        assert_eq!((empty.ring_begin, empty.ring_end, empty.data.len()), (0, 0, 0));
+        gpu.dflash2_restore_ring(&empty).unwrap();
+
+        // 2. Wrap-around across the 2048-position boundary: [2040, 2060) spans slots 2040..2048 and 0..12.
+        let rows = 20usize;
+        let tap: Vec<f32> = (0..rows * feat).map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.02).collect();
+        gpu.dflash2_ingest_host(&tap, 2040, rows).unwrap();
+        let snap1 = gpu.dflash2_save_ring().unwrap();
+        assert_eq!((snap1.ring_begin, snap1.ring_end), (2040, 2060));
+        assert_eq!(snap1.data.len(), crate::dflash2::LAYERS * 2 * rows * kv_dim * 2);
+        assert!(snap1.data.iter().any(|&b| b != 0), "ingested KV ring should be non-zero");
+
+        // Reset to different position, overwrite some slots, then restore snap1 and verify bit-exact match.
+        gpu.dflash2_reset(0).unwrap();
+        let other: Vec<f32> = vec![0.123; 4 * feat];
+        gpu.dflash2_ingest_host(&other, 0, 4).unwrap();
+        gpu.dflash2_restore_ring(&snap1).unwrap();
+        let snap2 = gpu.dflash2_save_ring().unwrap();
+        assert_eq!((snap2.ring_begin, snap2.ring_end), (2040, 2060));
+        assert_eq!(snap2.data, snap1.data, "wrap-around DFlash2 ring restore must be bit-exact");
+
+        // 3. Invalid buffer length must fail without corrupting ring bounds.
+        let mut bad = snap1;
+        bad.data.pop();
+        assert!(gpu.dflash2_restore_ring(&bad).is_err());
+    }
+}

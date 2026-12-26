@@ -1067,6 +1067,9 @@ int sd_dflash2_draft(void* handle, uint64_t start_pos, uint64_t block_size, cons
                      float* hidden_proj_out, float* hidden_out);
 int sd_dflash2_head(void* handle, const void* head_weight, int head_kind, uint64_t vocabulary, uint64_t split,
                     void* peer_head, uint64_t rows, unsigned int top_count, float* best_out, float* hidden_proj_out);
+int sd_dflash2_ring_info(void* handle, uint64_t* ring_begin, uint64_t* ring_end, uint64_t* bytes_out);
+int sd_dflash2_save_ring(void* handle, void* dst, uint64_t bytes, uint64_t* ring_begin, uint64_t* ring_end);
+int sd_dflash2_restore_ring(void* handle, const void* src, uint64_t bytes, uint64_t ring_begin, uint64_t ring_end);
 
 /* Inkling-2-Mini (inkling2_loop): a device's weights, by pointer, and a pass of token rows. A matrix's rows are its outputs, its
  * cols its inputs, kind its GGML type; the routed experts are experts x rows x cols. */

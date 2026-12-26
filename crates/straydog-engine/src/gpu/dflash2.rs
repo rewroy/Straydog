@@ -6,6 +6,13 @@ use crate::dflash2::{LAYERS, SELECTOR_RANK, SLIDING_WINDOW};
 
 use super::{check, top_pairs, Backend, Operand, Result, VERIFY_MAX, VOCABULARY};
 
+/// Active DFlash2 sliding KV ring snapshot saved across S1 slot switches.
+pub struct DFlash2RingSnapshot {
+    pub ring_begin: u64,
+    pub ring_end: u64,
+    pub data: Vec<u8>,
+}
+
 /// All 79 GPU-resident operands of a DFlash2 drafter (4 global + 5 * 15 per layer).
 /// Ordered to match `dflash2_create`:
 /// `[0..4]`: `fc`, `hidden_norm`, `norm`, `hidden_proj`
@@ -172,6 +179,33 @@ impl Backend {
     pub fn dflash2_rewind(&self, pos: u64) -> Result<()> {
         // SAFETY: live device handle; top bit signals same-sequence prefix rewind.
         check(unsafe { ffi::sd_dflash2_reset(self.handle, pos | (1u64 << 63)) })?;
+        Ok(())
+    }
+
+    /// Save the active portion `[ring_begin, ring_end)` of this GPU's DFlash2 KV ring to host memory.
+    pub fn dflash2_save_ring(&self) -> Result<DFlash2RingSnapshot> {
+        let (mut begin, mut end, mut bytes) = (0u64, 0u64, 0u64);
+        // SAFETY: live device handle and three out-parameters.
+        check(unsafe { ffi::sd_dflash2_ring_info(self.handle, &mut begin, &mut end, &mut bytes) })?;
+        let mut data = Vec::new();
+        if bytes > 0 {
+            data.try_reserve_exact(bytes as usize)
+                .map_err(|_| crate::gpu::HOST_NO_MEMORY.to_string())?;
+            data.resize(bytes as usize, 0);
+        }
+        let ptr = if data.is_empty() { std::ptr::null_mut() } else { data.as_mut_ptr().cast() };
+        // SAFETY: `data` has exact `bytes` capacity matching `sd_dflash2_ring_info`.
+        check(unsafe { ffi::sd_dflash2_save_ring(self.handle, ptr, bytes, &mut begin, &mut end) })?;
+        Ok(DFlash2RingSnapshot { ring_begin: begin, ring_end: end, data })
+    }
+
+    /// Restore a previously saved DFlash2 KV ring snapshot onto this GPU.
+    pub fn dflash2_restore_ring(&self, snapshot: &DFlash2RingSnapshot) -> Result<()> {
+        let ptr = if snapshot.data.is_empty() { std::ptr::null() } else { snapshot.data.as_ptr().cast() };
+        // SAFETY: `snapshot.data` holds `snapshot.data.len()` bytes matching `(ring_begin, ring_end)`.
+        check(unsafe {
+            ffi::sd_dflash2_restore_ring(self.handle, ptr, snapshot.data.len() as u64, snapshot.ring_begin, snapshot.ring_end)
+        })?;
         Ok(())
     }
 
