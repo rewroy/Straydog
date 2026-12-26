@@ -18,6 +18,9 @@ struct Role {
     prefix: usize,
     bytes: usize,
     verifier: Verifier,
+    /// Optional sorted disjoint ALIGN-rounded buffer-local `[start, end)` spans covering all kept experts.
+    /// `None` means the entire `[0, length)` bank is active.
+    kept_spans: Option<Vec<(usize, usize)>>,
 }
 
 #[derive(Clone)]
@@ -25,6 +28,8 @@ struct Plan {
     layer: usize,
     roles: [Role; 3],
     bytes: usize,
+    /// Planned bytes actually read/copied across the three roles (smaller than `bytes` under hard expert pruning).
+    read_bytes: usize,
     direct: bool,
 }
 
@@ -218,8 +223,142 @@ fn copy_resident(copies: &mut [MappedPiece<'_>], streaming: bool) -> Result<(), 
     })
 }
 
+/// Maximum pruned gap between two consecutive SSD reads worth coalescing instead of issuing a second I/O request.
+fn ssd_hole_merge_bytes(read_seconds: f64, drive_rate: f64) -> usize {
+    let raw = (drive_rate * read_seconds) as usize;
+    raw / ALIGN * ALIGN
+}
+
+/// Build sorted, disjoint, `ALIGN`-aligned (`verity::BLOCK == ALIGN == 4096`) buffer-local `[start, end)` spans
+/// covering every expert where `allowed[e]` is true, then verify 100% coverage of every allowed expert.
+fn kept_aligned_spans(prefix: usize, bytes: usize, length: usize, allowed: &[bool]) -> Result<Vec<(usize, usize)>, String> {
+    if allowed.is_empty() || bytes == 0 || !bytes.is_multiple_of(allowed.len()) {
+        return Err(format!("invalid layer bank pruning geometry (bytes {bytes}, experts {})", allowed.len()));
+    }
+    let per = bytes / allowed.len();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (expert, &keep) in allowed.iter().enumerate() {
+        if !keep {
+            continue;
+        }
+        let start = prefix.checked_add(expert.checked_mul(per).ok_or("expert offset overflow")?).ok_or("expert start overflow")?;
+        let end = start.checked_add(per).ok_or("expert end overflow")?;
+        if end > length {
+            return Err(format!("kept expert {expert} exceeds aligned bank length {length}"));
+        }
+        let rs = start / ALIGN * ALIGN;
+        let re = end.div_ceil(ALIGN) * ALIGN;
+        let re = re.min(length);
+        if let Some(last) = spans.last_mut() {
+            if rs <= last.1 {
+                last.1 = last.1.max(re);
+                continue;
+            }
+        }
+        spans.push((rs, re));
+    }
+    if spans.is_empty() {
+        return Err("layer bank active mask keeps zero experts".into());
+    }
+    // Fail-closed invariant: every allowed expert's exact byte range must lie inside one verified span.
+    let mut cursor = 0usize;
+    for (expert, &keep) in allowed.iter().enumerate() {
+        if !keep {
+            continue;
+        }
+        let start = prefix + expert * per;
+        let end = start + per;
+        while cursor < spans.len() && spans[cursor].1 <= start {
+            cursor += 1;
+        }
+        if cursor >= spans.len() || spans[cursor].0 > start || spans[cursor].1 < end {
+            return Err(format!("layer bank span plan failed coverage check for kept expert {expert}"));
+        }
+    }
+    Ok(spans)
+}
+
+/// Coalesce consecutive SSD-only spans `(start, end, is_ram=false)` separated by at most `max_gap` bytes.
+/// Never merges across a RAM-resident copy span (`is_ram=true`), so pruned holes between RAM-resident experts are never read from SSD.
+fn merge_ssd_runs(runs: Vec<(usize, usize, bool)>, max_gap: usize) -> Vec<(usize, usize, bool)> {
+    let mut merged: Vec<(usize, usize, bool)> = Vec::with_capacity(runs.len());
+    for (start, end, is_ram) in runs {
+        if end <= start {
+            continue;
+        }
+        if !is_ram {
+            if let Some(last) = merged.last_mut() {
+                if !last.2 && start >= last.1 && start - last.1 <= max_gap {
+                    last.1 = end;
+                    continue;
+                }
+            }
+        }
+        merged.push((start, end, is_ram));
+    }
+    merged
+}
+
+/// Split `role` into RAM copies (`copies`) and SSD reads (`reads`), honoring `role.kept_spans` when set:
+/// 1) classify each kept span independently into RAM vs SSD (`split_pays` denominator never includes pruned holes);
+/// 2) merge small holes ONLY between consecutive SSD spans (never across RAM-resident spans);
+/// 3) slice `target` once into disjoint `&mut [u8]` subranges.
+fn split_kept_resident<'a>(role: &Role, target: &'a mut [u8], reads: &mut Vec<VerifiedRead<'a>>, copies: &mut Vec<MappedPiece<'a>>, all: bool) -> usize {
+    let Some(kept_spans) = &role.kept_spans else {
+        return split_resident(role, target, reads, copies, all);
+    };
+    let total = target.len();
+    let base = role.mapped.0.wrapping_sub(role.prefix);
+    let mapped_end = (role.prefix + role.mapped.1).min(total);
+    let mut classified: Vec<(usize, usize, bool)> = Vec::new();
+    for &(span_start, span_end) in kept_spans {
+        let span_len = span_end - span_start;
+        let span_mapped = mapped_end.saturating_sub(span_start).min(span_len);
+        let pages = if all && role.mapped.0 != 0 {
+            Some(vec![true; span_mapped.div_ceil(ALIGN)])
+        } else if role.mapped.0 != 0 && span_mapped > 0 {
+            // SAFETY: inside the file's mapping, which outlives the pass; read-only residency probe.
+            storage::resident_pages(unsafe { std::slice::from_raw_parts((base + span_start) as *const u8, span_mapped) }, RESIDENT_UNIT)
+        } else {
+            None
+        };
+        if let Some(pages) = pages.filter(|pages| pages.iter().any(|p| *p)) {
+            for (rel_at, len, is_ram) in resident_runs(span_len, span_mapped, &pages) {
+                classified.push((span_start + rel_at, span_start + rel_at + len, is_ram));
+            }
+        } else {
+            classified.push((span_start, span_end, false));
+        }
+    }
+    let merged = merge_ssd_runs(classified, ssd_hole_merge_bytes(READ_SECONDS, DRIVE_RATE));
+    let mut copied = 0usize;
+    let mut cursor = 0usize;
+    let mut rest = target;
+    for (start, end, is_ram) in merged {
+        let skip = start - cursor;
+        let (_, after_skip) = rest.split_at_mut(skip);
+        let len = end - start;
+        let (piece, tail) = after_skip.split_at_mut(len);
+        rest = tail;
+        cursor = end;
+        if is_ram {
+            copies.push((base + start, piece, role.offset + start as u64, role.file_index, role.verifier.clone()));
+            copied += len;
+        } else {
+            reads.push(VerifiedRead {
+                file: role.file.clone(),
+                file_index: role.file_index,
+                offset: role.offset + start as u64,
+                target: piece,
+                verifier: role.verifier.clone(),
+            });
+        }
+    }
+    copied
+}
+
 impl Plan {
-    fn new(weights: &Weights, layer: usize, direct: bool) -> Option<Self> {
+    fn new(weights: &Weights, layer: usize, direct: bool, allowed: Option<&[bool]>) -> Option<Self> {
         let files = weights.files_to_read();
         // (a role whose file has no direct handle is read through the cache: the plan is then no direct one, and its pages go unasked)
         let around = std::cell::Cell::new(direct);
@@ -245,6 +384,10 @@ impl Plan {
             // A pinned tree must cover the source tensor. The final rounded block
             // is zero-padded by Reader, then verified like every other block.
             if tensor.offset.checked_add(tensor.bytes)? > files[tensor.file].1.metadata().ok()?.len() { return None; }
+            let kept_spans = match allowed {
+                Some(mask) => Some(kept_aligned_spans(prefix, bytes, length, mask).ok()?),
+                None => None,
+            };
             let check: Verifier = if checked {
                 drop(verifier);
                 Arc::new(|_, _, _| Ok(()))
@@ -252,27 +395,50 @@ impl Plan {
                 Arc::new(move |_, at, data| verifier.verify(at, data))
             };
             Some(Role { file: Arc::new(file), mapped, file_index: tensor.file, offset: tensor.offset - prefix as u64,
-                        length, prefix, bytes, verifier: check })
+                        length, prefix, bytes, verifier: check, kept_spans })
         });
         let [Some(gate), Some(up), Some(down)] = roles else { return None };
         let bytes = gate.length.checked_add(up.length)?.checked_add(down.length)?;
-        Some(Plan { layer, roles: [gate, up, down], bytes, direct: around.get() })
+        let read_bytes = [&gate, &up, &down]
+            .iter()
+            .map(|r| r.kept_spans.as_ref().map_or(r.length, |spans| spans.iter().map(|(s, e)| e - s).sum()))
+            .sum();
+        Some(Plan { layer, roles: [gate, up, down], bytes, read_bytes, direct: around.get() })
     }
 
     fn read(self, reader: &Reader, mut buffer: Buffer) -> Result<Copy, String> {
-        let _trace = crate::layer_trace::Span::new("bank_read", Some(self.layer), 0, 0,
-            self.roles.iter().map(|r| r.bytes as u64).sum());
+        let _trace = crate::layer_trace::Span::new("bank_read", Some(self.layer), 0, 0, self.read_bytes as u64);
         // (a direct plan takes the chunks of its layer that are in memory from the mapping: the pages a reply's experts touched or the bank
         // read back after it brought in, not from the drive again; checked as every read is)
         let mapped = MAPPED_COPIES.load(std::sync::atomic::Ordering::Relaxed);
         let resident = self.direct || mapped;
         let mut tail = &mut buffer.as_mut_slice()[..self.bytes];
         if !resident {
+            let max_gap = ssd_hole_merge_bytes(READ_SECONDS, DRIVE_RATE);
             let mut ranges = Vec::new();
             for role in &self.roles {
                 let (target, remaining) = tail.split_at_mut(role.length);
                 tail = remaining;
-                ranges.push(VerifiedRead { file: role.file.clone(), file_index: role.file_index, offset: role.offset, target, verifier: role.verifier.clone() });
+                if let Some(spans) = &role.kept_spans {
+                    let merged = merge_ssd_runs(spans.iter().map(|&(s, e)| (s, e, false)).collect(), max_gap);
+                    let mut cursor = 0usize;
+                    let mut rest = target;
+                    for (start, end, _) in merged {
+                        let (_, after_skip) = rest.split_at_mut(start - cursor);
+                        let (piece, next) = after_skip.split_at_mut(end - start);
+                        rest = next;
+                        cursor = end;
+                        ranges.push(VerifiedRead {
+                            file: role.file.clone(),
+                            file_index: role.file_index,
+                            offset: role.offset + start as u64,
+                            target: piece,
+                            verifier: role.verifier.clone(),
+                        });
+                    }
+                } else {
+                    ranges.push(VerifiedRead { file: role.file.clone(), file_index: role.file_index, offset: role.offset, target, verifier: role.verifier.clone() });
+                }
             }
             reader.read_verified(&mut ranges)?;
             drop(ranges);
@@ -287,7 +453,7 @@ impl Plan {
                 let (target, remaining) = std::mem::take(&mut tail).split_at_mut(role.length);
                 tail = remaining;
                 let mut ranges = Vec::new();
-                copied += split_resident(role, target, &mut ranges, &mut copies, mapped);
+                copied += split_kept_resident(role, target, &mut ranges, &mut copies, mapped);
                 if !ranges.is_empty() {
                     reads.push(scope.spawn(move || reader.read_verified(&mut ranges)));
                 }
@@ -417,13 +583,15 @@ impl Prefetch {
     /// or without a pinned tree, retain the existing authenticated mapping path instead.
     /// `kept`: buffers an earlier pass left ([`Prefetch::into_buffers`]), taken first (no allocation, no zeroing, no first-touch faults)
     /// and counted as room this pass already holds; those too small for this pass's largest layer, or past the buffers it takes, go.
-    pub(crate) fn new(weights: &Weights, layers: usize, registered: Arc<crate::banks::Registered>, kept: Vec<Buffer>) -> Option<Self> {
+    pub(crate) fn new(weights: &Weights, layers: usize, registered: Arc<crate::banks::Registered>, kept: Vec<Buffer>,
+                      allowed_per_layer: Option<&[Option<Vec<bool>>]>) -> Option<Self> {
+        let mask_of = |layer: usize| allowed_per_layer.and_then(|list| list.get(layer)).and_then(|m| m.as_deref());
         // (the bytes of the layers not registered now, which this pass reads from the file: whether to read them around the page cache)
         let unregistered: u64 = (0..layers).filter(|layer| !registered.is_registered(*layer))
-            .filter_map(|layer| Plan::new(weights, layer, false)).map(|plan| plan.bytes as u64).sum();
+            .filter_map(|layer| Plan::new(weights, layer, false, mask_of(layer))).map(|plan| plan.read_bytes as u64).sum();
         let available_now = crate::host::prefetch_available_bytes();
         let direct = reads_direct(bank_reads(), unregistered, available_now);
-        let plans: Vec<_> = (0..layers).map(|layer| Plan::new(weights, layer, direct)).collect();
+        let plans: Vec<_> = (0..layers).map(|layer| Plan::new(weights, layer, direct, mask_of(layer))).collect();
         let bytes = plans.iter().flatten().map(|plan| plan.bytes).max()?;
         let room = crate::host::read_ahead_room();
         // The trees' leaf levels of the files the copies come from, kept whole once, where they fit the room beside a first copy: the copies'
@@ -694,5 +862,45 @@ mod bank_reads_tests {
         assert!(reads_direct(BankReads::Direct, gib, 40 * gib));
         assert!(reads_direct(BankReads::Auto, 25 * gib, 20 * gib));
         assert!(!reads_direct(BankReads::Auto, 25 * gib, 30 * gib));
+    }
+
+    #[test]
+    fn kept_spans_round_to_align_verify_coverage_and_merge_only_ssd_holes() {
+        use super::{kept_aligned_spans, merge_ssd_runs, ssd_hole_merge_bytes};
+        use crate::storage::ALIGN;
+        const _: () = assert!(ALIGN == crate::verity::BLOCK);
+        // 1. Outward rounding to ALIGN (= verity::BLOCK = 4096) with non-zero prefix and adjacent overlap merging.
+        let prefix: usize = 1024;
+        let per: usize = 524_800; // IQ2_S expert size (not a multiple of 4096 after prefix)
+        let experts: usize = 8;
+        let bytes: usize = per * experts;
+        let length = (prefix + bytes).div_ceil(ALIGN) * ALIGN;
+        let allowed = [true, false, true, true, false, false, false, true];
+        let spans = kept_aligned_spans(prefix, bytes, length, &allowed).unwrap();
+        assert_eq!(spans.len(), 3, "experts [0], [2..=3], [7] form 3 disjoint ALIGN-aligned spans");
+        for &(s, e) in &spans {
+            assert_eq!(s % ALIGN, 0);
+            assert_eq!(e % ALIGN, 0);
+            assert!(s < e && e <= length);
+        }
+        // Reject all-false mask or mismatched byte size.
+        assert!(kept_aligned_spans(prefix, bytes, length, &[false; 8]).is_err());
+        assert!(kept_aligned_spans(prefix, bytes + 1, length, &allowed).is_err());
+
+        // 2. Hole merging happens ONLY between consecutive SSD spans, NEVER across a RAM-resident copy span!
+        let win_gap = ssd_hole_merge_bytes(1.0 / 6500.0, 5.1e9); // ~784 KiB
+        assert!((700_000..=800_000).contains(&win_gap), "unexpected Windows merge threshold: {win_gap}");
+        // Case A: RAM(0..512K), pruned hole (512K..1024K), RAM(1024K..1536K) -> hole MUST NOT be merged or read from SSD!
+        let ram_only = merge_ssd_runs(vec![(0, 512 << 10, true), (1024 << 10, 1536 << 10, true)], win_gap);
+        assert_eq!(ram_only, vec![(0, 512 << 10, true), (1024 << 10, 1536 << 10, true)]);
+        // Case B: SSD(0..512K), pruned 1-expert hole (450 KiB <= 784 KiB), SSD(962K..1474K) -> coalesced into 1 SSD read!
+        let ssd_small = merge_ssd_runs(vec![(0, 512 << 10, false), ((512 + 450) << 10, (512 + 450 + 512) << 10, false)], win_gap);
+        assert_eq!(ssd_small, vec![(0, (512 + 450 + 512) << 10, false)]);
+        // Case C: SSD(0..900K), pruned 1-expert IQ4_NL hole (900 KiB > 784 KiB), SSD(1800K..2700K) -> kept split!
+        let ssd_large = merge_ssd_runs(vec![(0, 900 << 10, false), (1800 << 10, 2700 << 10, false)], win_gap);
+        assert_eq!(ssd_large, vec![(0, 900 << 10, false), (1800 << 10, 2700 << 10, false)]);
+        // Case D: SSD(0..200K), RAM(200K..400K), SSD(400K..600K) -> RAM between two SSDs prevents merging!
+        let interleaved = merge_ssd_runs(vec![(0, 200 << 10, false), (200 << 10, 400 << 10, true), (400 << 10, 600 << 10, false)], win_gap);
+        assert_eq!(interleaved, vec![(0, 200 << 10, false), (200 << 10, 400 << 10, true), (400 << 10, 600 << 10, false)]);
     }
 }

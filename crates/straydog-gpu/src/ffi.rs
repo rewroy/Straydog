@@ -313,6 +313,27 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_hybrid_route_check_mask(
+        handle: *mut ::std::os::raw::c_void,
+        router: *const ::std::os::raw::c_void,
+        router_kind: ::std::os::raw::c_int,
+        gate: *const ::std::os::raw::c_void,
+        gate_kind: ::std::os::raw::c_int,
+        experts: u64,
+        rows: u64,
+        input: *const f32,
+        repeats: u32,
+        assist: u32,
+        router_bias: *const f32,
+        active_mask: *const u8,
+        fused: *mut ::std::os::raw::c_int,
+        scores: *mut f32,
+        selected: *mut i32,
+        probabilities: *mut f32,
+        exported: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_bench_resident(
         handle: *mut ::std::os::raw::c_void,
         kinds: *const ::std::os::raw::c_int,
@@ -2731,6 +2752,15 @@ unsafe extern "C" {
         handle: *mut ::std::os::raw::c_void,
         plan: *mut ::std::os::raw::c_void,
         bias: *const ::std::os::raw::c_void,
+        experts: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_moe_active_mask(
+        handle: *mut ::std::os::raw::c_void,
+        plan: *mut ::std::os::raw::c_void,
+        mask_dev: *const ::std::os::raw::c_void,
+        mask_host: *const u8,
         experts: u64,
     ) -> ::std::os::raw::c_int;
 }

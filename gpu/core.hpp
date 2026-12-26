@@ -281,6 +281,11 @@ struct ResidentMoe {
     void* table=nullptr;
     float* workspace=nullptr;
     const float* router_bias=nullptr;
+    // Optional hard-exclusion mask (`experts` bytes, 1 = active, 0 = pruned; null/empty = all active).
+    const uint8_t* active_mask_dev=nullptr;
+    std::vector<uint8_t> active_mask;
+    std::vector<int32_t> active_slot;
+    size_t active_count=0;
     size_t experts=0, capacity=0;
     // Original routed bank geometry, before the verified load fills its allocation.
     Matrix routed_banks[2]{};

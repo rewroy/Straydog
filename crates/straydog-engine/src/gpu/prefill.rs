@@ -179,12 +179,21 @@ impl Backend {
         let Some(capacity) = self.layer_prefill_capacity(bank_bytes, free) else { return Ok(None) };
         let capacity = capacity.min(most);
         // (the rows' ring kept its room where the rows go to the host: layer_ring_capacity)
-        let widest = capacity;
         let capacity = self.layer_ring_capacity(bank_bytes, free, capacity, rows, ring, held);
-        let ring_bytes = if capacity < widest { let (slot, slots) = rows_ring_shape(rows, capacity); slot * slots * self.width() as u64 * 4 + 2 * ALLOCATION_TAIL } else { 0 };
+        // Never let a second bank half evict held hidden rows or starve the rows_overlap ring into synchronous transfers.
+        let rows_bytes = rows * self.width() as u64 * 4 + 2 * ALLOCATION_TAIL;
+        let rows_fit_with_one = held && self.layer_prefill_capacity(bank_bytes + rows_bytes, free).is_some_and(|c| c >= capacity);
+        let rows_reserve = if rows_fit_with_one {
+            rows_bytes
+        } else if ring {
+            let (slot, slots) = rows_ring_shape(rows, capacity);
+            slot * slots * self.width() as u64 * 4 + 2 * ALLOCATION_TAIL
+        } else {
+            0
+        };
         // (a pool of two banks where it leaves the rows as many: the next layer's bank loads while this one computes, where one bank had the
         // host wait for each layer's compute before the next layer's gather and copies, the GPU idle meanwhile: native load_prefill_bank)
-        let pool_bytes = if self.layer_prefill_capacity(2 * bank_bytes + ring_bytes, free).is_some_and(|two| two >= capacity) { 2 * bank_bytes } else { bank_bytes };
+        let pool_bytes = if self.layer_prefill_capacity(2 * bank_bytes + rows_reserve, free).is_some_and(|two| two >= capacity) { 2 * bank_bytes } else { bank_bytes };
         self.prefill_buffers(capacity)?;
         if self.prefill_capacity < 8 { return Ok(None); }
         let mut pool = std::ptr::null_mut();

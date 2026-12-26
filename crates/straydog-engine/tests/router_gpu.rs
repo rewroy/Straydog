@@ -316,4 +316,76 @@ fn router_bias_matches_host_and_agrees_across_kernels() {
             assert!((0..experts as i32).contains(&e), "fused NaN input produced out-of-bounds expert index {e}");
         }
     }
+
+    // 6. Hard active_mask guarantees pruned experts are NEVER selected even when:
+    //    (a) EVERY kept expert produces NaN while pruned experts produce large positive finite scores;
+    //    (b) EVERY kept expert produces -INFINITY while pruned experts (with smaller expert IDs 0..255!) produce -INFINITY or finite scores.
+    let mut mask_upper_half = vec![0u8; experts];
+    for e in 256..experts {
+        mask_upper_half[e] = 1;
+    }
+    let hard_bias_upper: Vec<f32> = mask_upper_half.iter().map(|&m| if m != 0 { 0.0 } else { -1e30 }).collect();
+
+    // (a) Kept experts (256..512) have NaN weights -> NaN scores; pruned experts (0..256) have large positive scores!
+    let mut router_nan_kept = vec![1.0f32; experts * 2560];
+    for e in 256..experts {
+        for c in 0..2560 {
+            router_nan_kept[e * 2560 + c] = f32::NAN;
+        }
+    }
+    let rnk_bytes = weights(&router_nan_kept, 0);
+    let ones_input = vec![1.0f32; 2560];
+    let res_nk = gpu.route_check_with_mask((&rnk_bytes, 0), (&gate_bytes, 0), experts as u64, &ones_input,
+                                           Some(&hard_bias_upper), Some(&mask_upper_half), 2, 0).unwrap();
+    assert_eq!(res_nk.fused, cfg!(feature = "cuda"), "NaN kept mask check must exercise fused hybrid_router on CUDA");
+    let expected_first_kept: Vec<i32> = (256..266).collect();
+    assert_eq!(&res_nk.selected[..10], &expected_first_kept[..],
+               "separate kernel selected pruned expert when all kept scores were NaN");
+    if res_nk.fused {
+        assert_eq!(&res_nk.selected[10..20], &expected_first_kept[..],
+                   "fused hybrid_router selected pruned expert when all kept scores were NaN");
+    }
+
+    // (b) Kept experts (256..512) produce -INFINITY while pruned experts (0..256, smaller IDs!) produce -INFINITY (and expert 0..15 produce +100).
+    let mut router_neginf_kept = vec![f32::NEG_INFINITY; experts * 2560];
+    for e in 0..16 {
+        for c in 0..2560 {
+            router_neginf_kept[e * 2560 + c] = 1.0;
+        }
+    }
+    let rni_bytes = weights(&router_neginf_kept, 0);
+    let res_ni = gpu.route_check_with_mask((&rni_bytes, 0), (&gate_bytes, 0), experts as u64, &ones_input,
+                                           Some(&hard_bias_upper), Some(&mask_upper_half), 2, 0).unwrap();
+    assert_eq!(res_ni.fused, cfg!(feature = "cuda"), "-INFINITY kept mask check must exercise fused hybrid_router on CUDA");
+    assert_eq!(&res_ni.selected[..10], &expected_first_kept[..],
+               "separate kernel selected pruned expert when all kept scores were -INFINITY");
+    if res_ni.fused {
+        assert_eq!(&res_ni.selected[10..20], &expected_first_kept[..],
+                   "fused hybrid_router selected pruned expert when all kept scores were -INFINITY");
+    }
+
+    // (c) Sparse exact-10 active experts spread across all 8 waves (some waves hold only 1 active expert < K):
+    // exercises partial-fill candidate slots in hybrid_router for both finite scores and all-NaN scores.
+    let sparse_ids: [usize; 10] = [3, 67, 131, 195, 259, 323, 387, 451, 500, 511];
+    let mut sparse_mask = vec![0u8; experts];
+    for &id in &sparse_ids {
+        sparse_mask[id] = 1;
+    }
+    let res_sf = gpu.route_check_with_mask((&router_bytes, 0), (&gate_bytes, 0), experts as u64, &ones_input,
+                                           None, Some(&sparse_mask), 2, 0).unwrap();
+    assert_eq!(res_sf.fused, cfg!(feature = "cuda"), "sparse 10-expert finite check must exercise fused hybrid_router on CUDA");
+    let mut got_sep: Vec<usize> = res_sf.selected[..10].iter().map(|&x| x as usize).collect();
+    got_sep.sort_unstable();
+    assert_eq!(got_sep, sparse_ids, "sparse 10-expert finite check must select exactly the 10 active experts");
+    if res_sf.fused {
+        assert_eq!(&res_sf.selected[..10], &res_sf.selected[10..20], "sparse 10-expert finite: separate vs fused mismatch");
+    }
+    let res_sn = gpu.route_check_with_mask((&router_bytes, 0), (&gate_bytes, 0), experts as u64, &nan_input,
+                                           None, Some(&sparse_mask), 2, 0).unwrap();
+    assert_eq!(res_sn.fused, cfg!(feature = "cuda"), "sparse 10-expert NaN check must exercise fused hybrid_router on CUDA");
+    let sparse_i32: Vec<i32> = sparse_ids.iter().map(|&x| x as i32).collect();
+    assert_eq!(&res_sn.selected[..10], &sparse_i32[..], "sparse 10-expert NaN must select active experts in ID order");
+    if res_sn.fused {
+        assert_eq!(&res_sn.selected[10..20], &sparse_i32[..], "fused sparse 10-expert NaN must match separate kernel");
+    }
 }
