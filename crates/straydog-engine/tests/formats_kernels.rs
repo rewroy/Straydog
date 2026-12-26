@@ -759,7 +759,7 @@ fn cpu_expert_rows_in_one_call_equal_each_row_alone() {
     // SAFETY: a plain value; null on failure.
     let engine = unsafe { ffi::sd_cpu_experts_create(3, 0) };
     assert!(!engine.is_null());
-    for (gate_kind, down_kind, inter) in [(16u32, 42u32, 640usize), (17, 42, 640), (22, 20, 512), (18, 20, 512)] {
+    for (gate_kind, down_kind, inter) in [(16u32, 42u32, 640usize), (17, 42, 640), (22, 42, 512), (22, 20, 512), (18, 20, 512)] {
         let kinds = [gate_kind as i32, gate_kind as i32, down_kind as i32];
         let bank = |kind: u32, rows: usize, cols: usize, random: &mut Random| -> Vec<u8> {
             let (values, _) = formats::block(kind).unwrap();
@@ -835,4 +835,134 @@ fn iq4_nl_extremes_do_not_saturate_and_match_scalar() {
                        "IQ4_NL extreme level {level}");
         }
     }
+}
+
+/// Q2_0 integer down (`down_int`): exercises both the inline path (<= 128 blocks, e.g. 16 routes at inter=512)
+/// and the worker-pool path (> 128 blocks, e.g. 20 routes at inter=512), verifying exact bitwise agreement
+/// between single-row and batched calls and checking F32 error bounds against an F64 scalar-SiLU reference
+/// (including a small-amplitude activation case in the nonlinear SiLU region where ReLU differs sharply).
+#[test]
+fn q2_0_down_int_inline_and_parallel_match_and_stay_within_bounds() {
+    load_tables();
+    let mut random = Random(31);
+    let (hidden, inter) = (256usize, 512usize);
+    let kinds = [22i32, 22, 42];
+    let bank = |kind: u32, rows: usize, cols: usize, random: &mut Random| -> Vec<u8> {
+        let (values, _) = formats::block(kind).unwrap();
+        (0..rows * cols / values).flat_map(|_| generated_block(kind, random)).collect()
+    };
+    let experts: Vec<[Vec<u8>; 3]> = (0..4)
+        .map(|_| [bank(22, inter, hidden, &mut random), bank(22, inter, hidden, &mut random), bank(42, hidden, inter, &mut random)])
+        .collect();
+    // SAFETY: plain integer thread count.
+    let engine = unsafe { ffi::sd_cpu_experts_create(4, 0) };
+    assert!(!engine.is_null());
+
+    // 1) Boundary check across <= 128 blocks (16 routes * 8 = 128) and > 128 blocks (20 routes * 8 = 160).
+    let rows = 5usize;
+    let xs: Vec<Vec<f32>> = (0..rows).map(|_| (0..hidden).map(|_| random.activation()).collect()).collect();
+    let route_ids: Vec<Vec<usize>> = (0..rows).map(|r| vec![r % 4, (r + 1) % 4, (r + 2) % 4, (r + 3) % 4]).collect(); // 20 routes total
+    let weights: Vec<Vec<f32>> = (0..rows).map(|_| (0..4).map(|_| (random.next() % 1000) as f32 / 1000.0 + 0.05).collect()).collect();
+    let pointers = |role: usize, ids: &[usize]| -> Vec<*const u8> { ids.iter().map(|&e| experts[e][role].as_ptr()).collect() };
+
+    let mut alone = vec![vec![0f32; hidden]; rows];
+    for r in 0..rows {
+        let (g, u, d) = (pointers(0, &route_ids[r]), pointers(1, &route_ids[r]), pointers(2, &route_ids[r]));
+        // SAFETY: `g`, `u`, `d`, `weights[r]` have length `route_ids[r].len()`, `xs[r]` and `alone[r]` have `hidden` floats.
+        let st = unsafe {
+            ffi::sd_cpu_experts_run(engine, kinds.as_ptr(), g.as_ptr(), u.as_ptr(), d.as_ptr(), weights[r].as_ptr(),
+                                    route_ids[r].len() as u32, hidden as u64, inter as u64, xs[r].as_ptr(), alone[r].as_mut_ptr())
+        };
+        assert_eq!(st, 0);
+    }
+
+    // Batched call with 16 routes (rows 0..4, 128 blocks -> inline) and 20 routes (rows 0..5, 160 blocks -> worker pool).
+    for batch_rows in [4usize, 5usize] {
+        let flat: Vec<usize> = route_ids[..batch_rows].iter().flat_map(|v| v.iter().copied()).collect();
+        let all_w: Vec<f32> = weights[..batch_rows].iter().flat_map(|v| v.iter().copied()).collect();
+        let counts: Vec<u32> = route_ids[..batch_rows].iter().map(|v| v.len() as u32).collect();
+        let (g, u, d) = (pointers(0, &flat), pointers(1, &flat), pointers(2, &flat));
+        let mut together = vec![vec![0f32; hidden]; batch_rows];
+        let x_ptrs: Vec<*const f32> = xs[..batch_rows].iter().map(|v| v.as_ptr()).collect();
+        let mut out_ptrs: Vec<*mut f32> = together.iter_mut().map(|v| v.as_mut_ptr()).collect();
+        // SAFETY: `counts`, `x_ptrs`, `out_ptrs` have length `batch_rows`, and flat arrays hold `sum(counts)` valid slices.
+        let st = unsafe {
+            ffi::sd_cpu_experts_run_rows(engine, kinds.as_ptr(), batch_rows as u32, counts.as_ptr(), g.as_ptr(), u.as_ptr(), d.as_ptr(),
+                                         all_w.as_ptr(), hidden as u64, inter as u64, x_ptrs.as_ptr(), out_ptrs.as_mut_ptr())
+        };
+        assert_eq!(st, 0);
+        for r in 0..batch_rows {
+            assert_eq!(
+                together[r].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                alone[r].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "batch_rows={batch_rows} row={r}: inline/parallel down_int must agree bit-for-bit"
+            );
+        }
+    }
+
+    // 2) Compare against scalar Q8K -> exact F64 SiLU -> scalar Q8S reference so INT8 quantization noise cancels
+    //    out and we directly validate `silu_mul_avx512` accuracy on both full-scale and nonlinear [-4, 4] SiLU regions.
+    let small_x: Vec<f32> = xs[0].iter().map(|&v| v * 0.02).collect();
+    let mut small_out = vec![0f32; hidden];
+    {
+        let (g, u, d) = (pointers(0, &route_ids[0]), pointers(1, &route_ids[0]), pointers(2, &route_ids[0]));
+        // SAFETY: `g`, `u`, `d`, `weights[0]` have length 4, `small_x` and `small_out` have `hidden` floats.
+        let st = unsafe {
+            ffi::sd_cpu_experts_run(engine, kinds.as_ptr(), g.as_ptr(), u.as_ptr(), d.as_ptr(), weights[0].as_ptr(),
+                                    route_ids[0].len() as u32, hidden as u64, inter as u64, small_x.as_ptr(), small_out.as_mut_ptr())
+        };
+        assert_eq!(st, 0);
+    }
+
+    for (label, x_in, actual_out, check_relu_gap) in [
+        ("full", &xs[0], &alone[0], false),
+        ("nonlinear-silu", &small_x, &small_out, true),
+    ] {
+        let mut ref_out = vec![0f64; hidden];
+        let mut relu_out = vec![0f64; hidden];
+        let mut ref_mag = vec![0f64; hidden];
+        for (&e, &w) in route_ids[0].iter().zip(&weights[0]) {
+            let g_int = cpu_rows_int8(22, 0, &experts[e][0], inter, x_in).unwrap();
+            let u_int = cpu_rows_int8(22, 0, &experts[e][1], inter, x_in).unwrap();
+            let prod_exact: Vec<f32> = g_int.iter().zip(&u_int)
+                .map(|(&gv, &uv)| {
+                    let g64 = f64::from(gv);
+                    ((g64 / (1.0 + (-g64).exp())) * f64::from(uv)) as f32
+                })
+                .collect();
+            let prod_relu: Vec<f32> = g_int.iter().zip(&u_int)
+                .map(|(&gv, &uv)| gv.max(0.0) * uv)
+                .collect();
+            let d_exact = cpu_rows_int8(42, 0, &experts[e][2], hidden, &prod_exact).unwrap();
+            let d_relu = cpu_rows_int8(42, 0, &experts[e][2], hidden, &prod_relu).unwrap();
+            for row in 0..hidden {
+                ref_out[row] += f64::from(w) * f64::from(d_exact[row]);
+                relu_out[row] += f64::from(w) * f64::from(d_relu[row]);
+                ref_mag[row] += f64::from(w) * f64::from(d_exact[row]).abs();
+            }
+        }
+        let mut max_silu_err = 0.0f64;
+        let mut max_relu_gap = 0.0f64;
+        for row in 0..hidden {
+            // With identical Q8K/Q8S paths, `silu_mul_avx512` (<2 ULP) only rarely flips a single Q8S tie boundary.
+            let bound = 1e-3 * ref_mag[row] + 1e-3;
+            let err = (f64::from(actual_out[row]) - ref_out[row]).abs();
+            max_silu_err = max_silu_err.max(err);
+            max_relu_gap = max_relu_gap.max((ref_out[row] - relu_out[row]).abs());
+            assert!(
+                err <= bound,
+                "{label} row {row}: actual={} vs exact={} (err={err:e}, bound={bound:e})", actual_out[row], ref_out[row]
+            );
+        }
+        if check_relu_gap {
+            // Ensure the nonlinear-silu test actually exercises SiLU curvature (ReLU deviates far more than actual_out).
+            assert!(
+                max_relu_gap > 50.0 * max_silu_err.max(1e-6),
+                "nonlinear-silu test did not separate SiLU from ReLU: max_relu_gap={max_relu_gap:e}, max_silu_err={max_silu_err:e}"
+            );
+        }
+    }
+
+    // SAFETY: created above, destroyed once.
+    unsafe { ffi::sd_cpu_experts_destroy(engine) };
 }
