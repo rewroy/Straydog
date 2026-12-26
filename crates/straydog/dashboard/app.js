@@ -15,11 +15,14 @@ const STRINGS = {
     offline: "Server unreachable", unauthorized: "API key required", uptime: "Uptime", apiKey: "API key", language: "Language",
     save: "Save", cancel: "Cancel",
     overview: "Overview", model: "Model", requests: "Requests", environment: "Environment", logsTab: "Log",
-    decodeSpeed: "Decode speed", decode: "Decode", prefill: "Prefill", restore: "Restore", firstToken: "First token",
+    decodeSpeed: "Decode speed", decodeSpeedTotal: "Decode speed ({0} active)", decode: "Decode", prefill: "Prefill", restore: "Restore", firstToken: "First token",
     tokensPerPass: "Output per pass", passes: "Passes", perSecond: "/s", tokensUnit: "tokens", speculative: "Speculative acceptance",
     lastCount: "Last {0}", twoMinutesAgo: "2 min ago", oneMinuteAgo: "1 min ago", now: "Now", lastTwoMinutes: "Last 2 min",
-    running: "Running request", lastRequest: "Last request", queued: "{0} waiting", noRequests: "No requests",
-    newTokens: "{0} new", tokens: "{0} tokens", context: "Context", cacheReuse: "Cache reuse",
+    running: "Running request", runningMany: "Running requests ({0})", lastRequest: "Last request", queued: "{0} waiting", noRequests: "No requests",
+    newTokens: "{0} new", tokens: "{0} tokens", context: "Context", slotContext: "Context / slot", cacheReuse: "Cache reuse",
+    parallelSlots: "Parallel slots", concurrencyMode: "Concurrency", pressure: "Pressure", expertKeep: "Expert keep",
+    engram: "Engram", prefixCache: "Prefix cache", keepConversation: "Keep conversation", visionModel: "Vision encoder",
+    streamInterrupted: "Connection closed before completion",
     resumeLive: "Conversation", resumeCheckpoint: "Checkpoint", resumeRoot: "System prompt", resumeKept: "Saved conversation", none: "None",
     kv: "K/V cache", drafter: "Drafter", prefillBatch: "Prefill batch", gemm: "GEMM precision", vram: "VRAM", hostMemory: "Host memory",
     drive: "Drive", memoryPlacement: "Memory", weights: "Weights", experts: "Experts", drafterPart: "Drafter", kvPart: "K/V",
@@ -41,10 +44,10 @@ const STRINGS = {
     countUnit: "Count", weightFormats: "Weight formats", performance: "Performance", medianOf: "Median of {0}", logScale: "log",
     freshFrom: "{0}+ new", decodeMedian: "Decode, median", firstTokenMedian: "First token, median", prefillMedian: "Prefill, median",
     contextAndSpeed: "Context and decode speed", contextTokens: "Context (tokens)", ofMedian: "Of median", all: "All", noReuse: "No reuse",
-    slowFirst: "First token 1 s+", speculation: "Speculation", dspark: "DSpark", lookup: "Lookup", mtpName: "MTP", drafts: "up to {0}", off: "Off",
+    slowFirst: "First token 1 s+", speculation: "Speculation", dspark: "DSpark", lookup: "Lookup", mtpName: "MTP", drafts: "up to {0}", on: "On", off: "Off",
     devices: "GPUs", splitMode: "Split", expertSlots: "Expert slots", hostBudget: "Host tier", sequenceState: "Sequence state",
     loadedIn: "Loaded in", vramBudget: "VRAM per GPU", residency: "Experts", fullyResident: "VRAM", partiallyResident: "VRAM + CPU",
-    chat: "Chat", effort: "Reasoning", effortNone: "none", effortLow: "low", effortMedium: "medium", effortHigh: "high",
+    chat: "Chat", effort: "Reasoning", effortNone: "none", effortLow: "low", effortMedium: "medium", effortHigh: "high", effortMax: "max",
     temperature: "Temp", maxTokens: "Max", auto: "auto", clear: "Clear", send: "Send", stop: "Stop", expand: "Expand", close: "Close",
     promptPlaceholder: "Message", reasoning: "Reasoning", thinking: "Thinking", stopped: "stopped", length: "token limit", error: "Error",
     prefilling: "Prefill", gpus: "GPUs", host: "Host", settings: "Settings", logs: "Service log", filter: "Filter",
@@ -65,11 +68,14 @@ const STRINGS = {
     offline: "サーバーに接続できません", unauthorized: "API キーが必要です", uptime: "稼働時間", apiKey: "API キー", language: "言語",
     save: "保存", cancel: "キャンセル",
     overview: "概要", model: "モデル", requests: "リクエスト", environment: "環境", logsTab: "ログ",
-    decodeSpeed: "デコード速度", decode: "デコード", prefill: "プレフィル", restore: "復元", firstToken: "最初のトークン",
+    decodeSpeed: "デコード速度", decodeSpeedTotal: "デコード速度（{0} 件合計）", decode: "デコード", prefill: "プレフィル", restore: "復元", firstToken: "最初のトークン",
     tokensPerPass: "1 パスの出力", passes: "パス", perSecond: "回/秒", tokensUnit: "トークン", speculative: "投機採択",
     lastCount: "直近 {0} 件", twoMinutesAgo: "2 分前", oneMinuteAgo: "1 分前", now: "現在", lastTwoMinutes: "直近 2 分",
-    running: "実行中のリクエスト", lastRequest: "最後のリクエスト", queued: "待ち {0} 件", noRequests: "リクエストなし",
-    newTokens: "新規 {0}", tokens: "{0} トークン", context: "コンテキスト", cacheReuse: "キャッシュの再利用",
+    running: "実行中のリクエスト", runningMany: "実行中のリクエスト（{0} 件）", lastRequest: "最後のリクエスト", queued: "待ち {0} 件", noRequests: "リクエストなし",
+    newTokens: "新規 {0}", tokens: "{0} トークン", context: "コンテキスト", slotContext: "スロット上限", cacheReuse: "キャッシュの再利用",
+    parallelSlots: "並列スロット", concurrencyMode: "並列方式", pressure: "メモリ圧力", expertKeep: "Expert 保持数",
+    engram: "Engram", prefixCache: "プレフィックスキャッシュ", keepConversation: "会話保持", visionModel: "ビジョンエンコーダ",
+    streamInterrupted: "完了前に接続が切断されました",
     resumeLive: "会話の続き", resumeCheckpoint: "チェックポイント", resumeRoot: "システムプロンプト", resumeKept: "保存した会話", none: "なし",
     kv: "K/V キャッシュ", drafter: "ドラフター", prefillBatch: "プレフィルバッチ", gemm: "GEMM 精度", vram: "VRAM", hostMemory: "ホストメモリ",
     drive: "ドライブ", memoryPlacement: "メモリの配置", weights: "重み", experts: "expert", drafterPart: "ドラフター", kvPart: "K/V",
@@ -91,10 +97,10 @@ const STRINGS = {
     countUnit: "回", weightFormats: "重みの形式", performance: "性能", medianOf: "直近 {0} 件の中央値", logScale: "対数目盛",
     freshFrom: "新規 {0} 以上", decodeMedian: "デコード（中央値）", firstTokenMedian: "最初のトークン（中央値）", prefillMedian: "プレフィル（中央値）",
     contextAndSpeed: "コンテキスト長とデコード速度", contextTokens: "コンテキスト（トークン）", ofMedian: "中央値比", all: "すべて", noReuse: "再利用なし",
-    slowFirst: "最初のトークン 1 秒以上", speculation: "投機的デコード", dspark: "DSpark", lookup: "Lookup", mtpName: "MTP", drafts: "最大 {0}", off: "オフ",
+    slowFirst: "最初のトークン 1 秒以上", speculation: "投機的デコード", dspark: "DSpark", lookup: "Lookup", mtpName: "MTP", drafts: "最大 {0}", on: "オン", off: "オフ",
     devices: "GPU", splitMode: "分割", expertSlots: "expert スロット", hostBudget: "ホスト領域", sequenceState: "系列状態",
     loadedIn: "ロード時間", vramBudget: "GPU ごとの VRAM", residency: "expert の計算", fullyResident: "GPU", partiallyResident: "GPU + CPU",
-    chat: "チャット", effort: "思考", effortNone: "なし", effortLow: "低", effortMedium: "中", effortHigh: "高",
+    chat: "チャット", effort: "思考", effortNone: "なし", effortLow: "低", effortMedium: "中", effortHigh: "高", effortMax: "最大",
     temperature: "温度", maxTokens: "上限", auto: "自動", clear: "消去", send: "送信", stop: "停止", expand: "拡大", close: "閉じる",
     promptPlaceholder: "メッセージ", reasoning: "思考", thinking: "思考中", stopped: "停止しました", length: "トークン上限", error: "エラー",
     prefilling: "プレフィル", gpus: "GPU", host: "ホスト", settings: "設定", logs: "サービスログ", filter: "フィルター",
@@ -233,19 +239,24 @@ const legend = (items) => element("div", "legend", items.map(([name, label, valu
 const tile = (label, value, after, note) => element("div", "tile", element("span", "", label), element("p", "", element("b", "", value), after && element("small", "", ` ${after}`)),
   note && element("small", "", note));
 
-/// A table of `columns` ([title, kind]) and `rows` of cells; the first cell names its row. A cell is text, nodes, or null for none.
-function table(node, columns, rows, foot) {
+/// Build the sections (`thead`, `tbody`, optional `tfoot`) of a table without mutating an existing DOM node.
+function tableParts(columns, rows, foot) {
   const line = (cells, tag) => element("tr", "", cells.map((cell, index) => {
     const item = element(index || tag === "th" ? tag : "th", columns[index][1] || "", cell ?? "—");
     if (tag === "th") item.scope = "col";
     else if (!index) item.scope = "row";
     return item;
   }));
-  node.replaceChildren(element("thead", "", line(columns.map(([title]) => title), "th")), element("tbody", "", rows.map((cells) => {
+  return [element("thead", "", line(columns.map(([title]) => title), "th")), element("tbody", "", rows.map((cells) => {
     const row = line(cells, "td");
     if (cells.current) row.className = "current";
     return row;
-  })), ...(foot ? [element("tfoot", "", line(foot, "td"))] : []));
+  })), ...(foot ? [element("tfoot", "", line(foot, "td"))] : [])];
+}
+
+/// A table of `columns` ([title, kind]) and `rows` of cells; the first cell names its row. A cell is text, nodes, or null for none.
+function table(node, columns, rows, foot) {
+  node.replaceChildren(...tableParts(columns, rows, foot));
   return node;
 }
 
@@ -480,25 +491,44 @@ function animate(time) {
 
 const KEY_STORAGE = "straydog.dashboard.key";
 let apiKey = "";
+let keyEpoch = 0;
+let keyDialogAuto = false;
 try { apiKey = sessionStorage.getItem(KEY_STORAGE) || ""; } catch { /* storage unavailable */ }
 
 function authorized(headers = {}) {
   return apiKey ? { ...headers, Authorization: `Bearer ${apiKey}` } : headers;
 }
 
-function openKeyDialog() {
+/// Bounded JSON fetch helper whose timeout covers both headers and body read so a stalled body
+/// never freezes poll loops indefinitely.
+async function fetchJsonWithTimeout(url, options = {}, ms = 10000) {
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(), ms);
+  try {
+    const response = await fetch(url, { ...options, signal: timeout.signal });
+    const data = response.ok ? await response.json() : null;
+    return { ok: response.ok, status: response.status, data };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function openKeyDialog(auto = false) {
   const dialog = $("key-dialog");
   if (dialog.open) return;
+  keyDialogAuto = auto;
   $("key-input").value = apiKey;
   dialog.showModal();
   $("key-input").focus();
 }
 
-$("key-button").addEventListener("click", openKeyDialog);
-$("key-cancel").addEventListener("click", () => $("key-dialog").close());
+$("key-button").addEventListener("click", () => openKeyDialog(false));
+$("key-cancel").addEventListener("click", () => { keyDialogAuto = false; $("key-dialog").close(); });
 $("key-form").addEventListener("submit", (event) => {
   event.preventDefault();
   apiKey = $("key-input").value.trim();
+  keyEpoch += 1;
+  keyDialogAuto = false;
   try { sessionStorage.setItem(KEY_STORAGE, apiKey); } catch { /* storage unavailable */ }
   $("key-dialog").close();
   poll();
@@ -525,35 +555,64 @@ window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
 // ---- status ----
 
 let pollTimer = 0;
+let pollInFlight = false;
+let pollPending = false;
 let latest = null;
+let serverStarted = null;
 
 function setState(state, text, progress = null) {
-  $("status").dataset.state = state;
+  const el = $("status");
+  el.dataset.state = state;
+  el.title = text;
+  if (state !== "failed") el.classList.remove("expanded");
   $("status-text").textContent = text;
   styled($("status-bar"), { width: progress === null ? "0" : `${progress}%` });
 }
+$("status").addEventListener("click", () => {
+  if ($("status").dataset.state === "failed") $("status").classList.toggle("expanded");
+});
 
 async function poll() {
   clearTimeout(pollTimer);
+  pollTimer = 0;
+  if (pollInFlight) {
+    pollPending = true;
+    return;
+  }
+  pollInFlight = true;
+  const kEpoch = keyEpoch;
   let delay = 1000;
   try {
-    const response = await fetch(`/dashboard/status?since=${lastSample}`, { headers: authorized(), cache: "no-store" });
+    const response = await fetchJsonWithTimeout(`/dashboard/status?since=${lastSample}`, { headers: authorized(), cache: "no-store" });
     if (response.status === 401) {
-      setState("unauthorized", t("unauthorized"));
-      openKeyDialog();
+      if (kEpoch === keyEpoch) {
+        setState("unauthorized", t("unauthorized"));
+        openKeyDialog(true);
+      }
       delay = 5000;
     } else if (!response.ok) {
       throw new Error(String(response.status));
     } else {
-      const status = await response.json();
+      if (keyDialogAuto && $("key-dialog").open) {
+        keyDialogAuto = false;
+        $("key-dialog").close();
+      }
+      const status = response.data;
       render(status);
       if (liveList(status.engine.activity.live).length) delay = 500;
     }
   } catch {
     setState("offline", t("offline"));
     delay = 3000;
+  } finally {
+    pollInFlight = false;
+    if (pollPending) {
+      pollPending = false;
+      pollTimer = setTimeout(poll, 0);
+    } else {
+      pollTimer = setTimeout(poll, document.hidden ? Math.max(delay, 5000) : delay);
+    }
   }
-  pollTimer = setTimeout(poll, document.hidden ? Math.max(delay, 5000) : delay);
 }
 
 document.addEventListener("visibilitychange", () => {
@@ -577,6 +636,24 @@ function primaryLive(raw) {
 
 function render(status) {
   const { now, server, engine, samples: fresh = [] } = status;
+  // Detect server restart / profile switch so stale charts, cached /dashboard/model, logs, and selections reset cleanly.
+  if (server.started !== serverStarted) {
+    const restarted = serverStarted !== null;
+    serverStarted = server.started;
+    if (restarted) {
+      samples.length = 0;
+      lastSample = 0;
+      model = null;
+      selectedLayer = null;
+      selectedRequest = null;
+      effortChosen = false;
+      shown.clear();
+      logEpoch += 1;
+      logNext = 0;
+      $("log").replaceChildren();
+      pollLogs();
+    }
+  }
   const lives = liveList(engine.activity.live);
   const live = lives[0] || null;
   clockOffset = now - Date.now() / 1000;
@@ -597,11 +674,17 @@ function render(status) {
     setState("failed", `${t("failed")} · ${engine.error}`);
   } else if (live) {
     const rate = decodeNow();
-    setState("busy", rate === null ? t("generating") : `${t("generating")} ${number(rate, 1)} tok/s`);
+    const count = lives.length > 1 ? ` (${lives.length})` : "";
+    setState("busy", rate === null ? `${t("generating")}${count}` : `${t("generating")}${count} ${number(rate, 1)} tok/s`);
   } else {
     setState("ready", t("ready"));
   }
-  if (!effortChosen) $("effort").value = server.reasoning_effort;
+  if (!effortChosen) {
+    const effortEl = $("effort");
+    effortEl.value = [...effortEl.options].some((opt) => opt.value === server.reasoning_effort)
+      ? server.reasoning_effort
+      : "high";
+  }
   $("temperature").placeholder = server.temperature == null ? t("auto") : number(server.temperature, 1);
   $("chat-open").classList.toggle("busy", Boolean(controller));
   renderTab();
@@ -679,13 +762,21 @@ const timeBar = (times, total) => stack(["restore", "prefill", "decode"].map((pa
 const meter = (label, value, note, filled, name) => element("div", "meter", element("div", "", element("span", "", label), element("span", "", element("b", "", value), note)),
   stack([[Math.min(filled ?? 0, 100), name]], 100));
 
+const parallelLabel = (ready) => {
+  if (!ready || ready.parallel == null) return null;
+  const eff = ready.effective_parallel ?? ready.parallel;
+  const slots = eff === ready.parallel ? number(ready.parallel) : `${number(eff)} / ${number(ready.parallel)}`;
+  return [slots, ready.concurrency_mode].filter(Boolean).join(" · ");
+};
+
 function renderOverview({ now, server, engine, host }) {
   const { activity } = engine;
   const ready = engine.ready || {};
   const last = activity.recent.at(-1);
   const lastDecoded = [...activity.recent].reverse().find((entry) => decodeRate(entry) !== null);
-  const live = primaryLive(activity.live);
+  const lives = liveList(activity.live);
   const rate = decodeNow();
+  $("decode-heading").textContent = lives.length > 1 ? t("decodeSpeedTotal", number(lives.length)) : t("decodeSpeed");
   $("decode-now").textContent = number(rate ?? (lastDecoded ? decodeRate(lastDecoded) : null), 1);
   $("decode-now").parentElement.dataset.live = String(rate !== null);
   const measured = activity.recent.slice(-20);
@@ -698,7 +789,7 @@ function renderOverview({ now, server, engine, host }) {
     [t("speculative"), ...unit(number(shown ? acceptance(shown) : null), "%")],
     [t("lastCount", rates.length), ...unit(rates.length ? `${number(Math.min(...rates), 1)}–${number(Math.max(...rates), 1)}` : "—", "tok/s")],
   ].map(([label, ...value]) => element("div", "", element("span", "", label), element("p", "", ...value))));
-  renderCurrent(engine, ready, server, live, last);
+  renderCurrent(engine, ready, server, lives, last);
   renderMemory(engine, host);
   renderSensors(now, engine, host);
   $("all-requests").textContent = activity.recent.length ? t("showAll", number(activity.recent.length)) : "";
@@ -706,38 +797,61 @@ function renderOverview({ now, server, engine, host }) {
     const rows = activity.recent.slice(-5).reverse().map((entry) => [clock(entry.time), number(entry.prompt_tokens),
       share(percent(entry.cached_tokens, entry.prompt_tokens)), seconds(entry.ttft_seconds), number(prefillRate(entry)), number(decodeRate(entry), 1),
       share(acceptance(entry)), number(entry.completion_tokens), finishName(entry.finish_reason)]);
-    table($("recent-table"), [[t("time")], [t("prompt"), "n"], [t("reused"), "n"], [t("firstToken"), "n"], [t("prefillRate"), "n"], [t("decodeRate"), "n"],
+    return tableParts([[t("time")], [t("prompt"), "n"], [t("reused"), "n"], [t("firstToken"), "n"], [t("prefillRate"), "n"], [t("decodeRate"), "n"],
       [t("acceptance"), "n"], [t("completion"), "n"], [t("result"), "n"]], rows);
-    return [...$("recent-table").childNodes];
   });
 }
 
-function renderCurrent(engine, ready, server, live, last) {
-  const key = live ? [live, engine.queued] : [last?.time, engine.queued, engine.state];
+function renderCurrent(engine, ready, server, lives, last) {
+  const live = lives[0] || null;
+  const key = lives.length ? [lives, engine.queued, ready.effective_parallel, ready.pressure] : [last?.id ?? last?.time, engine.queued, engine.state, ready.effective_parallel, ready.pressure];
   redraw("current", key, () => {
-    const title = head(live ? t("running") : t("lastRequest"), engine.queued > 0 && t("queued", number(engine.queued)));
+    const heading = lives.length > 1 ? t("runningMany", number(lives.length)) : live ? t("running") : t("lastRequest");
+    const title = head(heading, engine.queued > 0 && t("queued", number(engine.queued)));
     if (!live && !last) return [title, element("p", "empty", t("noRequests"))];
+    const slotLimit = ready.slot_context ?? ready.context ?? server.context;
+    const fullLimit = ready.context ?? server.context;
+    const limitFor = (ctx) => (ctx > slotLimit ? fullLimit : slotLimit);
+    const placement = ready.placement || {};
+    const runtimeFacts = facts(element("dl", "facts"), [
+      [t("parallelSlots"), parallelLabel(ready)],
+      ready.pressure && ready.pressure !== "none" && [t("pressure"), ready.pressure, "warn"],
+      [t("kv"), ready.placement ? kvLabel(placement) : null],
+      [t("speculation"), speculationLabel(ready) || null],
+      [t("prefillBatch"), number(placement.prefill_batch_size ?? server.batch_size)],
+      [t("gemm"), server.gemm.toUpperCase()],
+    ]);
+    if (lives.length > 1) {
+      const items = lives.map((item, idx) => {
+        const reading = item.prefill_total > 0 && !item.tokens;
+        const statusText = reading
+          ? `${t("prefilling")} ${number(item.prefill_done)} / ${number(item.prefill_total)}`
+          : item.tokens ? `${t("decode")} · ${t("tokens", number(item.tokens))}` : t("prefilling");
+        const ctx = item.prefill_total + item.tokens;
+        const limit = limitFor(ctx);
+        const times = { restore: 0, prefill: Math.max(0, item.seconds - item.decode_seconds), decode: item.decode_seconds };
+        return element("div", "live-item",
+          element("div", "", element("span", "", `#${idx + 1} · ${statusText}`), element("b", "", seconds(item.seconds))),
+          timeBar(times),
+          meter(t("context"), number(ctx), ` / ${number(limit)}`, percent(ctx, limit), "strong"));
+      });
+      return [title, element("div", "live-list", items), runtimeFacts];
+    }
     // (the running one's times: what came before its first token, and since)
-    const times = live ? { restore: 0, prefill: live.seconds - live.decode_seconds, decode: live.decode_seconds } : parts(last);
+    const times = live ? { restore: 0, prefill: Math.max(0, live.seconds - live.decode_seconds), decode: live.decode_seconds } : parts(last);
     const reading = live && live.prefill_total > 0 && !live.tokens;
     const notes = live
       ? { prefill: reading ? `${number(live.prefill_done)} / ${number(live.prefill_total)}` : "", decode: live.tokens ? t("tokens", number(live.tokens)) : "" }
       : { restore: resumeName(last.resumed_from), prefill: t("newTokens", number(prefillFresh(last))), decode: t("tokens", number(last.completion_tokens)) };
     const context = live ? live.prefill_total + live.tokens : contextOf(last);
-    const limit = ready.context ?? server.context;
-    const placement = ready.placement || {};
+    const limit = limitFor(context);
     const reused = live ? null : percent(last.cached_tokens, last.prompt_tokens);
     return [title, timeBar(times),
       element("div", "steps", ["restore", "prefill", "decode"].filter((part) => !live || part !== "restore").map((part) =>
         element("div", "", swatch(part), element("span", "", t(part), element("small", "", notes[part])), element("b", "", seconds(times[part]))))),
       meter(t("context"), number(context), ` / ${number(limit)}`, percent(context, limit), "strong"),
       reused === null ? null : meter(t("cacheReuse"), share(reused), ` ${number(last.cached_tokens)} / ${number(last.prompt_tokens)}`, reused, "strong"),
-      facts(element("dl", "facts"), [
-        [t("kv"), ready.placement ? kvLabel(placement) : null],
-        [t("speculation"), speculationLabel(ready) || null],
-        [t("prefillBatch"), number(placement.prefill_batch_size ?? server.batch_size)],
-        [t("gemm"), server.gemm.toUpperCase()],
-      ])];
+      runtimeFacts];
   });
 }
 
@@ -783,23 +897,28 @@ function sparkline(now, value, top, name) {
 function renderSensors(now, engine, host) {
   if (!host?.server) return;
   const gpus = gpuList(engine, host);
-  const rows = gpus.flatMap(({ device, sensor }, index) => {
-    const label = (text) => (gpus.length > 1 ? `${text} ${device?.device ?? index}` : text);
-    const of = (key) => (sample) => sample.gpus.find((item) => item.pci === (sensor?.pci || device?.pci))?.[key];
-    const hottest = Math.max(...(sensor?.temperatures || []).map((item) => item.celsius).filter(Number.isFinite));
-    return [
-      [label(t("gpuBusy")), number(sensor?.busy_percent), "%", sparkline(now, of("busy"), 100, "decode")],
-      [label(t("gpuTemperature")), number(hottest), "°C", sparkline(now, of("temperature"), 100, "text")],
-      [label(t("gpuPower")), number(sensor?.power_watts), sensor?.power_cap_watts ? `/ ${number(sensor.power_cap_watts)} W` : "W", sparkline(now, of("power"), 100, "text")],
-    ];
+  const sampleTime = samples.at(-1)?.time ?? null;
+  redraw("sensors", [sampleTime, host.cpu_usage, host.memory_available, host.disk_read_bytes_per_second, gpus.map((g) => g.sensor?.pci)], () => {
+    const rows = gpus.flatMap(({ device, sensor }, index) => {
+      const label = (text) => (gpus.length > 1 ? `${text} ${device?.device ?? index}` : text);
+      const targetPci = sensor?.pci || device?.pci;
+      const of = (key) => (sample) => (targetPci ? sample.gpus.find((item) => item.pci === targetPci) : sample.gpus[index])?.[key];
+      const temps = (sensor?.temperatures || []).map((item) => item.celsius).filter(Number.isFinite);
+      const hottest = temps.length ? Math.max(...temps) : null;
+      return [
+        [label(t("gpuBusy")), number(sensor?.busy_percent), "%", sparkline(now, of("busy"), 100, "decode")],
+        [label(t("gpuTemperature")), number(hottest), "°C", sparkline(now, of("temperature"), 100, "text")],
+        [label(t("gpuPower")), number(sensor?.power_watts), sensor?.power_cap_watts ? `/ ${number(sensor.power_cap_watts)} W` : "W", sparkline(now, of("power"), 100, "text")],
+      ];
+    });
+    rows.push(
+      [t("cpu"), number(host.cpu_usage), "%", sparkline(now, (sample) => sample.cpu, 100, "muted")],
+      [t("memory"), gib(host.memory_total - host.memory_available), `/ ${gib(host.memory_total)} GiB`, sparkline(now, (sample) => sample.memory, 100, "muted")],
+      [t("disk"), number(mibRate(host.disk_read_bytes_per_second), 1), "MiB/s", sparkline(now, (sample) => sample.disk_read, null, "muted")],
+    );
+    return rows.map(([label, value, after, line]) =>
+      element("div", "", element("span", "", label), line, element("p", "", element("b", "", value), element("small", "", ` ${after}`))));
   });
-  rows.push(
-    [t("cpu"), number(host.cpu_usage), "%", sparkline(now, (sample) => sample.cpu, 100, "muted")],
-    [t("memory"), gib(host.memory_total - host.memory_available), `/ ${gib(host.memory_total)} GiB`, sparkline(now, (sample) => sample.memory, 100, "muted")],
-    [t("disk"), number(mibRate(host.disk_read_bytes_per_second), 1), "MiB/s", sparkline(now, (sample) => sample.disk_read, null, "muted")],
-  );
-  $("sensors").replaceChildren(...rows.map(([label, value, after, line]) =>
-    element("div", "", element("span", "", label), line, element("p", "", element("b", "", value), element("small", "", ` ${after}`)))));
 }
 
 // ---- the model ----
@@ -812,9 +931,12 @@ let selectedLayer = null;
 async function askModel(version) {
   if (asking || !version || model?.version === version) return;
   asking = true;
+  const startedAt = serverStarted;
   try {
-    const response = await fetch("/dashboard/model", { headers: authorized(), cache: "no-store" });
-    if (response.ok) model = await response.json();
+    const response = await fetchJsonWithTimeout("/dashboard/model", { headers: authorized(), cache: "no-store" });
+    if (response.ok && startedAt === serverStarted) {
+      model = response.data;
+    }
   } catch { /* the status poll reports an unreachable server */ }
   asking = false;
   if (model && latest && !$("tab-model").hidden) renderModel(latest);
@@ -884,6 +1006,11 @@ function modelFacts(server, ready, structure) {
       [t("devices"), (ready.gpu?.devices || []).map((device) => device.name).join(" + ") || server.devices.join(", ")],
       (ready.gpu?.devices || []).length > 1 && [t("splitMode"), server.split_mode],
       [t("context"), number(ready.context ?? server.context)],
+      has(ready.slot_context) && ready.slot_context !== (ready.context ?? server.context) && [t("slotContext"), number(ready.slot_context)],
+      has(ready.parallel) && [t("parallelSlots"), parallelLabel(ready)],
+      has(ready.slot_layout) && [t("concurrencyMode"), ready.slot_layout],
+      ready.pressure && ready.pressure !== "none" && [t("pressure"), ready.pressure, "warn"],
+      placement.expert_keep?.keep && [t("expertKeep"), `${number(placement.expert_keep.keep)} / 384`],
       has(structure.experts) && !slots && has(placement.resident) && [t("residency"), placement.resident ? t("fullyResident") : t("partiallyResident")],
       slots && [t("expertSlots"), slots.map((count) => number(count)).join(" + ")],
       has(placement.host_expert_bytes) && [t("hostBudget"), sizeGiB(placement.host_expert_bytes)],
@@ -979,7 +1106,7 @@ function layerChart(structure, placement) {
     layer, ffn: structure.ffn_bytes[index], attention: structure.attention_bytes[index], kv: placement?.kv_bytes?.[layer] || 0,
     ffnHost: Boolean(placement?.ffn_host?.[layer]), kvHost: Boolean(placement?.kv_host?.[layer]),
   }));
-  const peak = Math.max(...rows.map((row) => row.ffn + row.attention + row.kv));
+  const peak = Math.max(1, ...rows.map((row) => row.ffn + row.attention + row.kv));
   const [at, chart] = layerColumns(rows.map((row) => ({
     layer: row.layer, title: t("layer", row.layer),
     segments: [[[row.ffn / peak, row.ffnHost ? "place-host" : "place-vram"], [row.attention / peak, "layer-attention"], [row.kv / peak, row.kvHost ? "layer-kv-host" : "layer-kv"]]],
@@ -1006,8 +1133,8 @@ function expertChart(layers) {
   const layer = layers[at];
   const value = (label, text) => element("span", "", element("small", "", label), element("b", "", text));
   const order = layer.places.map((letter, expert) => [layer.uses[expert] || 0, PLACES[letter]]).sort((a, b) => b[0] - a[0]);
-  const width = order.length * 3;
-  const top = Math.max(1, order[0][0]);
+  const width = Math.max(1, order.length * 3);
+  const top = Math.max(1, order[0]?.[0] ?? 0);
   const paths = places.map((place) => svg("path", { d: order.map(([, there], index) => (there === place ? `M${index * 3} 88h3v24h-3z` : "")).join("") || "M0 0", class: placeColor(place) }));
   const bars = svg("path", { d: order.map(([uses], index) => (uses ? `M${index * 3} 82V${(82 - Math.max(1, (uses / top) * 80)).toFixed(1)}h2.4V82z` : "")).join("") || "M0 0", class: "uses" });
   const detail = layer.total > 0 && element("div", "expert-order",
@@ -1035,7 +1162,7 @@ function modelColumns(structure, layers, memory, recent) {
     }));
     if (drive) bytes.drive.experts = drive;
     const places = ["vram", "host", "drive"].filter((place) => place !== "drive" || drive);
-    const peak = Math.max(...places.flatMap((place) => Object.values(bytes[place])));
+    const peak = Math.max(1, ...places.flatMap((place) => Object.values(bytes[place])).filter(Number.isFinite));
     const cell = (held, place) => (held ? [styled(element("span", "bar"), { width: `${(held / peak) * 45}%`, background: color(placeColor(place)) }), gib(held, 2)] : null);
     columns.push(element("section", "", head(t("memory")), table(element("table", "bars"), [[t("itemGib")], ...places.map((place) => [placeName(place), "n"])],
       MEMORY_PARTS.filter((part) => places.some((place) => bytes[place][part])).map((part) => [partName(part), ...places.map((place) => cell(bytes[place][part], place))]),
@@ -1118,15 +1245,17 @@ const FILTERS = {
 let requestFilter = "all";
 let selectedRequest = null;
 
+const requestId = (entry) => entry?.id ?? entry?.time;
 function chooseRequest(entry) {
-  selectedRequest = entry.time;
+  selectedRequest = requestId(entry);
   renderTab();
 }
 
 function renderRequests({ activity }) {
   const { recent } = activity;
   const key = requestsKey(activity);
-  const chosen = recent.find((entry) => entry.time === selectedRequest) || recent.at(-1);
+  const chosen = recent.find((entry) => requestId(entry) === selectedRequest) || recent.at(-1);
+  const chosenKey = requestId(chosen);
   const rates = recent.map(decodeRate);
   redraw("request-tiles", key, () => {
     const first = recent.map((entry) => entry.ttft_seconds);
@@ -1138,8 +1267,8 @@ function renderRequests({ activity }) {
       tile(t("cacheReuse"), number(percent(reused, read)), "%", `${number(reused)} / ${number(read)}`),
     ];
   });
-  redraw("scatter", [key, chosen?.time], () => scatter(recent, chosen));
-  redraw("request-detail", [key, chosen?.time], () => (chosen ? requestDetail(chosen, median(rates)) : [element("p", "empty", t("noRequests"))]));
+  redraw("scatter", [key, chosenKey], () => scatter(recent, chosen));
+  redraw("request-detail", [key, chosenKey], () => (chosen ? requestDetail(chosen, median(rates)) : [element("p", "empty", t("noRequests"))]));
   redraw("request-filters", [key, requestFilter], () => Object.entries(FILTERS).map(([name, [label, test]]) => {
     const button = element("button", "", t(label), element("small", "", ` ${number(recent.filter(test).length)}`));
     button.type = "button";
@@ -1147,10 +1276,10 @@ function renderRequests({ activity }) {
     button.addEventListener("click", () => { requestFilter = name; renderTab(); });
     return button;
   }));
-  redraw("request-table", [key, requestFilter, chosen?.time], () => {
+  redraw("request-table", [key, requestFilter, chosenKey], () => {
     const rows = recent.filter(FILTERS[requestFilter][1]).reverse();
     const longest = Math.max(...rows.map(totalSeconds), 0.001);
-    table($("request-table"), [[t("time")], [t("resumedFrom")], [t("prompt"), "n"], [t("fresh"), "n"], [t("duration"), "times"], [t("firstToken"), "n"],
+    return tableParts([[t("time")], [t("resumedFrom")], [t("prompt"), "n"], [t("fresh"), "n"], [t("duration"), "times"], [t("firstToken"), "n"],
       [t("decodeRate"), "n"], [t("acceptance"), "n"], [t("completion"), "n"], [t("result"), "n"]], rows.map((entry) => {
       const pick = element("button", "link", clock(entry.time));
       pick.type = "button";
@@ -1161,7 +1290,6 @@ function renderRequests({ activity }) {
         seconds(entry.ttft_seconds), number(decodeRate(entry), 1), share(acceptance(entry)), number(entry.completion_tokens), finishName(entry.finish_reason)],
       { current: entry === chosen });
     }));
-    return [...$("request-table").childNodes];
   });
 }
 
@@ -1219,7 +1347,7 @@ function requestDetail(entry, middle) {
 // ---- environment ----
 
 function renderEnvironment({ now, engine, host, server }) {
-  if (host) {
+  if (host?.server) {
     $("host-chip").textContent = host.host_name || "";
     facts($("host-facts"), [
       [t("os"), host.os],
@@ -1266,6 +1394,12 @@ function renderEnvironment({ now, engine, host, server }) {
     server.mtp && [t("drafter"), server.model_draft || t("none"), server.model_draft ? "path" : ""],
     server.mtp && [t("draftMax"), server.model_draft ? number(server.draft_max) : t("off")],
     [t("speculation"), speculation || "—"],
+    [t("parallelSlots"), server.parallel ?? t("auto")],
+    server.model_vision && [t("visionModel"), server.model_vision, "path"],
+    server.engram && [t("engram"), server.engram],
+    server.expert_keep != null && [t("expertKeep"), `${number(server.expert_keep)} / 384`],
+    server.prefix_cache !== undefined && [t("prefixCache"), server.prefix_cache ? t("on") : t("off")],
+    server.keep_conversation !== undefined && [t("keepConversation"), server.keep_conversation ? t("on") : t("off")],
     [t("context"), t("tokens", number(server.context))],
     [t("prefillBatch"), server.batch_size ? number(server.batch_size) : t("auto")],
     [t("devices"), server.devices.join(", ")],
@@ -1291,6 +1425,9 @@ function renderEnvironment({ now, engine, host, server }) {
 
 let logNext = 0;
 let logTimer = 0;
+let logInFlight = false;
+let logPending = false;
+let logEpoch = 0;
 const LOG_DOM_LINES = 2000;
 const LOG_LINE = /^(\S+)\s+(TRACE|DEBUG|INFO|WARN|ERROR)\s+(.*)$/s;
 
@@ -1317,12 +1454,26 @@ function logItem(line) {
 
 async function pollLogs() {
   clearTimeout(logTimer);
+  logTimer = 0;
+  if (logInFlight) {
+    logPending = true;
+    return;
+  }
+  logInFlight = true;
+  const epoch = logEpoch;
   let delay = $("tab-logs").hidden ? 4000 : 1500;
   try {
-    const response = await fetch(`/dashboard/logs?after=${logNext}`, { headers: authorized(), cache: "no-store" });
+    const response = await fetchJsonWithTimeout(`/dashboard/logs?after=${logNext}`, { headers: authorized(), cache: "no-store" });
     if (response.ok) {
-      const { next, lines } = await response.json();
-      if (next < logNext) $("log").replaceChildren();  // the server restarted
+      const { next, lines } = response.data;
+      if (epoch !== logEpoch) return;
+      if (next < logNext) {
+        // Server restarted before status poll noticed: clear and re-fetch from line 0 so startup logs are not lost.
+        $("log").replaceChildren();
+        logNext = 0;
+        logPending = true;
+        return;
+      }
       logNext = next;
       if (lines.length) {
         const log = $("log");
@@ -1332,8 +1483,15 @@ async function pollLogs() {
         if (lines.length >= 500) delay = 50;
       }
     }
-  } catch { /* the status poll reports an unreachable server */ }
-  logTimer = setTimeout(pollLogs, document.hidden ? 5000 : delay);
+  } catch { /* the status poll reports an unreachable server */ } finally {
+    logInFlight = false;
+    if (logPending) {
+      logPending = false;
+      logTimer = setTimeout(pollLogs, 0);
+    } else {
+      logTimer = setTimeout(pollLogs, document.hidden ? 5000 : delay);
+    }
+  }
 }
 
 function refilterLog() {
@@ -1353,6 +1511,7 @@ $("log").addEventListener("scroll", () => {
 
 const conversation = [];
 let controller = null;
+let chatEpoch = 0;
 let effortChosen = false;
 
 $("effort").addEventListener("change", () => { effortChosen = true; });
@@ -1401,6 +1560,7 @@ function setBusy(busy) {
 async function send() {
   const text = $("prompt").value.trim();
   if (!text || controller) return;
+  const epoch = chatEpoch;
   $("prompt").value = "";
   resizePrompt();
   conversation.push({ role: "user", content: text });
@@ -1423,9 +1583,11 @@ async function send() {
   let usage = null;
   let finish = null;
   let failure = null;
+  let sawDone = false;
   let frame = 0;
   const draw = () => {
     frame = 0;
+    if (epoch !== chatEpoch) return;
     const follow = nearBottom(messages);
     if (answer.reasoning) {
       reasoningBox.hidden = false;
@@ -1439,77 +1601,109 @@ async function send() {
     }
     if (follow) messages.scrollTop = messages.scrollHeight;
   };
-  const schedule = () => { if (!frame) frame = requestAnimationFrame(draw); };
+  const schedule = () => { if (!frame && epoch === chatEpoch) frame = requestAnimationFrame(draw); };
   summary.addEventListener("click", () => { reasoningBox.dataset.touched = "1"; });
 
   const body = {
+    ...(latest?.server?.alias ? { model: latest.server.alias } : {}),
     messages: conversation.map((message) => (message.role === "assistant"
       ? { role: "assistant", content: message.content, ...(message.reasoning ? { reasoning_content: message.reasoning } : {}) }
       : message)),
     stream: true,
     stream_options: { include_usage: true },
-    reasoning_effort: $("effort").value,
+    reasoning_effort: $("effort").value || "high",
   };
   const temperature = $("temperature").value.trim();
   if (temperature) body.temperature = Number(temperature);
   const limit = $("max-tokens").value.trim();
   if (limit) body.max_tokens = Number(limit);
 
-  controller = new AbortController();
+  const myController = new AbortController();
+  controller = myController;
   setBusy(true);
+  let errorEvent = false;
+  const handleLine = (rawLine, atEof = false) => {
+    const line = rawLine.replace(/\r$/, "");
+    if (line === "") {
+      errorEvent = false;
+      return;
+    }
+    if (line.startsWith(":")) {
+      const progress = /prefill (\d+)\/(\d+)/.exec(line);
+      if (progress && !answer.content && !answer.reasoning && epoch === chatEpoch) {
+        content.textContent = `${t("prefilling")} ${number(percent(Number(progress[1]), Number(progress[2])))}%`;
+      }
+    } else if (line.startsWith("event:")) {
+      errorEvent = line.slice(6).trim() === "error";
+    } else if (line.startsWith("data:")) {
+      const data = line.startsWith("data: ") ? line.slice(6) : line.slice(5);
+      if (data === "[DONE]") {
+        sawDone = true;
+        return;
+      }
+      let chunk;
+      try {
+        chunk = JSON.parse(data);
+      } catch {
+        myController.abort();
+        throw new Error(atEof ? t("streamInterrupted") : t("error"));
+      }
+      if (errorEvent) {
+        myController.abort();
+        throw new Error(chunk.error?.message || t("error"));
+      }
+      const choice = chunk.choices?.[0];
+      if (choice?.delta?.reasoning_content) answer.reasoning += choice.delta.reasoning_content;
+      if (choice?.delta?.content) answer.content += choice.delta.content;
+      if (choice?.finish_reason) finish = choice.finish_reason;
+      if (chunk.timings) timings = chunk.timings;
+      if (chunk.usage) usage = chunk.usage;
+      schedule();
+    }
+  };
   try {
     const response = await fetch("/v1/chat/completions", {
       method: "POST",
       headers: authorized({ "Content-Type": "application/json" }),
       body: JSON.stringify(body),
-      signal: controller.signal,
+      signal: myController.signal,
     });
     if (!response.ok) {
-      if (response.status === 401) openKeyDialog();
+      if (response.status === 401) openKeyDialog(true);
       const error = await response.json().catch(() => null);
       throw new Error(error?.error?.message || `HTTP ${response.status}`);
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
-    let errorEvent = false;
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       let newline;
       while ((newline = buffer.indexOf("\n")) >= 0) {
-        const line = buffer.slice(0, newline).replace(/\r$/, "");
+        const line = buffer.slice(0, newline);
         buffer = buffer.slice(newline + 1);
-        if (line.startsWith(":")) {
-          const progress = /prefill (\d+)\/(\d+)/.exec(line);
-          if (progress && !answer.content && !answer.reasoning) {
-            content.textContent = `${t("prefilling")} ${number(percent(Number(progress[1]), Number(progress[2])))}%`;
-          }
-        } else if (line.startsWith("event: error")) {
-          errorEvent = true;
-        } else if (line.startsWith("data: ")) {
-          const data = line.slice(6);
-          if (data === "[DONE]") continue;
-          const chunk = JSON.parse(data);
-          if (errorEvent) throw new Error(chunk.error?.message || t("error"));
-          const choice = chunk.choices?.[0];
-          if (choice?.delta?.reasoning_content) answer.reasoning += choice.delta.reasoning_content;
-          if (choice?.delta?.content) answer.content += choice.delta.content;
-          if (choice?.finish_reason) finish = choice.finish_reason;
-          if (chunk.timings) timings = chunk.timings;
-          if (chunk.usage) usage = chunk.usage;
-          schedule();
-        }
+        handleLine(line, false);
       }
+    }
+    buffer += decoder.decode();
+    if (buffer) {
+      for (const line of buffer.split("\n")) handleLine(line, true);
+    }
+    if (!sawDone && !finish) {
+      failure = t("streamInterrupted");
     }
   } catch (error) {
     failure = error.name === "AbortError" ? t("stopped") : error.message;
   } finally {
-    controller = null;
-    setBusy(false);
+    if (controller === myController) {
+      controller = null;
+      setBusy(false);
+    }
   }
   if (frame) cancelAnimationFrame(frame);
+  if (epoch !== chatEpoch) return;
   draw();
   content.classList.remove("typing");
   if (!answer.content && !answer.reasoning) content.textContent = "";
@@ -1548,7 +1742,10 @@ $("prompt").addEventListener("keydown", (event) => {
   send();
 });
 $("clear").addEventListener("click", () => {
+  chatEpoch += 1;
   controller?.abort();
+  controller = null;
+  setBusy(false);
   conversation.length = 0;
   $("messages").replaceChildren();
 });

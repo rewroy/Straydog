@@ -98,6 +98,7 @@ fn main() {
         prefix_cache: false,
         keep_conversation: false,
         stop_on_stdin: false,
+        parallel: straydog_engine::arch::served::ParallelMode::Auto,
     };
     let mut worker_args = vec!["simulate-worker".into()];
     worker_args.extend(["deepseek", "muse"].into_iter().filter(|name| plays(name)).map(Into::into));
@@ -287,7 +288,7 @@ fn answer(frame: &Value, send: &(impl Fn(Value) + ?Sized), cancel: &AtomicBool) 
     let cached = if body["messages"].as_array().is_some_and(|messages| messages.len() > 1) { prompt * 4 / 5 } else { 0 };
     let fresh = prompt - cached;
     for step in 1..=4 {
-        send(json!({"id": id, "event": "progress", "done": cached + fresh * step / 4, "total": prompt}));
+        send(json!({"id": id, "event": "progress", "done": cached + fresh * step / 4, "total": prompt, "cached": cached}));
         std::thread::sleep(Duration::from_millis(fresh / 8 + 20));
     }
     let prefill_seconds = started.elapsed().as_secs_f64();

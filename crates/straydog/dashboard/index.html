@@ -39,7 +39,7 @@
       <div class="split">
         <section class="wide speed">
           <div class="headline">
-            <div><h2 data-i18n="decodeSpeed"></h2><p class="hero"><b id="decode-now">—</b><small>tok/s</small></p></div>
+            <div><h2 id="decode-heading" data-i18n="decodeSpeed"></h2><p class="hero"><b id="decode-now">—</b><small>tok/s</small></p></div>
             <div class="figures" id="decode-figures"></div>
           </div>
           <div class="speed-chart" id="speed-chart">
@@ -123,6 +123,7 @@
             <option value="low" data-i18n="effortLow"></option>
             <option value="medium" data-i18n="effortMedium"></option>
             <option value="high" data-i18n="effortHigh"></option>
+            <option value="max" data-i18n="effortMax"></option>
           </select>
         </label>
         <label><span data-i18n="temperature"></span><input id="temperature" type="number" min="0" max="2" step="0.1" inputmode="decimal"></label>

@@ -1378,6 +1378,14 @@ impl QwenTask {
         self.slot
     }
 
+    /// Number of cached/reused prompt tokens already held before prefill begins on this task.
+    pub fn prefill_cached(&self) -> usize {
+        match &self.stage {
+            QwenTaskStage::Prefill(prefill) => prefill.reused,
+            _ => self.metrics.get("cached_tokens").and_then(Value::as_u64).unwrap_or(0) as usize,
+        }
+    }
+
     pub fn phase(&self) -> Option<StepPhase> {
         match self.stage {
             QwenTaskStage::Prefill(_) => Some(StepPhase::Prefill),

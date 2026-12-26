@@ -2361,6 +2361,14 @@ impl SessionTask {
         self.slot
     }
 
+    /// Number of cached/reused prompt tokens already held before prefill begins on this task.
+    pub fn prefill_cached(&self) -> usize {
+        match &self.stage {
+            TaskStage::Prefill(prefill) => prefill.reused,
+            _ => self.prefill.as_ref().map_or(0, |summary| summary.reused),
+        }
+    }
+
     /// Take the completed request's per-session metrics map (isolated from other concurrent tasks).
     pub fn take_metrics(&mut self) -> Map<String, Value> {
         self.metrics.take().unwrap_or_default()

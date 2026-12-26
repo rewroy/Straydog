@@ -6,14 +6,15 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use axum::extract::{Query, State};
+use axum::extract::{Query, RawQuery, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
-use axum::response::{IntoResponse, Json, Response};
+use axum::response::{IntoResponse, Json, Redirect, Response};
 use axum::routing::get;
 use axum::Router;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::Notify;
 
 use crate::config::{Effort, Gemm, Settings, SplitMode, Vram};
 use crate::monitor::{Host, LogBuffer};
@@ -44,14 +45,21 @@ pub struct Dashboard {
 }
 
 /// What the sampler keeps while a dashboard is open: the latest host snapshot and the last two
-/// minutes of samples.
+/// minutes of samples. `state` pairs `viewed` and `sampler` under one lock to prevent TOCTOU races
+/// when `WATCHED` expires right as a new `/dashboard/status` request arrives.
 #[derive(Default)]
 struct Monitor {
     host: Host,
     latest: Mutex<Value>,
     history: Mutex<VecDeque<Value>>,
-    sampler: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    viewed: Mutex<Option<Instant>>,
+    state: Mutex<MonitorState>,
+    ready: Notify,
+}
+
+#[derive(Default)]
+struct MonitorState {
+    sampler: Option<tokio::task::JoinHandle<()>>,
+    viewed: Option<Instant>,
 }
 
 impl Dashboard {
@@ -63,27 +71,37 @@ impl Dashboard {
     /// request until none came for [`WATCHED`]. Nothing is read, and nothing kept, otherwise.
     /// Between samples the sampler holds no reference to the engine.
     fn watch(&self) {
-        *self.monitor.viewed.lock().unwrap() = Some(Instant::now());
-        let mut sampler = self.monitor.sampler.lock().unwrap();
-        if sampler.as_ref().is_some_and(|task| !task.is_finished()) {
+        let mut state = self.monitor.state.lock().unwrap();
+        state.viewed = Some(Instant::now());
+        if state.sampler.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
         let (monitor, runtime) = (self.monitor.clone(), Arc::downgrade(&self.runtime));
-        *sampler = Some(tokio::spawn(async move {
+        state.sampler = Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut rates = Rates::default();
+            let mut rates = Rates::new(
+                runtime.upgrade().map_or(0, |rt| rt.completed_prefills().0),
+            );
             loop {
                 interval.tick().await;
-                if monitor.viewed.lock().unwrap().is_none_or(|viewed| viewed.elapsed() > WATCHED) {
-                    *monitor.latest.lock().unwrap() = Value::Null;
-                    monitor.history.lock().unwrap().clear();
-                    return;
+                {
+                    let mut state = monitor.state.lock().unwrap();
+                    if state.viewed.is_none_or(|viewed| viewed.elapsed() > WATCHED) {
+                        *monitor.latest.lock().unwrap() = Value::Null;
+                        monitor.history.lock().unwrap().clear();
+                        state.sampler = None;
+                        return;
+                    }
                 }
                 let reader = monitor.clone();
                 let Ok(host) = tokio::task::spawn_blocking(move || reader.host.snapshot()).await else { continue };
-                let Some(live) = runtime.upgrade().map(|runtime| runtime.live()) else { return };
-                let (decode, prefill) = rates.update(&live);
+                let Some((live, (_, completed_prefills))) = runtime.upgrade().map(|rt| (rt.live(), rt.completed_prefills())) else {
+                    let mut state = monitor.state.lock().unwrap();
+                    state.sampler = None;
+                    return;
+                };
+                let (decode, prefill) = rates.update(&live, &completed_prefills);
                 let sample = sample(&host, decode, prefill);
                 *monitor.latest.lock().unwrap() = host;
                 let mut history = monitor.history.lock().unwrap();
@@ -91,13 +109,15 @@ impl Dashboard {
                     history.pop_front();
                 }
                 history.push_back(sample);
+                drop(history);
+                monitor.ready.notify_waiters();
             }
         }));
     }
 
     /// Stop sampling and wait until the sampler has ended (before the engine closes).
     pub async fn stop(&self) {
-        let task = self.monitor.sampler.lock().unwrap().take();
+        let task = self.monitor.state.lock().unwrap().sampler.take();
         if let Some(task) = task {
             task.abort();
             let _ = task.await;
@@ -110,55 +130,101 @@ fn unix_now() -> f64 {
 }
 
 /// Aggregate speed across all currently running generations (`live` array or legacy single object):
-/// decode in tokens per second over the last second, prefill on average since each prompt began.
+/// decode in tokens per second over the last second, prefill on average since each prompt began
+/// (plus any sub-second prefill completed since the last sample that was not already drawn live).
 #[derive(Default)]
 struct Rates {
     /// Per-session `(age_seconds, tokens, at)` and `(prefill_start, base_done)`.
     sessions: std::collections::HashMap<String, ((f64, u64, Instant), Option<(Instant, u64)>)>,
+    /// Bounded set of session IDs that already emitted a live prefill bar, so first-token completion
+    /// never double-counts a long prefill.
+    live_prefill_drawn: VecDeque<String>,
+    /// Last `prefill_seq` already consumed from `completed_prefills`.
+    last_prefill_seq: u64,
 }
 
 impl Rates {
-    fn update(&mut self, live: &Value) -> (f64, f64) {
+    fn new(initial_prefill_seq: u64) -> Self {
+        Self {
+            sessions: std::collections::HashMap::new(),
+            live_prefill_drawn: VecDeque::new(),
+            last_prefill_seq: initial_prefill_seq,
+        }
+    }
+
+    fn mark_live_prefill(&mut self, id: &str) {
+        if !self.live_prefill_drawn.iter().any(|seen| seen == id) {
+            if self.live_prefill_drawn.len() >= 64 {
+                self.live_prefill_drawn.pop_front();
+            }
+            self.live_prefill_drawn.push_back(id.to_string());
+        }
+    }
+
+    fn update(&mut self, live: &Value, completed_prefills: &[(u64, String, f64)]) -> (f64, f64) {
         let items: Vec<&Value> = match live {
             Value::Array(arr) => arr.iter().collect(),
             Value::Object(_) => vec![live],
             _ => Vec::new(),
         };
+        let (mut total_decode, mut total_prefill) = (0.0, 0.0);
         if items.is_empty() {
             self.sessions.clear();
-            return (0.0, 0.0);
-        }
-        let now = Instant::now();
-        let mut seen = std::collections::HashSet::with_capacity(items.len());
-        let (mut total_decode, mut total_prefill) = (0.0, 0.0);
-        for (idx, item) in items.iter().enumerate() {
-            let Some(seconds) = item["seconds"].as_f64() else { continue };
-            let id = item["id"].as_str().map_or_else(|| format!("#{idx}"), str::to_string);
-            seen.insert(id.clone());
-            let (tokens, done) = (item["tokens"].as_u64().unwrap_or(0), item["prefill_done"].as_u64().unwrap_or(0));
-            let prev = self.sessions.get(&id).copied();
-            let (prev_sample, mut prefill_start) = match prev {
-                Some((sample, ps)) if seconds >= sample.0 => (Some(sample), ps),
-                _ => (None, None),
-            };
-            if let Some((_, before, at)) = prev_sample {
-                if tokens > before {
-                    let dt = now.duration_since(at).as_secs_f64();
-                    if dt > 0.0 {
-                        total_decode += (tokens - before) as f64 / dt;
+        } else {
+            let now = Instant::now();
+            let mut seen = std::collections::HashSet::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let Some(seconds) = item["seconds"].as_f64() else { continue };
+                let id = item["id"].as_str().map_or_else(|| format!("#{idx}"), str::to_string);
+                seen.insert(id.clone());
+                let cached_opt = item["prefill_cached"].as_u64();
+                let (tokens, done, cached) = (
+                    item["tokens"].as_u64().unwrap_or(0),
+                    item["prefill_done"].as_u64().unwrap_or(0),
+                    cached_opt.unwrap_or(0),
+                );
+                let prev = self.sessions.get(&id).copied();
+                let (prev_sample, mut prefill_start) = match prev {
+                    Some((sample, ps)) if seconds >= sample.0 => (Some(sample), ps),
+                    _ => (None, None),
+                };
+                if let Some((_, before, at)) = prev_sample {
+                    if tokens > before {
+                        let dt = now.duration_since(at).as_secs_f64();
+                        if dt > 0.0 {
+                            total_decode += (tokens - before) as f64 / dt;
+                        }
                     }
                 }
-            }
-            if tokens == 0 {
-                let (start, base) = *prefill_start.get_or_insert((now, done));
-                let elapsed = now.duration_since(start).as_secs_f64();
-                if done > base && elapsed > 0.0 {
-                    total_prefill += (done - base) as f64 / elapsed;
+                if tokens == 0 {
+                    let entry = prefill_start.get_or_insert((now, done.max(cached)));
+                    if cached_opt.is_none() && entry.1 == 0 && done > 0 {
+                        // Legacy single-slot progress omits `cached`: rebase at the first reported
+                        // progress so cached prefix tokens are never counted as freshly computed.
+                        *entry = (now, done);
+                    } else {
+                        entry.1 = entry.1.max(cached);
+                    }
+                    let (start, base) = *entry;
+                    let elapsed = now.duration_since(start).as_secs_f64();
+                    if done > base && elapsed > 0.0 {
+                        total_prefill += (done - base) as f64 / elapsed;
+                        self.mark_live_prefill(&id);
+                    }
                 }
+                self.sessions.insert(id, ((seconds, tokens, now), prefill_start));
             }
-            self.sessions.insert(id, ((seconds, tokens, now), prefill_start));
+            self.sessions.retain(|id, _| seen.contains(id));
         }
-        self.sessions.retain(|id, _| seen.contains(id));
+        for (seq, id, rate) in completed_prefills {
+            if *seq <= self.last_prefill_seq {
+                continue;
+            }
+            self.last_prefill_seq = *seq;
+            if !self.live_prefill_drawn.iter().any(|seen| seen == id) && rate.is_finite() && *rate > 0.0 {
+                total_prefill += *rate;
+            }
+        }
         (total_decode, total_prefill)
     }
 }
@@ -204,11 +270,19 @@ fn describe(settings: &Settings) -> Value {
         "model_name": settings.bundle.model, "provider": settings.bundle.provider, "quantization": settings.bundle.quant,
         "model": settings.model.display().to_string(),
         "model_draft": settings.model_draft.as_ref().map(|path| path.display().to_string()),
+        "model_vision": settings.model_vision.as_ref().map(|path| path.display().to_string()),
+        "lora": settings.lora.iter().map(|(path, strength)| json!({"path": path.display().to_string(), "strength": strength})).collect::<Vec<_>>(),
         "draft_max": settings.draft_max,
         // (whether the model has an MTP drafter to give: the Qwen3.8 bundles)
         "mtp": !settings.bundle.is_on_demand(),
         "context": settings.ctx_size,
         "batch_size": settings.batch_size,
+        "parallel": settings.parallel.as_arg(),
+        "engram": settings.engram,
+        "expert_keep": settings.expert_keep,
+        "expert_floor": settings.expert_floor,
+        "prefix_cache": settings.prefix_cache,
+        "keep_conversation": settings.keep_conversation,
         "devices": settings.gpu,
         "split_mode": match settings.split_mode { SplitMode::Experts => "experts", SplitMode::Layer => "layer" },
         // (null: sized from each GPU's free memory)
@@ -238,6 +312,15 @@ fn describe(settings: &Settings) -> Value {
 pub fn router(dashboard: Arc<Dashboard>) -> Router {
     Router::new()
         .route("/dashboard", get(|| async { asset(PAGE, "text/html; charset=utf-8") }))
+        .route("/dashboard/", get(|RawQuery(raw): RawQuery| async move {
+            let target = match raw {
+                Some(q) if !q.is_empty() => format!("/dashboard?{q}"),
+                _ => "/dashboard".to_string(),
+            };
+            let mut resp = Redirect::temporary(&target).into_response();
+            secure(resp.headers_mut());
+            resp
+        }))
         .route("/dashboard/app.js", get(|| async { asset(SCRIPT, "text/javascript; charset=utf-8") }))
         .route("/dashboard/app.css", get(|| async { asset(STYLE, "text/css; charset=utf-8") }))
         .route("/dashboard/icon.svg", get(|| async { asset(ICON, "image/svg+xml") }))
@@ -273,13 +356,13 @@ async fn status(State(dashboard): State<Arc<Dashboard>>, headers: HeaderMap, Que
     if !straydog_api::authorized(dashboard.api_key.as_deref(), &headers) {
         return straydog_api::unauthorized();
     }
+    // Enable waiter registration before starting/checking so we never miss the first sample's wakeup.
+    let notified = dashboard.monitor.ready.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
     dashboard.watch();
-    // A sampler just started takes its first sample at once.
-    for _ in 0..50 {
-        if !dashboard.monitor.latest.lock().unwrap().is_null() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    if dashboard.monitor.latest.lock().unwrap().is_null() {
+        let _ = tokio::time::timeout(Duration::from_millis(1500), notified).await;
     }
     let host = dashboard.monitor.latest.lock().unwrap().clone();
     let samples: Vec<Value> = dashboard.monitor.history.lock().unwrap().iter()
@@ -318,4 +401,47 @@ async fn logs(State(dashboard): State<Arc<Dashboard>>, headers: HeaderMap, Query
     }
     let (next, lines) = dashboard.logs.read(query.after, LOG_READ);
     data(json!({"next": next, "lines": lines}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rates_emits_subsecond_completed_prefill_once_skips_live_drawn_and_sums_parallel() {
+        let mut rates = Rates::new(0);
+        // Sub-second completed prefills in the same tick are summed once (even if multiple finished).
+        let (d0, p0) = rates.update(&json!([]), &[(1, "fast-a".into(), 4200.0), (2, "fast-b".into(), 3800.0)]);
+        assert_eq!(d0, 0.0);
+        assert_eq!(p0, 8000.0);
+        // Same sequence numbers must not be emitted a second time.
+        let (d1, p1) = rates.update(&json!([]), &[(1, "fast-a".into(), 4200.0), (2, "fast-b".into(), 3800.0)]);
+        assert_eq!((d1, p1), (0.0, 0.0));
+        // A long prefill that was already drawn live must NOT emit a duplicate bar when its first token arrives.
+        let _ = rates.update(&json!([{"id": "long-1", "seconds": 0.5, "tokens": 0, "prefill_done": 1000}]), &[]);
+        std::thread::sleep(Duration::from_millis(20));
+        let (_, p_live) = rates.update(&json!([{"id": "long-1", "seconds": 1.0, "tokens": 0, "prefill_done": 5000}]), &[]);
+        assert!(p_live > 0.0, "long prefill should draw live");
+        let (_, p_dup) = rates.update(&json!([{"id": "long-1", "seconds": 1.2, "tokens": 1, "prefill_done": 5000}]), &[(3, "long-1".into(), 4500.0)]);
+        assert_eq!(p_dup, 0.0, "live-drawn prefill must not draw a duplicate bar at first-token completion");
+        // Live prefill sampled before first progress (`done=0`) then jumping to `cached + fresh`
+        // must subtract `prefill_cached` instead of counting reused tokens as freshly computed.
+        let _ = rates.update(&json!([{"id": "reuse-jump", "seconds": 0.05, "tokens": 0, "prefill_done": 0, "prefill_cached": null}]), &[]);
+        std::thread::sleep(Duration::from_millis(50));
+        let (_, p_reuse) = rates.update(&json!([{"id": "reuse-jump", "seconds": 0.15, "tokens": 0, "prefill_done": 82500, "prefill_cached": 82000}]), &[]);
+        // 500 fresh tokens over >=50ms is <= 10,000 tok/s (whereas 82,500 would be > 1,000,000 tok/s).
+        assert!(p_reuse > 0.0 && p_reuse < 25_000.0, "expected fresh-only live prefill rate, got {p_reuse}");
+        // Two parallel decode streams aggregate their token deltas.
+        let _ = rates.update(&json!([
+            {"id": "a", "seconds": 1.0, "tokens": 10, "prefill_done": 100},
+            {"id": "b", "seconds": 1.0, "tokens": 20, "prefill_done": 100}
+        ]), &[]);
+        std::thread::sleep(Duration::from_millis(20));
+        let (d2, p2) = rates.update(&json!([
+            {"id": "a", "seconds": 1.05, "tokens": 15, "prefill_done": 100},
+            {"id": "b", "seconds": 1.05, "tokens": 30, "prefill_done": 100}
+        ]), &[]);
+        assert!(d2 > 0.0, "expected aggregated parallel decode rate, got {d2}");
+        assert_eq!(p2, 0.0);
+    }
 }

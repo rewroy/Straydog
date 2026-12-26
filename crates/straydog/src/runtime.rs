@@ -122,6 +122,12 @@ impl Overview {
     }
 }
 
+/// Minimum prompt tokens required before reporting a prefill rate on the dashboard chart
+/// (matches `PREFILL_RATE_TOKENS` in `dashboard/app.js`).
+const PREFILL_CHART_MIN_TOKENS: u64 = 256;
+/// Maximum recent completed prefill rates retained between 1 Hz dashboard samples.
+const COMPLETED_PREFILL_CAP: usize = 32;
+
 /// What the dashboard shows of the generations: those currently running and the latest finished.
 #[derive(Default)]
 struct Activity {
@@ -132,6 +138,10 @@ struct Activity {
     prompt_tokens: u64,
     cached_tokens: u64,
     completion_tokens: u64,
+    /// Monotonic sequence for completed prefills recorded at first-token arrival (before decode finishes).
+    prefill_seq: u64,
+    /// Bounded queue of `(seq, live_id, prefill_tokens_per_second)` captured when prefill finishes.
+    completed_prefills: VecDeque<(u64, String, f64)>,
 }
 
 /// What a request's speculation did, whichever worker ran it: the drafts it verified and the
@@ -193,6 +203,8 @@ struct Live {
     started: Instant,
     /// Prompt tokens computed and to compute, from the worker's progress events.
     prefill: (u64, u64),
+    /// Prompt tokens reused from KV cache (`cached` on progress events); `None` when unreported.
+    prefill_cached: Option<u64>,
     /// Tokens generated so far, and when the first came.
     tokens: u64,
     first_token: Option<Instant>,
@@ -206,7 +218,7 @@ impl Activity {
         self.cached_tokens += usage["cached_tokens"].as_u64().unwrap_or(0);
         self.completion_tokens += usage["completion_tokens"].as_u64().unwrap_or(0);
         let time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
-        let mut entry = json!({"time": time, "finish_reason": event["finish_reason"], "prompt_tokens": usage["prompt_tokens"],
+        let mut entry = json!({"id": self.requests, "time": time, "finish_reason": event["finish_reason"], "prompt_tokens": usage["prompt_tokens"],
                                "cached_tokens": usage["cached_tokens"], "completion_tokens": usage["completion_tokens"]});
         for key in ["prefill_tokens", "prefill_seconds", "prefill_tokens_per_second", "decode_tokens_per_second", "ttft_seconds",
                     "request_seconds", "resumed_from", "resume_seconds", "decode_seconds", "prefill_experts", "prefill_drive_bytes"] {
@@ -224,6 +236,47 @@ impl Activity {
         self.recent.push_back(entry);
     }
 
+    fn observe_event(&mut self, id: &str, kind: &str, event: &Value) {
+        match kind {
+            "done" => self.record(event),
+            "error" => self.failed += 1,
+            _ => {}
+        }
+        let Some(live) = self.live.iter_mut().find(|live| live.id == id) else { return };
+        match kind {
+            "progress" => {
+                live.prefill = (event["done"].as_u64().unwrap_or(0), event["total"].as_u64().unwrap_or(0));
+                if let Some(cached) = event["cached"].as_u64() {
+                    live.prefill_cached = Some(cached);
+                }
+            }
+            "delta" => {
+                let first_arrived = live.first_token.is_none();
+                let first_at = *live.first_token.get_or_insert_with(Instant::now);
+                live.tokens = event["tokens"].as_u64().unwrap_or(live.tokens);
+                if first_arrived {
+                    if let Some(cached) = live.prefill_cached {
+                        let fresh = live.prefill.1.saturating_sub(cached);
+                        if fresh >= PREFILL_CHART_MIN_TOKENS {
+                            let elapsed = first_at.duration_since(live.started).as_secs_f64();
+                            if elapsed > 0.0 {
+                                let rate = fresh as f64 / elapsed;
+                                let live_id = live.id.clone();
+                                self.prefill_seq += 1;
+                                let seq = self.prefill_seq;
+                                if self.completed_prefills.len() == COMPLETED_PREFILL_CAP {
+                                    self.completed_prefills.pop_front();
+                                }
+                                self.completed_prefills.push_back((seq, live_id, rate));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn snapshot_live(&self) -> Value {
         Value::Array(
             self.live
@@ -235,6 +288,7 @@ impl Activity {
                         "seconds": live.started.elapsed().as_secs_f64(),
                         "prefill_done": live.prefill.0,
                         "prefill_total": live.prefill.1,
+                        "prefill_cached": live.prefill_cached,
                         "tokens": live.tokens,
                         "decode_seconds": decoding,
                     })
@@ -1760,6 +1814,13 @@ impl Runtime {
         self.shared.activity.lock().unwrap().snapshot_live()
     }
 
+    /// Recent completed prefills `(seq, session_id, prefill_tokens_per_second)` captured at first-token
+    /// arrival, plus the latest sequence number.
+    pub fn completed_prefills(&self) -> (u64, Vec<(u64, String, f64)>) {
+        let activity = self.shared.activity.lock().unwrap();
+        (activity.prefill_seq, activity.completed_prefills.iter().cloned().collect())
+    }
+
     /// The failure, once the worker has failed to start or later failed: the runtime serves
     /// nothing more (the server then ends).
     pub fn failed(&self) -> impl std::future::Future<Output = String> + Send + 'static {
@@ -2216,6 +2277,7 @@ impl Driver {
                     id: job.id.clone(),
                     started: Instant::now(),
                     prefill: (0, 0),
+                    prefill_cached: None,
                     tokens: 0,
                     first_token: None,
                 });
@@ -3070,21 +3132,7 @@ impl Driver {
 
     /// Follow a generation's events for the dashboard.
     fn observe(&self, id: &str, kind: &str, event: &Value) {
-        let mut activity = self.shared.activity.lock().unwrap();
-        match kind {
-            "done" => activity.record(event),
-            "error" => activity.failed += 1,
-            _ => {}
-        }
-        let Some(live) = activity.live.iter_mut().find(|live| live.id == id) else { return };
-        match kind {
-            "progress" => live.prefill = (event["done"].as_u64().unwrap_or(0), event["total"].as_u64().unwrap_or(0)),
-            "delta" => {
-                live.first_token.get_or_insert_with(Instant::now);
-                live.tokens = event["tokens"].as_u64().unwrap_or(live.tokens);
-            }
-            _ => {}
-        }
+        self.shared.activity.lock().unwrap().observe_event(id, kind, event);
     }
 }
 
@@ -3980,5 +4028,53 @@ mod tests {
         // Conversation transfer was either dropped before chunk 0 or terminated with abort: true (never full 3 chunks).
         let conv_eof_non_abort = seen.iter().any(|(c, _, eof, abort, _)| c == "conversation" && *eof && !*abort);
         assert!(!conv_eof_non_abort, "aborted conversation transfer must not complete normally: {seen:?}");
+    }
+
+    #[test]
+    fn activity_observe_uses_fresh_prefill_excluding_cached_reuse() {
+        let mut activity = Activity::default();
+        let past = Instant::now() - Duration::from_millis(100);
+        // 1. Mostly cached prompt: 20,000 reused + 29 fresh (< 256) must NOT emit a prefill bar.
+        activity.live.push(Live {
+            id: "cached-short".into(),
+            started: past,
+            prefill: (0, 0),
+            prefill_cached: None,
+            tokens: 0,
+            first_token: None,
+        });
+        activity.observe_event("cached-short", "progress", &json!({"done": 20029, "total": 20029, "cached": 20000}));
+        activity.observe_event("cached-short", "delta", &json!({"tokens": 1}));
+        assert!(activity.completed_prefills.is_empty(), "fresh=29 (<256) must not record prefill: {:?}", activity.completed_prefills);
+
+        // 2. Partial cache reuse with 1,000 fresh tokens: rate must reflect 1,000 (not 21,000).
+        activity.live.push(Live {
+            id: "cached-fresh".into(),
+            started: past,
+            prefill: (0, 0),
+            prefill_cached: None,
+            tokens: 0,
+            first_token: None,
+        });
+        activity.observe_event("cached-fresh", "progress", &json!({"done": 21000, "total": 21000, "cached": 20000}));
+        activity.observe_event("cached-fresh", "delta", &json!({"tokens": 1}));
+        assert_eq!(activity.completed_prefills.len(), 1);
+        let (_, id, rate) = &activity.completed_prefills[0];
+        assert_eq!(id, "cached-fresh");
+        // 1,000 tokens over ~0.1s is ~10,000 tok/s (never ~210,000 tok/s from total=21,000).
+        assert!(*rate > 1_000.0 && *rate < 50_000.0, "expected fresh-based rate (~10k tok/s), got {rate}");
+
+        // 3. Progress without `cached` field (legacy caller) must not fabricate a spike.
+        activity.live.push(Live {
+            id: "legacy".into(),
+            started: past,
+            prefill: (0, 0),
+            prefill_cached: None,
+            tokens: 0,
+            first_token: None,
+        });
+        activity.observe_event("legacy", "progress", &json!({"done": 5000, "total": 5000}));
+        activity.observe_event("legacy", "delta", &json!({"tokens": 1}));
+        assert_eq!(activity.completed_prefills.len(), 1, "unreported cached count must not record prefill");
     }
 }

@@ -2293,9 +2293,10 @@ fn step_active_task<E: Engines>(
             ref mut constraint,
             ..
         } = *guarded;
+        let cached = session_task.prefill_cached();
         let mut on_progress = |done: usize, total: usize| {
             if !going_on {
-                output.send(&json!({"id": id, "event": "progress", "done": done, "total": total}));
+                output.send(&json!({"id": id, "event": "progress", "done": done, "total": total, "cached": cached}));
             }
         };
         // Stream tokens in real time inside the emit callback (guard -> detokenize -> delta) so

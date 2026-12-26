@@ -94,7 +94,11 @@ button { cursor: pointer; }
 .tabs button[aria-selected="true"] { color: var(--text); font-weight: 600; border-bottom-color: var(--decode); }
 .topbar-end { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 5px 0; min-width: 0; }
 .model-line small { font-size: 13px; padding-left: 4px; }
-.status { display: inline-flex; align-items: center; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+.status { display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: min(460px, 60vw); }
+#status-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status[data-state="failed"] { cursor: pointer; }
+.status[data-state="failed"].expanded { max-width: min(760px, 92vw); }
+.status[data-state="failed"].expanded #status-text { white-space: normal; overflow-wrap: anywhere; }
 .status i { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--strong); }
 .status[data-state="ready"] i, .status[data-state="busy"] i { background: var(--decode); }
 .status[data-state="loading"] i { background: var(--prefill); }
@@ -179,6 +183,12 @@ td .swatch, th .swatch { margin-right: 8px; }
 
 #current { display: flex; flex-direction: column; gap: 8px; }
 #current .section-head { margin: 0; }
+.live-list { display: flex; flex-direction: column; gap: 8px; }
+.live-item { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border-radius: 6px; background: var(--track); }
+.live-item > div:first-child { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 13px; }
+.live-item .stack { background: var(--panel); }
+.live-item .meter .stack { height: 4px; }
+.facts .warn { color: var(--warn); font-weight: 500; }
 .steps { display: flex; flex-direction: column; gap: 3px; }
 .steps > div { display: flex; align-items: center; gap: 10px; }
 .steps span { flex: 1; min-width: 0; }
@@ -350,7 +360,7 @@ input[type="checkbox"] { accent-color: var(--decode); }
   .status { margin-right: auto; }
   .split > section, .full, .sheet > aside, .sheet-main { padding: 18px 16px; }
   .analysis, .environment, .logs { padding: 16px; }
-  .hero b { font-size: 60px; }
+  .hero b { font-size: 40px; }
   .tile { flex-basis: 130px; }
   .tile b { font-size: 24px; }
   .ruled .tile { flex-basis: 50%; border-right: 0; border-bottom: 1px solid var(--line); padding: 12px 14px; }

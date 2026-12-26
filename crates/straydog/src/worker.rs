@@ -3169,9 +3169,10 @@ fn step_qwen_active_task(
             ..
         } = *active;
         let reasoning_close = *think_close;
+        let cached = task.prefill_cached();
         let mut on_progress = |done: usize, total: usize| {
             *read = (done, total);
-            output.send(&json!({"id": id, "event": "progress", "done": done, "total": total}));
+            output.send(&json!({"id": id, "event": "progress", "done": done, "total": total, "cached": cached}));
         };
         let mut on_token = |token: u32| {
             if found_loop.is_some() || decode_error.is_some() {
