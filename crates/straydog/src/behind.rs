@@ -154,6 +154,19 @@ pub(crate) struct Locking {
     take_failed: bool,
 }
 
+/// Active + pending request count seen by the worker (`active_sessions + pending_queue`).
+/// Background maintenance (`lock_behind`) treats the engine as busy whenever this is non-zero,
+/// deferring up to [`YIELDING::at_most`] (20 s) so queued or concurrent work is never disrupted.
+static ACTIVE_LOAD: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn inc_active_load() {
+    ACTIVE_LOAD.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn dec_active_load() {
+    let _ = ACTIVE_LOAD.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)));
+}
+
 /// Whether a request has the engine.
 enum Held {
     Free,
@@ -162,15 +175,22 @@ enum Held {
     Gone,
 }
 
-/// Look at the engine's lock without keeping it (nor a strong reference to the engine, so that it can end while the locking waits).
-fn held<S>(engine: &Weak<Mutex<S>>) -> Held {
+/// Look at the engine's lock and active/queued request count without keeping a strong reference.
+fn held_with_load<S>(engine: &Weak<Mutex<S>>, active_load: usize) -> Held {
     let Some(alive) = engine.upgrade() else { return Held::Gone };
+    if active_load > 0 {
+        return Held::Busy;
+    }
     let state = match alive.try_lock() {
         Ok(_) => Held::Free,
         Err(TryLockError::WouldBlock) => Held::Busy,
         Err(TryLockError::Poisoned(_)) => Held::Gone,
     };
     state
+}
+
+fn held<S>(engine: &Weak<Mutex<S>>) -> Held {
+    held_with_load(engine, ACTIVE_LOAD.load(Ordering::SeqCst))
 }
 
 /// Why a layer could not be locked.
@@ -1179,5 +1199,14 @@ mod tests {
             true
         }, || u64::MAX, |_| Ok(()));
         assert_eq!((done.asked, done.stopped), (200, Some(AheadStop::Engine)));
+    }
+
+    /// Active/pending request load marks the engine busy even when the mutex is unlocked, deferring
+    /// background locking until idle or the guard timer fires (isolated from the process-global counter).
+    #[test]
+    fn active_load_defers_background_locking_until_idle_or_guard() {
+        let engine = Arc::new(Mutex::new(Model::default()));
+        assert!(matches!(held_with_load(&Arc::downgrade(&engine), 1), Held::Busy));
+        assert!(matches!(held_with_load(&Arc::downgrade(&engine), 0), Held::Free));
     }
 }

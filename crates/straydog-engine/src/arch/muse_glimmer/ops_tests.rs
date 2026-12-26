@@ -50,6 +50,7 @@ fn sigmoid(x: f32) -> f32 {
 #[test]
 fn muse_gqa_full_and_swa_ring_with_gate_match_cpu() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let heads = 32usize;
     let kv_heads = 2usize;
     let q_per_kv = heads / kv_heads;
@@ -675,6 +676,7 @@ fn muse_dma_staging_roundtrip_matches_resident() {
 #[test]
 fn muse_gqa_blas_prefill_and_verify_parity_match_cpu() {
     let mut gpu = Backend::new(0, 512 << 20).expect("open GPU 0 for Muse-Glimmer BLAS-Flash-GQA test");
+    gpu.configure_gemm(2, true).unwrap();
     let heads = 16usize;
     let kv_heads = 2usize;
     let q_per_kv = heads / kv_heads;
@@ -792,6 +794,184 @@ fn muse_gqa_blas_prefill_and_verify_parity_match_cpu() {
             assert_eq!(&got_vn[r * heads * dim..(r + 1) * heads * dim], &got_v1[..], "verify_n={verify_n} row {r} differed from decode n=1");
         }
     }
+}
+
+#[test]
+fn muse_gqa_fp32_prefill_matches_f64_cpu_exact() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("open GPU 0 for Muse-Glimmer FP32 BLAS-Flash-GQA test");
+    // Exact Muse-Glimmer head ratio (q_per_kv = 16) so half_gemm=true hits use_prefill_fa2 and
+    // half_gemm=false must stay on true FP32 BLAS-Flash-GQA (never leaking FP16 Q/P).
+    let heads = 32usize;
+    let kv_heads = 2usize;
+    let q_per_kv = heads / kv_heads;
+    let dim = 128usize;
+    let scale = 1.0f32 / (dim as f32).sqrt();
+    let ctx_len = 96usize;
+    let rows = 48usize;
+    let row0 = ctx_len - rows;
+    let window = 32usize;
+    let ring_rows = window + rows; // 80 < 96 -> ring wrap-around without clobbering live window
+
+    let k_all = det_vec(91, ctx_len * kv_heads * dim, 0.35);
+    let v_all = det_vec(92, ctx_len * kv_heads * dim, 0.35);
+    let q_host = det_vec(93, rows * heads * dim, 0.4);
+    let g_host = det_vec(94, rows * heads * dim, 1.0);
+    let pos_all: Vec<i32> = (0..ctx_len as i32).collect();
+    let q_pos: Vec<i32> = (row0 as i32..(row0 + rows) as i32).collect();
+
+    let d_ka = upload_f32(&mut gpu, &k_all);
+    let d_va = upload_f32(&mut gpu, &v_all);
+    let d_pa = upload_i32(&mut gpu, &pos_all);
+    let d_q = upload_f32(&mut gpu, &q_host);
+    let d_g = upload_f32(&mut gpu, &g_host);
+    let d_qp = upload_i32(&mut gpu, &q_pos);
+    let d_scratch = gpu.buffer(64 << 20).unwrap();
+
+    // Populate FP16 Full, FP16 SWA ring, and Q8_0 Full KV caches.
+    let d_k_full = gpu.buffer((ctx_len * kv_heads * dim * 2) as u64).unwrap();
+    let d_v_full = gpu.buffer((ctx_len * kv_heads * dim * 2) as u64).unwrap();
+    let d_k_swa = gpu.buffer((ring_rows * kv_heads * dim * 2) as u64).unwrap();
+    let d_v_swa = gpu.buffer((ring_rows * kv_heads * dim * 2) as u64).unwrap();
+    let d_k_q8 = gpu.buffer((ctx_len * kv_heads * super::engine::KV_Q8_HEAD_BYTES) as u64).unwrap();
+    let d_v_q8 = gpu.buffer((ctx_len * kv_heads * super::engine::KV_Q8_HEAD_BYTES) as u64).unwrap();
+    gpu.muse_kv_append(d_ka.base(), d_va.base(), d_pa.base(), ctx_len as u64, kv_heads as u64, dim as u64, d_k_full.base(), d_v_full.base(), ctx_len as u64, false).unwrap();
+    for (r0, rc) in [(0usize, 48usize), (48usize, ctx_len - 48)] {
+        gpu.muse_kv_append(
+            d_ka.at(r0 * kv_heads * dim), d_va.at(r0 * kv_heads * dim), d_pa.at(r0),
+            rc as u64, kv_heads as u64, dim as u64, d_k_swa.base(), d_v_swa.base(), ring_rows as u64, true,
+        ).unwrap();
+    }
+    let dummy_q = upload_f32(&mut gpu, &vec![0.0f32; ctx_len * heads * dim]);
+    let ones = upload_f32(&mut gpu, &vec![1.0f32; dim]);
+    gpu.muse_qk_norm_rope_kv(
+        dummy_q.base(), d_ka.base(), d_va.base(), &ones, &ones, d_pa.base(), None,
+        ctx_len as u64, heads as u64, kv_heads as u64, dim as u64, 1e-5,
+        d_k_q8.base(), d_v_q8.base(), ctx_len as u64, false, true,
+    ).unwrap();
+
+    // Exact f64 CPU reference against the FP16-rounded K/V values stored in the cache.
+    let k_f16: Vec<f64> = k_all.iter().map(|&x| f64::from(crate::formats::f16_to_f32(crate::formats::f32_to_f16(x)))).collect();
+    let v_f16: Vec<f64> = v_all.iter().map(|&x| f64::from(crate::formats::f16_to_f32(crate::formats::f32_to_f16(x)))).collect();
+    let cpu_f64 = |win: usize| {
+        let mut out = vec![0.0f32; rows * heads * dim];
+        for r in 0..rows {
+            let nk = row0 + r + 1;
+            let sp = if win > 0 && nk > win { nk - win } else { 0 };
+            for h in 0..heads {
+                let kvh = h / q_per_kv;
+                let mut scores = Vec::with_capacity(nk - sp);
+                let mut m = f64::NEG_INFINITY;
+                for t in sp..nk {
+                    let mut dot = 0.0f64;
+                    for d in 0..dim {
+                        dot += (f64::from(q_host[(r * heads + h) * dim + d]) * f64::from(scale))
+                            * k_f16[(t * kv_heads + kvh) * dim + d];
+                    }
+                    m = m.max(dot);
+                    scores.push(dot);
+                }
+                let mut denom = 0.0f64;
+                for s in &mut scores {
+                    *s = (*s - m).exp();
+                    denom += *s;
+                }
+                for d in 0..dim {
+                    let mut acc = 0.0f64;
+                    for (j, &p) in scores.iter().enumerate() {
+                        acc += p * v_f16[((sp + j) * kv_heads + kvh) * dim + d];
+                    }
+                    let g = f64::from(g_host[(r * heads + h) * dim + d]);
+                    out[(r * heads + h) * dim + d] = ((acc / denom) * (1.0 / (1.0 + (-g).exp()))) as f32;
+                }
+            }
+        }
+        out
+    };
+    let ref_full = cpu_f64(0);
+    let ref_swa = cpu_f64(window);
+
+    let d_out_full = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
+    let d_out_swa = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
+    let d_out_q8 = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
+
+    // 1. --gemm fp32 (half_gemm = false): true FP32 BLAS-Flash-GQA must match f64 CPU to < 1e-6.
+    gpu.configure_gemm(2, false).unwrap();
+    gpu.muse_gqa_attention_prefill(d_q.base(), d_k_full.base(), d_v_full.base(), ctx_len as u64, d_qp.base(), row0 as u64, 0, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, false, Some(&d_scratch), d_out_full.base()).unwrap();
+    gpu.muse_gqa_attention_prefill(d_q.base(), d_k_swa.base(), d_v_swa.base(), ring_rows as u64, d_qp.base(), row0 as u64, window as u64, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, false, Some(&d_scratch), d_out_swa.base()).unwrap();
+    gpu.muse_gqa_attention_prefill(d_q.base(), d_k_q8.base(), d_v_q8.base(), ctx_len as u64, d_qp.base(), row0 as u64, 0, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, true, Some(&d_scratch), d_out_q8.base()).unwrap();
+    let fp32_full = read_f32(&mut gpu, &d_out_full, rows * heads * dim);
+    let fp32_swa = read_f32(&mut gpu, &d_out_swa, rows * heads * dim);
+    let fp32_q8 = read_f32(&mut gpu, &d_out_q8, rows * heads * dim);
+    let d_full = max_abs_diff(&fp32_full, &ref_full);
+    let d_swa = max_abs_diff(&fp32_swa, &ref_swa);
+    assert!(d_full < 1e-6, "FP32 BLAS-Flash-GQA full diff {d_full} exceeded 1e-6 (FP16 leakage?)");
+    assert!(d_swa < 1e-6, "FP32 BLAS-Flash-GQA SWA diff {d_swa} exceeded 1e-6 (FP16 leakage?)");
+
+    // 2. Q8_0 KV FP32 BLAS-Flash-GQA must match exact f64 CPU reference of the stored Q8_0 bytes to < 1e-6.
+    let q8_head = super::engine::KV_Q8_HEAD_BYTES;
+    let q8_bytes = ctx_len * kv_heads * q8_head;
+    let mut k_q8_raw = vec![0u8; q8_bytes];
+    let mut v_q8_raw = vec![0u8; q8_bytes];
+    gpu.read_buffer(&d_k_q8, 0, &mut k_q8_raw).unwrap();
+    gpu.read_buffer(&d_v_q8, 0, &mut v_q8_raw).unwrap();
+    let decode_q8_f64 = |raw: &[u8]| -> Vec<f64> {
+        let mut out = vec![0.0f64; ctx_len * kv_heads * dim];
+        for h_idx in 0..(ctx_len * kv_heads) {
+            let head = &raw[h_idx * q8_head..(h_idx + 1) * q8_head];
+            for g in 0..4 {
+                let sc_bits = u16::from_le_bytes([head[128 + g * 2], head[128 + g * 2 + 1]]);
+                let sc = f64::from(crate::formats::f16_to_f32(sc_bits));
+                for i in 0..32 {
+                    let qv = head[g * 32 + i] as i8;
+                    out[h_idx * dim + g * 32 + i] = f64::from(qv) * sc;
+                }
+            }
+        }
+        out
+    };
+    let k_q8_f64 = decode_q8_f64(&k_q8_raw);
+    let v_q8_f64 = decode_q8_f64(&v_q8_raw);
+    for r in [0usize, 17, rows - 1] {
+        let nk = row0 + r + 1;
+        for h in 0..heads {
+            let kvh = h / q_per_kv;
+            let mut scores = Vec::with_capacity(nk);
+            let mut m = f64::NEG_INFINITY;
+            for t in 0..nk {
+                let mut dot = 0.0f64;
+                for d in 0..dim {
+                    dot += (f64::from(q_host[(r * heads + h) * dim + d]) * f64::from(scale))
+                        * k_q8_f64[(t * kv_heads + kvh) * dim + d];
+                }
+                m = m.max(dot);
+                scores.push(dot);
+            }
+            let mut denom = 0.0f64;
+            for s in &mut scores {
+                *s = (*s - m).exp();
+                denom += *s;
+            }
+            for d in 0..dim {
+                let mut acc = 0.0f64;
+                for (t, &p) in scores.iter().enumerate() {
+                    acc += p * v_q8_f64[(t * kv_heads + kvh) * dim + d];
+                }
+                let g = f64::from(g_host[(r * heads + h) * dim + d]);
+                let expected = ((acc / denom) * (1.0 / (1.0 + (-g).exp()))) as f32;
+                let got = fp32_q8[(r * heads + h) * dim + d];
+                let err = (got - expected).abs();
+                assert!(err < 1e-6, "FP32 Q8_0 KV BLAS-Flash-GQA row {r} head {h} dim {d} err {err}");
+            }
+        }
+    }
+
+    // 3. Contrast check: enabling half_gemm=true routes q_per_kv=16 to FP16 FA2 WMMA, whose FP16
+    //    rounding error is well above 1e-6 (proving assertion #1 catches any FP16 leakage).
+    gpu.configure_gemm(2, true).unwrap();
+    gpu.muse_gqa_attention_prefill(d_q.base(), d_k_full.base(), d_v_full.base(), ctx_len as u64, d_qp.base(), row0 as u64, 0, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, false, Some(&d_scratch), d_out_full.base()).unwrap();
+    let fp16_full = read_f32(&mut gpu, &d_out_full, rows * heads * dim);
+    let d_fp16 = max_abs_diff(&fp16_full, &ref_full);
+    assert!(d_fp16 > 2e-6 && d_fp16 < 2e-3, "unexpected FP16 FA2 diff {d_fp16}");
 }
 
 #[test]
@@ -1047,6 +1227,7 @@ fn muse_vision_kernels_match_cpu() {
 #[test]
 fn muse_dense_q_wmma_all_formats_match_f32() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let rows = 96usize;
     let cols = 512usize;
     let scratch = gpu.buffer(16 << 20).unwrap();
@@ -1450,6 +1631,7 @@ fn muse_gemv_q8_wmma_bitwise_parity_all_formats() {
 #[test]
 fn muse_gqa_long_context_dynamic_splitk_matches_cpu_and_parity() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let heads = 16usize;
     let kv_heads = 1usize; // q_per_kv = 16 (G_PER_WARP = 2, matching real Muse-Glimmer 32Q/2KV and 16Q/1KV!)
     let q_per_kv = heads / kv_heads;
@@ -1602,6 +1784,7 @@ fn muse_swiglu_half_matches_cpu_f16() {
 #[test]
 fn muse_lora_add_matches_cpu() {
     let mut gpu = Backend::new(0, 64 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     for (rows, cols, rank, width, half) in [
         (1usize, 2048usize, 1usize, 6656usize, false),
         (16, 9984, 1, 6656, false),
@@ -1756,6 +1939,7 @@ fn muse_lora_add_matches_cpu() {
 #[test]
 fn muse_prefill_q8_wmma_all_formats_match_f32() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let rows = 131usize; // non-multiple of 64 to exercise N-tail masking
     let cols = 512usize;
     let steps = 73usize; // non-multiple of 64 to exercise M-tail masking (> 16 -> prefill path)
@@ -1905,6 +2089,7 @@ fn muse_prefill_q8_wmma_all_formats_match_f32() {
 #[test]
 fn muse_gqa_prefill_wmma_matches_cpu_and_batch_invariant() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let heads = 16usize;
     let kv_heads = 1usize; // q_per_kv = 16 -> exercises muse_gqa_prefill_wmma_kernel
     let dim = 128usize;
@@ -2013,6 +2198,7 @@ fn muse_gqa_prefill_wmma_matches_cpu_and_batch_invariant() {
 #[test]
 fn muse_gqa_q8_kv_accuracy_and_tile16_parity() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let heads = 16usize;
     let kv_heads = 1usize;
     let dim = 128usize;
@@ -2110,6 +2296,7 @@ fn muse_gqa_q8_kv_accuracy_and_tile16_parity() {
 #[test]
 fn muse_gqa_tree_attention_and_kv_compact_match_sequential() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let heads = 16usize;
     let kv_heads = 1usize;
     let dim = 128usize;
@@ -2493,6 +2680,7 @@ fn muse_dflash_qk_norm_rope_kv_matches_separate_ops() {
 #[test]
 fn muse_dense_q_wmma_single_row_matches_multi_row_bitwise() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let cols = 512usize;
     let scratch = gpu.buffer(16 << 20).unwrap();
     let make_weights = |kind: u32, nrows: usize| -> Vec<u8> {
@@ -2722,6 +2910,7 @@ fn muse_dflash_conv_norm_matches_separate_ops() {
 #[test]
 fn muse_swiglu_q8_linear_matches_separate_ops() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let rows = 48usize;
     let cols = 512usize;
     let out_rows = 96usize;
@@ -2828,6 +3017,7 @@ fn muse_swiglu_q8_linear_matches_separate_ops() {
 #[test]
 fn muse_gqa_long_context_incremental_prefill_splitk_matches_no_split() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let pos0 = 2048usize;
     let rows = 48usize;
     let total_kv = pos0 + rows;
@@ -2943,6 +3133,7 @@ fn muse_gqa_long_context_incremental_prefill_splitk_matches_no_split() {
 #[test]
 fn muse_q4k_soa_vec1_and_fused_swiglu_match_reference() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     gpu.muse_fast_vec1(true).unwrap();
     let scratch = gpu.buffer(64 << 20).unwrap();
 
@@ -3126,6 +3317,7 @@ fn muse_q4k_soa_vec1_and_fused_swiglu_match_reference() {
 #[test]
 fn q8_0_soa_gemv_and_muse_fusion_match_reference() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     gpu.wide_q8_wmma_decode().unwrap();
     gpu.muse_fast_vec1(true).unwrap();
     let scratch = gpu.buffer(64 << 20).unwrap();
@@ -3315,6 +3507,7 @@ fn q8_0_soa_gemv_and_muse_fusion_match_reference() {
 #[test]
 fn muse_multirow_fused_gate_up_swiglu_and_gqa_lora_match_reference() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     gpu.muse_fast_vec1(false).unwrap(); // sets muse_q8_soa = true, keeps WMMA parity
     let scratch = gpu.buffer(32 << 20).unwrap();
 
@@ -3536,6 +3729,7 @@ fn non_muse_q4k_wmma_preserves_row_major_and_captured_graph() {
     // calling `muse_wmma_linears` on an uploaded Q4_K weight matrix must NOT repack the buffer
     // into 16-row SoA, so row-major GEMV and any captured decode graph remain bitwise intact.
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let rows = 128usize;
     let cols = 512usize;
     let units = cols / 256;

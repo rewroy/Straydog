@@ -64,11 +64,11 @@ __global__ void ink_vision_rope_split(const float* qkv, const float* bias, const
         const float b = in[part * width + at + 1] + bias[part * width + at + 1];
         const float scale = part == 0 ? 0.125f : 1.0f;
         __half* target = part == 0 ? q : k;
-        target[out] = __float2half((a * c - b * s) * scale);
-        target[out + 1] = __float2half((b * c + a * s) * scale);
+        target[out] = float_to_half_sat((a * c - b * s) * scale);
+        target[out + 1] = float_to_half_sat((b * c + a * s) * scale);
     }
-    v[out] = __float2half(in[2 * width + at] + bias[2 * width + at]);
-    v[out + 1] = __float2half(in[2 * width + at + 1] + bias[2 * width + at + 1]);
+    v[out] = float_to_half_sat(in[2 * width + at] + bias[2 * width + at]);
+    v[out + 1] = float_to_half_sat(in[2 * width + at + 1] + bias[2 * width + at + 1]);
 }
 
 // x += scale * (y + bias), each column its own scale and bias (a branch's output into the residual stream).
@@ -82,7 +82,7 @@ __global__ void ink_vision_scaled_add(float* x, const float* y, const float* bia
 // F32 values into FP16.
 __global__ void ink_vision_half(const float* x, size_t count, __half* out) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < count) out[i] = __float2half(x[i]);
+    if (i < count) out[i] = float_to_half_sat(x[i]);
 }
 
 // GELU (erf) of each value, into FP16.
@@ -90,7 +90,7 @@ __global__ void ink_vision_gelu(const float* x, size_t count, __half* out) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const float value = x[i];
-    out[i] = __float2half(0.5f * value * (1.0f + erff(value * 0.70710678118654752f)));
+    out[i] = float_to_half_sat(0.5f * value * (1.0f + erff(value * 0.70710678118654752f)));
 }
 
 // A block's activations in its scratch: the normed input (where the attention's output goes once q, k and v are made from it), q, k

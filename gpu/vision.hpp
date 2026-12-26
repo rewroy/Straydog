@@ -253,7 +253,7 @@ __global__ void __launch_bounds__(128) vision_flash(const __half* q, const __hal
         #pragma unroll
         for (unsigned s = 0; s < 4; ++s) {
             #pragma unroll
-            for (unsigned i = 0; i < 8; ++i) row[s * 16 + g * 8 + i] = _Float16(o[s][i] * scale);
+            for (unsigned i = 0; i < 8; ++i) row[s * 16 + g * 8 + i] = float_to_f16_sat(o[s][i] * scale);
         }
     }
 #endif
@@ -294,7 +294,7 @@ __global__ void vision_bf16_to_half(uint16_t* values, size_t count) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const float value = __uint_as_float(uint32_t(values[i]) << 16);
-    const __half half = __float2half(value);
+    const __half half = float_to_half_sat(value);
     values[i] = *reinterpret_cast<const uint16_t*>(&half);
 }
 
@@ -357,7 +357,7 @@ static VisionScratch vision_scratch(const sd_vision& model, size_t grid_h, size_
 static void vision_encode(Device& d, const sd_vision& model, const __half* patches, size_t grid_h, size_t grid_w, uint8_t* scratch,
                           size_t scratch_bytes, float* out) {
     if (!d.blas) throw std::runtime_error("the vision encoder needs the device's GEMM handle");
-    if (!model.layers || !model.width || !model.heads || model.width % model.heads || (model.width / model.heads) % 4 || !grid_h || !grid_w)
+    if (!model.layers || !model.width || !model.heads || !model.downsample || model.width % model.heads || (model.width / model.heads) % 4 || !grid_h || !grid_w)
         throw std::runtime_error("invalid Straydog vision encoder shape");
     const VisionScratch s = vision_scratch(model, grid_h, grid_w);
     if (s.bytes > scratch_bytes) throw std::runtime_error("the vision encoder's scratch is too small");
@@ -426,7 +426,7 @@ static void vision_encode(Device& d, const sd_vision& model, const __half* patch
 
 int sd_vision_scratch_bytes(const sd_vision* model, uint64_t grid_h, uint64_t grid_w, uint64_t* bytes) {
     try {
-        if (!model || !bytes || !model->heads || !grid_h || !grid_w) throw std::runtime_error("invalid Straydog vision encoder shape");
+        if (!model || !bytes || !model->heads || !model->downsample || !grid_h || !grid_w) throw std::runtime_error("invalid Straydog vision encoder shape");
         *bytes = vision_scratch(*model, size_t(grid_h), size_t(grid_w)).bytes;
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }

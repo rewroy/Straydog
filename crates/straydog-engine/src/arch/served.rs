@@ -11,9 +11,10 @@ use serde_json::{json, Map, Value};
 use crate::constraint::{pick, Constraint};
 use crate::drafts::{Ngrams, Policy, LONG_MATCH};
 use crate::experts::Contents;
-use crate::gpu::Backend;
+use crate::gpu::{ledger, Backend};
 use crate::group::SplitMode;
 use crate::model::Rng;
+use crate::overview;
 use crate::pinned::Pinned;
 use crate::sampling::{self, Generated, Sampling};
 
@@ -21,6 +22,98 @@ pub use super::warm::{Warm, Warmed};
 
 /// Suffix of any recoverable two-GPU PartLink timeout error (matches both DeepSeek and NemoChonk void passes).
 pub const PART_LINK_VOID_SUFFIX: &str = "part link's wait gave up: the pass is void";
+
+/// Initial automatic parallelism ceiling (Design §3.2).
+pub const MAX_AUTO_PARALLEL: usize = 2;
+
+/// Minimum per-slot context when explicitly requesting `--parallel N` `FixedSplit` (Design §3.2).
+pub const MIN_SPLIT_CTX: usize = 32_768;
+
+/// Default decode timeslice quantum in emitted tokens when multiple S1 sessions run concurrently.
+pub const DEFAULT_DECODE_QUANTUM: usize = 48;
+
+/// Number of target passes after an S1 slot switch excluded from engine timing calibration (Design §2.4).
+pub const WARMUP_PASSES_AFTER_SWITCH: usize = 2;
+
+/// Requested concurrency policy (`--parallel <1|N|auto>`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParallelMode {
+    /// Strict single-request serial execution (`N = 1`, byte-for-byte identical placement).
+    #[default]
+    Single,
+    /// Dynamic hardware fitting: selects `IndependentFull` (H1) or `PerSlotLent` (H2-DS41) up to
+    /// [`MAX_AUTO_PARALLEL`] only when all zero-regression conditions hold; never chooses `FixedSplit`.
+    Auto,
+    /// Explicit user-requested parallel slot ceiling (`N >= 2`; allows `FixedSplit` when H1 doesn't fit).
+    Fixed(usize),
+}
+
+impl ParallelMode {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let trimmed = text.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        let n: usize = trimmed
+            .parse()
+            .map_err(|_| format!("invalid --parallel value {text:?}: expected 1, an integer >= 2, or auto"))?;
+        match n {
+            0 => Err("invalid --parallel value 0: expected >= 1 or auto".into()),
+            1 => Ok(Self::Single),
+            n if n <= 16 => Ok(Self::Fixed(n)),
+            _ => Err(format!("invalid --parallel value {n}: at most 16 slots are supported")),
+        }
+    }
+
+    pub fn as_arg(self) -> String {
+        match self {
+            Self::Single => "1".into(),
+            Self::Auto => "auto".into(),
+            Self::Fixed(n) => n.to_string(),
+        }
+    }
+}
+
+/// Physical KV/state slot layout chosen by placement (Design §3.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SlotLayout {
+    #[default]
+    Single,
+    IndependentFull,
+    PerSlotLent,
+    FixedSplit,
+}
+
+impl SlotLayout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::IndependentFull => "independent_full",
+            Self::PerSlotLent => "per_slot_lent",
+            Self::FixedSplit => "fixed_split",
+        }
+    }
+}
+
+/// Runtime admission & pressure report returned by [`Engines::admission_check`] (Design §3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdmissionState {
+    /// Currently admitted concurrent active slots (`1..=total_slots`).
+    pub effective_parallel: usize,
+    /// Pressure label reported in `/props` and `/slots` (`"none"`, `"ram"`, or `"vram_experts"`).
+    pub pressure: &'static str,
+    /// Optional unprotected `Kept` slot that should be released (`release_slot`) to satisfy VRAM /
+    /// 2% `auto` expert-slot caps.
+    pub evict_kept_slot: Option<usize>,
+}
+
+/// Lifecycle state of an S1 VRAM slot managed by [`Session`] (Design §3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotStatus {
+    Free,
+    Active,
+    Kept,
+}
 
 /// How a drafter chooses its tokens for a request that samples plainly ([`Sampling::plain`]): it draws each from the
 /// softmax of its own logits times `inverse_temperature` (the request's), the draw seeded by `seed`.
@@ -76,6 +169,14 @@ impl<E: Engines> sampling::Proposals for Drawn<'_, E> {
             }
         }
     }
+}
+
+/// Architecture-specific prepared image payload passed to [`Engines::encode_vision`].
+pub enum VisionInput<'a> {
+    DeepSeek(&'a crate::vision::Patches),
+    Inkling(&'a crate::inkling_vision::Prepared),
+    Muse(&'a crate::muse_vision::Prepared),
+    Nemo(&'a crate::nemo_vision::Prepared),
 }
 
 /// An architecture's placed engines, as a session drives them.
@@ -139,9 +240,37 @@ pub trait Engines {
     }
     /// Take the landed reads, without waiting; the reads still in flight.
     fn poll(&mut self) -> Result<usize, String>;
+    /// Where the routed experts are, for the dashboard: in VRAM, and in host memory alone. The stores' contents, unless the engines place
+    /// their experts without a store.
+    fn shown_experts(&self) -> Contents {
+        self.contents()
+    }
+    /// How often each expert was used, for the dashboard, as [`uses`](Self::uses) lists them.
+    fn shown_uses(&self) -> Vec<(usize, usize, u32)> {
+        self.uses()
+    }
+    /// Host memory the engines hold beside what their devices count ([`Backend::held`]), as (part, bytes).
+    fn host_held(&self) -> Vec<(&'static str, u64)> {
+        Vec::new()
+    }
+    /// Each device's bytes of other parts that its expert store has as slots now, as (part, bytes), in the order of [`gpus`](Self::gpus);
+    /// empty where nothing is lent.
+    fn lent(&self) -> Vec<Vec<(&'static str, u64)>> {
+        Vec::new()
+    }
+    /// Each layer's K/V bytes and whether that and its feed-forward weights lie in host memory (`kv_bytes`, `kv_host`, `ffn_host`), for the
+    /// dashboard, where the engines place layer by layer.
+    fn shown_layers(&self) -> Value {
+        Value::Null
+    }
     /// The devices that each read part of an expert.
     fn devices_per_expert(&self) -> usize;
     fn gpus(&self) -> Vec<&Backend>;
+    /// Lightweight GPU health probe (`mark(Stream::Compute)` + `mark_done(mark, true)` across all devices)
+    /// used to distinguish a request-level vision failure (`Rejected`) from a dead device (`EngineLost`).
+    fn check_device_health(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     /// Wait for the stores' reads and copies (before the process ends).
     fn settle(&mut self) -> Result<(), String>;
     /// After the first passes (the runtime has taken what it keeps beside the counted buffers): lend
@@ -160,6 +289,13 @@ pub trait Engines {
     fn tend_memory(&mut self) -> Result<(), String> {
         Ok(())
     }
+    /// Perform idle-only vision weight warmup (decoupled from `tend_memory` so active generation
+    /// Quantum boundaries never stall on initial vision encoder reads).
+    fn warm_vision_idle(&mut self) {}
+    /// Whether the engine's `SessionStore` is currently under RAM pressure (< 4 GiB available).
+    fn is_ram_pressured(&self) -> bool {
+        false
+    }
     /// Start reading what passes over `tokens` (continuing the held sequence) will read from the
     /// drive (DeepSeek-V4.1's Engram rows), behind the pass before them; a pass reads them itself
     /// otherwise.
@@ -170,21 +306,14 @@ pub trait Engines {
     fn vision(&self) -> bool {
         false
     }
-    /// Each image's span rows ([`crate::vision::span`]), the model's width a position.
-    fn encode_images(&mut self, _images: &[crate::vision::Patches]) -> Result<Vec<Vec<f32>>, String> {
+    /// Encode prepared image payloads into the model's embedding space (one `Vec<f32>` per image).
+    fn encode_vision(&mut self, _images: &[VisionInput<'_>]) -> Result<Vec<Vec<f32>>, String> {
         Err("this model reads no images".into())
     }
-    /// Each Inkling-2-Mini image's rows ([`crate::inkling_vision::ROW`] values a token, in reading order).
-    fn encode_prepared(&mut self, _images: &[&crate::inkling_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
-        Err("this model reads no images".into())
-    }
-    /// Each Muse-Glimmer image's rows ([`crate::muse_vision::ROW`] values a token, in reading order).
-    fn encode_muse(&mut self, _images: &[&crate::muse_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
-        Err("this model reads no images".into())
-    }
-    /// Each NemoChonk image's rows ([`crate::nemo_vision::ROW`] values a token, with `[IMG_BREAK]` between rows).
-    fn encode_nemo(&mut self, _images: &[&crate::nemo_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
-        Err("this model reads no images".into())
+    /// Checkpoint / conversation wire-format layout key for the ready frame (`prefix.layout`).
+    /// Must change whenever the architecture's checkpoint serialization or active weights layout changes.
+    fn prefix_layout(&self, placement: &Value) -> String {
+        format!("deepseek41 checkpoint 1 layers {}", placement["layers"])
     }
     /// The rows the next passes embed at image positions: each span's first position and its rows.
     fn set_images(&mut self, _spans: Vec<(usize, std::sync::Arc<Vec<f32>>)>) {}
@@ -211,6 +340,17 @@ pub trait Engines {
     }
     /// The checkpoint slot a budget gives up last (the conversation root's), if any.
     fn keep_checkpoint(&mut self, _slot: Option<usize>) {}
+    /// The most recent conversation turn's checkpoint slot (evicted second-to-last under RAM
+    /// pressure, just before the kept root, to protect single-user resumption).
+    fn recent_turn_checkpoint(&mut self, _slot: Option<usize>) {}
+    /// Pin/unpin a checkpoint slot against budget and RAM-pressure eviction (e.g. a newly created
+    /// root awaiting deferred `prefix_state` export).
+    fn pin_checkpoint(&mut self, _slot: usize, _pinned: bool) {}
+    /// Pre-allocation guard for S2 checkpoint offloads and temporary export buffers (refuses when
+    /// available RAM is under 4 GiB or would drop below 4 GiB).
+    fn can_accept_s2(&mut self, _required: u64) -> bool {
+        true
+    }
     /// Whether a checkpoint holds the whole sequence state, positional too: restored after any
     /// other sequence (a conversation come back to after another), not only below a common prefix.
     fn whole_checkpoints(&self) -> bool {
@@ -366,6 +506,146 @@ pub trait Engines {
     fn rewind_tree(&mut self, _path: &[usize]) -> Result<(), String> {
         Err("these engines verify no draft trees".into())
     }
+    /// Number of S1 VRAM state slots placed on this engine (`1` for serial/single-slot mode).
+    fn total_slots(&self) -> usize {
+        1
+    }
+    /// Physical KV/state slot layout placed on this engine.
+    fn slot_layout(&self) -> SlotLayout {
+        SlotLayout::Single
+    }
+    /// Maximum context length usable by a single S1 slot (`0` means full `Session::context`).
+    fn slot_context(&self) -> usize {
+        0
+    }
+    /// Activate S1 VRAM slot `slot`, flushing any deferred drafter state on the previous slot
+    /// before switching. No-op when `total_slots() == 1`.
+    fn select_slot(&mut self, _slot: usize) -> Result<(), String> {
+        Ok(())
+    }
+    /// Reset only S1 slot `slot` without disturbing any other live or kept slot.
+    fn reset_slot(&mut self, slot: usize) {
+        if slot == 0 {
+            self.reset();
+        }
+    }
+    /// Release S1 slot `slot` back to `Free`: completes any pending checkpoint copies reading
+    /// from `slot` and restores its lent KV regions to the expert store.
+    fn release_slot(&mut self, slot: usize) -> Result<(), String> {
+        self.reset_slot(slot);
+        Ok(())
+    }
+    /// Notify engine timing calibration (e.g. DSpark `Policy`) that an S1 slot switch occurred so
+    /// the next [`WARMUP_PASSES_AFTER_SWITCH`] passes are excluded from timing updates.
+    fn note_slot_switch(&mut self) {}
+    /// Toggle combined single-request full-context mode on `FixedSplit` layouts (called only when
+    /// all slots have been reset and no concurrent session is active).
+    fn set_combined_single(&mut self, _combined: bool) -> Result<(), String> {
+        Ok(())
+    }
+    /// Warm all placed S1 slots and verify widths before [`Engines::lend_spare`] runs so later
+    /// slots do not OOM during first Graph capture (Design §3.2).
+    fn warm_all_slots(&mut self, _prompt: &[u32]) -> Result<(), String> {
+        Ok(())
+    }
+    /// Downgrade multi-slot S1 placement back to `Single` if startup slot warmup fails (P1-5).
+    fn downgrade_to_single(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Evaluate dynamic admission control (`vram_experts` pressure, post-pin `residency_ratio`
+    /// clamping, 10 s wall-clock recovery, and `auto` 2% `Kept` cap excluding `protected_kept`).
+    fn admission_check(
+        &mut self,
+        _active_slots: &[usize],
+        _kept_slots: &[usize],
+        _protected_kept: Option<usize>,
+        _expected_new_tokens: usize,
+    ) -> AdmissionState {
+        AdmissionState {
+            effective_parallel: self.total_slots().max(1),
+            pressure: if self.is_ram_pressured() { "ram" } else { "none" },
+            evict_kept_slot: None,
+        }
+    }
+    /// Hint to streaming-expert engines (DS41) whether a concurrent multi-pass prefill is active
+    /// alongside other tasks so the large prefill arena can be held across interleaved decode
+    /// quantums instead of thrashing `restore_region`/`reclaim_region` every pass (Design §7.2).
+    fn set_hold_prefill_arena(&mut self, _hold: bool) -> Result<(), String> {
+        Ok(())
+    }
+    /// Whether this engine supports E2 continuous slot batching (shared GEMM/Head + per-slot KV/Attn).
+    fn supports_batch_decode(&self) -> bool {
+        false
+    }
+    /// Maximum combined rows across all slots in a single E2 batched forward pass.
+    fn batch_max_total_rows(&self) -> usize {
+        0
+    }
+    /// Execute one E2 batched forward pass across 2+ distinct S1 slots.
+    fn forward_batch(&mut self, _inputs: &[BatchForwardSlot<'_>]) -> Result<Vec<BatchForwardOutput>, String> {
+        Err("these engines do not support E2 batched decode".into())
+    }
+    /// Read full `[rows * vocab]` logits for one slot's slice from the last [`Engines::forward_batch`].
+    fn read_batch_logits_slice(&mut self, _row_off: usize, _rows: usize) -> Result<Vec<f32>, String> {
+        Err("these engines do not support E2 batched decode".into())
+    }
+    /// Commit one slot's accepted tokens, KV/tap compaction, and drafter ingest after [`Engines::forward_batch`].
+    #[allow(clippy::too_many_arguments)]
+    fn commit_batch_slot(
+        &mut self,
+        _slot: usize,
+        _row_off: usize,
+        _rows_fed: usize,
+        _pos0: usize,
+        _path: &[usize],
+        _accepted_tokens: &[u32],
+    ) -> Result<(), String> {
+        Err("these engines do not support E2 batched decode".into())
+    }
+    /// Synchronize internal drafter active-slot cursor back to `Engine.active_slot` after an E2 round.
+    fn sync_batch_slot(&mut self) {}
+}
+
+/// Per-slot input to [`Engines::forward_batch`].
+pub struct BatchForwardSlot<'a> {
+    pub slot: usize,
+    pub tokens: &'a [u32],
+    pub tree: Option<(&'a [u32], &'a [u8])>,
+    pub top_k: Option<(usize, Option<f64>)>,
+}
+
+/// Per-slot readback payload returned by [`Engines::forward_batch`].
+pub enum BatchReadPayload {
+    TopK {
+        rows: Vec<Vec<(f32, u32)>>,
+        totals: Option<Vec<f64>>,
+    },
+    FullLogits(Vec<f32>),
+}
+
+/// Per-slot output returned by [`Engines::forward_batch`].
+pub struct BatchForwardOutput {
+    pub slot: usize,
+    pub row_off: usize,
+    pub rows: usize,
+    pub pos0: usize,
+    pub read: BatchReadPayload,
+}
+
+/// One decode-ready task participating in [`Session::step_batch_decode_round`].
+pub struct BatchDecodeEntry<'a> {
+    pub task: &'a mut SessionTask,
+    pub cancelled: &'a dyn Fn() -> bool,
+    pub emit: &'a mut dyn FnMut(u32),
+    pub constraint: Option<&'a mut Constraint>,
+}
+
+/// Per-task outcome of [`Session::step_batch_decode_round`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchTaskOutcome {
+    Continue,
+    Done,
+    Failed(String),
 }
 
 /// Per GPU: VRAM kept beside what a placement counts (dense weights, sequence state, a pass's rows,
@@ -482,6 +762,8 @@ pub struct Settings {
     pub mmproj: Option<std::path::PathBuf>,
     /// LoRA adapters (`--lora`, `--lora-scaled`) and their strengths, in order; an architecture that applies none refuses any.
     pub lora: Vec<(std::path::PathBuf, f32)>,
+    /// Requested concurrent execution policy (`--parallel <1|N|auto>`).
+    pub parallel: ParallelMode,
 }
 
 /// The sequence state saved where a prompt's reply began (or, the root, where its system prompt
@@ -606,14 +888,26 @@ const MARK_EVERY: usize = 512;
 /// at most [`MARK_EVERY`] tokens further back.
 pub const MARKS: usize = 2;
 
-/// A placed model serving requests one at a time.
+/// Per-S1-slot metadata tracked by [`Session`].
+struct SlotMeta {
+    history: Vec<u32>,
+    marks: Vec<usize>,
+    status: SlotStatus,
+    last_used: Instant,
+    /// Total prompt tokens committed to an in-flight prefill on this slot (so `enforce_admission`
+    /// accounts for remaining un-fed prefill KV across pass-boundary yields, Phase 3 P1-1).
+    planned_tokens: usize,
+}
+
+/// A placed model serving one or more concurrent requests across S1 VRAM slots.
 pub struct Session<E: Engines> {
     pub engines: E,
     files: &'static Pinned,
     vocabulary: usize,
     pub context: usize,
     pub batch: usize,
-    /// The tokens the engines hold, in order.
+    /// The tokens held by `active_slot`, in order (swapped with `slots[s].history` on switch so
+    /// the `N == 1` fast path pays zero indirection).
     history: Vec<u32>,
     /// Tokens that end a reply (unsent).
     end: Vec<u32>,
@@ -631,9 +925,16 @@ pub struct Session<E: Engines> {
     /// Saved states, oldest first: the last ("turn") where the last prompt's reply began, the
     /// earlier ones ("prior") where earlier prompts' did, and the last root ("root").
     checkpoints: Vec<Checkpoint>,
-    /// The held sequence's lengths where the engines' marks of it were taken ([`Engines::mark`]), oldest first, while it still
-    /// extends them.
+    /// The held sequence's lengths where `active_slot`'s marks were taken ([`Engines::mark`]), oldest first.
     marks: Vec<usize>,
+    /// Per-S1-slot tracking (`slots.len() == engines.total_slots().max(1)`).
+    slots: Vec<SlotMeta>,
+    /// Currently selected S1 slot whose `history`/`marks` live in `self.history`/`self.marks`.
+    active_slot: usize,
+    /// Most recently completed `Kept` slot (protected from DS41 `auto` 2% cap eviction, matching `--parallel 1`'s live conversation).
+    last_kept_slot: Option<usize>,
+    /// True while a `FixedSplit` layout is temporarily running a long prompt in combined single-slot mode.
+    combined_single: bool,
     /// The last request's prompt tokens that agreed with what was held or checkpointed (more than
     /// it reused when it changed what came before).
     agreed: usize,
@@ -649,6 +950,8 @@ pub struct Session<E: Engines> {
     pub prompt_logits: Option<Vec<f32>>,
     /// The warm-up with an earlier run's experts (see [`Warm`]).
     warmth: Warm,
+    /// The layers that have routed experts, and how many each has.
+    routed: (Vec<usize>, usize),
 }
 
 /// What an architecture's placement gives a session.
@@ -748,8 +1051,13 @@ fn draw_for(sampling: &Sampling, seeds: &mut Rng) -> Option<Draw> {
 /// Feed `tokens` (any count) through `engines` in passes of at most `batch`, each added to `history`;
 /// the logits after the last. Cancelled before any pass (a pass can take many seconds): None, with
 /// the history at what was fed. A failure forgets the sequence.
-fn feed<E: Engines>(engines: &mut E, history: &mut Vec<u32>, batch: usize, tokens: &[u32], cancelled: &dyn Fn() -> bool,
-                    progress: &mut dyn FnMut(usize)) -> Result<Option<Vec<f32>>, String> {
+///
+/// When `capture_at` is `Some(pos)`, [`Engines::capture_at`] is armed immediately before the final
+/// pass only (never across earlier passes) and cleared immediately after that pass finishes.
+#[cfg(test)]
+fn feed_capturing<E: Engines>(engines: &mut E, history: &mut Vec<u32>, batch: usize, tokens: &[u32],
+                              capture_at: Option<usize>, cancelled: &dyn Fn() -> bool,
+                              progress: &mut dyn FnMut(usize)) -> Result<Option<Vec<f32>>, String> {
     let mut logits = None;
     for (index, piece) in tokens.chunks(batch).enumerate() {
         if cancelled() {
@@ -757,8 +1065,15 @@ fn feed<E: Engines>(engines: &mut E, history: &mut Vec<u32>, batch: usize, token
         }
         // (the next pass's drive reads start before this pass, to land while it runs)
         let (first, ahead) = (index * batch, ((index + 2) * batch).min(tokens.len()));
+        let armed = capture_at.is_some() && first + piece.len() == tokens.len();
+        if armed {
+            engines.capture_at(capture_at);
+        }
         let output = if ahead > first + piece.len() { engines.prefetch_ahead(&tokens[first..ahead], piece.len()) } else { Ok(()) }
             .and_then(|()| engines.forward(piece));
+        if armed {
+            engines.capture_at(None);
+        }
         match output {
             Ok(output) => logits = Some(output),
             Err(error) => {
@@ -773,68 +1088,331 @@ fn feed<E: Engines>(engines: &mut E, history: &mut Vec<u32>, batch: usize, token
     Ok(logits)
 }
 
-/// Sample from `logits` (after the held sequence, `history`) and continue it: up to `max_new`
-/// tokens, each to `emit`; an end token ends the reply unsent. With engines that verify drafts,
-/// each token is fed with engine drafts, else prompt-lookup drafts (drafts::Ngrams), in one pass;
-/// the drafts the target distribution accepts (sampling::accept: exact for any sampling) are
-/// emitted after it and kept, the rest rewound. A `constraint` keeps them where it takes any token
-/// ([`Constraint::takes_drafts`]: one that only suppresses, a reasoning, a forced call past its
-/// opening), masking the rows they are accepted on; elsewhere it chooses every token itself.
-#[allow(clippy::too_many_arguments)]
-fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>, vocabulary: usize, end: &[u32], max_new: usize,
-                      sampling: &Sampling, seed: u64, cancelled: &dyn Fn() -> bool, emit: &mut dyn FnMut(u32),
-                      mut constraint: Option<&mut Constraint>) -> Result<Decoded, String> {
-    let mut rng = Rng::new(seed);
-    let mut row = Vec::new();
-    let mut verify_buf = Vec::new();
-    // (the seeds of a drafter's draws come from a generator of their own, so that the choices of this one are those of a
-    // drafter that draws nothing)
-    let mut draws = Rng::new(seed ^ 0x6472_6177_5eed_d5a2);
-    let mut sparse_seeds = Rng::new(seed ^ 0x7370_6172_7365_d5a2);
-    let mut generated = Generated::new(vocabulary);
-    let rows = engines.verify_rows();
-    let mut ngrams = Ngrams::new();
-    if rows > 1 {
-        ngrams.extend(history);
-    }
-    let mut policy = Policy::new(rows);
-    let mut done = Decoded::default();
-    let mut probe: Option<Probe> = None;
-    let mut mark_at = history.len() + MARK_EVERY;
-    let mut next = pick(&logits, sampling, &generated, &mut rng, &mut constraint)?;
-    loop {
-        if cancelled() || end.contains(&next) {
-            break;
+#[cfg(test)]
+fn feed<E: Engines>(engines: &mut E, history: &mut Vec<u32>, batch: usize, tokens: &[u32], cancelled: &dyn Fn() -> bool,
+                    progress: &mut dyn FnMut(usize)) -> Result<Option<Vec<f32>>, String> {
+    feed_capturing(engines, history, batch, tokens, None, cancelled, progress)
+}
+
+/// Phase currently executing inside a resumable [`SessionTask`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepPhase {
+    Prefill,
+    Decode,
+}
+
+/// Quantum budget passed to a single [`SessionTask::step`] invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepBudget {
+    /// Run to completion without yielding between passes (`N == 1` fast path).
+    Unlimited,
+    /// Yield after executing at most `passes` forward/verify passes (always at a safe pass boundary).
+    Passes(usize),
+    /// Yield after emitting at least `tokens` decode tokens (always at a safe pass boundary).
+    Tokens(usize),
+    /// Mixed phase budget (Phase 3): execute at most `prefill_passes` prefill passes before
+    /// yielding at a pass boundary; once prefill finishes, emit up to `decode_tokens` tokens
+    /// (or yield immediately before decode when `decode_tokens == 0`).
+    Slice { prefill_passes: usize, decode_tokens: usize },
+}
+
+/// Outcome of one [`SessionTask::step`] invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepOutcome {
+    /// Paused cleanly at a safe pass boundary (`rewind` complete; `next` unchecked, unemitted, unfed).
+    Yield { emitted_tokens: usize, phase: StepPhase },
+    /// Generation completed normally (or was cancelled cleanly).
+    Done,
+}
+
+/// One contiguous segment of a prompt prefill plan, with an optional post-segment checkpoint action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SegmentFinish {
+    None,
+    SaveCheckpoint { root: bool },
+    SaveCaptured { position: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrefillSegment {
+    start: usize,
+    end: usize,
+    capture_at: Option<usize>,
+    finish: SegmentFinish,
+    track_tail: bool,
+}
+
+#[derive(Default)]
+struct TailAccum {
+    tokens: usize,
+    seconds: f64,
+    vram: u64,
+    host: u64,
+    drive: u64,
+}
+
+/// Resumable pass-by-pass prefill state machine. Each [`PrefillState::step_pass`] executes at most
+/// one `forward` pass (arming `capture_at` immediately before the final pass only) so callers can
+/// yield cleanly at every pass boundary.
+struct PrefillState {
+    tokens: Vec<u32>,
+    segments: Vec<PrefillSegment>,
+    seg_index: usize,
+    seg_offset: usize,
+    reused: usize,
+    resumed_from: &'static str,
+    agreed: usize,
+    resume_seconds: f64,
+    checkpoint_seconds: f64,
+    made_root: Option<usize>,
+    /// Per-pass accumulated prefill telemetry (isolated from interleaved tasks, Phase 3).
+    prefill_seconds: f64,
+    vram_hits: u64,
+    host_hits: u64,
+    drive_reads: u64,
+    drive_bytes: u64,
+    profile: std::collections::BTreeMap<String, f64>,
+    store: Option<crate::experts::Counts>,
+    tail: Option<TailAccum>,
+    /// Whether the most recently executed `forward` pass inside `step_pass` belonged to a
+    /// `track_tail` segment (handles zero-length leading segments accurately, Phase 3 P2-1).
+    last_pass_was_tail: bool,
+    last_logits: Option<Vec<f32>>,
+}
+
+impl PrefillState {
+    fn step_pass<E: Engines>(
+        &mut self,
+        session: &mut Session<E>,
+        cancelled: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<Option<Option<Vec<f32>>>, String> {
+        self.last_pass_was_tail = false;
+        let total = self.tokens.len();
+        crate::progress::touch();
+        while self.seg_index < self.segments.len() {
+            let seg = &self.segments[self.seg_index];
+            let seg_len = seg.end - seg.start;
+            if seg_len == 0 {
+                match seg.finish {
+                    SegmentFinish::SaveCheckpoint { root } => {
+                        let saving = Instant::now();
+                        session.save_checkpoint(root)?;
+                        self.checkpoint_seconds += saving.elapsed().as_secs_f64();
+                    }
+                    SegmentFinish::SaveCaptured { .. } | SegmentFinish::None => {}
+                }
+                self.seg_index += 1;
+                self.seg_offset = 0;
+                continue;
+            }
+            if cancelled() {
+                return Ok(Some(None));
+            }
+            if self.seg_offset == 0 && seg.track_tail {
+                self.tail = Some(TailAccum { tokens: seg_len, ..TailAccum::default() });
+            }
+            self.last_pass_was_tail = seg.track_tail;
+            let slice = &self.tokens[seg.start..seg.end];
+            let piece_len = (seg_len - self.seg_offset).min(session.batch);
+            let piece = &slice[self.seg_offset..self.seg_offset + piece_len];
+            let ahead = (self.seg_offset + 2 * session.batch).min(seg_len);
+            let is_last_in_seg = self.seg_offset + piece_len == seg_len;
+            let armed = is_last_in_seg && seg.capture_at.is_some();
+            if armed {
+                session.engines.capture_at(seg.capture_at);
+            }
+            let output = if ahead > self.seg_offset + piece_len {
+                session.engines.prefetch_ahead(&slice[self.seg_offset..ahead], piece_len)
+            } else {
+                Ok(())
+            }
+            .and_then(|()| session.engines.forward(piece));
+            if armed {
+                session.engines.capture_at(None);
+            }
+            match output {
+                Ok(logits) => self.last_logits = Some(logits),
+                Err(error) => {
+                    session.reset_active_slot();
+                    return Err(error);
+                }
+            }
+            session.history.extend_from_slice(piece);
+            crate::progress::touch();
+            progress(session.history.len(), total);
+            self.seg_offset += piece_len;
+            if is_last_in_seg {
+                match seg.finish {
+                    SegmentFinish::SaveCheckpoint { root } => {
+                        let saving = Instant::now();
+                        session.save_checkpoint(root)?;
+                        self.checkpoint_seconds += saving.elapsed().as_secs_f64();
+                    }
+                    SegmentFinish::SaveCaptured { position } => {
+                        let saving = Instant::now();
+                        if let Err(error) = session.save_checkpoint_of(false, Some(position)) {
+                            eprintln!("WARN Straydog kept no checkpoint at the turn {position} tokens in: {error}");
+                        }
+                        self.checkpoint_seconds += saving.elapsed().as_secs_f64();
+                    }
+                    SegmentFinish::None => {}
+                }
+                self.seg_index += 1;
+                self.seg_offset = 0;
+            }
+            return if self.seg_index >= self.segments.len() {
+                Ok(Some(self.last_logits.take()))
+            } else {
+                Ok(None)
+            };
         }
-        generated.insert(next);
-        emit(next);
-        done.emitted += 1;
-        if done.emitted == max_new || cancelled() {
-            break;
+        Ok(Some(self.last_logits.take()))
+    }
+}
+
+/// Resumable per-session decode state machine holding all session-owned local state from the
+/// monolithic `decode()` loop so execution can yield cleanly after any pass boundary.
+///
+/// Yield invariant (design §4.1):
+/// - Between [`DecodeState::step_round`] calls, any previous `verify` pass has been rewound and
+///   `next` is an **unchecked, unemitted, unfed** token.
+/// - Resuming always runs in exact order: `cancelled / end` check -> `generated.insert` -> `emit`
+///   -> `max_new / cancelled` check -> next draft & forward/verify pass.
+struct DecodeState {
+    vocabulary: usize,
+    end: Vec<u32>,
+    max_new: usize,
+    sampling: Sampling,
+    rng: Rng,
+    draws: Rng,
+    sparse_seeds: Rng,
+    generated: Generated,
+    rows: usize,
+    ngrams: Ngrams,
+    policy: Policy,
+    done: Decoded,
+    probe: Option<Probe>,
+    mark_at: usize,
+    /// Unchecked, unemitted, unfed next token selected at the end of the previous pass (or prefill).
+    next: u32,
+    /// True once `next` has already been checked (`end`/`cancelled`), added to `generated`, emitted,
+    /// and pushed to `ngrams` (e.g. when an E2 batch falls back to E1 after Step 1, preventing double emit; P0-3).
+    next_emitted: bool,
+    /// Scratch row buffer for drawn draft rejection reads.
+    row: Vec<f32>,
+    /// Scratch logits buffer for multi-row verify passes.
+    verify_buf: Vec<f32>,
+}
+
+impl DecodeState {
+    #[allow(clippy::too_many_arguments)]
+    fn new<E: Engines>(
+        engines: &E,
+        history: &[u32],
+        logits: &[f32],
+        vocabulary: usize,
+        end: &[u32],
+        max_new: usize,
+        sampling: &Sampling,
+        seed: u64,
+        constraint: Option<&mut Constraint>,
+    ) -> Result<Self, String> {
+        let mut rng = Rng::new(seed);
+        // (the seeds of a drafter's draws come from a generator of their own, so that the choices of this one are those of a
+        // drafter that draws nothing)
+        let draws = Rng::new(seed ^ 0x6472_6177_5eed_d5a2);
+        let sparse_seeds = Rng::new(seed ^ 0x7370_6172_7365_d5a2);
+        let generated = Generated::new(vocabulary);
+        let rows = engines.verify_rows();
+        let mut ngrams = Ngrams::new();
+        if rows > 1 {
+            ngrams.extend(history);
+        }
+        let policy = Policy::new(rows);
+        let mark_at = history.len() + MARK_EVERY;
+        let mut constraint = constraint;
+        let next = pick(logits, sampling, &generated, &mut rng, &mut constraint)?;
+        Ok(Self {
+            vocabulary,
+            end: end.to_vec(),
+            max_new,
+            sampling: sampling.clone(),
+            rng,
+            draws,
+            sparse_seeds,
+            generated,
+            rows,
+            ngrams,
+            policy,
+            done: Decoded::default(),
+            probe: None,
+            mark_at,
+            next,
+            next_emitted: false,
+            row: Vec::new(),
+            verify_buf: Vec::new(),
+        })
+    }
+
+    /// Execute one decode round (check `cancelled / end`, emit `self.next`, then run at most one
+    /// forward/verify pass and rewind). Returns `Ok(true)` when paused at a safe yield boundary
+    /// with the next unchecked/unemitted/unfed token in `self.next`, or `Ok(false)` when finished.
+    fn step_round<E: Engines>(
+        &mut self,
+        engines: &mut E,
+        history: &mut Vec<u32>,
+        cancelled: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(u32),
+        mut constraint: Option<&mut Constraint>,
+    ) -> Result<bool, String> {
+        let vocabulary = self.vocabulary;
+        let sampling = &self.sampling;
+        let max_new = self.max_new;
+        let rows = self.rows;
+        crate::progress::touch();
+        if !self.next_emitted {
+            if cancelled() || self.end.contains(&self.next) {
+                return Ok(false);
+            }
+            self.generated.insert(self.next);
+            emit(self.next);
+            self.done.emitted += 1;
+            self.next_emitted = true;
+            if self.done.emitted == max_new || cancelled() {
+                return Ok(false);
+            }
+            if rows > 1 {
+                self.ngrams.push(self.next);
+            }
+        } else if cancelled() {
+            return Ok(false);
         }
         let mut probabilities = Vec::new();
         let mut sparse_proposals: Vec<Vec<(u32, f64)>> = Vec::new();
         if rows > 1 {
-            ngrams.push(next);
+            // Start reading the anchor token's row-table entries (e.g. DeepSeek-V4.1's Engram rows)
+            // before drafting runs so they overlap with the drafter's ~2.5 ms GPU pass.
+            engines.prefetch_ahead(&[self.next], 1)?;
         }
         let (mut drafts, engine_draft) = if rows > 1 && constraint.as_deref().is_none_or(Constraint::takes_drafts) {
             // A long match is verified as it is: those drafts are accepted nearly always (an edit
             // repeats its source), and an engine's draft costs milliseconds to be no better.
-            let (proposal, matched) = ngrams.propose(rows - 1);
+            let (proposal, matched) = self.ngrams.propose(rows - 1);
             let mut lookup = None;
             if matched >= LONG_MATCH {
-                lookup = Some(policy.width(matched).min(proposal.len()));
-                if probe.is_none() {
-                    let (drafts, _) = ngrams.propose(WIDE_PROBE);
-                    probe = (!drafts.is_empty()).then_some(Probe { drafts, after: Vec::new(), passes: 0 });
+                lookup = Some(self.policy.width(matched).min(proposal.len()));
+                if self.probe.is_none() {
+                    let (drafts, _) = self.ngrams.propose(WIDE_PROBE);
+                    self.probe = (!drafts.is_empty()).then_some(Probe { drafts, after: Vec::new(), passes: 0 });
                 }
             }
             match lookup.filter(|&width| width > 0) {
-                Some(width) => (proposal[..width.min(max_new - done.emitted)].to_vec(), false),
+                Some(width) => (proposal[..width.min(max_new - self.done.emitted)].to_vec(), false),
                 None => {
                     if constraint.is_none() {
-                        let max_depth = (rows - 1).min(max_new - done.emitted);
-                        if let Some(tree) = engines.draft_tree(next, rows, max_depth, sampling)? {
+                        let max_depth = (rows - 1).min(max_new - self.done.emitted);
+                        if let Some(tree) = engines.draft_tree(self.next, rows, max_depth, sampling)? {
                             if tree.tokens.len() >= 2 {
                                 if tree.tokens.iter().any(|&tok| tok as usize >= vocabulary) {
                                     return Err("Straydog engine drafted a tree token out of range".into());
@@ -852,94 +1430,95 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                                 };
                                 let (path, accepted_tokens, token) = if let Some(read_k) = fast_top_k {
                                     if let Some(top) = engines.verify_tree_top(&tree, read_k)? {
-                                        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
-                                        done.engine_drafted += tree_drafts;
-                                        if let Some(res) = sampling::try_accept_tree_top(&tree.tokens, &tree.children, &top, vocabulary, sampling, &mut generated, &mut rng) {
+                                        (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + tree.tokens.len(), self.done.drafted + tree_drafts);
+                                        self.done.engine_drafted += tree_drafts;
+                                        if let Some(res) = sampling::try_accept_tree_top(&tree.tokens, &tree.children, &top, vocabulary, sampling, &mut self.generated, &mut self.rng) {
                                             res
                                         } else {
                                             let rows_logits = engines.last_verify_logits()?;
                                             if rows_logits.len() != tree.tokens.len() * vocabulary {
                                                 return Err("Straydog engines verified the wrong number of tree logits".into());
                                             }
-                                            sampling::accept_tree(&tree.tokens, &tree.children, &rows_logits, vocabulary, sampling, &mut generated, &mut rng)
+                                            sampling::accept_tree(&tree.tokens, &tree.children, &rows_logits, vocabulary, sampling, &mut self.generated, &mut self.rng)
                                         }
                                     } else {
-                                        engines.verify_tree_into(&tree, &mut verify_buf)?;
-                                        if verify_buf.len() != tree.tokens.len() * vocabulary {
+                                        engines.verify_tree_into(&tree, &mut self.verify_buf)?;
+                                        if self.verify_buf.len() != tree.tokens.len() * vocabulary {
                                             return Err("Straydog engines verified the wrong number of tree logits".into());
                                         }
-                                        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
-                                        done.engine_drafted += tree_drafts;
-                                        sampling::accept_tree(&tree.tokens, &tree.children, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                                        (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + tree.tokens.len(), self.done.drafted + tree_drafts);
+                                        self.done.engine_drafted += tree_drafts;
+                                        sampling::accept_tree(&tree.tokens, &tree.children, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng)
                                     }
                                 } else if let Some(read_k) = fast_top_p_k {
                                     if let Some((top, totals)) = engines.verify_tree_top_p(&tree, read_k, sampling.temperature)? {
-                                        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
-                                        done.engine_drafted += tree_drafts;
-                                        if let Some(res) = sampling::try_accept_tree_top_p(&tree.tokens, &tree.children, &top, &totals, vocabulary, sampling, &mut generated, &mut rng) {
+                                        (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + tree.tokens.len(), self.done.drafted + tree_drafts);
+                                        self.done.engine_drafted += tree_drafts;
+                                        if let Some(res) = sampling::try_accept_tree_top_p(&tree.tokens, &tree.children, &top, &totals, vocabulary, sampling, &mut self.generated, &mut self.rng) {
                                             res
                                         } else {
                                             let rows_logits = engines.last_verify_logits()?;
                                             if rows_logits.len() != tree.tokens.len() * vocabulary {
                                                 return Err("Straydog engines verified the wrong number of tree logits".into());
                                             }
-                                            sampling::accept_tree(&tree.tokens, &tree.children, &rows_logits, vocabulary, sampling, &mut generated, &mut rng)
+                                            sampling::accept_tree(&tree.tokens, &tree.children, &rows_logits, vocabulary, sampling, &mut self.generated, &mut self.rng)
                                         }
                                     } else {
-                                        engines.verify_tree_into(&tree, &mut verify_buf)?;
-                                        if verify_buf.len() != tree.tokens.len() * vocabulary {
+                                        engines.verify_tree_into(&tree, &mut self.verify_buf)?;
+                                        if self.verify_buf.len() != tree.tokens.len() * vocabulary {
                                             return Err("Straydog engines verified the wrong number of tree logits".into());
                                         }
-                                        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
-                                        done.engine_drafted += tree_drafts;
-                                        sampling::accept_tree(&tree.tokens, &tree.children, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                                        (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + tree.tokens.len(), self.done.drafted + tree_drafts);
+                                        self.done.engine_drafted += tree_drafts;
+                                        sampling::accept_tree(&tree.tokens, &tree.children, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng)
                                     }
                                 } else {
-                                    engines.verify_tree_into(&tree, &mut verify_buf)?;
-                                    if verify_buf.len() != tree.tokens.len() * vocabulary {
+                                    engines.verify_tree_into(&tree, &mut self.verify_buf)?;
+                                    if self.verify_buf.len() != tree.tokens.len() * vocabulary {
                                         return Err("Straydog engines verified the wrong number of tree logits".into());
                                     }
-                                    (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
-                                    done.engine_drafted += tree_drafts;
-                                    sampling::accept_tree(&tree.tokens, &tree.children, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                                    (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + tree.tokens.len(), self.done.drafted + tree_drafts);
+                                    self.done.engine_drafted += tree_drafts;
+                                    sampling::accept_tree(&tree.tokens, &tree.children, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng)
                                 };
                                 let (mut kept, mut stop) = (accepted_tokens.len(), false);
                                 for (index, &draft) in accepted_tokens.iter().enumerate() {
-                                    if end.contains(&draft) {
+                                    if self.end.contains(&draft) {
                                         (kept, stop) = (index, true);
                                         break;
                                     }
                                     emit(draft);
-                                    done.emitted += 1;
-                                    if done.emitted == max_new || cancelled() {
+                                    self.done.emitted += 1;
+                                    if self.done.emitted == max_new || cancelled() {
                                         (kept, stop) = (index, true);
                                         break;
                                     }
                                 }
                                 engines.rewind_tree(&path[..1 + kept])?;
-                                done.accepted += kept;
-                                done.engine_accepted += kept;
-                                history.push(next);
+                                self.done.accepted += kept;
+                                self.done.engine_accepted += kept;
+                                history.push(self.next);
                                 history.extend_from_slice(&accepted_tokens[..kept]);
-                                ngrams.extend(&accepted_tokens[..kept]);
-                                Probe::passed(&mut probe, &accepted_tokens[..kept].iter().copied().chain([token]).collect::<Vec<_>>(), &mut done);
+                                self.ngrams.extend(&accepted_tokens[..kept]);
+                                Probe::passed(&mut self.probe, &accepted_tokens[..kept].iter().copied().chain([token]).collect::<Vec<_>>(), &mut self.done);
                                 if stop {
-                                    break;
+                                    return Ok(false);
                                 }
-                                mark(engines, history, &mut mark_at, &mut done)?;
-                                next = token;
-                                continue;
+                                mark(engines, history, &mut self.mark_at, &mut self.done)?;
+                                self.next = token;
+                                self.next_emitted = false;
+                                return Ok(true);
                             }
                         }
                     }
                     let sparse = if sampling.temperature > 0.0 && constraint.is_none() {
-                        let round_seed = (sparse_seeds.random() * (1u64 << 53) as f64) as u64;
-                        engines.draft_sparse(next, rows - 1, sampling, round_seed)?
+                        let round_seed = (self.sparse_seeds.random() * (1u64 << 53) as f64) as u64;
+                        engines.draft_sparse(self.next, rows - 1, sampling, round_seed)?
                     } else {
                         None
                     };
                     if let Some((mut tokens, mut dists)) = sparse {
-                        let most = (rows - 1).min(max_new - done.emitted);
+                        let most = (rows - 1).min(max_new - self.done.emitted);
                         tokens.truncate(most);
                         dists.truncate(most);
                         if tokens.iter().any(|&token| token as usize >= vocabulary) {
@@ -950,9 +1529,9 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                         }
                         (tokens, true)
                     } else {
-                        match engines.draft(next, rows - 1, draw_for(sampling, &mut draws))? {
+                        match engines.draft(self.next, rows - 1, draw_for(sampling, &mut self.draws))? {
                             Some(mut proposal) => {
-                                let most = (rows - 1).min(max_new - done.emitted);
+                                let most = (rows - 1).min(max_new - self.done.emitted);
                                 proposal.tokens.truncate(most);
                                 proposal.probabilities.truncate(most);
                                 if proposal.tokens.iter().any(|&token| token as usize >= vocabulary) {
@@ -962,7 +1541,7 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                                 (proposal.tokens, true)
                             }
                             None => {
-                                let width = lookup.unwrap_or_else(|| policy.width(matched)).min(proposal.len()).min(max_new - done.emitted);
+                                let width = lookup.unwrap_or_else(|| self.policy.width(matched)).min(proposal.len()).min(max_new - self.done.emitted);
                                 (proposal[..width].to_vec(), false)
                             }
                         }
@@ -983,39 +1562,39 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
         if drafts.is_empty() {
             let picked = if constraint.is_none() {
                 if !sampling.needs_logits() {
-                    if let Some(top) = engines.forward_top(&[next], 1)? {
+                    if let Some(top) = engines.forward_top(&[self.next], 1)? {
                         if let Some(&(logit, tok)) = top.first() {
                             if logit.is_finite() && (tok as usize) < vocabulary {
                                 Some(tok)
                             } else {
                                 let logits = engines.last_verify_logits()?;
-                                Some(pick(&logits, sampling, &generated, &mut rng, &mut constraint)?)
+                                Some(pick(&logits, sampling, &self.generated, &mut self.rng, &mut constraint)?)
                             }
                         } else {
                             let logits = engines.last_verify_logits()?;
-                            Some(pick(&logits, sampling, &generated, &mut rng, &mut constraint)?)
+                            Some(pick(&logits, sampling, &self.generated, &mut self.rng, &mut constraint)?)
                         }
                     } else {
                         None
                     }
                 } else if let Some(read_k) = sampling.target_read_top() {
-                    if let Some(top) = engines.forward_top(&[next], read_k)? {
-                        if let Some((_, tok)) = sampling::try_accept_top(&[], &[top], vocabulary, sampling, &mut generated, &mut rng) {
+                    if let Some(top) = engines.forward_top(&[self.next], read_k)? {
+                        if let Some((_, tok)) = sampling::try_accept_top(&[], &[top], vocabulary, sampling, &mut self.generated, &mut self.rng) {
                             Some(tok)
                         } else {
                             let logits = engines.last_verify_logits()?;
-                            Some(pick(&logits, sampling, &generated, &mut rng, &mut constraint)?)
+                            Some(pick(&logits, sampling, &self.generated, &mut self.rng, &mut constraint)?)
                         }
                     } else {
                         None
                     }
                 } else if let Some(read_k) = sampling.target_read_top_p() {
-                    if let Some((top, total)) = engines.forward_top_p(&[next], read_k, sampling.temperature)? {
-                        if let Some((_, tok)) = sampling::try_accept_top_p(&[], &[top], &[total], vocabulary, sampling, &mut generated, &mut rng) {
+                    if let Some((top, total)) = engines.forward_top_p(&[self.next], read_k, sampling.temperature)? {
+                        if let Some((_, tok)) = sampling::try_accept_top_p(&[], &[top], &[total], vocabulary, sampling, &mut self.generated, &mut self.rng) {
                             Some(tok)
                         } else {
                             let logits = engines.last_verify_logits()?;
-                            Some(pick(&logits, sampling, &generated, &mut rng, &mut constraint)?)
+                            Some(pick(&logits, sampling, &self.generated, &mut self.rng, &mut constraint)?)
                         }
                     } else {
                         None
@@ -1028,24 +1607,25 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
             };
             let chosen = match picked {
                 Some(tok) => {
-                    history.push(next);
-                    (done.passes, done.fed) = (done.passes + 1, done.fed + 1);
-                    mark(engines, history, &mut mark_at, &mut done)?;
+                    history.push(self.next);
+                    (self.done.passes, self.done.fed) = (self.done.passes + 1, self.done.fed + 1);
+                    mark(engines, history, &mut self.mark_at, &mut self.done)?;
                     tok
                 }
                 None => {
-                    let logits = engines.forward(&[next])?;
-                    history.push(next);
-                    (done.passes, done.fed) = (done.passes + 1, done.fed + 1);
-                    mark(engines, history, &mut mark_at, &mut done)?;
-                    pick(&logits, sampling, &generated, &mut rng, &mut constraint)?
+                    let logits = engines.forward(&[self.next])?;
+                    history.push(self.next);
+                    (self.done.passes, self.done.fed) = (self.done.passes + 1, self.done.fed + 1);
+                    mark(engines, history, &mut self.mark_at, &mut self.done)?;
+                    pick(&logits, sampling, &self.generated, &mut self.rng, &mut constraint)?
                 }
             };
-            next = chosen;
-            Probe::passed(&mut probe, &[next], &mut done);
-            continue;
+            self.next = chosen;
+            self.next_emitted = false;
+            Probe::passed(&mut self.probe, &[self.next], &mut self.done);
+            return Ok(true);
         }
-        let fed: Vec<u32> = std::iter::once(next).chain(drafts.iter().copied()).collect();
+        let fed: Vec<u32> = std::iter::once(self.next).chain(drafts.iter().copied()).collect();
         let fast_top_k = if probabilities.is_empty() && constraint.is_none() {
             if !sampling.needs_logits() {
                 Some(1usize)
@@ -1062,8 +1642,8 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
         };
         let (accepted, token) = if let Some(read_k) = fast_top_k {
             if let Some(top) = engines.verify_top(&fed, read_k)? {
-                (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
-                if engine_draft { done.engine_drafted += drafts.len(); }
+                (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + fed.len(), self.done.drafted + drafts.len());
+                if engine_draft { self.done.engine_drafted += drafts.len(); }
                 let resolved = if !sampling.needs_logits() {
                     if top.len() == fed.len()
                         && top.iter().all(|r| !r.is_empty() && r[0].0.is_finite() && (r[0].1 as usize) < vocabulary)
@@ -1076,16 +1656,16 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                                 tok = top[index][0].1;
                                 break;
                             }
-                            generated.insert(*draft);
+                            self.generated.insert(*draft);
                         }
                         Some((acc, tok))
                     } else {
                         None
                     }
                 } else if !sparse_proposals.is_empty() {
-                    sampling::try_accept_top_sparse(&drafts, &sparse_proposals, &top, vocabulary, sampling, &mut generated, &mut rng)
+                    sampling::try_accept_top_sparse(&drafts, &sparse_proposals, &top, vocabulary, sampling, &mut self.generated, &mut self.rng)
                 } else {
-                    sampling::try_accept_top(&drafts, &top, vocabulary, sampling, &mut generated, &mut rng)
+                    sampling::try_accept_top(&drafts, &top, vocabulary, sampling, &mut self.generated, &mut self.rng)
                 };
                 if let Some(pair) = resolved {
                     pair
@@ -1095,10 +1675,10 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                         return Err("Straydog engines verified the wrong number of logits".into());
                     }
                     if !sparse_proposals.is_empty() {
-                        sampling::accept_sparse(&drafts, &sparse_proposals, &rows_logits, vocabulary, sampling, &mut generated, &mut rng)
+                        sampling::accept_sparse(&drafts, &sparse_proposals, &rows_logits, vocabulary, sampling, &mut self.generated, &mut self.rng)
                     } else {
-                        let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
-                        let pair = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut generated, &mut rng);
+                        let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut self.row, failure: None };
+                        let pair = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut self.generated, &mut self.rng);
                         if let Some(error) = drawn.failure {
                             return Err(error);
                         }
@@ -1106,17 +1686,17 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                     }
                 }
             } else {
-                engines.verify_into(&fed, &mut verify_buf)?;
-                if verify_buf.len() != fed.len() * vocabulary {
+                engines.verify_into(&fed, &mut self.verify_buf)?;
+                if self.verify_buf.len() != fed.len() * vocabulary {
                     return Err("Straydog engines verified the wrong number of logits".into());
                 }
-                (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
-                if engine_draft { done.engine_drafted += drafts.len(); }
+                (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + fed.len(), self.done.drafted + drafts.len());
+                if engine_draft { self.done.engine_drafted += drafts.len(); }
                 if !sparse_proposals.is_empty() {
-                    sampling::accept_sparse(&drafts, &sparse_proposals, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                    sampling::accept_sparse(&drafts, &sparse_proposals, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng)
                 } else {
-                    let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
-                    let pair = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
+                    let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut self.row, failure: None };
+                    let pair = sampling::accept_drawn(&drafts, &mut drawn, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng);
                     if let Some(error) = drawn.failure {
                         return Err(error);
                     }
@@ -1125,12 +1705,12 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
             }
         } else if let Some(read_k) = fast_top_p_k {
             if let Some((top, totals)) = engines.verify_top_p(&fed, read_k, sampling.temperature)? {
-                (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
-                if engine_draft { done.engine_drafted += drafts.len(); }
+                (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + fed.len(), self.done.drafted + drafts.len());
+                if engine_draft { self.done.engine_drafted += drafts.len(); }
                 let resolved = if !sparse_proposals.is_empty() {
-                    sampling::try_accept_top_p_sparse(&drafts, &sparse_proposals, &top, &totals, vocabulary, sampling, &mut generated, &mut rng)
+                    sampling::try_accept_top_p_sparse(&drafts, &sparse_proposals, &top, &totals, vocabulary, sampling, &mut self.generated, &mut self.rng)
                 } else {
-                    sampling::try_accept_top_p(&drafts, &top, &totals, vocabulary, sampling, &mut generated, &mut rng)
+                    sampling::try_accept_top_p(&drafts, &top, &totals, vocabulary, sampling, &mut self.generated, &mut self.rng)
                 };
                 if let Some(pair) = resolved {
                     pair
@@ -1140,10 +1720,10 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                         return Err("Straydog engines verified the wrong number of logits".into());
                     }
                     if !sparse_proposals.is_empty() {
-                        sampling::accept_sparse(&drafts, &sparse_proposals, &rows_logits, vocabulary, sampling, &mut generated, &mut rng)
+                        sampling::accept_sparse(&drafts, &sparse_proposals, &rows_logits, vocabulary, sampling, &mut self.generated, &mut self.rng)
                     } else {
-                        let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
-                        let pair = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut generated, &mut rng);
+                        let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut self.row, failure: None };
+                        let pair = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut self.generated, &mut self.rng);
                         if let Some(error) = drawn.failure {
                             return Err(error);
                         }
@@ -1151,17 +1731,17 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                     }
                 }
             } else {
-                engines.verify_into(&fed, &mut verify_buf)?;
-                if verify_buf.len() != fed.len() * vocabulary {
+                engines.verify_into(&fed, &mut self.verify_buf)?;
+                if self.verify_buf.len() != fed.len() * vocabulary {
                     return Err("Straydog engines verified the wrong number of logits".into());
                 }
-                (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
-                if engine_draft { done.engine_drafted += drafts.len(); }
+                (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + fed.len(), self.done.drafted + drafts.len());
+                if engine_draft { self.done.engine_drafted += drafts.len(); }
                 if !sparse_proposals.is_empty() {
-                    sampling::accept_sparse(&drafts, &sparse_proposals, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                    sampling::accept_sparse(&drafts, &sparse_proposals, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng)
                 } else {
-                    let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
-                    let pair = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
+                    let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut self.row, failure: None };
+                    let pair = sampling::accept_drawn(&drafts, &mut drawn, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng);
                     if let Some(error) = drawn.failure {
                         return Err(error);
                     }
@@ -1169,61 +1749,83 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                 }
             }
         } else {
-            engines.verify_into(&fed, &mut verify_buf)?;
-            if verify_buf.len() != fed.len() * vocabulary {
+            engines.verify_into(&fed, &mut self.verify_buf)?;
+            if self.verify_buf.len() != fed.len() * vocabulary {
                 return Err("Straydog engines verified the wrong number of logits".into());
             }
-            (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
-            if engine_draft { done.engine_drafted += drafts.len(); }
+            (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + fed.len(), self.done.drafted + drafts.len());
+            if engine_draft { self.done.engine_drafted += drafts.len(); }
             if let Some(held) = constraint.as_deref() {
-                held.mask_rows(&mut verify_buf, vocabulary, &drafts);
+                held.mask_rows(&mut self.verify_buf, vocabulary, &drafts);
             }
             let (accepted, token) = if !sparse_proposals.is_empty() {
-                sampling::accept_sparse(&drafts, &sparse_proposals, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                sampling::accept_sparse(&drafts, &sparse_proposals, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng)
             } else {
-                let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
-                let pair = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
+                let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut self.row, failure: None };
+                let pair = sampling::accept_drawn(&drafts, &mut drawn, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng);
                 if let Some(error) = drawn.failure {
                     return Err(error);
                 }
                 pair
             };
             let token = match constraint.as_deref_mut() {
-                Some(held) => held.settle(&drafts[..accepted], token, &verify_buf[accepted * vocabulary..(accepted + 1) * vocabulary], sampling, &generated, &mut rng)?,
+                Some(held) => held.settle(&drafts[..accepted], token, &self.verify_buf[accepted * vocabulary..(accepted + 1) * vocabulary], sampling, &self.generated, &mut self.rng)?,
                 None => token,
             };
             (accepted, token)
         };
-        if !engine_draft { policy.record(drafts.len(), accepted); }
+        if !engine_draft { self.policy.record(drafts.len(), accepted); }
         // The accepted drafts go out in order: an end token among them ends the reply unsent, the
         // last token allowed ends it sent; either is left out of the state, as without drafts.
         let (mut kept, mut stop) = (accepted, false);
         for (index, &draft) in drafts[..accepted].iter().enumerate() {
-            if end.contains(&draft) {
+            if self.end.contains(&draft) {
                 (kept, stop) = (index, true);
                 break;
             }
             emit(draft);
-            done.emitted += 1;
-            if done.emitted == max_new || cancelled() {
+            self.done.emitted += 1;
+            if self.done.emitted == max_new || cancelled() {
                 (kept, stop) = (index, true);
                 break;
             }
         }
         engines.rewind(1 + kept)?;
-        done.accepted += kept;
-        if engine_draft { done.engine_accepted += kept; }
-        history.push(next);
+        self.done.accepted += kept;
+        if engine_draft { self.done.engine_accepted += kept; }
+        history.push(self.next);
         history.extend_from_slice(&drafts[..kept]);
-        ngrams.extend(&drafts[..kept]);
-        Probe::passed(&mut probe, &drafts[..kept].iter().copied().chain([token]).collect::<Vec<_>>(), &mut done);
+        self.ngrams.extend(&drafts[..kept]);
+        Probe::passed(&mut self.probe, &drafts[..kept].iter().copied().chain([token]).collect::<Vec<_>>(), &mut self.done);
         if stop {
-            break;
+            return Ok(false);
         }
-        mark(engines, history, &mut mark_at, &mut done)?;
-        next = token;
+        mark(engines, history, &mut self.mark_at, &mut self.done)?;
+        self.next = token;
+        self.next_emitted = false;
+        Ok(true)
     }
-    Ok(done)
+
+    fn into_decoded(self) -> Decoded {
+        self.done
+    }
+}
+
+/// Sample from `logits` (after the held sequence, `history`) and continue it: up to `max_new`
+/// tokens, each to `emit`; an end token ends the reply unsent. With engines that verify drafts,
+/// each token is fed with engine drafts, else prompt-lookup drafts (drafts::Ngrams), in one pass;
+/// the drafts the target distribution accepts (sampling::accept: exact for any sampling) are
+/// emitted after it and kept, the rest rewound. A `constraint` keeps them where it takes any token
+/// ([`Constraint::takes_drafts`]: one that only suppresses, a reasoning, a forced call past its
+/// opening), masking the rows they are accepted on; elsewhere it chooses every token itself.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>, vocabulary: usize, end: &[u32], max_new: usize,
+                      sampling: &Sampling, seed: u64, cancelled: &dyn Fn() -> bool, emit: &mut dyn FnMut(u32),
+                      mut constraint: Option<&mut Constraint>) -> Result<Decoded, String> {
+    let mut state = DecodeState::new(engines, history, &logits, vocabulary, end, max_new, sampling, seed, constraint.as_deref_mut())?;
+    while state.step_round(engines, history, cancelled, emit, constraint.as_deref_mut())? {}
+    Ok(state.into_decoded())
 }
 
 /// Between two passes of a reply: a mark of the sequence where it has grown [`MARK_EVERY`] tokens past the last (or past the
@@ -1247,14 +1849,306 @@ fn mark<E: Engines>(engines: &mut E, history: &[u32], mark_at: &mut usize, done:
 
 impl<E: Engines> Session<E> {
     pub fn new(placed: Placed<E>) -> Session<E> {
+        let routed = (overview::routed_layers(placed.files.tensor_bytes().map(|(name, _)| name)), placed.experts);
+        let total_slots = placed.engines.total_slots().max(1);
+        let now = Instant::now();
+        let slots = (0..total_slots)
+            .map(|_| SlotMeta {
+                history: Vec::new(),
+                marks: Vec::new(),
+                status: SlotStatus::Free,
+                last_used: now,
+                planned_tokens: 0,
+            })
+            .collect();
         Session {
+            routed,
             engines: placed.engines, files: placed.files, vocabulary: placed.vocabulary,
             context: placed.context, batch: placed.batch, history: Vec::new(), end: placed.end, turn_start: placed.turn_start,
             capture_turns: true,
-            root_end: placed.root_end, checkpoints: Vec::new(), marks: Vec::new(), agreed: 0, card: placed.card,
+            root_end: placed.root_end, checkpoints: Vec::new(), marks: Vec::new(),
+            slots, active_slot: 0, last_kept_slot: None, combined_single: false,
+            agreed: 0, card: placed.card,
             placement: placed.placement, state_bytes: placed.state_bytes, load_seconds: placed.load_seconds,
             last_metrics: Map::new(), prompt_logits: None, warmth: Warm::new(placed.layers, placed.experts),
         }
+    }
+
+    pub fn total_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn slot_layout(&self) -> SlotLayout {
+        self.engines.slot_layout()
+    }
+
+    /// Maximum usable context length for one S1 slot (`self.context` unless `FixedSplit` and not combined).
+    pub fn slot_context(&self) -> usize {
+        let sc = self.engines.slot_context();
+        if sc > 0 && !self.combined_single { sc.min(self.context) } else { self.context }
+    }
+
+    /// Split-mode per-slot context limit independent of whether `combined_single` is currently active (P1-2).
+    pub fn split_slot_context(&self) -> usize {
+        if self.engines.slot_layout() == SlotLayout::FixedSplit {
+            let sc = self.engines.slot_context();
+            if sc > 0 { sc.min(self.context) } else { self.context }
+        } else {
+            self.context
+        }
+    }
+
+    /// Permanently downgrade a multi-slot session back to `Single` (e.g. if startup warmup OOMs, P1-5).
+    pub fn downgrade_to_single(&mut self) -> Result<(), String> {
+        self.engines.downgrade_to_single()?;
+        self.slots.truncate(1);
+        if self.slots.is_empty() {
+            self.slots.push(SlotMeta {
+                history: Vec::new(),
+                marks: Vec::new(),
+                status: SlotStatus::Free,
+                last_used: Instant::now(),
+                planned_tokens: 0,
+            });
+        }
+        self.slots[0].status = SlotStatus::Free;
+        self.slots[0].history.clear();
+        self.slots[0].marks.clear();
+        self.slots[0].planned_tokens = 0;
+        self.active_slot = 0;
+        self.combined_single = false;
+        self.last_kept_slot = None;
+        self.history.clear();
+        self.marks.clear();
+        self.placement["total_slots"] = serde_json::json!(1);
+        self.placement["slot_layout"] = serde_json::json!(SlotLayout::Single.as_str());
+        self.placement["slot_context"] = serde_json::json!(self.context);
+        Ok(())
+    }
+
+    pub fn active_slot(&self) -> usize {
+        self.active_slot
+    }
+
+    pub fn is_combined_single(&self) -> bool {
+        self.combined_single
+    }
+
+    /// Hint whether the engine should hold its prefill arena across interleaved decode quantums (Design §7.2).
+    pub fn set_hold_prefill_arena(&mut self, hold: bool) -> Result<(), String> {
+        self.engines.set_hold_prefill_arena(hold)
+    }
+
+    /// Tokens held by S1 slot `slot` without switching engines.
+    pub fn held_slot(&self, slot: usize) -> &[u32] {
+        if slot == self.active_slot {
+            &self.history
+        } else {
+            self.slots.get(slot).map_or(&[], |s| s.history.as_slice())
+        }
+    }
+
+    /// Switch the active S1 slot to `target`. Strictly no-op when `target == self.active_slot`
+    /// (`N == 1` fast path pays zero overhead).
+    pub fn switch_slot(&mut self, target: usize) -> Result<(), String> {
+        if target >= self.slots.len() {
+            return Err(format!("invalid S1 slot {target} (total {})", self.slots.len()));
+        }
+        if target == self.active_slot {
+            return Ok(());
+        }
+        let prev = self.active_slot;
+        std::mem::swap(&mut self.history, &mut self.slots[prev].history);
+        std::mem::swap(&mut self.marks, &mut self.slots[prev].marks);
+        if let Err(err) = self.engines.select_slot(target) {
+            // Restore previous mapping before propagating error.
+            std::mem::swap(&mut self.history, &mut self.slots[prev].history);
+            std::mem::swap(&mut self.marks, &mut self.slots[prev].marks);
+            return Err(err);
+        }
+        self.engines.note_slot_switch();
+        self.active_slot = target;
+        std::mem::swap(&mut self.history, &mut self.slots[target].history);
+        std::mem::swap(&mut self.marks, &mut self.slots[target].marks);
+        Ok(())
+    }
+
+    /// Reset only the currently active S1 slot without touching any other slot.
+    pub fn reset_active_slot(&mut self) {
+        self.history.clear();
+        self.marks.clear();
+        if let Some(meta) = self.slots.get_mut(self.active_slot) {
+            meta.planned_tokens = 0;
+        }
+        self.engines.reset_slot(self.active_slot);
+    }
+
+    /// Reset S1 slot `slot` and mark it `Free` without affecting other slots.
+    pub fn reset_slot(&mut self, slot: usize) {
+        if slot >= self.slots.len() {
+            return;
+        }
+        if slot == self.active_slot {
+            self.history.clear();
+            self.marks.clear();
+        } else {
+            self.slots[slot].history.clear();
+            self.slots[slot].marks.clear();
+        }
+        self.slots[slot].status = SlotStatus::Free;
+        self.slots[slot].planned_tokens = 0;
+        if self.last_kept_slot == Some(slot) {
+            self.last_kept_slot = None;
+        }
+        self.engines.reset_slot(slot);
+    }
+
+    /// Release S1 slot `slot` to `Free`, completing pending checkpoints and returning lent KV regions.
+    pub fn release_slot(&mut self, slot: usize) -> Result<(), String> {
+        if slot >= self.slots.len() {
+            return Ok(());
+        }
+        if slot == self.active_slot {
+            self.history.clear();
+            self.marks.clear();
+        } else {
+            self.slots[slot].history.clear();
+            self.slots[slot].marks.clear();
+        }
+        self.slots[slot].status = SlotStatus::Free;
+        self.slots[slot].planned_tokens = 0;
+        if self.last_kept_slot == Some(slot) {
+            self.last_kept_slot = None;
+        }
+        self.engines.release_slot(slot)
+    }
+
+    /// Non-destructively pick the best available S1 slot for a prompt of `prompt` tokens (Phase B):
+    /// 1. `Kept` slot that genuinely continues the same conversation (full held match, or >=64 tokens
+    ///    and >=50% of held prefix) — so a 1-token BOS / shared system prompt does not clobber another
+    ///    conversation when a `Free` slot is available (Design §3.4, P1-1),
+    /// 2. First `Free` slot,
+    /// 3. Longest-prefix-matching `Kept` slot (> 0),
+    /// 4. Least-recently-used `Kept` slot (preferring non-`last_kept_slot`),
+    /// 5. `None` when all slots are currently `Active`.
+    pub fn peek_slot_for_prompt(&self, prompt: &[u32]) -> Option<usize> {
+        let views: Vec<(SlotStatus, &[u32], Instant)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(idx, meta)| (meta.status, self.held_slot(idx), meta.last_used))
+            .collect();
+        pick_slot_candidate(&views, self.last_kept_slot, prompt)
+    }
+
+    /// Acquire an S1 slot for execution (`Free` / `Kept` -> `Active`), returning `Ok(None)` if
+    /// all slots are currently `Active`.
+    pub fn acquire_slot(&mut self, prompt: &[u32]) -> Result<Option<usize>, String> {
+        let Some(slot) = self.peek_slot_for_prompt(prompt) else {
+            return Ok(None);
+        };
+        if self.slots[slot].status == SlotStatus::Active {
+            return Ok(None);
+        }
+        if self.slots[slot].status == SlotStatus::Kept {
+            let held = self.held_slot(slot);
+            let common = held.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+            if common == 0 {
+                // Reclaiming a Kept slot for an unrelated conversation: release lent KV cleanly.
+                self.release_slot(slot)?;
+            }
+        }
+        self.slots[slot].status = SlotStatus::Active;
+        self.slots[slot].last_used = Instant::now();
+        Ok(Some(slot))
+    }
+
+    /// Transition an `Active` S1 slot upon task completion (`keep = true` -> `Kept`, `false` -> `Free`).
+    pub fn finish_slot(&mut self, slot: usize, keep: bool) -> Result<(), String> {
+        if slot >= self.slots.len() {
+            return Ok(());
+        }
+        self.slots[slot].planned_tokens = 0;
+        if keep {
+            self.slots[slot].status = SlotStatus::Kept;
+            self.slots[slot].last_used = Instant::now();
+            self.last_kept_slot = Some(slot);
+            Ok(())
+        } else {
+            self.release_slot(slot)
+        }
+    }
+
+    /// Enter temporary combined single-request mode for a `FixedSplit` prompt longer than `slot_context`
+    /// (Design §3.3 (B): evicts/resets all slots before switching so `lineage`/`prefix_intact` stay sound).
+    pub fn enter_combined_single(&mut self) -> Result<(), String> {
+        if self.combined_single {
+            return Ok(());
+        }
+        for s in 0..self.slots.len() {
+            self.release_slot(s)?;
+        }
+        self.switch_slot(0)?;
+        self.engines.set_combined_single(true)?;
+        self.combined_single = true;
+        Ok(())
+    }
+
+    /// Exit temporary combined single-request mode and return to `FixedSplit`.
+    pub fn exit_combined_single(&mut self) -> Result<(), String> {
+        if !self.combined_single {
+            return Ok(());
+        }
+        for s in 0..self.slots.len() {
+            self.release_slot(s)?;
+        }
+        self.engines.set_combined_single(false)?;
+        self.combined_single = false;
+        Ok(())
+    }
+
+    /// Run architecture admission control (`vram_experts`, post-pin `residency_ratio`, and `auto` 2%
+    /// `Kept` cap excluding `last_kept_slot`), releasing any flagged unprotected `Kept` slot.
+    pub fn enforce_admission(&mut self, expected_new_tokens: usize) -> AdmissionState {
+        let active: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.status == SlotStatus::Active)
+            .map(|(i, _)| i)
+            .collect();
+        // Sort Kept slots in LRU order (oldest first) so admission eviction follows Design §3.4.
+        let mut kept_pairs: Vec<(usize, Instant)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.status == SlotStatus::Kept)
+            .map(|(i, m)| (i, m.last_used))
+            .collect();
+        kept_pairs.sort_by_key(|&(_, ts)| ts);
+        let kept: Vec<usize> = kept_pairs.into_iter().map(|(i, _)| i).collect();
+        let protected = self
+            .last_kept_slot
+            .filter(|&s| self.slots.get(s).is_some_and(|m| m.status == SlotStatus::Kept));
+        // Include remaining un-fed prefill tokens of all Active slots so admission never
+        // undercounts a long prefill paused at a pass boundary (Phase 3 P1-1).
+        let pending_prefill: usize = active
+            .iter()
+            .map(|&s| self.slots[s].planned_tokens.saturating_sub(self.held_slot(s).len()))
+            .sum();
+        let mut state = self.engines.admission_check(
+            &active,
+            &kept,
+            protected,
+            expected_new_tokens.saturating_add(pending_prefill),
+        );
+        if let Some(evict) = state.evict_kept_slot {
+            if self.slots.get(evict).is_some_and(|m| m.status == SlotStatus::Kept) {
+                let _ = self.release_slot(evict);
+                state.evict_kept_slot = None;
+            }
+        }
+        state
     }
 
     pub fn vocabulary(&self) -> usize {
@@ -1295,10 +2189,16 @@ impl<E: Engines> Session<E> {
         self.files
     }
 
-    /// Forget the sequence (warm experts stay).
+    /// Forget every S1 slot's sequence (warm experts stay).
     pub fn reset(&mut self) {
         self.history.clear();
         self.marks.clear();
+        for slot in &mut self.slots {
+            slot.history.clear();
+            slot.marks.clear();
+            slot.status = SlotStatus::Free;
+        }
+        self.last_kept_slot = None;
         self.engines.reset();
     }
 
@@ -1316,9 +2216,26 @@ impl<E: Engines> Session<E> {
         Ok(info)
     }
 
-    /// [`feed`] the held sequence.
-    fn feed(&mut self, tokens: &[u32], cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(usize)) -> Result<Option<Vec<f32>>, String> {
-        feed(&mut self.engines, &mut self.history, self.batch, tokens, cancelled, progress)
+    /// What the dashboard shows of the model beside its speed ([`crate::overview`]): what its memory holds and where its experts are now, and
+    /// with `built` how it is built, which does not change. A part that cannot be told is null; no request fails for it.
+    pub fn overview(&self, built: bool) -> Value {
+        let mut host = self.engines.host_held();
+        host.push((ledger::STATE, (0..self.engines.checkpoints()).filter(|&slot| self.engines.holds(slot))
+            .map(|slot| self.engines.checkpoint_bytes(slot)).sum()));
+        let mut held: Result<Vec<_>, String> = self.engines.gpus().into_iter().map(Backend::held).collect();
+        for (held, lent) in held.iter_mut().flatten().zip(self.engines.lent()) {
+            lent.into_iter().for_each(|(part, bytes)| held.lend(part, bytes));
+        }
+        let (layers, experts) = &self.routed;
+        let placed = if layers.is_empty() || *experts == 0 { Default::default() } else {
+            overview::stored(layers, *experts, &self.engines.shown_experts(), &self.engines.shown_uses())
+        };
+        let mut shown = json!({"memory": held.map_or(Value::Null, |held| overview::memory(&held, &host)), "experts": overview::experts(&placed)});
+        if built {
+            shown["structure"] = self.files.structure();
+            shown["layers"] = self.engines.shown_layers();
+        }
+        shown
     }
 
     /// Continue the held sequence over `tokens` (or start anew when they do not extend it) and
@@ -1357,14 +2274,944 @@ impl<E: Engines> Session<E> {
             other => other,
         }
     }
+}
 
+/// Completed prefill telemetry captured once prefill finishes and retained across decode yields.
+struct PrefillSummary {
+    total: usize,
+    reused: usize,
+    resumed_from: &'static str,
+    agreed: usize,
+    resume_seconds: f64,
+    checkpoint_seconds: f64,
+    made_root: Option<usize>,
+    root_digest: Option<String>,
+    prefill_seconds: f64,
+    prefill_vram: u64,
+    prefill_host: u64,
+    prefill_drive: u64,
+    prefill_drive_bytes: u64,
+    prefill_tail: Value,
+    prefill_profile: Map<String, Value>,
+    prefill_store: Value,
+}
+
+/// Per-session decode telemetry accumulated across [`SessionTask::step`] quanta so engine-wide
+/// destructive counters (`take_draft_stats`, `take_profile`, `counts`) never mix across sessions.
+#[derive(Default)]
+struct DecodeAccum {
+    decode_seconds: f64,
+    ttft: Option<f64>,
+    vram_hits: u64,
+    host_hits: u64,
+    drive_reads: u64,
+    cpu_routes: u64,
+    decode_profile: std::collections::BTreeMap<String, f64>,
+    draft_stats: Option<(usize, Vec<usize>, f64)>,
+}
+
+impl DecodeAccum {
+    fn add_profile(&mut self, phases: Vec<(&'static str, f64)>) {
+        for (phase, seconds) in phases {
+            *self.decode_profile.entry(phase.to_string()).or_insert(0.0) += seconds;
+        }
+    }
+
+    fn add_draft_stats(&mut self, stats: Option<(usize, Vec<usize>, f64)>) {
+        let Some((runs, widths, draft_ms)) = stats else { return };
+        match &mut self.draft_stats {
+            Some((total_runs, total_widths, total_ms)) => {
+                *total_runs += runs;
+                if total_widths.len() < widths.len() {
+                    total_widths.resize(widths.len(), 0);
+                }
+                for (dst, src) in total_widths.iter_mut().zip(widths) {
+                    *dst += src;
+                }
+                *total_ms += draft_ms;
+            }
+            None => self.draft_stats = Some((runs, widths, draft_ms)),
+        }
+    }
+}
+
+enum TaskStage {
+    Prefill(PrefillState),
+    DecodeInit(Vec<f32>),
+    Decode(DecodeState),
+    Done,
+}
+
+/// Resumable single-attempt generation state machine driving [`Session`] across safe pass boundaries.
+pub struct SessionTask {
+    slot: usize,
+    started: Instant,
+    max_new: usize,
+    sampling: Sampling,
+    seed: u64,
+    prefill: Option<PrefillSummary>,
+    decode: DecodeAccum,
+    metrics: Option<Map<String, Value>>,
+    stage: TaskStage,
+}
+
+impl SessionTask {
+    /// S1 VRAM slot bound to this task.
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// Number of cached/reused prompt tokens already held before prefill begins on this task.
+    pub fn prefill_cached(&self) -> usize {
+        match &self.stage {
+            TaskStage::Prefill(prefill) => prefill.reused,
+            _ => self.prefill.as_ref().map_or(0, |summary| summary.reused),
+        }
+    }
+
+    /// Take the completed request's per-session metrics map (isolated from other concurrent tasks).
+    pub fn take_metrics(&mut self) -> Map<String, Value> {
+        self.metrics.take().unwrap_or_default()
+    }
+
+    /// Current execution phase (`None` once finished).
+    pub fn phase(&self) -> Option<StepPhase> {
+        match self.stage {
+            TaskStage::Prefill(_) => Some(StepPhase::Prefill),
+            TaskStage::DecodeInit(_) | TaskStage::Decode(_) => Some(StepPhase::Decode),
+            TaskStage::Done => None,
+        }
+    }
+
+    /// Advance this task by at most `budget`, always returning at a safe pass boundary.
     #[allow(clippy::too_many_arguments)]
-    fn generate_once(&mut self, tokens: &[u32], max_new: usize, sampling: &Sampling, seed: u64, cancelled: &dyn Fn() -> bool,
-                     progress: &mut dyn FnMut(usize, usize), emit: &mut dyn FnMut(u32), constraint: Option<&mut Constraint>)
-                     -> Result<(), String> {
+    pub fn step<E: Engines>(
+        &mut self,
+        session: &mut Session<E>,
+        budget: StepBudget,
+        cancelled: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(usize, usize),
+        emit: &mut dyn FnMut(u32),
+        mut constraint: Option<&mut Constraint>,
+    ) -> Result<StepOutcome, String> {
+        session.switch_slot(self.slot)?;
+        let mut passes_used = 0usize;
+        let mut tokens_emitted = 0usize;
+        let prefill_pass_limit = match budget {
+            StepBudget::Passes(limit) => Some(limit.max(1)),
+            StepBudget::Slice { prefill_passes, .. } => Some(prefill_passes.max(1)),
+            _ => None,
+        };
+        let decode_pass_limit = match budget {
+            StepBudget::Passes(limit) => Some(limit.max(1)),
+            _ => None,
+        };
+        let token_limit = match budget {
+            StepBudget::Tokens(limit) => Some(limit.max(1)),
+            StepBudget::Slice { decode_tokens, .. } => (decode_tokens > 0).then_some(decode_tokens),
+            _ => None,
+        };
+        let yield_before_decode = matches!(budget, StepBudget::Slice { decode_tokens: 0, .. });
+
+        loop {
+            match std::mem::replace(&mut self.stage, TaskStage::Done) {
+                TaskStage::Prefill(mut prefill) => {
+                    let pass_began = Instant::now();
+                    let (hits_before, host_before, drive_before) = session.engines.counts();
+                    let drive_bytes_before = session.engines.drive_bytes();
+                    let store_before = session.engines.store_counts();
+                    drop(session.engines.take_profile());
+                    let step = match prefill.step_pass(session, cancelled, progress) {
+                        Ok(step) => step,
+                        Err(err) => {
+                            // Drain destructive engine counters so failed prefill telemetry cannot leak into the next task (P2-6).
+                            drop(session.engines.take_profile());
+                            drop(session.engines.take_draft_stats());
+                            return Err(err);
+                        }
+                    };
+                    let pass_secs = pass_began.elapsed().as_secs_f64();
+                    let (hits_after, host_after, drive_after) = session.engines.counts();
+                    let d_vram = hits_after.saturating_sub(hits_before);
+                    let d_host = host_after.saturating_sub(host_before);
+                    let d_drive = drive_after.saturating_sub(drive_before);
+                    let d_drive_bytes = session.engines.drive_bytes().saturating_sub(drive_bytes_before);
+                    prefill.prefill_seconds += pass_secs;
+                    prefill.vram_hits += d_vram;
+                    prefill.host_hits += d_host;
+                    prefill.drive_reads += d_drive;
+                    prefill.drive_bytes += d_drive_bytes;
+                    for (phase, secs) in session.engines.take_profile() {
+                        *prefill.profile.entry(phase.to_string()).or_insert(0.0) += secs;
+                    }
+                    if let (Some(before), Some(after)) = (store_before, session.engines.store_counts()) {
+                        let acc = prefill.store.get_or_insert_with(Default::default);
+                        acc.writebacks += after.writebacks.saturating_sub(before.writebacks);
+                        acc.host_drops += after.host_drops.saturating_sub(before.host_drops);
+                        acc.host_drops_short += after.host_drops_short.saturating_sub(before.host_drops_short);
+                        acc.prefetched += after.prefetched.saturating_sub(before.prefetched);
+                        acc.prefetch_unused += after.prefetch_unused.saturating_sub(before.prefetch_unused);
+                        acc.wait_seconds += (after.wait_seconds - before.wait_seconds).max(0.0);
+                        acc.slot_wait_seconds += (after.slot_wait_seconds - before.slot_wait_seconds).max(0.0);
+                        acc.pin_seconds += (after.pin_seconds - before.pin_seconds).max(0.0);
+                    }
+                    if prefill.last_pass_was_tail {
+                        if let Some(tail) = prefill.tail.as_mut() {
+                            tail.seconds += pass_secs;
+                            tail.vram += d_vram;
+                            tail.host += d_host;
+                            tail.drive += d_drive;
+                        }
+                    }
+                    passes_used += 1;
+                    match step {
+                        None => {
+                            self.stage = TaskStage::Prefill(prefill);
+                            if prefill_pass_limit.is_some_and(|limit| passes_used >= limit) {
+                                return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+                            }
+                        }
+                        Some(None) => {
+                            self.stage = TaskStage::Done;
+                            return Ok(StepOutcome::Done);
+                        }
+                        Some(Some(logits)) => {
+                            if let Some(kept) = session.prompt_logits.as_mut() {
+                                kept.clone_from(&logits);
+                            }
+                            let prefill_tail = match prefill.tail {
+                                Some(tail) => json!({
+                                    "tokens": tail.tokens, "seconds": tail.seconds,
+                                    "vram": tail.vram, "host": tail.host, "drive": tail.drive,
+                                }),
+                                None => Value::Null,
+                            };
+                            let prefill_store = match prefill.store {
+                                Some(acc) => json!({
+                                    "writebacks": acc.writebacks,
+                                    "host_drops": acc.host_drops,
+                                    "host_drops_short": acc.host_drops_short,
+                                    "prefetched": acc.prefetched,
+                                    "prefetch_unused": acc.prefetch_unused,
+                                    "wait_seconds": acc.wait_seconds,
+                                    "slot_wait_seconds": acc.slot_wait_seconds,
+                                    "pin_seconds": acc.pin_seconds,
+                                }),
+                                None => Value::Null,
+                            };
+                            let prefill_profile: Map<String, Value> = prefill.profile.into_iter()
+                                .map(|(phase, seconds)| (phase, json!(seconds))).collect();
+                            drop(session.engines.take_draft_stats());
+                            let root_digest = prefill.made_root.map(|root| crate::prefix::tokens_digest(&prefill.tokens[..root]));
+                            self.prefill = Some(PrefillSummary {
+                                total: prefill.tokens.len(),
+                                reused: prefill.reused,
+                                resumed_from: prefill.resumed_from,
+                                agreed: prefill.agreed,
+                                resume_seconds: prefill.resume_seconds,
+                                checkpoint_seconds: prefill.checkpoint_seconds,
+                                made_root: prefill.made_root,
+                                root_digest,
+                                prefill_seconds: prefill.prefill_seconds,
+                                prefill_vram: prefill.vram_hits,
+                                prefill_host: prefill.host_hits,
+                                prefill_drive: prefill.drive_reads,
+                                prefill_drive_bytes: prefill.drive_bytes,
+                                prefill_tail,
+                                prefill_profile,
+                                prefill_store,
+                            });
+                            self.stage = TaskStage::DecodeInit(logits);
+                            if yield_before_decode || decode_pass_limit.is_some_and(|limit| passes_used >= limit) {
+                                return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+                            }
+                        }
+                    }
+                }
+                TaskStage::DecodeInit(logits) => {
+                    if yield_before_decode {
+                        self.stage = TaskStage::DecodeInit(logits);
+                        return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Decode });
+                    }
+                    let state = DecodeState::new(
+                        &session.engines,
+                        &session.history,
+                        &logits,
+                        session.vocabulary,
+                        &session.end,
+                        self.max_new,
+                        &self.sampling,
+                        self.seed,
+                        constraint.as_deref_mut(),
+                    );
+                    match state {
+                        Ok(state) => self.stage = TaskStage::Decode(state),
+                        Err(error) => {
+                            drop(session.engines.take_profile());
+                            drop(session.engines.take_draft_stats());
+                            session.reset_active_slot();
+                            self.stage = TaskStage::Done;
+                            return Err(error);
+                        }
+                    }
+                }
+                TaskStage::Decode(mut state) => {
+                    if yield_before_decode {
+                        self.stage = TaskStage::Decode(state);
+                        return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Decode });
+                    }
+                    let (hits_before, host_before, drive_before) = session.engines.counts();
+                    let cpu_before = session.engines.cpu_routes();
+                    let decoding = Instant::now();
+                    let mut finished = false;
+                    loop {
+                        let emitted_before = state.done.emitted;
+                        let passes_before = state.done.passes;
+                        let step = state.step_round(
+                            &mut session.engines,
+                            &mut session.history,
+                            cancelled,
+                            &mut |token| {
+                                self.decode.ttft.get_or_insert_with(|| self.started.elapsed().as_secs_f64());
+                                emit(token);
+                            },
+                            constraint.as_deref_mut(),
+                        );
+                        match step {
+                            Ok(true) => {
+                                tokens_emitted += state.done.emitted - emitted_before;
+                                passes_used += state.done.passes - passes_before;
+                                if decode_pass_limit.is_some_and(|limit| passes_used >= limit)
+                                    || token_limit.is_some_and(|limit| tokens_emitted >= limit)
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(false) => {
+                                finished = true;
+                                break;
+                            }
+                            Err(error) => {
+                                drop(session.engines.take_profile());
+                                drop(session.engines.take_draft_stats());
+                                session.reset_active_slot();
+                                self.stage = TaskStage::Done;
+                                return Err(error);
+                            }
+                        }
+                    }
+                    self.decode.decode_seconds += decoding.elapsed().as_secs_f64();
+                    let (hits_after, host_after, drive_after) = session.engines.counts();
+                    let cpu_after = session.engines.cpu_routes();
+                    self.decode.vram_hits += hits_after.saturating_sub(hits_before);
+                    self.decode.host_hits += host_after.saturating_sub(host_before);
+                    self.decode.drive_reads += drive_after.saturating_sub(drive_before);
+                    self.decode.cpu_routes += cpu_after.saturating_sub(cpu_before);
+                    self.decode.add_profile(session.engines.take_profile());
+                    self.decode.add_draft_stats(session.engines.take_draft_stats());
+                    if !finished {
+                        self.stage = TaskStage::Decode(state);
+                        return Ok(StepOutcome::Yield { emitted_tokens: tokens_emitted, phase: StepPhase::Decode });
+                    }
+                    let decoded = state.into_decoded();
+                    self.finalize_decoded(session, decoded);
+                    return Ok(StepOutcome::Done);
+                }
+                TaskStage::Done => return Ok(StepOutcome::Done),
+            }
+        }
+    }
+
+    fn finalize_decoded<E: Engines>(&mut self, session: &mut Session<E>, decoded: Decoded) {
+        session.marks.extend(&decoded.marked);
+        let surplus = session.marks.len().saturating_sub(MARKS);
+        session.marks.drain(..surplus);
+        if let Some(prefill) = self.prefill.take() {
+            let emitted = decoded.emitted;
+            let steps = emitted.saturating_sub(1);
+            let decode_profile: Map<String, Value> = self
+                .decode
+                .decode_profile
+                .iter()
+                .map(|(phase, &seconds)| (phase.clone(), json!(1e3 * seconds / steps.max(1) as f64)))
+                .collect();
+            let per = |value: u64| if steps > 0 { json!(value as f64 / steps as f64) } else { Value::Null };
+            let decode_seconds = self.decode.decode_seconds;
+            session.last_metrics = json!({
+                "cached_tokens": prefill.reused, "resumed_from": prefill.resumed_from, "agreed_tokens": prefill.agreed,
+                "prefill_tokens": prefill.total - prefill.reused, "prefill_seconds": prefill.prefill_seconds,
+                "prefill_tokens_per_second": (prefill.total - prefill.reused) as f64 / prefill.prefill_seconds.max(1e-9),
+                "resume_seconds": prefill.resume_seconds,
+                "checkpoint_seconds": prefill.checkpoint_seconds,
+                "prefill_experts": {"vram": prefill.prefill_vram, "host": prefill.prefill_host, "drive": prefill.prefill_drive},
+                "prefill_drive_bytes": prefill.prefill_drive_bytes,
+                "prefill_tail": prefill.prefill_tail,
+                "prefill_profile": prefill.prefill_profile,
+                "prefill_store": prefill.prefill_store,
+                "ttft_seconds": self.decode.ttft, "generated_tokens": emitted, "decode_forward_tokens": decoded.fed, "decode_passes": decoded.passes,
+                "draft_tokens": decoded.drafted, "accepted_drafts": decoded.accepted, "decode_seconds": decode_seconds,
+                "engine_drafter": session.engines.drafter_name(),
+                "engine_draft_tokens": decoded.engine_drafted, "accepted_engine_drafts": decoded.engine_accepted,
+                "wide_lookup": [decoded.wide.0, decoded.wide.1, decoded.wide.2],
+                "wide_lookup_runs": decoded.wide_runs,
+                "decode_tokens_per_second": if steps > 0 { json!(steps as f64 / decode_seconds.max(1e-9)) } else { Value::Null },
+                "experts_per_token": {"vram": per(self.decode.vram_hits), "host": per(self.decode.host_hits), "drive": per(self.decode.drive_reads), "cpu": per(self.decode.cpu_routes)},
+                "decode_profile": decode_profile,
+                "marks": decoded.marks, "mark_seconds": decoded.mark_seconds, "marked_tokens": decoded.marked,
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            if let Some(root) = prefill.made_root {
+                session.last_metrics.insert("root_checkpoint".into(), json!(root));
+                if let Some(digest) = prefill.root_digest {
+                    session.last_metrics.insert("root_digest".into(), json!(digest));
+                }
+            }
+            if let Some((runs, widths, draft_ms)) = self.decode.draft_stats.take() {
+                session.last_metrics.insert("engine_draft_runs".into(), json!(runs));
+                session.last_metrics.insert("engine_draft_widths".into(), json!(widths));
+                session.last_metrics.insert("engine_draft_ms".into(), json!(draft_ms));
+            }
+            self.metrics = Some(session.last_metrics.clone());
+        }
+        self.stage = TaskStage::Done;
+    }
+}
+
+fn linear_draft_tree(anchor: u32, drafts: &[u32]) -> DraftTree {
+    let n = 1 + drafts.len();
+    let mut tokens = Vec::with_capacity(n);
+    tokens.push(anchor);
+    tokens.extend_from_slice(drafts);
+    let parents: Vec<i32> = (0..n).map(|r| if r == 0 { -1 } else { (r - 1) as i32 }).collect();
+    let depths: Vec<u32> = (0..n as u32).collect();
+    let mut ancestors = vec![0u8; n * 16];
+    let mut children = vec![Vec::new(); n];
+    for r in 0..n {
+        // `ancestors[r * 16 + d]` is the node index at depth `d` on the path from root `0` to `r` (P0-1).
+        for d in 0..=r {
+            ancestors[r * 16 + d] = d as u8;
+        }
+        if r + 1 < n {
+            children[r].push(r + 1);
+        }
+    }
+    DraftTree { tokens, parents, depths, ancestors, children }
+}
+
+impl<E: Engines> Session<E> {
+    /// Whether E2 continuous slot batching is available on this session right now.
+    pub fn supports_batch_decode(&self) -> bool {
+        self.total_slots() > 1
+            && !self.combined_single
+            && self.engines.supports_batch_decode()
+            && self.engines.batch_max_total_rows() >= 2
+    }
+
+    /// Maximum total rows (and therefore maximum number of slots) one E2 batched pass can hold.
+    pub fn batch_max_total_rows(&self) -> usize {
+        self.engines.batch_max_total_rows()
+    }
+
+    /// Execute one E2 continuous-batch decode round across 2+ decode-ready tasks:
+    /// 1. Check cancellation/EOS and emit each task's pending `next` token (respecting `next_emitted`, P0-3).
+    /// 2. Draft per slot (DFlash2 tree, prompt-lookup linear chain, constrained linear chain, or plain 1-row)
+    ///    with per-slot failure isolation (P1-1).
+    /// 3. Execute ONE shared `forward_batch` + packed per-slot readback (with 1x inline `PartLink` void retry).
+    /// 4. Per-slot verify/sample (isolated via closure, P1-1), emit accepted tokens, commit KV/tap/DFlash2/history/swa_valid_from.
+    /// 5. Attribute full round wall-clock seconds and per-slot draft stats, and synchronize 3-layer `active_slot`.
+    pub fn step_batch_decode_round(&mut self, entries: &mut [BatchDecodeEntry<'_>]) -> Result<Vec<BatchTaskOutcome>, String> {
+        let mut outcomes = vec![BatchTaskOutcome::Continue; entries.len()];
+        let cap_total = self.engines.batch_max_total_rows();
+        if entries.len() < 2 || !self.supports_batch_decode() || entries.len() > cap_total {
+            return Ok(outcomes);
+        }
+        crate::progress::touch();
+        let round_started = Instant::now();
+
+        // Step 1: Extract (or initialize from DecodeInit) DecodeState, check cancel/end, emit `self.next` once (P0-3).
+        let mut live: Vec<(usize, usize, DecodeState)> = Vec::with_capacity(entries.len());
+        for (i, entry) in entries.iter_mut().enumerate() {
+            let mut state = match std::mem::replace(&mut entry.task.stage, TaskStage::Done) {
+                TaskStage::DecodeInit(logits) => {
+                    if (entry.cancelled)() {
+                        entry.task.finalize_decoded(self, Decoded::default());
+                        outcomes[i] = BatchTaskOutcome::Done;
+                        continue;
+                    }
+                    let hist = self.held_slot(entry.task.slot);
+                    match DecodeState::new(
+                        &self.engines,
+                        hist,
+                        &logits,
+                        self.vocabulary,
+                        &self.end,
+                        entry.task.max_new,
+                        &entry.task.sampling,
+                        entry.task.seed,
+                        entry.constraint.as_deref_mut(),
+                    ) {
+                        Ok(st) => st,
+                        Err(err) => {
+                            self.reset_slot(entry.task.slot);
+                            outcomes[i] = BatchTaskOutcome::Failed(err);
+                            continue;
+                        }
+                    }
+                }
+                TaskStage::Decode(st) => st,
+                other => {
+                    entry.task.stage = other;
+                    outcomes[i] = BatchTaskOutcome::Done;
+                    continue;
+                }
+            };
+            if !state.next_emitted {
+                if (entry.cancelled)() || state.end.contains(&state.next) {
+                    let decoded = state.into_decoded();
+                    entry.task.finalize_decoded(self, decoded);
+                    outcomes[i] = BatchTaskOutcome::Done;
+                    continue;
+                }
+                state.generated.insert(state.next);
+                if entry.task.decode.ttft.is_none() {
+                    entry.task.decode.ttft = Some(entry.task.started.elapsed().as_secs_f64());
+                }
+                (entry.emit)(state.next);
+                state.done.emitted += 1;
+                state.next_emitted = true;
+                if state.done.emitted == state.max_new || (entry.cancelled)() {
+                    let decoded = state.into_decoded();
+                    entry.task.finalize_decoded(self, decoded);
+                    outcomes[i] = BatchTaskOutcome::Done;
+                    continue;
+                }
+                if state.rows > 1 {
+                    state.ngrams.push(state.next);
+                }
+            } else if (entry.cancelled)() {
+                let decoded = state.into_decoded();
+                entry.task.finalize_decoded(self, decoded);
+                outcomes[i] = BatchTaskOutcome::Done;
+                continue;
+            }
+            live.push((i, entry.task.slot, state));
+        }
+        if live.len() < 2 {
+            // Surviving state retains `next_emitted = true` so subsequent E1/E2 never re-emits `next` (P0-3).
+            for (i, _, state) in live {
+                entries[i].task.stage = TaskStage::Decode(state);
+            }
+            return Ok(outcomes);
+        }
+
+        // Canonical ascending slot order keeps E2 Graph keys compact and deterministic.
+        live.sort_by_key(|&(_, slot, _)| slot);
+
+        // Step 2: Per-slot drafting (supports DFlash2 tree, LONG_MATCH lookup, constrained linear, or plain)
+        // with per-slot error isolation (P1-1).
+        let per_slot_cap = (cap_total / live.len()).max(1);
+        let slot_ctx = self.slot_context();
+        struct PreparedBatchSlot {
+            entry_idx: usize,
+            slot: usize,
+            state: DecodeState,
+            tree: Option<DraftTree>,
+            plain_tok: [u32; 1],
+            engine_draft: bool,
+            top_k: Option<(usize, Option<f64>)>,
+        }
+        let mut prepared: Vec<PreparedBatchSlot> = Vec::with_capacity(live.len());
+        for (i, slot, mut state) in live {
+            let held_len = self.held_slot(slot).len();
+            let room = slot_ctx.saturating_sub(held_len);
+            let rem_out = state.max_new.saturating_sub(state.done.emitted);
+            let slot_cap = per_slot_cap.min(room).min(rem_out.saturating_add(1)).max(1);
+            let constraint_ref = entries[i].constraint.as_deref();
+            let takes_drafts = constraint_ref.is_none_or(Constraint::takes_drafts);
+            let mut tree: Option<DraftTree> = None;
+            let mut engine_draft = false;
+            let mut slot_prep_err: Option<String> = None;
+
+            if slot_cap >= 2 && state.rows > 1 && takes_drafts {
+                let (proposal, matched) = state.ngrams.propose(slot_cap - 1);
+                let mut lookup = None;
+                if matched >= LONG_MATCH {
+                    lookup = Some(state.policy.width(matched).min(proposal.len()).min(slot_cap - 1));
+                    if state.probe.is_none() {
+                        let (wide, _) = state.ngrams.propose(WIDE_PROBE);
+                        state.probe = (!wide.is_empty()).then_some(Probe { drafts: wide, after: Vec::new(), passes: 0 });
+                    }
+                }
+                if let Some(width) = lookup.filter(|&w| w > 0) {
+                    let mut drafts = proposal[..width.min(rem_out)].to_vec();
+                    if let Some(held) = constraint_ref {
+                        drafts.truncate(held.allowed_prefix(&drafts));
+                    }
+                    if !drafts.is_empty() {
+                        tree = Some(linear_draft_tree(state.next, &drafts));
+                    }
+                } else {
+                    if let Err(err) = self.switch_slot(slot) {
+                        slot_prep_err = Some(err);
+                    } else if constraint_ref.is_none() {
+                        match self.engines.draft_tree(state.next, slot_cap, slot_cap - 1, &state.sampling) {
+                            Ok(Some(t)) if t.tokens.len() >= 2 => {
+                                if t.tokens.iter().any(|&tok| tok as usize >= self.vocabulary) {
+                                    slot_prep_err = Some("Straydog engine drafted a tree token out of range".into());
+                                } else {
+                                    tree = Some(t);
+                                    engine_draft = true;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                slot_prep_err = Some(err);
+                            }
+                        }
+                        entries[i].task.decode.add_draft_stats(self.engines.take_draft_stats());
+                    } else {
+                        match self.engines.draft(state.next, slot_cap - 1, None) {
+                            Ok(Some(mut prop)) => {
+                                prop.tokens.truncate((slot_cap - 1).min(rem_out));
+                                if let Some(held) = constraint_ref {
+                                    prop.tokens.truncate(held.allowed_prefix(&prop.tokens));
+                                }
+                                if !prop.tokens.is_empty() {
+                                    if prop.tokens.iter().any(|&tok| tok as usize >= self.vocabulary) {
+                                        slot_prep_err = Some("Straydog engine drafted a token out of range".into());
+                                    } else {
+                                        tree = Some(linear_draft_tree(state.next, &prop.tokens));
+                                        engine_draft = true;
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                slot_prep_err = Some(err);
+                            }
+                        }
+                        entries[i].task.decode.add_draft_stats(self.engines.take_draft_stats());
+                    }
+                }
+            }
+            if let Some(err) = slot_prep_err {
+                self.reset_slot(slot);
+                entries[i].task.stage = TaskStage::Done;
+                outcomes[i] = BatchTaskOutcome::Failed(err);
+                continue;
+            }
+            let top_k = if constraint_ref.is_some() {
+                None
+            } else if !state.sampling.needs_logits() {
+                Some((1usize, None))
+            } else if let Some(k) = state.sampling.target_read_top() {
+                Some((k, None))
+            } else if let Some(k) = state.sampling.target_read_top_p() {
+                Some((k, Some(state.sampling.temperature)))
+            } else {
+                None
+            };
+            let plain_tok = [state.next];
+            prepared.push(PreparedBatchSlot {
+                entry_idx: i,
+                slot,
+                state,
+                tree,
+                plain_tok,
+                engine_draft,
+                top_k,
+            });
+        }
+        if prepared.len() < 2 {
+            // Surviving slot retains `next_emitted = true` so subsequent E1 never re-emits `next` (P0-3, P1-1).
+            for p in prepared {
+                entries[p.entry_idx].task.stage = TaskStage::Decode(p.state);
+            }
+            self.engines.sync_batch_slot();
+            return Ok(outcomes);
+        }
+
+        // Step 3: Execute ONE shared batched forward pass across all prepared slots.
+        let batch_inputs: Vec<BatchForwardSlot<'_>> = prepared
+            .iter()
+            .map(|p| match &p.tree {
+                Some(t) => BatchForwardSlot {
+                    slot: p.slot,
+                    tokens: &t.tokens,
+                    tree: Some((&t.depths, &t.ancestors)),
+                    top_k: p.top_k,
+                },
+                None => BatchForwardSlot {
+                    slot: p.slot,
+                    tokens: &p.plain_tok,
+                    tree: None,
+                    top_k: p.top_k,
+                },
+            })
+            .collect();
+        let batch_outputs = match self.engines.forward_batch(&batch_inputs) {
+            Ok(out) => out,
+            Err(err) => {
+                // Reset ONLY participating slots (never uninvolved Kept slots, P0-3).
+                drop(self.engines.take_profile());
+                drop(self.engines.take_draft_stats());
+                for p in &prepared {
+                    self.reset_slot(p.slot);
+                    entries[p.entry_idx].task.stage = TaskStage::Done;
+                    outcomes[p.entry_idx] = BatchTaskOutcome::Failed(err.clone());
+                }
+                self.engines.sync_batch_slot();
+                return Ok(outcomes);
+            }
+        };
+
+        // Step 4: Per-slot verification (isolated via closure, P1-1), acceptance, emit, KV/tap compaction,
+        // DFlash2 ingest, and state commit.
+        let vocabulary = self.vocabulary;
+        let active_slot_now = self.active_slot;
+        let mut participated: Vec<usize> = Vec::with_capacity(prepared.len());
+        let mut to_finalize: Vec<(usize, Decoded)> = Vec::new();
+        for (mut p, out) in prepared.into_iter().zip(batch_outputs) {
+            let entry = &mut entries[p.entry_idx];
+            let rows_fed = out.rows;
+            let drafts_count = rows_fed.saturating_sub(1);
+            p.state.done.passes += 1;
+            p.state.done.fed += rows_fed;
+            p.state.done.drafted += drafts_count;
+            if p.engine_draft {
+                p.state.done.engine_drafted += drafts_count;
+            }
+            let verify_res: Result<(Vec<usize>, Vec<u32>, u32), String> = (|| match (&p.tree, out.read) {
+                (Some(tree), BatchReadPayload::TopK { rows, totals }) => {
+                    let resolved = if let Some(tots) = totals {
+                        sampling::try_accept_tree_top_p(
+                            &tree.tokens,
+                            &tree.children,
+                            &rows,
+                            &tots,
+                            vocabulary,
+                            &p.state.sampling,
+                            &mut p.state.generated,
+                            &mut p.state.rng,
+                        )
+                    } else {
+                        sampling::try_accept_tree_top(
+                            &tree.tokens,
+                            &tree.children,
+                            &rows,
+                            vocabulary,
+                            &p.state.sampling,
+                            &mut p.state.generated,
+                            &mut p.state.rng,
+                        )
+                    };
+                    match resolved {
+                        Some(res) => Ok(res),
+                        None => {
+                            let full = self.engines.read_batch_logits_slice(out.row_off, rows_fed)?;
+                            Ok(sampling::accept_tree(
+                                &tree.tokens,
+                                &tree.children,
+                                &full,
+                                vocabulary,
+                                &p.state.sampling,
+                                &mut p.state.generated,
+                                &mut p.state.rng,
+                            ))
+                        }
+                    }
+                }
+                (Some(tree), BatchReadPayload::FullLogits(mut full)) => {
+                    if let Some(held) = entry.constraint.as_deref() {
+                        // Linear-as-tree with constraint: mask draft rows and settle token cleanly.
+                        let drafts = &tree.tokens[1..];
+                        held.mask_rows(&mut full, vocabulary, drafts);
+                    }
+                    let (path, accepted_tokens, mut tok) = sampling::accept_tree(
+                        &tree.tokens,
+                        &tree.children,
+                        &full,
+                        vocabulary,
+                        &p.state.sampling,
+                        &mut p.state.generated,
+                        &mut p.state.rng,
+                    );
+                    if let Some(held) = entry.constraint.as_deref_mut() {
+                        let last_node = *path.last().unwrap_or(&0);
+                        tok = held.settle(
+                            &accepted_tokens,
+                            tok,
+                            &full[last_node * vocabulary..(last_node + 1) * vocabulary],
+                            &p.state.sampling,
+                            &p.state.generated,
+                            &mut p.state.rng,
+                        )?;
+                    }
+                    Ok((path, accepted_tokens, tok))
+                }
+                (None, BatchReadPayload::TopK { rows, totals }) => {
+                    let picked = if !p.state.sampling.needs_logits() {
+                        rows.first()
+                            .and_then(|r| r.first())
+                            .filter(|&&(logit, tok)| logit.is_finite() && (tok as usize) < vocabulary)
+                            .map(|&(_, tok)| tok)
+                    } else if let Some(tots) = totals {
+                        sampling::try_accept_top_p(
+                            &[],
+                            &rows,
+                            &tots,
+                            vocabulary,
+                            &p.state.sampling,
+                            &mut p.state.generated,
+                            &mut p.state.rng,
+                        )
+                        .map(|(_, tok)| tok)
+                    } else {
+                        sampling::try_accept_top(
+                            &[],
+                            &rows,
+                            vocabulary,
+                            &p.state.sampling,
+                            &mut p.state.generated,
+                            &mut p.state.rng,
+                        )
+                        .map(|(_, tok)| tok)
+                    };
+                    match picked {
+                        Some(tok) => Ok((vec![0usize], Vec::new(), tok)),
+                        None => {
+                            let full = self.engines.read_batch_logits_slice(out.row_off, 1)?;
+                            let tok = pick(&full, &p.state.sampling, &p.state.generated, &mut p.state.rng, &mut entry.constraint)?;
+                            Ok((vec![0usize], Vec::new(), tok))
+                        }
+                    }
+                }
+                (None, BatchReadPayload::FullLogits(full)) => {
+                    let tok = pick(&full, &p.state.sampling, &p.state.generated, &mut p.state.rng, &mut entry.constraint)?;
+                    Ok((vec![0usize], Vec::new(), tok))
+                }
+            })();
+            let (path, accepted_tokens, next_tok) = match verify_res {
+                Ok(v) => v,
+                Err(err) => {
+                    self.reset_slot(p.slot);
+                    entry.task.stage = TaskStage::Done;
+                    outcomes[p.entry_idx] = BatchTaskOutcome::Failed(err);
+                    continue;
+                }
+            };
+            if !p.engine_draft && drafts_count > 0 {
+                p.state.policy.record(drafts_count, accepted_tokens.len());
+            }
+            let (mut kept, mut stop) = (accepted_tokens.len(), false);
+            for (idx, &draft) in accepted_tokens.iter().enumerate() {
+                if p.state.end.contains(&draft) {
+                    (kept, stop) = (idx, true);
+                    break;
+                }
+                (entry.emit)(draft);
+                p.state.done.emitted += 1;
+                if p.state.done.emitted == p.state.max_new || (entry.cancelled)() {
+                    (kept, stop) = (idx, true);
+                    break;
+                }
+            }
+            let mut committed = Vec::with_capacity(1 + kept);
+            committed.push(p.state.next);
+            committed.extend_from_slice(&accepted_tokens[..kept]);
+            if let Err(err) = self.engines.commit_batch_slot(
+                p.slot,
+                out.row_off,
+                rows_fed,
+                out.pos0,
+                &path[..1 + kept],
+                &committed,
+            ) {
+                drop(self.engines.take_draft_stats());
+                self.reset_slot(p.slot);
+                entry.task.stage = TaskStage::Done;
+                outcomes[p.entry_idx] = BatchTaskOutcome::Failed(err);
+                continue;
+            }
+            entry.task.decode.add_draft_stats(self.engines.take_draft_stats());
+            // Update Session's own history for this slot cleanly (P0-3).
+            if p.slot == active_slot_now {
+                self.history.extend_from_slice(&committed);
+            } else if let Some(st) = self.slots.get_mut(p.slot) {
+                st.history.extend_from_slice(&committed);
+            }
+            p.state.done.accepted += kept;
+            if p.engine_draft {
+                p.state.done.engine_accepted += kept;
+            }
+            p.state.ngrams.extend(&accepted_tokens[..kept]);
+            Probe::passed(
+                &mut p.state.probe,
+                &accepted_tokens[..kept].iter().copied().chain([next_tok]).collect::<Vec<_>>(),
+                &mut p.state.done,
+            );
+            participated.push(p.entry_idx);
+            if stop {
+                to_finalize.push((p.entry_idx, p.state.into_decoded()));
+                outcomes[p.entry_idx] = BatchTaskOutcome::Done;
+            } else {
+                p.state.next = next_tok;
+                p.state.next_emitted = false;
+                entry.task.stage = TaskStage::Decode(p.state);
+                outcomes[p.entry_idx] = BatchTaskOutcome::Continue;
+            }
+        }
+
+        // Step 5: Attribute full round wall-clock seconds (draft + forward + verify + commit + ingest, P1-6),
+        // finalize completed tasks, sync 3-layer active_slot (`Session`, `Engine`, `DFlash`), and clear shared profile.
+        let round_secs = round_started.elapsed().as_secs_f64();
+        for idx in participated {
+            entries[idx].task.decode.decode_seconds += round_secs;
+        }
+        for (idx, decoded) in to_finalize {
+            entries[idx].task.finalize_decoded(self, decoded);
+        }
+        self.engines.sync_batch_slot();
+        drop(self.engines.take_profile());
+        drop(self.engines.take_draft_stats());
+        Ok(outcomes)
+    }
+    /// Prepare a resumable [`SessionTask`] on the currently active slot.
+    pub fn start_task(
+        &mut self,
+        tokens: &[u32],
+        max_new: usize,
+        sampling: &Sampling,
+        seed: u64,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<SessionTask, String> {
+        let slot = self.active_slot;
+        self.start_task_on_slot(slot, tokens, max_new, sampling, seed, progress)
+    }
+
+    /// Prepare a resumable [`SessionTask`] bound to S1 VRAM slot `slot` (validates bounds against
+    /// `slot_context`, resumes from the best held/checkpointed prefix on `slot`, and plans prefill
+    /// checkpoint segments without executing any pass yet).
+    pub fn start_task_on_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        max_new: usize,
+        sampling: &Sampling,
+        seed: u64,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<SessionTask, String> {
+        self.switch_slot(slot)?;
+        if let Some(meta) = self.slots.get_mut(slot) {
+            meta.status = SlotStatus::Active;
+            meta.last_used = Instant::now();
+        }
         let started = Instant::now();
         self.last_metrics = Map::new();
-        if tokens.is_empty() || max_new == 0 || tokens.len() + max_new > self.context {
+        let limit = self.slot_context();
+        if tokens.is_empty() || max_new == 0 || tokens.len() + max_new > limit {
             return Err("Straydog prompt plus output exceeds the allocated context".into());
         }
         // (an image position's id is past the vocabulary: engines that read images take its rows)
@@ -1376,6 +3223,11 @@ impl<E: Engines> Session<E> {
         self.files.check_unchanged()?;
         self.agreed = 0;
         let (reused, resumed_from) = self.resume(tokens)?;
+        // Set `planned_tokens` AFTER `resume()` because `resume()` calls `reset_active_slot()` on
+        // cold prompts, which clears any previous slot's planned token count (Phase 3 P1-1).
+        if let Some(meta) = self.slots.get_mut(slot) {
+            meta.planned_tokens = tokens.len();
+        }
         let agreed = self.agreed.max(reused);
         let resume_seconds = started.elapsed().as_secs_f64();
         let total = tokens.len();
@@ -1384,174 +3236,104 @@ impl<E: Engines> Session<E> {
         if total - reused > PROGRESS_AT_ONCE {
             progress(reused, total);
         }
-        // (where the prefill's experts came from: the wait before the first token, broken down)
-        let (hits0, host0, drive0) = self.engines.counts();
-        // (a profile counts from here: the time since the last request is not this prefill's)
-        drop(self.engines.take_profile());
-        let drive_bytes0 = self.engines.drive_bytes();
-        let store0 = self.engines.store_counts();
-        // The state where this reply's generation prompt begins is saved on the way: the next
-        // turn's prompt keeps what precedes it even where the template renders this reply
-        // otherwise than it was generated (a past turn's thinking dropped).
-        // So is the state where its system prompt ends: the next conversation keeps that.
         let mut fed = reused;
-        // (the seconds the checkpoints took: copies of the whole state, made before the first token)
-        let mut checkpoint_seconds = 0.0;
-        // (the root this request made: the server keeps its state for the next start, [`export_root`](Self::export_root))
         let mut made_root = None;
+        let mut segments = Vec::new();
         if let Some(root) = self.root_mark(tokens, reused) {
-            // (the beginning this system prompt shares with one read before, where it ends otherwise: a root of its own)
             if let Some(stem) = stem(agreed, fed, root) {
-                if self.feed(&tokens[fed..stem], cancelled, &mut |done| progress(done, total))?.is_none() {
-                    return Ok(());
-                }
-                let saving = Instant::now();
-                self.save_checkpoint(true)?;
-                checkpoint_seconds += saving.elapsed().as_secs_f64();
+                segments.push(PrefillSegment {
+                    start: fed,
+                    end: stem,
+                    capture_at: None,
+                    finish: SegmentFinish::SaveCheckpoint { root: true },
+                    track_tail: false,
+                });
                 fed = stem;
             }
-            if self.feed(&tokens[fed..root], cancelled, &mut |done| progress(done, total))?.is_none() {
-                return Ok(());
-            }
-            let saving = Instant::now();
-            self.save_checkpoint(true)?;
-            checkpoint_seconds += saving.elapsed().as_secs_f64();
+            segments.push(PrefillSegment {
+                start: fed,
+                end: root,
+                capture_at: None,
+                finish: SegmentFinish::SaveCheckpoint { root: true },
+                track_tail: false,
+            });
             fed = root;
             made_root = Some(root);
         }
-        // (a turn inside the last pass of what is left: that pass keeps the state there, saved after it)
+        // (a turn inside the last pass of what is left: that pass keeps the state there, saved after it;
+        //  arm capture_at immediately before the final pass only so earlier passes stay interruptible)
         let mut captured = None;
         if let Some(start) = self.turn_mark(tokens, fed) {
             let last_pass = fed + (total - fed - 1) / self.batch * self.batch;
-            if self.capture_turns && start > last_pass && start < total && self.engines.capture_at(Some(start)) {
+            if self.capture_turns && start > last_pass && start < total && self.engines.capture_at(None) {
                 captured = Some(start);
             } else {
-                // (a turn where the request resumed, or at the root just saved, takes the state as it is: nothing is read)
-                if start > fed && self.feed(&tokens[fed..start], cancelled, &mut |done| progress(done, total))?.is_none() {
-                    return Ok(());
-                }
-                let saving = Instant::now();
-                self.save_checkpoint(false)?;
-                checkpoint_seconds += saving.elapsed().as_secs_f64();
+                segments.push(PrefillSegment {
+                    start: fed,
+                    end: start,
+                    capture_at: None,
+                    finish: SegmentFinish::SaveCheckpoint { root: false },
+                    track_tail: false,
+                });
                 fed = start;
             }
         }
-        // (the tokens after a checkpoint saved on the way are a pass of their own, whose experts the pass before had read and
-        // given up again: what that pass costs, apart, is what a checkpoint taken inside one pass would save)
-        let tail = (fed > reused).then(|| (total - fed, Instant::now(), self.engines.counts()));
-        let read = self.feed(&tokens[fed..], cancelled, &mut |done| progress(done, total));
-        if captured.is_some() {
-            self.engines.capture_at(None);
-        }
-        let Some(logits) = read? else {
-            return Ok(());
-        };
-        if let Some(start) = captured {
-            let saving = Instant::now();
-            // (without it the next turn reads more of its prompt again, nothing else)
-            if let Err(error) = self.save_checkpoint_of(false, Some(start)) {
-                eprintln!("WARN Straydog kept no checkpoint at the turn {start} tokens in: {error}");
-            }
-            checkpoint_seconds += saving.elapsed().as_secs_f64();
-        }
-        if let Some(kept) = self.prompt_logits.as_mut() {
-            kept.clone_from(&logits);
-        }
-        let prefill_seconds = started.elapsed().as_secs_f64();
-        let (hits, host, drive) = self.engines.counts();
-        let prefill_tail = match tail {
-            Some((rows, began, (hits1, host1, drive1))) => json!({
-                "tokens": rows, "seconds": began.elapsed().as_secs_f64(),
-                "vram": hits - hits1, "host": host - host1, "drive": drive - drive1,
+        segments.push(PrefillSegment {
+            start: fed,
+            end: total,
+            capture_at: captured,
+            finish: match captured {
+                Some(position) => SegmentFinish::SaveCaptured { position },
+                None => SegmentFinish::None,
+            },
+            track_tail: fed > reused,
+        });
+        Ok(SessionTask {
+            slot,
+            started,
+            max_new,
+            sampling: sampling.clone(),
+            seed,
+            prefill: None,
+            decode: DecodeAccum::default(),
+            metrics: None,
+            stage: TaskStage::Prefill(PrefillState {
+                tokens: tokens.to_vec(),
+                segments,
+                seg_index: 0,
+                seg_offset: 0,
+                reused,
+                resumed_from,
+                agreed,
+                resume_seconds,
+                checkpoint_seconds: 0.0,
+                made_root,
+                prefill_seconds: resume_seconds,
+                vram_hits: 0,
+                host_hits: 0,
+                drive_reads: 0,
+                drive_bytes: 0,
+                profile: std::collections::BTreeMap::new(),
+                store: None,
+                tail: None,
+                last_pass_was_tail: false,
+                last_logits: None,
             }),
-            None => Value::Null,
-        };
-        let prefill_drive_bytes = self.engines.drive_bytes() - drive_bytes0;
-        // (what else the prefill's experts cost: write-backs to the host tier, prefetches it did not
-        // use, and the seconds the stores waited for reads, for free slots and for pinning)
-        let prefill_store = match (store0, self.engines.store_counts()) {
-            (Some(before), Some(after)) => json!({
-                "writebacks": after.writebacks - before.writebacks,
-                "host_drops": after.host_drops - before.host_drops,
-                "host_drops_short": after.host_drops_short - before.host_drops_short,
-                "prefetched": after.prefetched - before.prefetched,
-                "prefetch_unused": after.prefetch_unused - before.prefetch_unused,
-                "wait_seconds": after.wait_seconds - before.wait_seconds,
-                "slot_wait_seconds": after.slot_wait_seconds - before.slot_wait_seconds,
-                "pin_seconds": after.pin_seconds - before.pin_seconds,
-            }),
-            _ => Value::Null,
-        };
-        let prefill_profile: Map<String, Value> = self.engines.take_profile().into_iter()
-            .map(|(phase, seconds)| (phase.to_string(), json!(seconds))).collect();
-        let cpu = self.engines.cpu_routes();
-        drop(self.engines.take_draft_stats());
-        let mut ttft = None;
-        let decoding = Instant::now();
-        let decoded = decode(&mut self.engines, &mut self.history, logits, self.vocabulary, &self.end, max_new, sampling, seed, cancelled,
-                             &mut |token| {
-                                 ttft.get_or_insert_with(|| started.elapsed().as_secs_f64());
-                                 emit(token);
-                             }, constraint);
-        let decoded = match decoded {
-            Ok(decoded) => decoded,
-            Err(error) => {
-                self.reset();
-                return Err(error);
-            }
-        };
-        let decode_seconds = decoding.elapsed().as_secs_f64();
-        // (the engines keep the last marks taken, this reply's after an earlier one's)
-        self.marks.extend(&decoded.marked);
-        let surplus = self.marks.len().saturating_sub(MARKS);
-        self.marks.drain(..surplus);
-        let emitted = decoded.emitted;
-        let steps = emitted.saturating_sub(1);
-        // (with DS41_PROFILE: the decode's phases, in milliseconds a token)
-        let decode_profile: Map<String, Value> = self.engines.take_profile().into_iter()
-            .map(|(phase, seconds)| (phase.to_string(), json!(1e3 * seconds / steps.max(1) as f64))).collect();
-        let (hits2, host2, drive2) = self.engines.counts();
-        let cpu2 = self.engines.cpu_routes();
-        let per = |value: u64| if steps > 0 { json!(value as f64 / steps as f64) } else { Value::Null };
-        let draft_stats = self.engines.take_draft_stats();
-        self.last_metrics = json!({
-            "cached_tokens": reused, "resumed_from": resumed_from, "agreed_tokens": agreed,
-            "prefill_tokens": total - reused, "prefill_seconds": prefill_seconds,
-            "prefill_tokens_per_second": (total - reused) as f64 / prefill_seconds.max(1e-9),
-            "resume_seconds": resume_seconds,
-            "checkpoint_seconds": checkpoint_seconds,
-            // (store events of every device's share, a prefetched expert counted again when used;
-            // the drive bytes are what the wait for the first token read)
-            "prefill_experts": {"vram": hits - hits0, "host": host - host0, "drive": drive - drive0},
-            "prefill_drive_bytes": prefill_drive_bytes,
-            "prefill_tail": prefill_tail,
-            "prefill_profile": prefill_profile,
-            "prefill_store": prefill_store,
-            "ttft_seconds": ttft, "generated_tokens": emitted, "decode_forward_tokens": decoded.fed, "decode_passes": decoded.passes,
-            "draft_tokens": decoded.drafted, "accepted_drafts": decoded.accepted, "decode_seconds": decode_seconds,
-            "engine_drafter": self.engines.drafter_name(),
-            "engine_draft_tokens": decoded.engine_drafted, "accepted_engine_drafts": decoded.engine_accepted,
-            "wide_lookup": [decoded.wide.0, decoded.wide.1, decoded.wide.2],
-            "wide_lookup_runs": decoded.wide_runs,
-            "decode_tokens_per_second": if steps > 0 { json!(steps as f64 / decode_seconds) } else { Value::Null },
-            "experts_per_token": {"vram": per(hits2 - hits), "host": per(host2 - host), "drive": per(drive2 - drive), "cpu": per(cpu2 - cpu)},
-            "decode_profile": decode_profile,
-            "marks": decoded.marks, "mark_seconds": decoded.mark_seconds, "marked_tokens": decoded.marked,
         })
-        .as_object()
-        .unwrap()
-        .clone();
-        if let Some(root) = made_root {
-            self.last_metrics.insert("root_checkpoint".into(), json!(root));
-            self.last_metrics.insert("root_digest".into(), json!(crate::prefix::tokens_digest(&tokens[..root])));
-        }
-        if let Some((runs, widths, draft_ms)) = draft_stats {
-            self.last_metrics.insert("engine_draft_runs".into(), json!(runs));
-            self.last_metrics.insert("engine_draft_widths".into(), json!(widths));
-            self.last_metrics.insert("engine_draft_ms".into(), json!(draft_ms));
-        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_once(&mut self, tokens: &[u32], max_new: usize, sampling: &Sampling, seed: u64, cancelled: &dyn Fn() -> bool,
+                     progress: &mut dyn FnMut(usize, usize), emit: &mut dyn FnMut(u32), constraint: Option<&mut Constraint>)
+                     -> Result<(), String> {
+        let mut task = self.start_task(tokens, max_new, sampling, seed, &mut *progress)?;
+        let outcome = task.step(self, StepBudget::Unlimited, cancelled, progress, emit, constraint)?;
+        debug_assert_eq!(outcome, StepOutcome::Done);
         Ok(())
     }
+}
+
+impl<E: Engines> Session<E> {
 
     /// The prompt tokens already held, after restoring the state they need: the held sequence when
     /// the prompt extends it ("live"), else the longest checkpoint the prompt extends that the
@@ -1589,13 +3371,13 @@ impl<E: Engines> Session<E> {
                 }
                 Ok(false) => self.marks.retain(|&kept| kept != mark),
                 Err(error) => {
-                    self.reset();
+                    self.reset_active_slot();
                     return Err(error);
                 }
             }
         }
         let Some(index) = best else {
-            self.reset();
+            self.reset_active_slot();
             return Ok((0, "none"));
         };
         let index = refreshed(&mut self.checkpoints, index);
@@ -1609,7 +3391,7 @@ impl<E: Engines> Session<E> {
         };
         let (slot, saved) = (checkpoint.slot, checkpoint.tokens.clone());
         if let Err(error) = self.engines.checkpoint(slot, false) {
-            self.reset();
+            self.reset_active_slot();
             return Err(error);
         }
         // (the marks were above where the sequence now is, or of another sequence)
@@ -1673,9 +3455,18 @@ impl<E: Engines> Session<E> {
             }
             self.checkpoints.push(Checkpoint { slot, tokens, root });
         }
-        // (the root a budget gives up last: the latest conversation's)
+        // (the root a budget gives up last: the latest conversation's; and the latest turn right before it)
         let kept = self.checkpoints.iter().rev().find(|checkpoint| checkpoint.root).map(|checkpoint| checkpoint.slot);
         self.engines.keep_checkpoint(kept);
+        // Pin the newly-created root checkpoint so a `tend_memory` tick between `done` and
+        // `prefix_state` export cannot evict it before the runtime saves it.
+        if root {
+            if let Some(slot) = kept {
+                self.engines.pin_checkpoint(slot, true);
+            }
+        }
+        let recent_turn = self.checkpoints.iter().rev().find(|checkpoint| !checkpoint.root).map(|checkpoint| checkpoint.slot);
+        self.engines.recent_turn_checkpoint(recent_turn);
         Ok(())
     }
 
@@ -1700,6 +3491,10 @@ impl<E: Engines> Session<E> {
             return Ok(None);
         };
         let (slot, tokens) = (checkpoint.slot, checkpoint.tokens.clone());
+        let est = self.engines.checkpoint_bytes(slot);
+        if !self.engines.can_accept_s2(est) {
+            return Err("host RAM is under pressure (< 4 GiB available); skipping conversation export".into());
+        }
         let state = self.engines.export_checkpoint(slot)?;
         let mut bytes = crate::prefix::header(tokens.len(), 0, &[(KEPT_TOKENS, 4 * tokens.len() as u64), (KEPT_CHECKPOINT, state.len() as u64)]);
         bytes.extend_from_slice(&crate::prefix::token_bytes(&tokens));
@@ -1710,12 +3505,45 @@ impl<E: Engines> Session<E> {
     /// The system block's state for the next start: the newest root checkpoint the engines hold, as [`export_conversation`]'s bytes are
     /// (the tokens, then the engines' checkpoint), and its tokens. None without one.
     pub fn export_root(&mut self) -> Result<Option<(Vec<u32>, Vec<u8>)>, String> {
+        self.export_root_matching(None)
+    }
+
+    /// [`Session::export_root`] pinned to a specific root `digest` when provided (so a deferred
+    /// `prefix_state` save still exports the exact root requested even if another conversation
+    /// subsequently created a newer root).
+    pub fn export_root_matching(&mut self, digest: Option<&str>) -> Result<Option<(Vec<u32>, Vec<u8>)>, String> {
         let engines = &self.engines;
-        let Some(checkpoint) = self.checkpoints.iter().rev().find(|checkpoint| checkpoint.root && engines.holds(checkpoint.slot)) else {
+        let found = match digest {
+            Some(want) => self
+                .checkpoints
+                .iter()
+                .rev()
+                .find(|checkpoint| {
+                    checkpoint.root
+                        && engines.holds(checkpoint.slot)
+                        && crate::prefix::tokens_digest(&checkpoint.tokens) == want
+                })
+                .or_else(|| {
+                    self.checkpoints.iter().rev().find(|checkpoint| {
+                        engines.holds(checkpoint.slot)
+                            && crate::prefix::tokens_digest(&checkpoint.tokens) == want
+                    })
+                }),
+            None => self.checkpoints.iter().rev().find(|checkpoint| checkpoint.root && engines.holds(checkpoint.slot)),
+        };
+        let Some(checkpoint) = found else {
             return Ok(None);
         };
         let (slot, tokens) = (checkpoint.slot, checkpoint.tokens.clone());
-        let state = self.engines.export_checkpoint(slot)?;
+        let est = self.engines.checkpoint_bytes(slot);
+        if !self.engines.can_accept_s2(est) {
+            self.engines.pin_checkpoint(slot, false);
+            return Ok(None);
+        }
+        let state = self.engines.export_checkpoint(slot);
+        // Export finished (or failed): release the temporary export pin so normal eviction applies.
+        self.engines.pin_checkpoint(slot, false);
+        let state = state?;
         let mut bytes = crate::prefix::header(tokens.len(), 0, &[(KEPT_TOKENS, 4 * tokens.len() as u64), (KEPT_CHECKPOINT, state.len() as u64)]);
         bytes.extend_from_slice(&crate::prefix::token_bytes(&tokens));
         bytes.extend_from_slice(&state);
@@ -1843,6 +3671,16 @@ impl<E: Engines> Session<E> {
         self.engines.tend_memory()
     }
 
+    /// Idle-only vision encoder read-ahead, decoupled from [`Session::tend_memory`].
+    pub fn warm_vision_idle(&mut self) {
+        self.engines.warm_vision_idle();
+    }
+
+    /// Whether the session's host checkpoint store is under RAM pressure.
+    pub fn is_ram_pressured(&self) -> bool {
+        self.engines.is_ram_pressured()
+    }
+
     /// After the first passes: lend the expert stores the VRAM the cards still have spare
     /// ([`Engines::lend_spare`]); the placement then counts the slots they have now.
     pub fn lend_spare(&mut self) -> Result<(), String> {
@@ -1852,6 +3690,47 @@ impl<E: Engines> Session<E> {
         }
         Ok(())
     }
+}
+
+/// Pure S1 slot selection policy used by [`Session::peek_slot_for_prompt`] (Design §3.4, P1-1).
+fn pick_slot_candidate(
+    slots: &[(SlotStatus, &[u32], Instant)],
+    last_kept_slot: Option<usize>,
+    prompt: &[u32],
+) -> Option<usize> {
+    let mut best_continuation: Option<(usize, usize)> = None;
+    let mut best_partial: Option<(usize, usize)> = None;
+    for (idx, &(status, held, _)) in slots.iter().enumerate() {
+        if status != SlotStatus::Kept || held.is_empty() {
+            continue;
+        }
+        let common = held.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        if common == 0 {
+            continue;
+        }
+        let is_continuation = common == held.len() || (common >= 64 && common.saturating_mul(2) >= held.len());
+        if is_continuation && best_continuation.is_none_or(|(_, best)| common > best) {
+            best_continuation = Some((idx, common));
+        }
+        if best_partial.is_none_or(|(_, best)| common > best) {
+            best_partial = Some((idx, common));
+        }
+    }
+    if let Some((idx, _)) = best_continuation {
+        return Some(idx);
+    }
+    if let Some(free) = slots.iter().position(|&(status, _, _)| status == SlotStatus::Free) {
+        return Some(free);
+    }
+    if let Some((idx, _)) = best_partial {
+        return Some(idx);
+    }
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(_, &(status, _, _))| status == SlotStatus::Kept)
+        .min_by_key(|(idx, &(_, _, last_used))| (last_kept_slot == Some(*idx), last_used))
+        .map(|(idx, _)| idx)
 }
 
 #[cfg(test)]
@@ -2561,6 +4440,7 @@ mod tests {
             draft_max: 0,
             drafter: None,
             mmproj: None, lora: Vec::new(),
+            parallel: ParallelMode::Single,
         };
         let by_total = ((gib(125) as f64 * HOST_SHARE) as u64) - (gib(1) + HOST_OTHER);
         // Dedicated 125 GiB host with ~122 GiB available: unchanged from HOST_SHARE.
@@ -2572,5 +4452,978 @@ mod tests {
         // Explicit --host-experts always wins.
         let explicit = Settings { host_expert_bytes: Some(gib(90)), ..settings };
         assert_eq!(host_tier_with_available(&explicit, gib(240), gib(50)), gib(90));
+    }
+
+    #[test]
+    fn feed_capturing_arms_capture_at_only_around_final_pass() {
+        #[derive(Default)]
+        struct CaptureToy {
+            inner: Toy,
+            armed: Option<usize>,
+            forward_armed_states: Vec<Option<usize>>,
+            capture_calls: Vec<Option<usize>>,
+            fail_on_pass: Option<usize>,
+            passes: usize,
+        }
+
+        impl Engines for CaptureToy {
+            fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+                let pass = self.passes;
+                self.passes += 1;
+                self.forward_armed_states.push(self.armed);
+                if self.fail_on_pass == Some(pass) {
+                    return Err("injected forward failure".into());
+                }
+                self.inner.forward(tokens)
+            }
+            fn reset(&mut self) {
+                self.inner.reset();
+            }
+            fn counts(&self) -> (u64, u64, u64) {
+                (0, 0, 0)
+            }
+            fn contents(&self) -> Contents {
+                (Vec::new(), Vec::new())
+            }
+            fn warm(&mut self, vram: &[(usize, usize)], host: &[(usize, usize)]) -> Result<(usize, usize, usize), String> {
+                self.inner.warm(vram, host)
+            }
+            fn poll(&mut self) -> Result<usize, String> {
+                Ok(0)
+            }
+            fn devices_per_expert(&self) -> usize {
+                1
+            }
+            fn gpus(&self) -> Vec<&Backend> {
+                Vec::new()
+            }
+            fn settle(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn capture_at(&mut self, position: Option<usize>) -> bool {
+                self.armed = position;
+                self.capture_calls.push(position);
+                true
+            }
+        }
+
+        // 1. Multi-pass prefill (10 tokens, batch 4 -> 3 passes): only pass 2 sees Some(9).
+        let mut toy = CaptureToy { inner: Toy { vocabulary: 8, ..Toy::default() }, ..Default::default() };
+        let mut history = Vec::new();
+        let tokens: Vec<u32> = (1..=10).map(|x| x % 8).collect();
+        let out = feed_capturing(&mut toy, &mut history, 4, &tokens, Some(9), &|| false, &mut |_| {}).unwrap();
+        assert!(out.is_some());
+        assert_eq!(toy.forward_armed_states, vec![None, None, Some(9)]);
+        assert_eq!(toy.capture_calls, vec![Some(9), None]);
+        assert_eq!(toy.armed, None);
+
+        // 2. Cancelled before final pass: capture_at is never armed.
+        let mut toy = CaptureToy { inner: Toy { vocabulary: 8, ..Toy::default() }, ..Default::default() };
+        let mut history = Vec::new();
+        let seen = std::cell::Cell::new(0usize);
+        let out = feed_capturing(&mut toy, &mut history, 4, &tokens, Some(9), &|| seen.get() >= 2, &mut |_| seen.set(seen.get() + 1)).unwrap();
+        assert!(out.is_none());
+        assert_eq!(toy.forward_armed_states, vec![None, None]);
+        assert!(toy.capture_calls.is_empty());
+
+        // 3. Failure during final pass still disarms capture_at(None).
+        let mut toy = CaptureToy { inner: Toy { vocabulary: 8, ..Toy::default() }, fail_on_pass: Some(2), ..Default::default() };
+        let mut history = Vec::new();
+        assert!(feed_capturing(&mut toy, &mut history, 4, &tokens, Some(9), &|| false, &mut |_| {}).is_err());
+        assert_eq!(toy.capture_calls, vec![Some(9), None]);
+        assert_eq!(toy.armed, None);
+
+        // 4. Mid-pass ROW_READ_REFUSED resets held sequence cleanly so the next request succeeds.
+        let mut toy = CaptureToy { inner: Toy { vocabulary: 8, ..Toy::default() }, fail_on_pass: Some(1), ..Default::default() };
+        let mut history = Vec::new();
+        let err = feed_capturing(&mut toy, &mut history, 4, &tokens, None, &|| false, &mut |_| {}).unwrap_err();
+        assert!(err.contains("injected forward failure"));
+        assert!(history.is_empty());
+        assert!(toy.inner.held.is_empty());
+        toy.fail_on_pass = None;
+        let recovered = feed_capturing(&mut toy, &mut history, 4, &tokens, None, &|| false, &mut |_| {}).unwrap();
+        assert!(recovered.is_some());
+        assert_eq!(history, tokens);
+        assert_eq!(toy.inner.held, tokens);
+    }
+
+    #[test]
+    fn decode_state_step_yields_match_monolithic_decode_and_never_leak_end_token() {
+        for rows in [1, 4] {
+            for (end, max_new) in [(&[0u32][..], 80usize), (&[][..], 45usize)] {
+                let mut baseline_toy = Toy { vocabulary: 8, rows, keeps_marks: true, ..Toy::default() };
+                let mut baseline_history = PROMPT.to_vec();
+                let logits = baseline_toy.forward(&PROMPT).unwrap();
+                let mut baseline_out = Vec::new();
+                let baseline_done = decode(
+                    &mut baseline_toy,
+                    &mut baseline_history,
+                    logits.clone(),
+                    8,
+                    end,
+                    max_new,
+                    &Sampling::GREEDY,
+                    7,
+                    &|| false,
+                    &mut |token| baseline_out.push(token),
+                    None,
+                )
+                .unwrap();
+
+                // Step round-by-round (yielding after every single pass boundary).
+                let mut stepped_toy = Toy { vocabulary: 8, rows, keeps_marks: true, ..Toy::default() };
+                let mut stepped_history = PROMPT.to_vec();
+                let stepped_logits = stepped_toy.forward(&PROMPT).unwrap();
+                let mut state = DecodeState::new(
+                    &stepped_toy,
+                    &stepped_history,
+                    &stepped_logits,
+                    8,
+                    end,
+                    max_new,
+                    &Sampling::GREEDY,
+                    7,
+                    None,
+                )
+                .unwrap();
+                let mut stepped_out = Vec::new();
+                let mut yields = 0usize;
+                while state
+                    .step_round(&mut stepped_toy, &mut stepped_history, &|| false, &mut |token| stepped_out.push(token), None)
+                    .unwrap()
+                {
+                    yields += 1;
+                    // At every yield boundary, no verify pass is left unrewound.
+                    assert!(stepped_toy.verified_from.is_none());
+                }
+                let stepped_done = state.into_decoded();
+                assert_eq!(stepped_out, baseline_out, "rows={rows} end={end:?}");
+                assert_eq!(stepped_history, baseline_history, "rows={rows} end={end:?}");
+                assert_eq!(stepped_toy.held, baseline_toy.held, "rows={rows} end={end:?}");
+                assert_eq!(stepped_done.emitted, baseline_done.emitted);
+                assert_eq!(stepped_done.passes, baseline_done.passes);
+                assert_eq!(stepped_done.fed, baseline_done.fed);
+                assert_eq!(stepped_done.drafted, baseline_done.drafted);
+                assert_eq!(stepped_done.accepted, baseline_done.accepted);
+                assert_eq!(stepped_done.marked, baseline_done.marked);
+                for &e in end {
+                    assert!(!stepped_out.contains(&e), "end token {e} must never be emitted");
+                }
+                if baseline_done.passes > 1 {
+                    assert!(yields >= 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_accum_merges_profile_and_draft_stats_across_yields() {
+        let mut accum = DecodeAccum::default();
+        accum.add_profile(vec![("attn", 0.2), ("moe", 0.5)]);
+        accum.add_profile(vec![("attn", 0.3), ("head", 0.1)]);
+        assert!((accum.decode_profile["attn"] - 0.5).abs() < 1e-12);
+        assert!((accum.decode_profile["moe"] - 0.5).abs() < 1e-12);
+        assert!((accum.decode_profile["head"] - 0.1).abs() < 1e-12);
+
+        accum.add_draft_stats(Some((2, vec![1, 1], 4.0)));
+        accum.add_draft_stats(Some((3, vec![0, 2, 1], 6.5)));
+        assert_eq!(accum.draft_stats, Some((5, vec![1, 3, 1], 10.5)));
+    }
+
+    #[test]
+    fn parallel_mode_parses_single_auto_and_fixed() {
+        assert_eq!(ParallelMode::parse("1").unwrap(), ParallelMode::Single);
+        assert_eq!(ParallelMode::parse("auto").unwrap(), ParallelMode::Auto);
+        assert_eq!(ParallelMode::parse("AUTO").unwrap(), ParallelMode::Auto);
+        assert_eq!(ParallelMode::parse("2").unwrap(), ParallelMode::Fixed(2));
+        assert_eq!(ParallelMode::parse("4").unwrap(), ParallelMode::Fixed(4));
+        assert!(ParallelMode::parse("0").is_err());
+        assert!(ParallelMode::parse("99").is_err());
+        assert!(ParallelMode::parse("bad").is_err());
+    }
+
+    #[test]
+    fn multi_slot_timeslice_interleaves_two_tasks_and_isolates_slot_reset() {
+        struct MultiSlotToy {
+            slots: Vec<Toy>,
+            active: usize,
+            switches: usize,
+            fail_slot: Option<usize>,
+        }
+        impl MultiSlotToy {
+            fn new(n: usize) -> Self {
+                Self {
+                    slots: (0..n).map(|_| Toy { vocabulary: 8, rows: 4, keeps_marks: true, ..Toy::default() }).collect(),
+                    active: 0,
+                    switches: 0,
+                    fail_slot: None,
+                }
+            }
+        }
+        impl Engines for MultiSlotToy {
+            fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+                if self.fail_slot == Some(self.active) {
+                    return Err("simulated slot fault".into());
+                }
+                self.slots[self.active].forward(tokens)
+            }
+            fn reset(&mut self) {
+                for s in &mut self.slots {
+                    s.reset();
+                }
+            }
+            fn counts(&self) -> (u64, u64, u64) { (0, 0, 0) }
+            fn contents(&self) -> Contents { (Vec::new(), Vec::new()) }
+            fn warm(&mut self, _: &[(usize, usize)], _: &[(usize, usize)]) -> Result<(usize, usize, usize), String> { Ok((0, 0, 0)) }
+            fn poll(&mut self) -> Result<usize, String> { Ok(0) }
+            fn devices_per_expert(&self) -> usize { 1 }
+            fn gpus(&self) -> Vec<&Backend> { Vec::new() }
+            fn settle(&mut self) -> Result<(), String> { Ok(()) }
+            fn verify_rows(&self) -> usize { self.slots[self.active].verify_rows() }
+            fn verify(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> { self.slots[self.active].verify(tokens) }
+            fn rewind(&mut self, keep: usize) -> Result<(), String> { self.slots[self.active].rewind(keep) }
+            fn total_slots(&self) -> usize { self.slots.len() }
+            fn slot_layout(&self) -> SlotLayout {
+                if self.slots.len() > 1 { SlotLayout::PerSlotLent } else { SlotLayout::Single }
+            }
+            fn select_slot(&mut self, slot: usize) -> Result<(), String> {
+                self.active = slot;
+                Ok(())
+            }
+            fn reset_slot(&mut self, slot: usize) {
+                self.slots[slot].reset();
+            }
+            fn note_slot_switch(&mut self) {
+                self.switches += 1;
+            }
+        }
+
+        // Compare two concurrent interleaved tasks against standalone baselines.
+        let prompt_a = [1u32, 2, 3, 4, 1, 2];
+        let prompt_b = [5u32, 6, 7, 1, 5, 6];
+        let run_solo = |prompt: &[u32]| {
+            let mut eng = MultiSlotToy::new(1);
+            let mut hist = prompt.to_vec();
+            let logits = eng.forward(prompt).unwrap();
+            let mut out = Vec::new();
+            let _ = decode(&mut eng, &mut hist, logits, 8, &[], 24, &Sampling::GREEDY, 42, &|| false, &mut |t| out.push(t), None).unwrap();
+            assert_eq!(eng.switches, 0, "N=1 must perform zero slot switches");
+            (out, hist)
+        };
+        let (expected_a, expected_hist_a) = run_solo(&prompt_a);
+        let (expected_b, expected_hist_b) = run_solo(&prompt_b);
+
+        let mut eng = MultiSlotToy::new(2);
+        let (mut hist_a, mut hist_b) = (prompt_a.to_vec(), prompt_b.to_vec());
+        eng.select_slot(0).unwrap();
+        let logits_a = eng.forward(&prompt_a).unwrap();
+        let mut state_a = DecodeState::new(&eng, &hist_a, &logits_a, 8, &[], 24, &Sampling::GREEDY, 42, None).unwrap();
+
+        eng.select_slot(1).unwrap();
+        eng.note_slot_switch();
+        let logits_b = eng.forward(&prompt_b).unwrap();
+        let mut state_b = DecodeState::new(&eng, &hist_b, &logits_b, 8, &[], 24, &Sampling::GREEDY, 42, None).unwrap();
+
+        let (mut out_a, mut out_b) = (Vec::new(), Vec::new());
+        let (mut done_a, mut done_b) = (false, false);
+        while !done_a || !done_b {
+            if !done_a {
+                eng.select_slot(0).unwrap();
+                eng.note_slot_switch();
+                for _ in 0..2 {
+                    if !state_a.step_round(&mut eng, &mut hist_a, &|| false, &mut |t| out_a.push(t), None).unwrap() {
+                        done_a = true;
+                        break;
+                    }
+                }
+            }
+            if !done_b {
+                eng.select_slot(1).unwrap();
+                eng.note_slot_switch();
+                for _ in 0..2 {
+                    if !state_b.step_round(&mut eng, &mut hist_b, &|| false, &mut |t| out_b.push(t), None).unwrap() {
+                        done_b = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(out_a, expected_a);
+        assert_eq!(out_b, expected_b);
+        assert_eq!(hist_a, expected_hist_a);
+        assert_eq!(hist_b, expected_hist_b);
+        assert!(eng.switches > 0);
+
+        // Fault + reset_slot on slot 1 must keep slot 0's held sequence intact.
+        let held_a_before = eng.slots[0].held.clone();
+        eng.fail_slot = Some(1);
+        eng.select_slot(1).unwrap();
+        assert!(eng.forward(&[3, 4]).is_err());
+        eng.reset_slot(1);
+        assert_eq!(eng.slots[0].held, held_a_before, "slot 0 must remain untouched when slot 1 fails");
+        assert!(eng.slots[1].held.is_empty(), "failing slot 1 must be reset");
+    }
+
+    #[test]
+    fn slot_selection_prefers_free_over_weak_prefix_and_never_reallocates_active() {
+        let t0 = Instant::now();
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        let kept_conv = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        // Slot 0 is Kept, slot 1 is Free: a 1-token BOS match must pick Free slot 1 (P1-1).
+        let slots = [(SlotStatus::Kept, &kept_conv[..], t0), (SlotStatus::Free, &[][..], t1)];
+        assert_eq!(pick_slot_candidate(&slots, Some(0), &[1, 99, 100]), Some(1));
+        // True continuation of slot 0 reuses slot 0.
+        assert_eq!(pick_slot_candidate(&slots, Some(0), &[1, 2, 3, 4, 5, 6, 7, 8, 9]), Some(0));
+        // Active slots are never returned even if their prefix matches (P0-2).
+        let all_active = [(SlotStatus::Active, &kept_conv[..], t0), (SlotStatus::Active, &[][..], t1)];
+        assert_eq!(pick_slot_candidate(&all_active, None, &[1, 2, 3, 4, 5, 6, 7, 8, 9]), None);
+        // When no Free slot exists, evict unprotected LRU Kept slot rather than protected `last_kept_slot`.
+        let kept_b = [20u32, 21, 22];
+        let full_kept = [(SlotStatus::Kept, &kept_conv[..], t0), (SlotStatus::Kept, &kept_b[..], t1)];
+        assert_eq!(pick_slot_candidate(&full_kept, Some(0), &[77, 78]), Some(1));
+        assert_eq!(pick_slot_candidate(&full_kept, Some(1), &[77, 78]), Some(0));
+    }
+
+    #[test]
+    fn image_and_text_tasks_do_not_leak_images_across_slots_in_either_order() {
+        use std::sync::Arc;
+        struct ImageSlotToy {
+            active: usize,
+            images: Vec<(usize, Arc<Vec<f32>>)>,
+            saved: Vec<Vec<(usize, Arc<Vec<f32>>)>>,
+            seen_per_slot: Vec<Vec<usize>>,
+        }
+        impl ImageSlotToy {
+            fn new() -> Self {
+                Self {
+                    active: 0,
+                    images: Vec::new(),
+                    saved: vec![Vec::new(), Vec::new()],
+                    seen_per_slot: vec![Vec::new(), Vec::new()],
+                }
+            }
+            fn select_slot(&mut self, slot: usize) {
+                if slot == self.active {
+                    return;
+                }
+                std::mem::swap(&mut self.saved[self.active], &mut self.images);
+                self.active = slot;
+                std::mem::swap(&mut self.saved[self.active], &mut self.images);
+            }
+            fn set_images(&mut self, spans: Vec<(usize, Arc<Vec<f32>>)>) {
+                self.images = spans;
+            }
+            fn reset(&mut self) {
+                self.images.clear();
+            }
+            fn forward_record(&mut self) {
+                self.seen_per_slot[self.active].push(self.images.len());
+            }
+        }
+
+        let img_span = vec![(0usize, Arc::new(vec![1.0f32; 4]))];
+        // Both arrival orders: (image first, text second) and (text first, image second) (P0-1).
+        for image_first in [true, false] {
+            let mut eng = ImageSlotToy::new();
+            let (img_slot, txt_slot) = if image_first { (0, 1) } else { (1, 0) };
+            for _ in 0..3 {
+                // Switch slot FIRST, then set_images (the P0-1 fix order).
+                eng.select_slot(img_slot);
+                eng.set_images(img_span.clone());
+                eng.forward_record();
+
+                eng.select_slot(txt_slot);
+                eng.set_images(Vec::new());
+                eng.forward_record();
+            }
+            assert_eq!(eng.seen_per_slot[img_slot], vec![1, 1, 1]);
+            assert_eq!(eng.seen_per_slot[txt_slot], vec![0, 0, 0]);
+            eng.select_slot(img_slot);
+            eng.reset();
+            assert!(eng.images.is_empty(), "reset must clear active slot images");
+        }
+    }
+
+    #[test]
+    fn prefill_pass_boundary_preemption_interleaves_with_decode_and_isolates_metrics() {
+        struct CountingMultiToy {
+            active: usize,
+            slots: Vec<Toy>,
+            vram_hits: u64,
+            switches: usize,
+        }
+        impl CountingMultiToy {
+            fn new(n: usize) -> Self {
+                Self {
+                    active: 0,
+                    slots: (0..n).map(|_| Toy { vocabulary: 8, rows: 1, ..Toy::default() }).collect(),
+                    vram_hits: 0,
+                    switches: 0,
+                }
+            }
+        }
+        impl Engines for CountingMultiToy {
+            fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+                self.vram_hits += (tokens.len() as u64) * 10;
+                self.slots[self.active].forward(tokens)
+            }
+            fn reset(&mut self) { self.slots[self.active].reset(); }
+            fn counts(&self) -> (u64, u64, u64) { (self.vram_hits, 0, 0) }
+            fn contents(&self) -> Contents { (Vec::new(), Vec::new()) }
+            fn warm(&mut self, _: &[(usize, usize)], _: &[(usize, usize)]) -> Result<(usize, usize, usize), String> { Ok((0, 0, 0)) }
+            fn poll(&mut self) -> Result<usize, String> { Ok(0) }
+            fn devices_per_expert(&self) -> usize { 1 }
+            fn gpus(&self) -> Vec<&Backend> { Vec::new() }
+            fn settle(&mut self) -> Result<(), String> { Ok(()) }
+            fn total_slots(&self) -> usize { self.slots.len() }
+            fn slot_layout(&self) -> SlotLayout {
+                if self.slots.len() > 1 { SlotLayout::PerSlotLent } else { SlotLayout::Single }
+            }
+            fn select_slot(&mut self, slot: usize) -> Result<(), String> {
+                self.active = slot;
+                Ok(())
+            }
+            fn reset_slot(&mut self, slot: usize) { self.slots[slot].reset(); }
+            fn note_slot_switch(&mut self) { self.switches += 1; }
+        }
+
+        // Long 16-token prompt split across 4 prefill passes (batch = 4) interleaved with a 10-token decode task.
+        let long_prompt: Vec<u32> = (0..16).map(|i| (i % 7) as u32 + 1).collect();
+        let short_prompt: Vec<u32> = vec![5, 6, 7];
+
+        // Baseline solo runs via SessionTask::step(Unlimited).
+        let files: &'static Pinned = Box::leak(Box::new(Pinned::empty_for_tests()));
+        let make_session = |slots: usize| {
+            Session::new(Placed {
+                engines: CountingMultiToy::new(slots),
+                files,
+                vocabulary: 8,
+                layers: 1,
+                experts: 1,
+                context: 64,
+                batch: 4,
+                end: Vec::new(),
+                turn_start: None,
+                root_end: Vec::new(),
+                card: Sampling::GREEDY,
+                placement: Value::Null,
+                state_bytes: 0,
+                load_seconds: Vec::new(),
+            })
+        };
+        let mut solo_long = make_session(1);
+        let mut expected_long = Vec::new();
+        solo_long.generate(&long_prompt, 8, &Sampling::GREEDY, 1, &|| false, &mut |_, _| {}, &mut |t| expected_long.push(t)).unwrap();
+        let mut solo_short = make_session(1);
+        let mut expected_short = Vec::new();
+        solo_short.generate(&short_prompt, 10, &Sampling::GREEDY, 2, &|| false, &mut |_, _| {}, &mut |t| expected_short.push(t)).unwrap();
+
+        // Interleaved run on 2 S1 slots using StepBudget::Slice { prefill_passes: 1, decode_tokens: 1 }.
+        let mut sess = make_session(2);
+        let slot_a = sess.acquire_slot(&long_prompt).unwrap().unwrap();
+        let mut task_a = sess.start_task_on_slot(slot_a, &long_prompt, 8, &Sampling::GREEDY, 1, &mut |_, _| {}).unwrap();
+        let slot_b = sess.acquire_slot(&short_prompt).unwrap().unwrap();
+        let mut task_b = sess.start_task_on_slot(slot_b, &short_prompt, 10, &Sampling::GREEDY, 2, &mut |_, _| {}).unwrap();
+
+        let (mut out_a, mut out_b) = (Vec::new(), Vec::new());
+        let (mut done_a, mut done_b) = (false, false);
+        let mut prefill_yields_a = 0usize;
+        let mut b_tokens_during_a_prefill = 0usize;
+        while !done_a || !done_b {
+            if !done_a {
+                let budget = if task_a.phase() == Some(StepPhase::Prefill) {
+                    StepBudget::Slice { prefill_passes: 1, decode_tokens: 1 }
+                } else {
+                    StepBudget::Tokens(3)
+                };
+                match task_a.step(&mut sess, budget, &|| false, &mut |_, _| {}, &mut |t| out_a.push(t), None).unwrap() {
+                    StepOutcome::Yield { phase: StepPhase::Prefill, .. } => prefill_yields_a += 1,
+                    StepOutcome::Yield { .. } => {}
+                    StepOutcome::Done => done_a = true,
+                }
+            }
+            if !done_b {
+                let before = out_b.len();
+                let budget = if task_b.phase() == Some(StepPhase::Prefill) {
+                    StepBudget::Slice { prefill_passes: 1, decode_tokens: 1 }
+                } else {
+                    StepBudget::Tokens(3)
+                };
+                match task_b.step(&mut sess, budget, &|| false, &mut |_, _| {}, &mut |t| out_b.push(t), None).unwrap() {
+                    StepOutcome::Yield { .. } => {}
+                    StepOutcome::Done => done_b = true,
+                }
+                if !done_a && task_a.phase() == Some(StepPhase::Prefill) {
+                    b_tokens_during_a_prefill += out_b.len() - before;
+                }
+            }
+        }
+        assert_eq!(prefill_yields_a, 3, "16-token prompt at batch=4 must yield after passes 1, 2, and 3");
+        assert!(b_tokens_during_a_prefill >= 4, "short task B must decode tokens between long task A's prefill passes");
+        assert_eq!(out_a, expected_long, "preempted multi-pass prefill must produce bit-identical output");
+        assert_eq!(out_b, expected_short, "interleaved decode task must produce bit-identical output");
+
+        // Verify per-pass prefill_experts metric attribution is completely isolated (no leakage from task B).
+        let metrics_a = task_a.take_metrics();
+        let metrics_b = task_b.take_metrics();
+        assert_eq!(metrics_a["prefill_experts"]["vram"].as_u64(), Some(160), "task A prefill read 16 tokens * 10 = 160");
+        assert_eq!(metrics_b["prefill_experts"]["vram"].as_u64(), Some(30), "task B prefill read 3 tokens * 10 = 30");
+
+        // P2-2: Slice { decode_tokens: 0 } must yield immediately when already in Decode stage instead of running unbounded.
+        let mut sess_z = make_session(1);
+        let mut task_z = sess_z.start_task_on_slot(0, &short_prompt, 10, &Sampling::GREEDY, 3, &mut |_, _| {}).unwrap();
+        let mut out_z = Vec::new();
+        let y1 = task_z.step(&mut sess_z, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |t| out_z.push(t), None).unwrap();
+        assert_eq!(y1, StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+        let y2 = task_z.step(&mut sess_z, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |t| out_z.push(t), None).unwrap();
+        assert_eq!(y2, StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Decode });
+        assert!(out_z.is_empty());
+    }
+
+    #[test]
+    fn admission_counts_remaining_prefill_tokens_across_pass_boundary_yields() {
+        struct AdmissionSpyToy {
+            slots: Vec<Toy>,
+            active: usize,
+            last_expected_new: usize,
+        }
+        impl Engines for AdmissionSpyToy {
+            fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> { self.slots[self.active].forward(tokens) }
+            fn reset(&mut self) { self.slots[self.active].reset(); }
+            fn counts(&self) -> (u64, u64, u64) { (0, 0, 0) }
+            fn contents(&self) -> Contents { (Vec::new(), Vec::new()) }
+            fn warm(&mut self, _: &[(usize, usize)], _: &[(usize, usize)]) -> Result<(usize, usize, usize), String> { Ok((0, 0, 0)) }
+            fn poll(&mut self) -> Result<usize, String> { Ok(0) }
+            fn devices_per_expert(&self) -> usize { 1 }
+            fn gpus(&self) -> Vec<&Backend> { Vec::new() }
+            fn settle(&mut self) -> Result<(), String> { Ok(()) }
+            fn total_slots(&self) -> usize { self.slots.len() }
+            fn slot_layout(&self) -> SlotLayout { SlotLayout::PerSlotLent }
+            fn select_slot(&mut self, slot: usize) -> Result<(), String> { self.active = slot; Ok(()) }
+            fn reset_slot(&mut self, slot: usize) { self.slots[slot].reset(); }
+            fn admission_check(&mut self, _active: &[usize], _kept: &[usize], _protected: Option<usize>, expected_new: usize) -> AdmissionState {
+                self.last_expected_new = expected_new;
+                AdmissionState {
+                    effective_parallel: if expected_new > 20 { 1 } else { 2 },
+                    pressure: if expected_new > 20 { "vram_experts" } else { "none" },
+                    evict_kept_slot: None,
+                }
+            }
+        }
+        let files: &'static Pinned = Box::leak(Box::new(Pinned::empty_for_tests()));
+        let mut sess = Session::new(Placed {
+            engines: AdmissionSpyToy {
+                slots: vec![Toy { vocabulary: 8, rows: 1, ..Toy::default() }, Toy { vocabulary: 8, rows: 1, ..Toy::default() }],
+                active: 0,
+                last_expected_new: 0,
+            },
+            files,
+            vocabulary: 8,
+            layers: 1,
+            experts: 1,
+            context: 64,
+            batch: 4,
+            end: Vec::new(),
+            turn_start: None,
+            root_end: Vec::new(),
+            card: Sampling::GREEDY,
+            placement: Value::Null,
+            state_bytes: 0,
+            load_seconds: Vec::new(),
+        });
+        let prompt: Vec<u32> = (0..16).map(|i| (i % 7) as u32 + 1).collect();
+        let slot = sess.acquire_slot(&prompt).unwrap().unwrap();
+        let mut task = sess.start_task_on_slot(slot, &prompt, 4, &Sampling::GREEDY, 1, &mut |_, _| {}).unwrap();
+        // After 1 pass (4 of 16 tokens fed), 12 prefill tokens are still pending on slot 0 (P1-1).
+        let y = task.step(&mut sess, StepBudget::Slice { prefill_passes: 1, decode_tokens: 1 }, &|| false, &mut |_, _| {}, &mut |_| {}, None).unwrap();
+        assert_eq!(y, StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+        let adm = sess.enforce_admission(10);
+        assert_eq!(sess.engines.last_expected_new, 22, "10 incoming + 12 remaining prefill = 22");
+        assert_eq!(adm.effective_parallel, 1);
+        assert_eq!(adm.pressure, "vram_experts");
+        // After releasing the slot, planned_tokens clears back to 0.
+        sess.finish_slot(slot, false).unwrap();
+        let adm_idle = sess.enforce_admission(10);
+        assert_eq!(sess.engines.last_expected_new, 10);
+        assert_eq!(adm_idle.effective_parallel, 2);
+    }
+
+    #[test]
+    fn e2_batch_decode_matches_solo_with_non_contiguous_tree_and_isolates_failure() {
+        struct BatchToy {
+            slots: Vec<Toy>,
+            active: usize,
+            synced_count: usize,
+            batch_calls: usize,
+            last_commits: Vec<(usize, usize, usize, Vec<usize>)>,
+            fail_next_batch: Option<String>,
+        }
+        impl BatchToy {
+            fn logits_for(vocab: usize, tok: u32) -> Vec<f32> {
+                let mut l = vec![-5.0f32; vocab];
+                let next = ((tok + 1) % (vocab as u32 - 1)) + 1;
+                l[next as usize] = 10.0;
+                l
+            }
+        }
+        impl Engines for BatchToy {
+            fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+                self.slots[self.active].forward(tokens)?;
+                let last = *tokens.last().unwrap_or(&1);
+                Ok(Self::logits_for(self.slots[self.active].vocabulary, last))
+            }
+            fn reset(&mut self) { self.slots[self.active].reset(); }
+            fn counts(&self) -> (u64, u64, u64) { (0, 0, 0) }
+            fn contents(&self) -> Contents { (Vec::new(), Vec::new()) }
+            fn warm(&mut self, _: &[(usize, usize)], _: &[(usize, usize)]) -> Result<(usize, usize, usize), String> { Ok((0, 0, 0)) }
+            fn poll(&mut self) -> Result<usize, String> { Ok(0) }
+            fn devices_per_expert(&self) -> usize { 1 }
+            fn gpus(&self) -> Vec<&Backend> { Vec::new() }
+            fn settle(&mut self) -> Result<(), String> { Ok(()) }
+            fn verify_rows(&self) -> usize { 16 }
+            fn total_slots(&self) -> usize { self.slots.len() }
+            fn slot_layout(&self) -> SlotLayout { SlotLayout::IndependentFull }
+            fn select_slot(&mut self, slot: usize) -> Result<(), String> { self.active = slot; Ok(()) }
+            fn reset_slot(&mut self, slot: usize) { self.slots[slot].reset(); }
+            fn supports_batch_decode(&self) -> bool { true }
+            fn batch_max_total_rows(&self) -> usize { 16 }
+            fn draft_tree(&mut self, anchor: u32, max_nodes: usize, _max_depth: usize, _sampling: &Sampling) -> Result<Option<DraftTree>, String> {
+                if max_nodes < 3 {
+                    return Ok(None);
+                }
+                // Branching tree where node 1 is WRONG and node 2 is RIGHT -> tests non-contiguous path [0, 2]!
+                let vocab = self.slots[self.active].vocabulary as u32;
+                let right = ((anchor + 1) % (vocab - 1)) + 1;
+                let wrong = ((right + 1) % (vocab - 1)) + 1;
+                let tokens = vec![anchor, wrong, right];
+                let parents = vec![-1, 0, 0];
+                let depths = vec![0, 1, 1];
+                let mut ancestors = vec![0u8; 3 * 16];
+                // Real node-index ancestor format (`ancestors[r * 16 + d] = node index at depth d`, P0-1).
+                ancestors[0] = 0;
+                ancestors[16] = 0; ancestors[17] = 1;
+                ancestors[32] = 0; ancestors[33] = 2;
+                let children = vec![vec![1, 2], vec![], vec![]];
+                Ok(Some(DraftTree { tokens, parents, depths, ancestors, children }))
+            }
+            fn verify_tree_into(&mut self, tree: &DraftTree, into: &mut Vec<f32>) -> Result<(), String> {
+                into.clear();
+                let vocab = self.slots[self.active].vocabulary;
+                for &tok in &tree.tokens {
+                    into.extend_from_slice(&Self::logits_for(vocab, tok));
+                }
+                self.slots[self.active].held.extend_from_slice(&tree.tokens);
+                Ok(())
+            }
+            fn rewind_tree(&mut self, path: &[usize]) -> Result<(), String> {
+                let len = self.slots[self.active].held.len();
+                let base = len.saturating_sub(3);
+                let toks: Vec<u32> = path.iter().map(|&idx| self.slots[self.active].held[base + idx]).collect();
+                self.slots[self.active].held.truncate(base);
+                self.slots[self.active].held.extend_from_slice(&toks);
+                Ok(())
+            }
+            fn forward_batch(&mut self, inputs: &[BatchForwardSlot<'_>]) -> Result<Vec<BatchForwardOutput>, String> {
+                self.batch_calls += 1;
+                if let Some(err) = self.fail_next_batch.take() {
+                    return Err(err);
+                }
+                let mut out = Vec::with_capacity(inputs.len());
+                let mut row_off = 0usize;
+                for inp in inputs {
+                    let vocab = self.slots[inp.slot].vocabulary;
+                    let pos0 = self.slots[inp.slot].held.len();
+                    let rows = inp.tokens.len();
+                    let read = match inp.top_k {
+                        Some((k, temp)) => {
+                            let mut top_rows = Vec::with_capacity(rows);
+                            for &tok in inp.tokens {
+                                let logits = Self::logits_for(vocab, tok);
+                                let mut pairs: Vec<(f32, u32)> = logits.into_iter().enumerate().map(|(i, v)| (v, i as u32)).collect();
+                                pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+                                pairs.truncate(k);
+                                top_rows.push(pairs);
+                            }
+                            let totals = temp.map(|_| vec![1.0f64; rows]);
+                            BatchReadPayload::TopK { rows: top_rows, totals }
+                        }
+                        None => {
+                            let mut full = Vec::with_capacity(rows * vocab);
+                            for &tok in inp.tokens {
+                                full.extend_from_slice(&Self::logits_for(vocab, tok));
+                            }
+                            BatchReadPayload::FullLogits(full)
+                        }
+                    };
+                    out.push(BatchForwardOutput { slot: inp.slot, row_off, rows, pos0, read });
+                    row_off += rows;
+                }
+                Ok(out)
+            }
+            fn commit_batch_slot(&mut self, slot: usize, row_off: usize, rows_fed: usize, pos0: usize, path: &[usize], accepted: &[u32]) -> Result<(), String> {
+                assert_eq!(self.slots[slot].held.len(), pos0);
+                self.slots[slot].held.extend_from_slice(accepted);
+                self.last_commits.push((slot, row_off, rows_fed, path.to_vec()));
+                Ok(())
+            }
+            fn sync_batch_slot(&mut self) { self.synced_count += 1; }
+        }
+
+        let files: &'static Pinned = Box::leak(Box::new(Pinned::empty_for_tests()));
+        let make_sess = || Session::new(Placed {
+            engines: BatchToy {
+                slots: vec![
+                    Toy { vocabulary: 12, rows: 16, ..Toy::default() },
+                    Toy { vocabulary: 12, rows: 16, ..Toy::default() },
+                    Toy { vocabulary: 12, rows: 16, ..Toy::default() },
+                ],
+                active: 0,
+                synced_count: 0,
+                batch_calls: 0,
+                last_commits: Vec::new(),
+                fail_next_batch: None,
+            },
+            files,
+            vocabulary: 12,
+            layers: 1,
+            experts: 1,
+            context: 64,
+            batch: 8,
+            end: Vec::new(),
+            turn_start: None,
+            root_end: Vec::new(),
+            card: Sampling::GREEDY,
+            placement: Value::Null,
+            state_bytes: 0,
+            load_seconds: Vec::new(),
+        });
+
+        let mut sess = make_sess();
+        // Keep slot 2 as an uninvolved Kept slot to verify failure isolation.
+        let kept_prompt = vec![9, 10];
+        let mut kept_task = sess.start_task_on_slot(2, &kept_prompt, 2, &Sampling::GREEDY, 7, &mut |_, _| {}).unwrap();
+        let _ = kept_task.step(&mut sess, StepBudget::Unlimited, &|| false, &mut |_, _| {}, &mut |_| {}, None).unwrap();
+        sess.finish_slot(2, true).unwrap();
+        let kept_hist_before = sess.held_slot(2).to_vec();
+
+        let p0 = vec![1, 2];
+        let p1 = vec![4, 5];
+        let mut t0 = sess.start_task_on_slot(0, &p0, 8, &Sampling::GREEDY, 1, &mut |_, _| {}).unwrap();
+        let mut t1 = sess.start_task_on_slot(1, &p1, 8, &Sampling::GREEDY, 2, &mut |_, _| {}).unwrap();
+        // Prefill both slots to enter Decode stage.
+        let mut o0 = Vec::new();
+        let mut o1 = Vec::new();
+        assert_eq!(t0.step(&mut sess, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |t| o0.push(t), None).unwrap(), StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+        assert_eq!(t1.step(&mut sess, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |t| o1.push(t), None).unwrap(), StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+
+        // Run E2 batched decode rounds until both finish.
+        for _ in 0..10 {
+            if t0.phase().is_none() && t1.phase().is_none() { break; }
+            let mut entries = [
+                BatchDecodeEntry { task: &mut t0, cancelled: &|| false, emit: &mut |t| o0.push(t), constraint: None },
+                BatchDecodeEntry { task: &mut t1, cancelled: &|| false, emit: &mut |t| o1.push(t), constraint: None },
+            ];
+            let outcomes = sess.step_batch_decode_round(&mut entries).unwrap();
+            assert!(!outcomes.iter().any(|o| matches!(o, BatchTaskOutcome::Failed(_))), "unexpected failure: {outcomes:?}");
+        }
+        assert!(sess.engines.batch_calls >= 2, "must execute batched forward passes: batch_calls={}, t0={:?}, t1={:?}, o0={:?}, o1={:?}", sess.engines.batch_calls, t0.phase(), t1.phase(), o0, o1);
+        assert!(sess.engines.synced_count >= 2, "must sync 3-layer active_slot every round");
+        // Verify non-contiguous path [0, 2] was committed on BOTH slot 0 (row_off=0) and slot 1 (row_off=3)!
+        assert!(sess.engines.last_commits.iter().any(|(s, off, _, path)| *s == 0 && *off == 0 && path == &[0, 2]));
+        assert!(sess.engines.last_commits.iter().any(|(s, off, _, path)| *s == 1 && *off == 3 && path == &[0, 2]));
+        // Compare E2 batched output directly against exact solo execution on both prompts!
+        let mut solo_sess = make_sess();
+        let mut solo_o0 = Vec::new();
+        let mut solo_o1 = Vec::new();
+        let mut st0 = solo_sess.start_task_on_slot(0, &p0, 8, &Sampling::GREEDY, 1, &mut |_, _| {}).unwrap();
+        let _ = st0.step(&mut solo_sess, StepBudget::Unlimited, &|| false, &mut |_, _| {}, &mut |t| solo_o0.push(t), None).unwrap();
+        let mut st1 = solo_sess.start_task_on_slot(1, &p1, 8, &Sampling::GREEDY, 2, &mut |_, _| {}).unwrap();
+        let _ = st1.step(&mut solo_sess, StepBudget::Unlimited, &|| false, &mut |_, _| {}, &mut |t| solo_o1.push(t), None).unwrap();
+        assert_eq!(o0, solo_o0, "slot 0 E2 batched output must match solo output bit-for-bit");
+        assert_eq!(o1, solo_o1, "slot 1 E2 batched output must match solo output bit-for-bit");
+        assert_eq!(sess.held_slot(2), kept_hist_before.as_slice(), "uninvolved Kept slot 2 must remain intact");
+
+        // Now verify forward_batch failure resets ONLY participating slots 0 & 1, leaving Kept slot 2 intact!
+        let mut t0b = sess.start_task_on_slot(0, &p0, 4, &Sampling::GREEDY, 1, &mut |_, _| {}).unwrap();
+        let mut t1b = sess.start_task_on_slot(1, &p1, 4, &Sampling::GREEDY, 2, &mut |_, _| {}).unwrap();
+        let _ = t0b.step(&mut sess, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |_| {}, None).unwrap();
+        let _ = t1b.step(&mut sess, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |_| {}, None).unwrap();
+        sess.engines.fail_next_batch = Some(format!("simulated {}", PART_LINK_VOID_SUFFIX));
+        let mut entries = [
+            BatchDecodeEntry { task: &mut t0b, cancelled: &|| false, emit: &mut |_| {}, constraint: None },
+            BatchDecodeEntry { task: &mut t1b, cancelled: &|| false, emit: &mut |_| {}, constraint: None },
+        ];
+        let outcomes = sess.step_batch_decode_round(&mut entries).unwrap();
+        assert!(matches!(&outcomes[0], BatchTaskOutcome::Failed(m) if m.ends_with(PART_LINK_VOID_SUFFIX)));
+        assert!(matches!(&outcomes[1], BatchTaskOutcome::Failed(m) if m.ends_with(PART_LINK_VOID_SUFFIX)));
+        assert_eq!(sess.held_slot(2), kept_hist_before.as_slice(), "Kept slot 2 must survive batch failure");
+    }
+
+    #[test]
+    fn e2_linear_draft_tree_ancestors_use_node_indices() {
+        // P0-1 regression: `ancestors[r * 16 + d]` must hold the node index `d` at depth `d`,
+        // NOT a boolean 1-mask (which caused anchor row 0 to read draft row 1's KV).
+        let tree = linear_draft_tree(10, &[20, 30, 40]);
+        assert_eq!(tree.tokens, vec![10, 20, 30, 40]);
+        assert_eq!(tree.parents, vec![-1, 0, 1, 2]);
+        assert_eq!(tree.depths, vec![0, 1, 2, 3]);
+        assert_eq!(tree.children, vec![vec![1], vec![2], vec![3], vec![]]);
+        assert_eq!(&tree.ancestors[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&tree.ancestors[16..20], &[0, 1, 0, 0]);
+        assert_eq!(&tree.ancestors[32..36], &[0, 1, 2, 0]);
+        assert_eq!(&tree.ancestors[48..52], &[0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn e2_staggered_finish_plain_no_draft_and_per_slot_verify_isolation() {
+        struct PlainAndIsolateToy {
+            slots: Vec<Toy>,
+            active: usize,
+            verify_rows_val: usize,
+            max_total_rows: usize,
+            fail_read_slice_at: Option<usize>,
+            batch_calls: usize,
+        }
+        impl PlainAndIsolateToy {
+            fn logits_for(vocab: usize, tok: u32) -> Vec<f32> {
+                let mut v = vec![-5.0f32; vocab];
+                let next = ((tok as usize) % (vocab - 1)) + 1;
+                v[next] = 10.0;
+                v
+            }
+        }
+        impl Engines for PlainAndIsolateToy {
+            fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+                self.slots[self.active].held.extend_from_slice(tokens);
+                let last = *tokens.last().unwrap_or(&0);
+                Ok(Self::logits_for(self.slots[self.active].vocabulary, last))
+            }
+            fn reset(&mut self) { self.slots[self.active].reset(); }
+            fn counts(&self) -> (u64, u64, u64) { (0, 0, 0) }
+            fn contents(&self) -> Contents { (Vec::new(), Vec::new()) }
+            fn warm(&mut self, _: &[(usize, usize)], _: &[(usize, usize)]) -> Result<(usize, usize, usize), String> { Ok((0, 0, 0)) }
+            fn poll(&mut self) -> Result<usize, String> { Ok(0) }
+            fn devices_per_expert(&self) -> usize { 1 }
+            fn gpus(&self) -> Vec<&Backend> { Vec::new() }
+            fn settle(&mut self) -> Result<(), String> { Ok(()) }
+            fn verify_rows(&self) -> usize { self.verify_rows_val }
+            fn total_slots(&self) -> usize { self.slots.len() }
+            fn slot_layout(&self) -> SlotLayout { SlotLayout::IndependentFull }
+            fn select_slot(&mut self, slot: usize) -> Result<(), String> { self.active = slot; Ok(()) }
+            fn reset_slot(&mut self, slot: usize) { self.slots[slot].reset(); }
+            fn supports_batch_decode(&self) -> bool { true }
+            fn batch_max_total_rows(&self) -> usize { self.max_total_rows }
+            fn forward_batch(&mut self, inputs: &[BatchForwardSlot<'_>]) -> Result<Vec<BatchForwardOutput>, String> {
+                self.batch_calls += 1;
+                let total: usize = inputs.iter().map(|i| i.tokens.len()).sum();
+                assert!(total <= self.max_total_rows, "total rows {total} exceeds cap {}", self.max_total_rows);
+                let mut out = Vec::with_capacity(inputs.len());
+                let mut row_off = 0usize;
+                for inp in inputs {
+                    let vocab = self.slots[inp.slot].vocabulary;
+                    let pos0 = self.slots[inp.slot].held.len();
+                    let rows = inp.tokens.len();
+                    let read = if self.fail_read_slice_at == Some(row_off) {
+                        // Force fallback to `read_batch_logits_slice` (returns NaN top-k).
+                        BatchReadPayload::TopK { rows: vec![vec![(f32::NAN, 0)]; rows], totals: None }
+                    } else {
+                        let mut full = Vec::with_capacity(rows * vocab);
+                        for &tok in inp.tokens {
+                            full.extend_from_slice(&Self::logits_for(vocab, tok));
+                        }
+                        BatchReadPayload::FullLogits(full)
+                    };
+                    out.push(BatchForwardOutput { slot: inp.slot, row_off, rows, pos0, read });
+                    row_off += rows;
+                }
+                Ok(out)
+            }
+            fn read_batch_logits_slice(&mut self, row_off: usize, _rows: usize) -> Result<Vec<f32>, String> {
+                if self.fail_read_slice_at == Some(row_off) {
+                    return Err("Straydog's constraint left no token to choose".into());
+                }
+                Err("unexpected read_batch_logits_slice".into())
+            }
+            fn commit_batch_slot(&mut self, slot: usize, _row_off: usize, _rows_fed: usize, pos0: usize, _path: &[usize], accepted: &[u32]) -> Result<(), String> {
+                assert_eq!(self.slots[slot].held.len(), pos0);
+                self.slots[slot].held.extend_from_slice(accepted);
+                Ok(())
+            }
+        }
+
+        let files: &'static Pinned = Box::leak(Box::new(Pinned::empty_for_tests()));
+        let make = |fail_slice: Option<usize>| Session::new(Placed {
+            engines: PlainAndIsolateToy {
+                slots: vec![
+                    Toy { vocabulary: 12, rows: 1, ..Toy::default() },
+                    Toy { vocabulary: 12, rows: 1, ..Toy::default() },
+                    Toy { vocabulary: 12, rows: 1, ..Toy::default() },
+                ],
+                active: 0,
+                verify_rows_val: 1, // Plain / no-DFlash config (P0-2)
+                max_total_rows: 16,
+                fail_read_slice_at: fail_slice,
+                batch_calls: 0,
+            },
+            files,
+            vocabulary: 12,
+            layers: 1,
+            experts: 1,
+            context: 64,
+            batch: 8,
+            end: Vec::new(),
+            turn_start: None,
+            root_end: Vec::new(),
+            card: Sampling::GREEDY,
+            placement: Value::Null,
+            state_bytes: 0,
+            load_seconds: Vec::new(),
+        });
+
+        // 1. P0-2 + P0-3: Plain decode (`verify_rows == 1`) + staggered `max_new` (slot 0 = 3, slot 1 = 6).
+        // When slot 0 finishes in Step 1, slot 1 transitions from E2 -> E1 with ZERO duplicate tokens!
+        let mut sess = make(None);
+        let mut t0 = sess.start_task_on_slot(0, &[1, 2], 3, &Sampling::GREEDY, 1, &mut |_, _| {}).unwrap();
+        let mut t1 = sess.start_task_on_slot(1, &[4, 5], 6, &Sampling::GREEDY, 2, &mut |_, _| {}).unwrap();
+        let mut o0 = Vec::new();
+        let mut o1 = Vec::new();
+        let _ = t0.step(&mut sess, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |t| o0.push(t), None).unwrap();
+        let _ = t1.step(&mut sess, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |t| o1.push(t), None).unwrap();
+        // Run E2 until slot 0 finishes (leaving slot 1 alone in `live.len() == 1` with `next_emitted == true`).
+        for _ in 0..5 {
+            if t0.phase().is_none() || t1.phase().is_none() { break; }
+            let mut entries = [
+                BatchDecodeEntry { task: &mut t0, cancelled: &|| false, emit: &mut |t| o0.push(t), constraint: None },
+                BatchDecodeEntry { task: &mut t1, cancelled: &|| false, emit: &mut |t| o1.push(t), constraint: None },
+            ];
+            let outcomes = sess.step_batch_decode_round(&mut entries).unwrap();
+            assert!(!outcomes.iter().any(|o| matches!(o, BatchTaskOutcome::Failed(_))));
+        }
+        assert!(t0.phase().is_none(), "slot 0 should finish at max_new=3");
+        assert_eq!(t1.phase(), Some(StepPhase::Decode), "slot 1 should remain live for E1 finish");
+        assert!(sess.engines.batch_calls >= 2, "plain no-DFlash must batch cleanly (P0-2)");
+        // Finish slot 1 via E1 `step()`: must NOT duplicate the token emitted in E2 Step 1!
+        let _ = t1.step(&mut sess, StepBudget::Unlimited, &|| false, &mut |_, _| {}, &mut |t| o1.push(t), None).unwrap();
+        assert_eq!(o0, vec![3, 4, 5], "slot 0 exact sequence");
+        assert_eq!(o1, vec![6, 7, 8, 9, 10, 11], "slot 1 exact sequence with zero duplicate tokens across E2->E1 (P0-3)");
+
+        // 2. P1-1: Verify-phase error on slot 0 (row_off=0) must isolate to slot 0 and NEVER abort slot 1!
+        let mut sess2 = make(Some(0));
+        let mut a0 = sess2.start_task_on_slot(0, &[1, 2], 4, &Sampling::GREEDY, 1, &mut |_, _| {}).unwrap();
+        let mut a1 = sess2.start_task_on_slot(1, &[4, 5], 4, &Sampling::GREEDY, 2, &mut |_, _| {}).unwrap();
+        let mut ao0 = Vec::new();
+        let mut ao1 = Vec::new();
+        let _ = a0.step(&mut sess2, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |t| ao0.push(t), None).unwrap();
+        let _ = a1.step(&mut sess2, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |t| ao1.push(t), None).unwrap();
+        let mut entries = [
+            BatchDecodeEntry { task: &mut a0, cancelled: &|| false, emit: &mut |t| ao0.push(t), constraint: None },
+            BatchDecodeEntry { task: &mut a1, cancelled: &|| false, emit: &mut |t| ao1.push(t), constraint: None },
+        ];
+        let outcomes = sess2.step_batch_decode_round(&mut entries).unwrap();
+        assert!(matches!(&outcomes[0], BatchTaskOutcome::Failed(m) if m.contains("constraint left no token")));
+        assert!(matches!(&outcomes[1], BatchTaskOutcome::Continue), "slot 1 must NOT be aborted by slot 0 verify error (P1-1)");
+        // Slot 1 completes cleanly via E1 with exact expected tokens!
+        let _ = a1.step(&mut sess2, StepBudget::Unlimited, &|| false, &mut |_, _| {}, &mut |t| ao1.push(t), None).unwrap();
+        assert_eq!(ao1, vec![6, 7, 8, 9], "slot 1 must finish cleanly after peer failure");
     }
 }

@@ -15,11 +15,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::arch::served::DraftTree;
+use crate::arch::served::{DraftTree, SlotLayout};
 use crate::arch::{Tensor, Tensors};
-use crate::formats;
-use crate::gpu::{Backend, Result};
-use crate::ops::{self, Buffer, Linear};
+use crate::gpu::{ledger, Backend, Result};
+use crate::ops::{self, Buffer};
 
 use super::dflash::DFlashDrafter;
 use super::lora;
@@ -47,6 +46,41 @@ pub fn tree_enabled() -> bool {
     true
 }
 
+/// Whether E2 continuous slot batching is enabled for Muse-Glimmer (`STRAYDOG_E2_BATCH=0` disables).
+pub fn e2_batch_enabled() -> bool {
+    std::env::var("STRAYDOG_E2_BATCH").map_or(true, |v| v.trim() != "0")
+}
+
+/// Per-slot input to [`Engine::forward_batch`].
+pub struct BatchSlotInput<'a> {
+    pub slot: usize,
+    pub tokens: &'a [u32],
+    /// Optional tree/linear-chain depths (`[tokens.len()]`) and ancestor matrix (`[tokens.len() * 16]`).
+    /// When `Some`, runs tree attention for this slot; when `None`, runs plain 1-row attention.
+    pub tree: Option<(&'a [u32], &'a [u8])>,
+    /// `Some((top_k, temp))` reads packed GPU top-K (or top-K + softmax Z when `temp.is_some()`);
+    /// `None` reads full `[tokens.len() * vocab]` logits for this slot.
+    pub top_k: Option<(usize, Option<f64>)>,
+}
+
+/// Per-slot readback payload from [`Engine::forward_batch`].
+pub enum BatchSlotRead {
+    TopK {
+        rows: Vec<Vec<(f32, u32)>>,
+        totals: Option<Vec<f64>>,
+    },
+    FullLogits(Vec<f32>),
+}
+
+/// Per-slot output from [`Engine::forward_batch`].
+pub struct BatchSlotOutput {
+    pub slot: usize,
+    pub row_off: usize,
+    pub rows: usize,
+    pub pos0: usize,
+    pub read: BatchSlotRead,
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub context: usize,
@@ -62,17 +96,16 @@ pub struct Settings {
     pub half_gemm: bool,
 }
 
-pub(super) struct Dense {
-    pub(super) buffer: Buffer,
-    pub(super) kind: u32,
-    pub(super) rows: u64,
-    pub(super) cols: u64,
-}
+pub(super) use crate::arch::common::{
+    as_linear, decode_embeddings, slice_dense_cols, slice_dense_rows, upload_dense_cols,
+    upload_dense_rows, upload_f32_tensor, Dense,
+};
 
+#[derive(Clone, Copy)]
 struct KvCache {
     k: Buffer,
     v: Buffer,
-    /// Capacity in rows (`window + batch` for SWA ring; `context` for Full layers).
+    /// Capacity in rows (`window + batch` for SWA ring; `context` or `slot_rows` for Full layers).
     rows: usize,
     is_ring: bool,
     kv_q8: bool,
@@ -166,12 +199,24 @@ fn merge_lora_site(
             return Err(format!("combined LoRA rank {total_rank} exceeds limit 4096"));
         }
         let mut a = vec![0.0f32; prev.rank as usize * cols];
-        gpu.read_buffer(&prev.a, 0, &mut a)?;
+        if let Err(err) = gpu.read_buffer(&prev.a, 0, &mut a) {
+            *slot = Some(prev);
+            return Err(err);
+        }
         a.extend_from_slice(new_a);
         let mut b = vec![0.0f32; prev.rank as usize * width];
-        gpu.read_buffer(&prev.b, 0, &mut b)?;
+        if let Err(err) = gpu.read_buffer(&prev.b, 0, &mut b) {
+            *slot = Some(prev);
+            return Err(err);
+        }
         b.extend_from_slice(new_b_t);
-        let a_buf = upload_f32s(gpu, &a)?;
+        let a_buf = match upload_f32s(gpu, &a) {
+            Ok(buf) => buf,
+            Err(err) => {
+                *slot = Some(prev);
+                return Err(err);
+            }
+        };
         let b_buf = match upload_f32s(gpu, &b) {
             Ok(buf) => buf,
             Err(err) => {
@@ -254,6 +299,35 @@ pub(super) struct Work {
     pub(super) scratch: Buffer,
 }
 
+const COMBINED_GRAPH_TAG: u64 = 0xFFFF;
+
+#[derive(Clone)]
+struct SlotState {
+    lineage: u64,
+    swa_valid_from: usize,
+    position: usize,
+    history: Vec<u32>,
+    images: Vec<(usize, Arc<Vec<f32>>)>,
+    graph_warm: bool,
+    verify_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+    verify_tree_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+}
+
+impl SlotState {
+    fn new_empty() -> Self {
+        Self {
+            lineage: next_lineage_id(),
+            swa_valid_from: 0,
+            position: 0,
+            history: Vec::new(),
+            images: Vec::new(),
+            graph_warm: false,
+            verify_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            verify_tree_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+        }
+    }
+}
+
 pub(super) struct Shard {
     pub(super) gpu: Backend,
     q_share: usize,
@@ -266,6 +340,12 @@ pub(super) struct Shard {
     layers: Vec<LayerWeights>,
     kv: Vec<KvCache>,
     kv_compact_table: Buffer,
+    /// Canonical per-slot KV views and compact tables when `total_slots > 1`.
+    slot_kvs: Vec<Vec<KvCache>>,
+    slot_compact_tables: Vec<Buffer>,
+    /// Full-context KV view and compact table reserved for `FixedSplit` combined-single mode.
+    combined_kv: Option<Vec<KvCache>>,
+    combined_kv_compact_table: Option<Buffer>,
     output_norm: Buffer,
     pub(super) output: Dense,
     ffn_stage: Option<[Buffer; 2]>,
@@ -412,6 +492,7 @@ impl Snapshot {
         self.position
     }
 
+
     pub fn history(&self) -> &[u32] {
         &self.history
     }
@@ -443,44 +524,26 @@ impl Snapshot {
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        let mut at = 0usize;
-        let cut = || "muse-glimmer snapshot truncated".to_string();
-        let take_u64 = |at: &mut usize| -> Result<u64> {
-            let s = data.get(*at..*at + 8).ok_or_else(cut)?;
-            *at += 8;
-            Ok(u64::from_le_bytes(s.try_into().unwrap()))
-        };
-        let take_bytes = |at: &mut usize, n: usize| -> Result<Vec<u8>> {
-            let end = at.checked_add(n).ok_or_else(cut)?;
-            let s = data.get(*at..end).ok_or_else(cut)?;
-            *at = end;
-            Ok(s.to_vec())
-        };
-        let position = take_u64(&mut at)? as usize;
-        let hist_len = take_u64(&mut at)? as usize;
+        let mut r = crate::arch::common::BinReader::new(data, "muse-glimmer snapshot");
+        let position = r.read_usize()?;
+        let hist_len = r.read_count(4)?;
         let mut history = Vec::with_capacity(hist_len);
         for _ in 0..hist_len {
-            let s = data.get(at..at + 4).ok_or_else(cut)?;
-            at += 4;
-            history.push(u32::from_le_bytes(s.try_into().unwrap()));
+            history.push(r.read_u32()?);
         }
-        let shard_count = take_u64(&mut at)? as usize;
+        let shard_count = r.read_count(8)?;
         let mut kv = Vec::with_capacity(shard_count);
         for _ in 0..shard_count {
-            let layer_count = take_u64(&mut at)? as usize;
+            let layer_count = r.read_count(16)?;
             let mut layers = Vec::with_capacity(layer_count);
             for _ in 0..layer_count {
-                let kl = take_u64(&mut at)? as usize;
-                let k = take_bytes(&mut at, kl)?;
-                let vl = take_u64(&mut at)? as usize;
-                let v = take_bytes(&mut at, vl)?;
+                let k = r.read_len_prefixed()?;
+                let v = r.read_len_prefixed()?;
                 layers.push((LayerKv::Raw(k), LayerKv::Raw(v)));
             }
             kv.push(layers);
         }
-        if at != data.len() {
-            return Err("muse-glimmer snapshot has trailing bytes".into());
-        }
+        r.finish()?;
         Ok(Snapshot { lineage: 0, position, history, kv })
     }
 }
@@ -522,145 +585,24 @@ pub struct Engine<'a, T: Tensors> {
     /// Whether `shard.work.logits` holds raw `lm_head` outputs awaiting lazy softcap before full D2H readback.
     logits_need_softcap: bool,
     logits_softcap_rows: usize,
-}
-
-fn row_bytes(kind: u32, cols: usize) -> Result<usize> {
-    formats::matrix_bytes(kind, 1, cols)
-        .ok_or_else(|| format!("unsupported GGML quant kind {kind} for cols {cols}"))
-}
-
-fn decode_embeddings_from<T: Tensors>(tensors: &T, width: usize, tokens: &[u32]) -> Result<Vec<f32>> {
-    let embed = tensors.tensor("token_embd.weight")?;
-    let rb = row_bytes(embed.kind, width)?;
-    let mut out = vec![0.0f32; tokens.len() * width];
-    for (i, &tok) in tokens.iter().enumerate() {
-        let start = tok as usize * rb;
-        let row_data = embed
-            .data
-            .get(start..start + rb)
-            .ok_or_else(|| format!("token id {tok} out of vocabulary range"))?;
-        formats::decode_slice(embed.kind, row_data, &mut out[i * width..(i + 1) * width])?;
-    }
-    Ok(out)
-}
-
-fn dims_2d(tensor: &Tensor<'_>, name: &str) -> Result<(usize, usize)> {
-    match tensor.dims[..] {
-        [cols, rows] | [cols, rows, 1, 1] => Ok((cols, rows)),
-        _ => Err(format!("{name}: expected 2D matrix, got {:?}", tensor.dims)),
-    }
-}
-
-fn upload_bytes_opt_host(gpu: &mut Backend, data: &[u8], host: bool) -> Result<Buffer> {
-    if host {
-        let buf = gpu.host_buffer(data.len() as u64)?;
-        gpu.write_buffer(&buf, 0, data)?;
-        Ok(buf)
-    } else {
-        gpu.upload_bytes(data)
-    }
-}
-
-pub(super) fn upload_f32_tensor(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str) -> Result<Buffer> {
-    if tensor.kind == 0 {
-        return gpu.upload_bytes(tensor.data);
-    }
-    let mut vals = Vec::new();
-    formats::decode_into(tensor.kind, tensor.data, &mut vals)
-        .map_err(|e| format!("{name}: {e}"))?;
-    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(vals.as_ptr().cast(), vals.len() * 4) };
-    gpu.upload_bytes(bytes)
-}
-
-pub(super) fn upload_dense_rows(
-    gpu: &mut Backend,
-    tensor: &Tensor<'_>,
-    name: &str,
-    row_first: usize,
-    row_count: usize,
-    host: bool,
-) -> Result<Dense> {
-    let (cols, total_rows) = dims_2d(tensor, name)?;
-    if row_first + row_count > total_rows {
-        return Err(format!("{name}: row slice {row_first}..+{row_count} exceeds {total_rows}"));
-    }
-    let rb = row_bytes(tensor.kind, cols)?;
-    let start = row_first * rb;
-    let end = (row_first + row_count) * rb;
-    let buffer = upload_bytes_opt_host(gpu, &tensor.data[start..end], host)?;
-    Ok(Dense { buffer, kind: tensor.kind, rows: row_count as u64, cols: cols as u64 })
-}
-
-pub(super) fn upload_dense_cols(
-    gpu: &mut Backend,
-    tensor: &Tensor<'_>,
-    name: &str,
-    col_first: usize,
-    col_count: usize,
-    host: bool,
-) -> Result<Dense> {
-    let (total_cols, rows) = dims_2d(tensor, name)?;
-    if col_first + col_count > total_cols {
-        return Err(format!("{name}: col slice {col_first}..+{col_count} exceeds {total_cols}"));
-    }
-    if col_first == 0 && col_count == total_cols {
-        let buffer = upload_bytes_opt_host(gpu, tensor.data, host)?;
-        return Ok(Dense { buffer, kind: tensor.kind, rows: rows as u64, cols: total_cols as u64 });
-    }
-    let full_rb = row_bytes(tensor.kind, total_cols)?;
-    let skip = row_bytes(tensor.kind, col_first)?;
-    let take = row_bytes(tensor.kind, col_count)?;
-    let mut packed = Vec::with_capacity(rows * take);
-    for r in 0..rows {
-        let base = r * full_rb + skip;
-        packed.extend_from_slice(&tensor.data[base..base + take]);
-    }
-    let buffer = upload_bytes_opt_host(gpu, &packed, host)?;
-    Ok(Dense { buffer, kind: tensor.kind, rows: rows as u64, cols: col_count as u64 })
+    /// Multi-slot S1 configuration (defaults to `Single` with 1 slot).
+    slot_layout: SlotLayout,
+    total_slots: usize,
+    slot_rows: usize,
+    active_slot: usize,
+    combined_single: bool,
+    slots: Vec<SlotState>,
+    combined_graph_warm: bool,
+    combined_verify_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+    combined_verify_tree_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+    /// Bounded E2 batched-forward graph hit/capture table keyed with bit 63 set (P1-3, P1-9).
+    /// Values: `1..=2` = eager hit count, `u32::MAX` = captured on GPU.
+    e2_graphs: std::collections::HashMap<u64, u32>,
+    e2_graphs_captured: usize,
 }
 
 fn align256(n: u64) -> u64 {
     (n + 255) & !255
-}
-
-fn slice_dense_rows<'a>(
-    tensor: &'a Tensor<'a>,
-    name: &str,
-    row_first: usize,
-    row_count: usize,
-) -> Result<(&'a [u8], u32, u64, u64)> {
-    let (cols, total_rows) = dims_2d(tensor, name)?;
-    if row_first + row_count > total_rows {
-        return Err(format!("{name}: row slice {row_first}..+{row_count} exceeds {total_rows}"));
-    }
-    let rb = row_bytes(tensor.kind, cols)?;
-    let start = row_first * rb;
-    let end = (row_first + row_count) * rb;
-    Ok((&tensor.data[start..end], tensor.kind, row_count as u64, cols as u64))
-}
-
-fn slice_dense_cols(
-    tensor: &Tensor<'_>,
-    name: &str,
-    col_first: usize,
-    col_count: usize,
-) -> Result<(Vec<u8>, u32, u64, u64)> {
-    let (total_cols, rows) = dims_2d(tensor, name)?;
-    if col_first + col_count > total_cols {
-        return Err(format!("{name}: col slice {col_first}..+{col_count} exceeds {total_cols}"));
-    }
-    if col_first == 0 && col_count == total_cols {
-        return Ok((tensor.data.to_vec(), tensor.kind, rows as u64, total_cols as u64));
-    }
-    let full_rb = row_bytes(tensor.kind, total_cols)?;
-    let skip = row_bytes(tensor.kind, col_first)?;
-    let take = row_bytes(tensor.kind, col_count)?;
-    let mut packed = Vec::with_capacity(rows * take);
-    for r in 0..rows {
-        let base = r * full_rb + skip;
-        packed.extend_from_slice(&tensor.data[base..base + take]);
-    }
-    Ok((packed, tensor.kind, rows as u64, col_count as u64))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -706,18 +648,6 @@ fn upload_host_ffn_pack(
         down_rows,
         down_cols,
     })
-}
-
-pub(super) fn as_linear(m: &Dense, input: P, output: M) -> Linear {
-    Linear {
-        weights: m.buffer,
-        kind: m.kind,
-        rows: m.rows,
-        cols: m.cols,
-        first_row: 0,
-        input,
-        output,
-    }
 }
 
 const fn prefill_q8_enabled() -> bool {
@@ -900,6 +830,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             if settings.expansion_bytes > 0 {
                 gpu.keep_expansions(settings.expansion_bytes)?;
             }
+            gpu.charge(ledger::WORK);
 
             let q_first = part * q_share;
             let kv_first = part * kv_share;
@@ -978,6 +909,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     lora_attn_output: None,
                     lora_ffn_down: None,
                 });
+                gpu.charge(ledger::WEIGHTS);
 
                 let is_swa = hp.swa[l];
                 let kv_q8 = !is_swa && settings.kv_q8;
@@ -988,10 +920,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 let k_buf = if use_host_kv { gpu.host_buffer(kv_bytes)? } else { gpu.buffer(kv_bytes)? };
                 let v_buf = if use_host_kv { gpu.host_buffer(kv_bytes)? } else { gpu.buffer(kv_bytes)? };
                 kv.push(KvCache { k: k_buf, v: v_buf, rows: cache_rows, is_ring: is_swa, kv_q8 });
+                gpu.charge(ledger::STATE);
             }
 
             let output_norm = upload_f32_tensor(&mut gpu, &tensors.tensor("output_norm.weight")?, "output_norm.weight")?;
             let output = upload_dense_rows(&mut gpu, &tensors.tensor("output.weight")?, "output.weight", vocab_first, vocab_rows, false)?;
+            gpu.charge(ledger::WEIGHTS);
             let ffn_stage = if max_host_ffn_bytes > 0 {
                 Some([gpu.buffer(max_host_ffn_bytes)?, gpu.buffer(max_host_ffn_bytes)?])
             } else {
@@ -1053,6 +987,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 layers,
                 kv,
                 kv_compact_table,
+                slot_kvs: Vec::new(),
+                slot_compact_tables: Vec::new(),
+                combined_kv: None,
+                combined_kv_compact_table: None,
                 output_norm,
                 output,
                 ffn_stage,
@@ -1074,7 +1012,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         } else {
             false
         };
+        shards.iter_mut().for_each(|shard| shard.gpu.charge(ledger::WORK));
 
+        let context = settings.context;
         Ok(Engine {
             hp,
             settings,
@@ -1106,6 +1046,17 @@ impl<'a, T: Tensors> Engine<'a, T> {
             adapters: Vec::new(),
             logits_need_softcap: false,
             logits_softcap_rows: 0,
+            slot_layout: SlotLayout::Single,
+            total_slots: 1,
+            slot_rows: context,
+            active_slot: 0,
+            combined_single: false,
+            slots: Vec::new(),
+            combined_graph_warm: false,
+            combined_verify_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            combined_verify_tree_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            e2_graphs: std::collections::HashMap::new(),
+            e2_graphs_captured: 0,
         })
     }
 
@@ -1147,6 +1098,22 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         self.settings.expansion_bytes = bytes;
         Ok(())
+    }
+
+    /// Count what each device allocated since the last charge as `part`'s ([`Backend::charge`]).
+    pub fn charge(&mut self, part: &'static str) {
+        self.shards.iter_mut().for_each(|shard| shard.gpu.charge(part));
+    }
+
+    /// Each layer's K/V bytes, whether they lie in host memory, and whether its feed-forward weights do: every device's.
+    pub fn shown_layers(&self) -> serde_json::Value {
+        let layers = 0..self.hp.layers;
+        let bytes = |layer: usize| self.shards.iter().map(|shard| shard.kv[layer].k.bytes + shard.kv[layer].v.bytes).sum::<u64>();
+        serde_json::json!({
+            "kv_bytes": layers.clone().map(bytes).collect::<Vec<_>>(),
+            "kv_host": layers.clone().map(|layer| self.settings.host_kv && !self.hp.swa[layer]).collect::<Vec<_>>(),
+            "ffn_host": layers.map(|layer| matches!(self.shards[0].layers[layer].ffn, LayerFfn::HostStaged { .. })).collect::<Vec<_>>(),
+        })
     }
 
     /// Add a LoRA adapter (a GGUF adapter file) at `strength` (`--lora` is 1): its terms on `attn_output`, `ffn_down` and the
@@ -1224,12 +1191,368 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.position
     }
 
+    /// Maximum sequence length usable by the currently active S1 slot (`slot_rows` in `FixedSplit`,
+    /// or full `settings.context` in `Single` / `IndependentFull` / `combined_single`).
+    pub fn active_context_limit(&self) -> usize {
+        if self.slot_layout == SlotLayout::FixedSplit && !self.combined_single {
+            self.slot_rows
+        } else {
+            self.settings.context
+        }
+    }
+
+    pub fn total_slots(&self) -> usize {
+        self.total_slots
+    }
+
+    pub fn slot_layout(&self) -> SlotLayout {
+        self.slot_layout
+    }
+
+    pub fn slot_context(&self) -> usize {
+        self.slot_rows
+    }
+
+    /// Per-GPU VRAM bytes required by one additional full S1 slot (`IndependentFull`:
+    /// Full KV + SWA ring + DFlash2 ring + `kv_compact_table` + 128 MiB Graph margin).
+    pub fn one_slot_vram_bytes(&self) -> u64 {
+        let Some(shard) = self.shards.first() else {
+            return 0;
+        };
+        let kv_total: u64 = shard.kv.iter().map(|c| c.k.bytes + c.v.bytes).sum();
+        let table_bytes = (self.hp.layers * 32) as u64;
+        let dflash_rings = self.dflash.as_ref().map_or(0, DFlashDrafter::ring_bytes_per_shard);
+        kv_total
+            .saturating_add(table_bytes)
+            .saturating_add(dflash_rings)
+            .saturating_add(128 << 20)
+    }
+
+    /// Per-GPU VRAM bytes required by one additional `FixedSplit` S1 slot (shares Full KV via
+    /// sub-slices, allocates SWA ring + DFlash2 ring + `kv_compact_table` + 128 MiB Graph margin).
+    pub fn fixed_split_extra_vram_bytes(&self) -> u64 {
+        let Some(shard) = self.shards.first() else {
+            return 0;
+        };
+        let swa_total: u64 = shard.kv.iter().filter(|c| c.is_ring).map(|c| c.k.bytes + c.v.bytes).sum();
+        let table_bytes = (self.hp.layers * 32) as u64;
+        let dflash_rings = self.dflash.as_ref().map_or(0, DFlashDrafter::ring_bytes_per_shard);
+        swa_total
+            .saturating_add(table_bytes)
+            .saturating_add(dflash_rings)
+            .saturating_add(128 << 20)
+    }
+
+    /// Configure multi-slot S1 VRAM state after `N=1` weights, LoRA, DFlash2, vision, and FP16
+    /// expansion cache are all placed. Rolls back all newly allocated buffers on error so `Single`
+    /// remains completely untouched.
+    pub fn configure_slots(&mut self, total_slots: usize, layout: SlotLayout, slot_rows: usize) -> Result<()> {
+        if total_slots <= 1 || layout == SlotLayout::Single {
+            return Ok(());
+        }
+        if self.total_slots > 1 {
+            return Err("Muse-Glimmer S1 slots are already configured".into());
+        }
+        if layout == SlotLayout::FixedSplit
+            && (slot_rows == 0 || slot_rows.saturating_mul(total_slots) > self.settings.context)
+        {
+            return Err(format!(
+                "invalid Muse-Glimmer FixedSplit geometry: {total_slots} x {slot_rows} > context {}",
+                self.settings.context
+            ));
+        }
+
+        let init_table = |gpu: &mut Backend, kv: &[KvCache], kv_share: usize, tracked: &mut Vec<Buffer>| -> Result<Buffer> {
+            let tbl = gpu.buffer((kv.len() * 32) as u64)?;
+            tracked.push(tbl);
+            let k_ptrs: Vec<P> = kv.iter().map(|c| c.k.base() as P).collect();
+            let v_ptrs: Vec<P> = kv.iter().map(|c| c.v.base() as P).collect();
+            let c_rows: Vec<u64> = kv.iter().map(|c| c.rows as u64).collect();
+            let c_ring: Vec<std::ffi::c_int> = kv.iter().map(|c| std::ffi::c_int::from(c.is_ring)).collect();
+            let c_q8: Vec<std::ffi::c_int> = kv.iter().map(|c| std::ffi::c_int::from(c.kv_q8)).collect();
+            gpu.muse_kv_table_init(&tbl, &k_ptrs, &v_ptrs, &c_rows, &c_ring, &c_q8, kv_share as u64)?;
+            Ok(tbl)
+        };
+
+        let mut newly_alloc: Vec<Vec<Buffer>> = vec![Vec::new(); self.shards.len()];
+        let mut built_kvs: Vec<Vec<Vec<KvCache>>> = Vec::with_capacity(self.shards.len());
+        let mut built_tables: Vec<Vec<Buffer>> = Vec::with_capacity(self.shards.len());
+        let mut built_combined: Vec<Option<(Vec<KvCache>, Buffer)>> = Vec::with_capacity(self.shards.len());
+
+        let build_res: Result<()> = (|| {
+            for (shard, tracked) in self.shards.iter_mut().zip(&mut newly_alloc) {
+                let mut per_slot_kvs: Vec<Vec<KvCache>> = Vec::with_capacity(total_slots);
+                let mut per_slot_tables: Vec<Buffer> = Vec::with_capacity(total_slots);
+                match layout {
+                    SlotLayout::IndependentFull => {
+                        per_slot_kvs.push(shard.kv.clone());
+                        per_slot_tables.push(shard.kv_compact_table);
+                        for _ in 1..total_slots {
+                            let mut kv = Vec::with_capacity(self.hp.layers);
+                            for base_c in &shard.kv {
+                                let k = shard.gpu.buffer(base_c.k.bytes)?;
+                                tracked.push(k);
+                                let v = shard.gpu.buffer(base_c.v.bytes)?;
+                                tracked.push(v);
+                                kv.push(KvCache {
+                                    k,
+                                    v,
+                                    rows: base_c.rows,
+                                    is_ring: base_c.is_ring,
+                                    kv_q8: base_c.kv_q8,
+                                });
+                            }
+                            let tbl = init_table(&mut shard.gpu, &kv, shard.kv_share, tracked)?;
+                            per_slot_kvs.push(kv);
+                            per_slot_tables.push(tbl);
+                        }
+                        built_combined.push(None);
+                    }
+                    SlotLayout::FixedSplit => {
+                        let base_kv = shard.kv.clone();
+                        let base_table = shard.kv_compact_table;
+                        for s in 0..total_slots {
+                            let mut kv = Vec::with_capacity(self.hp.layers);
+                            for base_c in &base_kv {
+                                if base_c.is_ring {
+                                    if s == 0 {
+                                        kv.push(*base_c);
+                                    } else {
+                                        let k = shard.gpu.buffer(base_c.k.bytes)?;
+                                        tracked.push(k);
+                                        let v = shard.gpu.buffer(base_c.v.bytes)?;
+                                        tracked.push(v);
+                                        kv.push(KvCache {
+                                            k,
+                                            v,
+                                            rows: base_c.rows,
+                                            is_ring: true,
+                                            kv_q8: false,
+                                        });
+                                    }
+                                } else {
+                                    let head_b = if base_c.kv_q8 { KV_Q8_HEAD_BYTES } else { self.hp.head_dim * 2 };
+                                    let row_b = (shard.kv_share * head_b) as u64;
+                                    let slice_bytes = (slot_rows as u64) * row_b;
+                                    let offset = (s as u64) * slice_bytes;
+                                    kv.push(KvCache {
+                                        k: base_c.k.slice(offset, slice_bytes),
+                                        v: base_c.v.slice(offset, slice_bytes),
+                                        rows: slot_rows,
+                                        is_ring: false,
+                                        kv_q8: base_c.kv_q8,
+                                    });
+                                }
+                            }
+                            let tbl = init_table(&mut shard.gpu, &kv, shard.kv_share, tracked)?;
+                            per_slot_kvs.push(kv);
+                            per_slot_tables.push(tbl);
+                        }
+                        built_combined.push(Some((base_kv, base_table)));
+                    }
+                    _ => return Err(format!("unsupported Muse-Glimmer slot layout {:?}", layout)),
+                }
+                built_kvs.push(per_slot_kvs);
+                built_tables.push(per_slot_tables);
+            }
+            if let Some(df) = self.dflash.as_mut() {
+                df.configure_slots(&mut self.shards, total_slots)?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = build_res {
+            for (shard, bufs) in self.shards.iter_mut().zip(newly_alloc) {
+                for buf in bufs {
+                    let _ = shard.gpu.release_buffer(buf);
+                }
+            }
+            return Err(err);
+        }
+
+        for ((shard, kvs), (tables, combined)) in self
+            .shards
+            .iter_mut()
+            .zip(built_kvs)
+            .zip(built_tables.into_iter().zip(built_combined))
+        {
+            shard.kv = kvs[0].clone();
+            shard.kv_compact_table = tables[0];
+            shard.slot_kvs = kvs;
+            shard.slot_compact_tables = tables;
+            if let Some((ckv, ctbl)) = combined {
+                shard.combined_kv = Some(ckv);
+                shard.combined_kv_compact_table = Some(ctbl);
+            }
+        }
+        self.charge(ledger::STATE);
+        self.slot_layout = layout;
+        self.total_slots = total_slots;
+        self.slot_rows = if layout == SlotLayout::FixedSplit {
+            slot_rows
+        } else {
+            self.settings.context
+        };
+        self.active_slot = 0;
+        self.combined_single = false;
+        self.slots = (0..total_slots).map(|_| SlotState::new_empty()).collect();
+        Ok(())
+    }
+
+    fn save_active_slot(&mut self) {
+        if let Some(st) = self.slots.get_mut(self.active_slot) {
+            st.lineage = self.lineage;
+            st.swa_valid_from = self.swa_valid_from;
+            st.position = self.position;
+            std::mem::swap(&mut st.history, &mut self.history);
+            std::mem::swap(&mut st.images, &mut self.images);
+            st.graph_warm = self.graph_warm;
+            st.verify_graph_warm = self.verify_graph_warm;
+            st.verify_tree_graph_warm = self.verify_tree_graph_warm;
+        }
+    }
+
+    fn load_active_slot(&mut self) {
+        if let Some(st) = self.slots.get_mut(self.active_slot) {
+            self.lineage = st.lineage;
+            self.swa_valid_from = st.swa_valid_from;
+            self.position = st.position;
+            std::mem::swap(&mut self.history, &mut st.history);
+            std::mem::swap(&mut self.images, &mut st.images);
+            self.graph_warm = st.graph_warm;
+            self.verify_graph_warm = st.verify_graph_warm;
+            self.verify_tree_graph_warm = st.verify_tree_graph_warm;
+        }
+        for shard in &mut self.shards {
+            if let Some(kv) = shard.slot_kvs.get(self.active_slot) {
+                shard.kv = kv.clone();
+            }
+            if let Some(&tbl) = shard.slot_compact_tables.get(self.active_slot) {
+                shard.kv_compact_table = tbl;
+            }
+        }
+    }
+
+    /// Switch active S1 slot to `slot` in O(1), flushing any deferred DFlash2 tap on the previous
+    /// slot before switching. No-op when `total_slots == 1` or `slot == active_slot`.
+    pub fn select_slot(&mut self, slot: usize) -> Result<()> {
+        if self.total_slots <= 1 || slot == self.active_slot {
+            return Ok(());
+        }
+        if slot >= self.total_slots {
+            return Err(format!("Muse-Glimmer slot {slot} out of range (total {})", self.total_slots));
+        }
+        if self.combined_single {
+            return Err("cannot switch Muse-Glimmer S1 slot while in combined-single mode".into());
+        }
+        // Flush any deferred DFlash2 tap into the outgoing slot's KV ring before switching.
+        if let Some(df) = self.dflash.as_mut() {
+            if let Err(err) = df.flush_pending(&mut self.shards, self.linked, self.part_linked, self.settings.half_gemm) {
+                if self.shards.len() > 1 {
+                    self.part_dirty = true;
+                    self.link_dirty = true;
+                }
+                return Err(format!("Straydog engine lost: Muse-Glimmer flush_pending before slot switch failed: {err}"));
+            }
+        }
+        self.last_verify_base = None;
+        self.last_verify_len = 0;
+        self.last_verify_tree = None;
+        self.save_active_slot();
+        self.active_slot = slot;
+        self.load_active_slot();
+        if let Some(df) = self.dflash.as_mut() {
+            df.select_slot(slot);
+        }
+        Ok(())
+    }
+
+    /// Reset only S1 slot `slot` without disturbing any other live or kept slot.
+    pub fn reset_slot(&mut self, slot: usize) {
+        if self.total_slots <= 1 {
+            self.reset();
+            return;
+        }
+        if slot >= self.total_slots {
+            return;
+        }
+        if slot == self.active_slot {
+            self.reset();
+            return;
+        }
+        if let Some(st) = self.slots.get_mut(slot) {
+            st.lineage = next_lineage_id();
+            st.swa_valid_from = 0;
+            st.position = 0;
+            st.history.clear();
+            st.images.clear();
+        }
+        for shard in &mut self.shards {
+            if let Some(kvs) = shard.slot_kvs.get(slot) {
+                for kv in kvs {
+                    let _ = shard.gpu.zero(&kv.k);
+                    let _ = shard.gpu.zero(&kv.v);
+                }
+            }
+        }
+        if let Some(df) = self.dflash.as_mut() {
+            df.reset_slot(slot, 0);
+        }
+    }
+
+    /// Toggle temporary full-context combined-single mode on `FixedSplit` layouts (Design §3.3 (B)):
+    /// resets all slots and bumps every slot's `lineage` so `prefix_intact` never skips copies across
+    /// split/combine transitions, and switches to dedicated `combined_kv`, `combined_kv_compact_table`,
+    /// and Graph keys.
+    pub fn set_combined_single(&mut self, combined: bool) -> Result<()> {
+        if self.slot_layout != SlotLayout::FixedSplit || self.combined_single == combined {
+            return Ok(());
+        }
+        if self.active_slot != 0 {
+            self.select_slot(0)?;
+        }
+        for s in 0..self.total_slots {
+            self.reset_slot(s);
+        }
+        if combined {
+            for shard in &mut self.shards {
+                if let (Some(ckv), Some(ctbl)) = (&shard.combined_kv, shard.combined_kv_compact_table) {
+                    shard.kv = ckv.clone();
+                    shard.kv_compact_table = ctbl;
+                }
+            }
+        } else {
+            for shard in &mut self.shards {
+                shard.kv = shard.slot_kvs[0].clone();
+                shard.kv_compact_table = shard.slot_compact_tables[0];
+            }
+        }
+        self.combined_single = combined;
+        self.lineage = next_lineage_id();
+        if let Some(df) = self.dflash.as_mut() {
+            df.set_combined_single(combined);
+        }
+        Ok(())
+    }
+
+    fn graph_slot_tag(&self) -> u64 {
+        if self.combined_single {
+            COMBINED_GRAPH_TAG
+        } else {
+            self.active_slot as u64
+        }
+    }
+
     pub fn batch_size(&self) -> usize {
         self.settings.batch
     }
 
     pub fn gpus(&self) -> impl Iterator<Item = &Backend> {
         self.shards.iter().map(|s| &s.gpu)
+    }
+
+    pub fn check_device_health(&mut self) -> Result<()> {
+        self.shards.iter_mut().try_for_each(|s| s.gpu.check_health())
     }
 
     pub fn gpu0_mut(&mut self) -> &mut Backend {
@@ -1299,7 +1622,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             for shard in &mut self.shards {
                 if shard.gpu.part_failed()? {
                     self.part_dirty = true;
-                    return Err("Muse-Glimmer two-GPU part link timed out".into());
+                    return Err(format!("Muse-Glimmer two-GPU {}", crate::arch::served::PART_LINK_VOID_SUFFIX));
                 }
             }
         }
@@ -1307,7 +1630,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             for shard in &mut self.shards {
                 if shard.gpu.link_failed()? {
                     self.link_dirty = true;
-                    return Err("Muse-Glimmer two-GPU sum link timed out".into());
+                    return Err(format!("Muse-Glimmer two-GPU sum {}", crate::arch::served::PART_LINK_VOID_SUFFIX));
                 }
             }
         }
@@ -1320,13 +1643,38 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let tensors = self.tensors;
         let width = self.hp.width;
         let lora_embedding = &self.lora_embedding;
-        let mut drafter = DFlashDrafter::load(path, &self.hp, &mut self.shards, tap_cap, emit_override, |tok| {
-            let mut row = decode_embeddings_from(tensors, width, &[tok])?;
+        let drafter = DFlashDrafter::load(path, &self.hp, &mut self.shards, tap_cap, emit_override, |tok| {
+            let mut row = decode_embeddings(tensors, width, &[tok])?;
             for emb in lora_embedding {
                 emb.add_row(tok, &mut row);
             }
             Ok(row)
         })?;
+        self.finish_attach_dflash(drafter)
+    }
+
+    /// Attach a verified pinned companion DFlash2 GGUF drafter opened via [`crate::pinned::Pinned::open`].
+    pub fn attach_dflash_pinned_with(
+        &mut self,
+        pinned: &crate::pinned::Pinned,
+        emit_override: Option<usize>,
+    ) -> Result<(usize, usize)> {
+        let tap_cap = self.settings.batch.min(1024).max(MAX_VERIFY_ROWS);
+        let tensors = self.tensors;
+        let width = self.hp.width;
+        let lora_embedding = &self.lora_embedding;
+        let drafter = DFlashDrafter::load_pinned(pinned, &self.hp, &mut self.shards, tap_cap, emit_override, |tok| {
+            let mut row = decode_embeddings(tensors, width, &[tok])?;
+            for emb in lora_embedding {
+                emb.add_row(tok, &mut row);
+            }
+            Ok(row)
+        })?;
+        self.finish_attach_dflash(drafter)
+    }
+
+    fn finish_attach_dflash(&mut self, mut drafter: DFlashDrafter) -> Result<(usize, usize)> {
+        self.charge(ledger::DRAFTER);
         // Non-Q8-wide target models (e.g. Q3_K/IQ3) only keep bitwise greedy parity up to 6 verify rows (5 drafts).
         if !self.all_q8_wide_projections() && drafter.emit_drafts > 5 {
             drafter.emit_drafts = 5;
@@ -1365,7 +1713,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         };
         let block_size = df.hp.block_size;
         let emit_drafts = max_drafts.min(df.emit_drafts);
-        if emit_drafts == 0 || self.position + emit_drafts + 1 > self.settings.context {
+        if emit_drafts == 0 || self.position + emit_drafts + 1 > self.active_context_limit() {
             return Ok(Vec::new());
         }
         let anchor_emb = self.decode_embeddings(&[anchor])?;
@@ -1417,7 +1765,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         };
         let block_size = df.hp.block_size;
         let emit_drafts = max_drafts.min(df.emit_drafts);
-        if emit_drafts == 0 || self.position + emit_drafts + 1 > self.settings.context {
+        if emit_drafts == 0 || self.position + emit_drafts + 1 > self.active_context_limit() {
             return Ok((Vec::new(), Vec::new()));
         }
         let anchor_emb = self.decode_embeddings(&[anchor])?;
@@ -1478,7 +1826,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         };
         let block_size = df.hp.block_size;
         let emit_drafts = df.emit_drafts;
-        let avail = self.settings.context.saturating_sub(self.position);
+        let avail = self.active_context_limit().saturating_sub(self.position);
         let cap_nodes = max_nodes.min(emit_drafts + 1).min(MAX_VERIFY_ROWS).min(avail);
         let cap_depth = max_depth.min(emit_drafts);
         if cap_nodes < 2 || cap_depth == 0 {
@@ -1544,7 +1892,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
             *slot += 1;
         }
         if let Some(df) = self.dflash.as_mut() {
-            df.ingest(&mut self.shards, self.linked, self.part_linked, base, keep, self.settings.half_gemm)?;
+            if let Err(err) = df.ingest(&mut self.shards, self.linked, self.part_linked, base, keep, self.settings.half_gemm) {
+                self.part_dirty = true;
+                self.link_dirty = true;
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -1590,7 +1942,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
             *slot += 1;
         }
         if let Some(df) = self.dflash.as_mut() {
-            df.ingest(&mut self.shards, self.linked, self.part_linked, base, keep, self.settings.half_gemm)?;
+            if let Err(err) = df.ingest(&mut self.shards, self.linked, self.part_linked, base, keep, self.settings.half_gemm) {
+                self.part_dirty = true;
+                self.link_dirty = true;
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -1600,6 +1956,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.swa_valid_from = 0;
         self.position = 0;
         self.history.clear();
+        self.images.clear();
         self.last_verify_base = None;
         self.last_verify_len = 0;
         self.last_verify_tree = None;
@@ -1610,13 +1967,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
         }
         if let Some(df) = self.dflash.as_mut() {
-            df.reset(0);
+            df.reset_slot(self.active_slot, 0);
         }
     }
 
     /// Decode token embeddings (`token_embd.weight`) on host and return `[tokens.len(), width]`.
     pub fn decode_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
-        let mut out = decode_embeddings_from(self.tensors, self.hp.width, tokens)?;
+        let (mut out, _) = crate::arch::common::decode_embeddings_with_images(self.tensors, self.hp.width, &[], tokens, 0)?;
         if !self.lora_embedding.is_empty() {
             let w = self.hp.width;
             for (i, &tok) in tokens.iter().enumerate() {
@@ -1635,7 +1992,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if self.images.is_empty() {
             return self.decode_embeddings(tokens);
         }
-        let mut out = self.decode_embeddings_spliced(tokens, pos0)?;
+        let (mut out, _) = crate::arch::common::decode_embeddings_with_images(
+            self.tensors,
+            self.hp.width,
+            &self.images,
+            tokens,
+            pos0,
+        )?;
         if !self.lora_embedding.is_empty() {
             let w = self.hp.width;
             for (i, &tok) in tokens.iter().enumerate() {
@@ -1652,37 +2015,1026 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok(out)
     }
 
-    fn decode_embeddings_spliced(&self, tokens: &[u32], pos0: usize) -> Result<Vec<f32>> {
-        if self.images.is_empty() {
-            return decode_embeddings_from(self.tensors, self.hp.width, tokens);
+    /// Decode token embeddings for explicit S1 `slot` starting at `pos0`, using that slot's own
+    /// image spans (P1-10).
+    fn decode_embeddings_for_slot(&self, slot: usize, tokens: &[u32], pos0: usize) -> Result<Vec<f32>> {
+        let imgs: &[(usize, Arc<Vec<f32>>)] = if slot == self.active_slot {
+            &self.images
+        } else {
+            self.slots.get(slot).map_or(&[], |s| s.images.as_slice())
+        };
+        if imgs.is_empty() {
+            return self.decode_embeddings(tokens);
         }
-        let embed = self.tensors.tensor("token_embd.weight")?;
-        let w = self.hp.width;
-        let rb = row_bytes(embed.kind, w)?;
-        let mut out = vec![0.0f32; tokens.len() * w];
-        for (i, &tok) in tokens.iter().enumerate() {
-            let pos = pos0 + i;
-            let dst = &mut out[i * w..(i + 1) * w];
-            let mut spliced = false;
-            for (start, rows) in &self.images {
-                let count = rows.len() / w;
-                if pos >= *start && pos < start + count {
-                    let row_idx = pos - *start;
-                    dst.copy_from_slice(&rows[row_idx * w..(row_idx + 1) * w]);
-                    spliced = true;
-                    break;
+        let (mut out, _) = crate::arch::common::decode_embeddings_with_images(
+            self.tensors,
+            self.hp.width,
+            imgs,
+            tokens,
+            pos0,
+        )?;
+        if !self.lora_embedding.is_empty() {
+            let w = self.hp.width;
+            for (i, &tok) in tokens.iter().enumerate() {
+                let pos = pos0 + i;
+                if imgs.iter().any(|(start, rows)| pos >= *start && pos < start + rows.len() / w) {
+                    continue;
                 }
-            }
-            if !spliced {
-                let start = tok as usize * rb;
-                let row_data = embed
-                    .data
-                    .get(start..start + rb)
-                    .ok_or_else(|| format!("token id {tok} out of vocabulary range"))?;
-                formats::decode_slice(embed.kind, row_data, dst)?;
+                let row = &mut out[i * w..(i + 1) * w];
+                for emb in &self.lora_embedding {
+                    emb.add_row(tok, row);
+                }
             }
         }
         Ok(out)
+    }
+
+    /// Whether this Muse-Glimmer engine supports E2 continuous slot batching right now.
+    pub fn supports_e2_batch(&self) -> bool {
+        e2_batch_enabled()
+            && self.total_slots >= 2
+            && !self.combined_single
+            && self.settings.host_ffn_layers == 0
+    }
+
+    /// Maximum total rows across all slots in one E2 batched pass (decoupled from `verify_rows()` so
+    /// plain / LoRA / small-draft configs still batch cleanly, and Q8-wide uses full 16 rows, P0-2 / P1-4).
+    pub fn e2_max_total_rows(&self) -> usize {
+        if self.all_q8_wide_projections() {
+            MAX_VERIFY_ROWS
+        } else {
+            6usize.max(self.total_slots).min(MAX_VERIFY_ROWS)
+        }
+    }
+
+    /// Sequence position of explicit S1 `slot` without switching GPU state.
+    pub fn slot_position(&self, slot: usize) -> usize {
+        if slot == self.active_slot {
+            self.position
+        } else {
+            self.slots.get(slot).map_or(0, |s| s.position)
+        }
+    }
+
+    /// Flush any deferred DFlash2 prefill tap on the currently active slot before E2 overwrites `df.tap` (P1-2).
+    pub fn flush_active_pending(&mut self) -> Result<()> {
+        if let Some(df) = self.dflash.as_mut() {
+            if let Err(err) = df.flush_pending(&mut self.shards, self.linked, self.part_linked, self.settings.half_gemm) {
+                if self.shards.len() > 1 {
+                    self.part_dirty = true;
+                    self.link_dirty = true;
+                }
+                return Err(format!("Straydog engine lost: Muse-Glimmer flush_pending failed: {err}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore DFlash2's `active_slot` cursor to match `Engine.active_slot` after an E2 commit wave (P0-3).
+    pub fn sync_dflash_slot(&mut self) {
+        if let Some(df) = self.dflash.as_mut() {
+            df.select_slot(self.active_slot);
+        }
+    }
+
+    /// Execute one E2 continuous-batch forward pass sharing all 52-layer GEMMs and `lm_head` across
+    /// `inputs.len() >= 2` slots while running per-slot KV append and GQA attention on each slot's
+    /// own `slot_kvs[slot]` slice. Includes 1x inline `PartLink` void-pass retry before any slot
+    /// state is committed (P1-5).
+    pub fn forward_batch(&mut self, inputs: &[BatchSlotInput<'_>]) -> Result<Vec<BatchSlotOutput>> {
+        if !self.supports_e2_batch() {
+            return Err("Muse-Glimmer E2 batching is not enabled for this placement".into());
+        }
+        if inputs.len() < 2 {
+            return Err(format!("Muse-Glimmer forward_batch expects >= 2 slots, got {}", inputs.len()));
+        }
+        let max_rows = self.e2_max_total_rows();
+        let mut total_rows = 0usize;
+        let mut seen_mask = 0u32;
+        let mut specs: Vec<(usize, usize, usize, usize, bool)> = Vec::with_capacity(inputs.len());
+        for inp in inputs {
+            if inp.slot >= self.total_slots || inp.slot >= 32 {
+                return Err(format!("Muse-Glimmer batch slot {} out of range (total {})", inp.slot, self.total_slots));
+            }
+            if (seen_mask & (1u32 << inp.slot)) != 0 {
+                return Err(format!("duplicate slot {} in Muse-Glimmer forward_batch", inp.slot));
+            }
+            seen_mask |= 1u32 << inp.slot;
+            let r = inp.tokens.len();
+            if r == 0 || (inp.tree.is_none() && r > 1) {
+                return Err(format!("Muse-Glimmer batch slot {} invalid rows={} (tree={})", inp.slot, r, inp.tree.is_some()));
+            }
+            let pos0 = self.slot_position(inp.slot);
+            // Enforce FixedSplit/IndependentFull KV bounds strictly (P1-10).
+            if pos0 + r > self.slot_rows {
+                return Err(format!(
+                    "Muse-Glimmer batch slot {} context overflow: {} + {} > slot_rows {}",
+                    inp.slot, pos0, r, self.slot_rows
+                ));
+            }
+            if let Some((depths, ancestors)) = inp.tree {
+                if depths.len() != r || ancestors.len() < r * 16 {
+                    return Err(format!("Muse-Glimmer batch slot {} invalid tree metadata", inp.slot));
+                }
+            }
+            specs.push((inp.slot, total_rows, r, pos0, inp.tree.is_some()));
+            total_rows += r;
+        }
+        if total_rows == 0 || total_rows > max_rows {
+            return Err(format!("Muse-Glimmer forward_batch total rows {total_rows} exceeds limit {max_rows}"));
+        }
+
+        // Flush any deferred prefill tap before `muse_tap_copy` writes into `df.tap` (P1-2).
+        self.flush_active_pending()?;
+        self.last_verify_base = None;
+        self.last_verify_len = 0;
+        self.last_verify_tree = None;
+
+        // Decode per-slot embeddings (respecting each slot's own images and pos0, P1-10) and pack step_meta.
+        let mut decoded = Vec::with_capacity(total_rows * self.hp.width);
+        let mut has_any_tree = false;
+        self.step_meta_host.fill(0);
+        for (inp, &(slot, row_off, r, pos0, _is_tree)) in inputs.iter().zip(&specs) {
+            let emb = self.decode_embeddings_for_slot(slot, inp.tokens, pos0)?;
+            decoded.extend_from_slice(&emb);
+            for j in 0..r {
+                self.step_meta_host[STEP_POS_WORDS + row_off + j] = (pos0 + j) as i32 as u32;
+            }
+            if let Some((depths, ancestors)) = inp.tree {
+                has_any_tree = true;
+                for j in 0..r {
+                    self.step_meta_host[STEP_ROPE_WORDS + row_off + j] = (pos0 + depths[j] as usize) as i32 as u32;
+                }
+                let anc_words = r * 4; // 16 bytes per row = 4 u32 words
+                for w_idx in 0..anc_words {
+                    let base = w_idx * 4;
+                    let b0 = *ancestors.get(base).unwrap_or(&0);
+                    let b1 = *ancestors.get(base + 1).unwrap_or(&0);
+                    let b2 = *ancestors.get(base + 2).unwrap_or(&0);
+                    let b3 = *ancestors.get(base + 3).unwrap_or(&0);
+                    self.step_meta_host[STEP_ANC_WORDS + row_off * 4 + w_idx] = u32::from_ne_bytes([b0, b1, b2, b3]);
+                }
+            } else {
+                for j in 0..r {
+                    self.step_meta_host[STEP_ROPE_WORDS + row_off + j] = (pos0 + j) as i32 as u32;
+                }
+            }
+        }
+        let meta_words = if has_any_tree {
+            STEP_ANC_WORDS + total_rows * 4
+        } else {
+            total_rows
+        };
+
+        // Collect Top-K slices ONLY for slots that requested Top-K; slots requesting full logits
+        // (e.g. constrained decoding) read only their own slice without disabling Top-K for peers (P1-7).
+        let mut topk_slices: Vec<crate::arch::common::BatchTopkSlice> = Vec::with_capacity(inputs.len());
+        let mut topk_slot_indices: Vec<usize> = Vec::with_capacity(inputs.len());
+        for (idx, (inp, &(_, row_off, r, _, _))) in inputs.iter().zip(&specs).enumerate() {
+            if let Some((k, temp)) = inp.top_k {
+                topk_slices.push(crate::arch::common::BatchTopkSlice {
+                    row_off,
+                    rows: r,
+                    top_k: k,
+                    temperature: temp,
+                });
+                topk_slot_indices.push(idx);
+            }
+        }
+
+        // Run shared forward + readback with 1x inline PartLink void retry before committing any slot (P1-5).
+        for attempt in 0..2 {
+            self.reset_links_if_dirty()?;
+            for shard in &mut self.shards {
+                shard.gpu.write_buffer(&shard.work.embed_in, 0, &decoded)?;
+                shard.gpu.write_buffer(&shard.work.step_meta, 0, &self.step_meta_host[..meta_words])?;
+            }
+            let multi = self.shards.len() > 1;
+            let link_cap = MAX_VERIFY_ROWS * self.hp.width;
+            let use_part = multi && self.part_linked && total_rows <= MAX_VERIFY_ROWS && total_rows * self.hp.width <= link_cap;
+            self.last_used_part = use_part;
+            self.last_used_link = multi && !use_part && self.linked && total_rows * self.hp.width <= link_cap;
+
+            // Bounded Graph capture keyed with bit 63 + per-slot geometry:
+            // 11 bits per slot (`slot: 5 bits [0..31]`, `rows: 5 bits [1..16]`, `is_tree: 1 bit`) * 4 = 44 bits,
+            // plus `specs.len(): 3 bits` at bit 44 (fits cleanly below bit 63; P2-2).
+            // Captures only steady-state shapes seen >= 2 times up to MAX_E2_GRAPHS = 8 (P1-3, P1-9).
+            const MAX_E2_GRAPHS: usize = 8;
+            let graph_key = if specs.len() <= 4 && (self.shards.len() == 1 || self.linked || self.part_linked) {
+                let mut k = 1u64 << 63;
+                for (idx, &(slot, _, r, _, is_tree)) in specs.iter().enumerate() {
+                    let entry = ((slot as u64 & 0x1F) << 6) | ((r as u64 & 0x1F) << 1) | u64::from(is_tree);
+                    k |= entry << (idx * 11);
+                }
+                k |= (specs.len() as u64) << 44;
+                Some(k)
+            } else {
+                None
+            };
+
+            if let Some(key) = graph_key {
+                let state = self.e2_graphs.get(&key).copied().unwrap_or(0);
+                if state == u32::MAX {
+                    let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
+                    let replayed = Backend::graph_run_all(&mut gpus, key)?;
+                    if !replayed {
+                        self.run_body_batched(&specs, total_rows)?;
+                        // Re-arm capture if backend cleared graphs (e.g. after weight repack).
+                        self.e2_graphs.insert(key, 2);
+                        self.e2_graphs_captured = self.e2_graphs_captured.saturating_sub(1);
+                    }
+                } else if state >= 2 && self.e2_graphs_captured < MAX_E2_GRAPHS {
+                    let mut begun = 0usize;
+                    let mut begin_err = None;
+                    for shard in &mut self.shards {
+                        match shard.gpu.graph_begin() {
+                            Ok(()) => begun += 1,
+                            Err(err) => {
+                                begin_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = begin_err {
+                        for shard in &mut self.shards[..begun] {
+                            let _ = shard.gpu.graph_end(key, false);
+                        }
+                        return Err(err);
+                    }
+                    let recorded = self.run_body_batched(&specs, total_rows);
+                    let keep = recorded.is_ok();
+                    for shard in &mut self.shards {
+                        shard.gpu.graph_end(key, keep)?;
+                    }
+                    recorded?;
+                    self.e2_graphs.insert(key, u32::MAX);
+                    self.e2_graphs_captured += 1;
+                    let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
+                    if !Backend::graph_run_all(&mut gpus, key)? {
+                        return Err("recorded Muse-Glimmer E2 graph went missing".into());
+                    }
+                } else {
+                    self.run_body_batched(&specs, total_rows)?;
+                    if self.e2_graphs.len() < 128 || self.e2_graphs.contains_key(&key) {
+                        self.e2_graphs.insert(key, state.saturating_add(1));
+                    }
+                }
+            } else {
+                self.run_body_batched(&specs, total_rows)?;
+            }
+
+            self.logits_need_softcap = (self.hp.logit_scale - 1.0).abs() > 1e-7 || self.hp.final_logit_softcap > 0.0;
+            self.logits_softcap_rows = total_rows;
+
+            let check_part = self.shards.len() >= 2 && self.last_used_part;
+            let mut topk_results: Vec<Option<crate::arch::common::BatchTopkResult>> = (0..inputs.len()).map(|_| None).collect();
+            if !topk_slices.is_empty() {
+                if self.logits_need_softcap && self.hp.logit_scale <= 0.0 {
+                    self.ensure_logits_softcapped()?;
+                }
+                let softcap = self.logits_need_softcap.then_some(crate::arch::common::LogitSoftcap {
+                    scale: self.hp.logit_scale,
+                    softcap: self.hp.final_logit_softcap,
+                });
+                let mut views: Vec<crate::arch::common::TopkShard<'_>> = self
+                    .shards
+                    .iter_mut()
+                    .map(|s| crate::arch::common::TopkShard {
+                        gpu: &mut s.gpu,
+                        logits: &s.work.logits,
+                        topk_scratch: &s.work.topk_scratch,
+                        topk_out: &s.work.topk_out,
+                        topk_host: &mut s.topk_host,
+                        vocab_first: s.vocab_first,
+                        vocab_rows: s.vocab_rows,
+                    })
+                    .collect();
+                let (batch_res, part_failed) =
+                    crate::arch::common::read_sharded_topk_batch(&mut views, &topk_slices, check_part, softcap)?;
+                if part_failed {
+                    self.part_dirty = true;
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(format!("Muse-Glimmer two-GPU {}", crate::arch::served::PART_LINK_VOID_SUFFIX));
+                }
+                if let Err(err) = self.check_links(false, self.last_used_link) {
+                    if attempt == 0 && err.ends_with(crate::arch::served::PART_LINK_VOID_SUFFIX) {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                for (slot_idx, res) in topk_slot_indices.iter().copied().zip(batch_res) {
+                    topk_results[slot_idx] = Some(res);
+                }
+            } else {
+                // No slot requested Top-K: verify PartLink/Link status before reading full logits.
+                if check_part {
+                    let mut part_failed = false;
+                    for shard in &mut self.shards {
+                        if shard.gpu.part_failed()? {
+                            part_failed = true;
+                        }
+                    }
+                    if part_failed {
+                        self.part_dirty = true;
+                        if attempt == 0 {
+                            continue;
+                        }
+                        return Err(format!("Muse-Glimmer two-GPU {}", crate::arch::served::PART_LINK_VOID_SUFFIX));
+                    }
+                }
+                if let Err(err) = self.check_links(false, self.last_used_link) {
+                    if attempt == 0 && err.ends_with(crate::arch::served::PART_LINK_VOID_SUFFIX) {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+
+            let mut outputs = Vec::with_capacity(specs.len());
+            for (idx, &(slot, row_off, rows, pos0, _)) in specs.iter().enumerate() {
+                let read = if let Some(res) = topk_results[idx].take() {
+                    BatchSlotRead::TopK {
+                        rows: res.rows,
+                        totals: res.totals,
+                    }
+                } else {
+                    BatchSlotRead::FullLogits(self.read_batch_logits_slice(row_off, rows)?)
+                };
+                outputs.push(BatchSlotOutput {
+                    slot,
+                    row_off,
+                    rows,
+                    pos0,
+                    read,
+                });
+            }
+            return Ok(outputs);
+        }
+        Err("Muse-Glimmer forward_batch retry exhausted".into())
+    }
+
+    /// Read full `[rows * vocab]` logits for one slot's slice `[row_off .. row_off + rows]`
+    /// from the last `forward_batch` pass (e.g. penalty fallback). Always applies softcap across
+    /// ALL `N` rows first and never writes `part_status` into `work.logits` (P0-4).
+    pub fn read_batch_logits_slice(&mut self, row_off: usize, rows: usize) -> Result<Vec<f32>> {
+        if rows == 0 || row_off + rows > self.logits_softcap_rows {
+            return Err(format!(
+                "Muse-Glimmer read_batch_logits_slice out of bounds: {row_off} + {rows} > {}",
+                self.logits_softcap_rows
+            ));
+        }
+        self.ensure_logits_softcapped()?;
+        let vocab = self.hp.vocabulary;
+        let mut out = vec![0.0f32; rows * vocab];
+        for shard in &mut self.shards {
+            let len = rows * shard.vocab_rows;
+            let elem_off = row_off * shard.vocab_rows;
+            let dst = &mut shard.logits_host[..len];
+            shard.gpu.read_buffer(&shard.work.logits, elem_off, dst)?;
+            for r in 0..rows {
+                let src = &dst[r * shard.vocab_rows..(r + 1) * shard.vocab_rows];
+                let off = r * vocab + shard.vocab_first;
+                out[off..off + shard.vocab_rows].copy_from_slice(src);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Commit one slot's accepted tokens after [`Engine::forward_batch`]: compacts KV and DFlash2
+    /// target tap within this slot's disjoint sub-slice (`row_off .. row_off + rows_fed`), ingests
+    /// into this slot's DFlash2 ring (`ingest_at`), and updates `position`, `history`, and
+    /// `swa_valid_from` directly on `slot` (P0-1, P0-2, P0-3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_batch_slot(
+        &mut self,
+        slot: usize,
+        row_off: usize,
+        rows_fed: usize,
+        pos0: usize,
+        path: &[usize],
+        accepted_tokens: &[u32],
+    ) -> Result<()> {
+        let keep = path.len();
+        if keep == 0 || keep > rows_fed || path[0] != 0 || accepted_tokens.len() != keep {
+            return Err(format!("Muse-Glimmer invalid batch commit for slot {slot}: keep={keep}, rows_fed={rows_fed}"));
+        }
+        for w in path.windows(2) {
+            if w[1] <= w[0] || w[1] >= rows_fed {
+                return Err(format!("Muse-Glimmer non-monotonic batch path {:?} for slot {slot}", path));
+            }
+        }
+        let non_contiguous = path.iter().enumerate().any(|(m, &p)| m != p);
+        if non_contiguous {
+            let path_u32: Vec<u32> = path.iter().map(|&p| p as u32).collect();
+            let layers = self.hp.layers as u64;
+            for shard in &mut self.shards {
+                let tbl = shard
+                    .slot_compact_tables
+                    .get(slot)
+                    .copied()
+                    .unwrap_or(shard.kv_compact_table);
+                shard.gpu.muse_kv_compact_batch(
+                    &tbl,
+                    layers,
+                    shard.kv_share as u64,
+                    pos0 as u64,
+                    &path_u32,
+                )?;
+            }
+            if let Some(df) = self.dflash.as_mut() {
+                df.compact_tap_at(&mut self.shards, row_off, rows_fed, path)?;
+            }
+        }
+        let new_pos = pos0 + keep;
+        let swa_ring = self.hp.sliding_window + self.settings.batch;
+        let min_valid = (pos0 + rows_fed).saturating_sub(swa_ring);
+        if slot == self.active_slot {
+            self.position = new_pos;
+            self.history.truncate(pos0);
+            self.history.extend_from_slice(accepted_tokens);
+            self.swa_valid_from = self.swa_valid_from.max(min_valid);
+        } else if let Some(st) = self.slots.get_mut(slot) {
+            st.position = new_pos;
+            st.history.truncate(pos0);
+            st.history.extend_from_slice(accepted_tokens);
+            st.swa_valid_from = st.swa_valid_from.max(min_valid);
+        }
+        if rows_fed > 1 {
+            let accepted = keep - 1;
+            if let Some(bucket) = self.draft_accepted.get_mut(accepted) {
+                *bucket += 1;
+            }
+        }
+        if let Some(df) = self.dflash.as_mut() {
+            df.select_slot(slot);
+            if let Err(err) = df.ingest_at(&mut self.shards, self.linked, self.part_linked, row_off, pos0, keep, self.settings.half_gemm) {
+                self.part_dirty = true;
+                self.link_dirty = true;
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute all 52 resident layers + `lm_head` for an E2 multi-slot batch of `n` total rows.
+    /// Shares all GEMM/Norm/Head launches across all `n` rows while running per-slot QK-norm/RoPE/KV
+    /// and GQA attention on each slot's own `slot_kvs[slot][l]`.
+    fn run_body_batched(
+        &mut self,
+        specs: &[(usize, usize, usize, usize, bool)],
+        n: usize,
+    ) -> Result<()> {
+        let w = self.hp.width as u64;
+        let head_dim = self.hp.head_dim as u64;
+        let attn_scale = 1.0f32 / (self.hp.head_dim as f32).sqrt();
+        let half = self.settings.half_gemm;
+        let multi = self.shards.len() > 1;
+        let linked = self.linked;
+        let link_cap = MAX_VERIFY_ROWS * self.hp.width;
+        let use_part = multi && self.part_linked && n <= MAX_VERIFY_ROWS && n * self.hp.width <= link_cap;
+        let hip_wmma = half && n <= MAX_VERIFY_ROWS && hip_target_wmma_enabled();
+
+        // 0. Embedding RMSNorm + Layer 0 Pre-Attn RMSNorm across all N rows.
+        for shard in &mut self.shards {
+            shard.gpu.rms_norm(
+                shard.work.embed_in.base(),
+                &shard.ones,
+                n as u64,
+                w,
+                self.hp.rms_eps,
+                shard.work.x.base(),
+            )?;
+            shard.gpu.rms_norm(
+                shard.work.x.base(),
+                &shard.layers[0].attn_norm,
+                n as u64,
+                w,
+                self.hp.rms_eps,
+                shard.work.normed.base(),
+            )?;
+        }
+
+        // 1. All 52 resident layers.
+        for l in 0..self.hp.layers {
+            // Optional DFlash2 target-layer tap across all N rows (disjoint per-slot ranges).
+            if let Some(df) = &self.dflash {
+                if let Some(slot_idx) = df.hp.target_layers.iter().position(|&tl| tl == l) {
+                    for (shard, df_shard) in self.shards.iter_mut().zip(&df.shards) {
+                        if slot_idx >= df_shard.tap_first && slot_idx < df_shard.tap_first + df_shard.tap_share {
+                            shard.gpu.muse_tap_copy(
+                                shard.work.x.base() as P,
+                                df_shard.tap.base(),
+                                n as u64,
+                                w,
+                                df_shard.tap_share as u64,
+                                (slot_idx - df_shard.tap_first) as u64,
+                            )?;
+                        }
+                    }
+                }
+            }
+
+            let is_swa = self.hp.swa[l];
+            let window = if is_swa { self.hp.sliding_window as u64 } else { 0 };
+
+            // 1a. Shared Q/K/V/Gate GEMM across all N rows, then per-slot QK-norm/RoPE/KV append.
+            for shard in &mut self.shards {
+                let lw = &shard.layers[l];
+                let items = [
+                    as_linear(&lw.attn_q, shard.work.normed.base(), shard.work.q.base()),
+                    as_linear(&lw.attn_k, shard.work.normed.base(), shard.work.k.base()),
+                    as_linear(&lw.attn_v, shard.work.normed.base(), shard.work.v.base()),
+                    as_linear(&lw.attn_gate, shard.work.normed.base(), shard.work.attn_gate.base()),
+                ];
+                if hip_wmma {
+                    shard.gpu.muse_wmma_linears(&items, n as u64, w, 0, &shard.work.scratch)?;
+                } else {
+                    shard.gpu.linears(&items, n as u64, w, 0, &shard.work.scratch)?;
+                }
+
+                let q_row = shard.q_share * self.hp.head_dim;
+                let kv_row = shard.kv_share * self.hp.head_dim;
+                for &(slot, row_off, r, _, is_tree) in specs {
+                    let kv = &shard.slot_kvs[slot][l];
+                    let pos_ptr = shard.work.step_meta.at(STEP_POS_WORDS + row_off);
+                    let q_ptr = shard.work.q.at(row_off * q_row);
+                    let k_ptr = shard.work.k.at(row_off * kv_row);
+                    let v_ptr = shard.work.v.at(row_off * kv_row);
+                    if is_tree {
+                        shard.gpu.muse_qk_norm_rope_kv_tree(
+                            q_ptr,
+                            k_ptr,
+                            v_ptr,
+                            &lw.attn_q_norm,
+                            &lw.attn_k_norm,
+                            pos_ptr,
+                            shard.work.step_meta.at(STEP_ROPE_WORDS + row_off),
+                            is_swa.then_some(&shard.rope_freqs),
+                            r as u64,
+                            shard.q_share as u64,
+                            shard.kv_share as u64,
+                            head_dim,
+                            self.hp.rms_eps,
+                            kv.k.base(),
+                            kv.v.base(),
+                            kv.rows as u64,
+                            kv.is_ring,
+                            kv.kv_q8,
+                        )?;
+                    } else {
+                        shard.gpu.muse_qk_norm_rope_kv(
+                            q_ptr,
+                            k_ptr,
+                            v_ptr,
+                            &lw.attn_q_norm,
+                            &lw.attn_k_norm,
+                            pos_ptr,
+                            is_swa.then_some(&shard.rope_freqs),
+                            r as u64,
+                            shard.q_share as u64,
+                            shard.kv_share as u64,
+                            head_dim,
+                            self.hp.rms_eps,
+                            kv.k.base(),
+                            kv.v.base(),
+                            kv.rows as u64,
+                            kv.is_ring,
+                            kv.kv_q8,
+                        )?;
+                    }
+                }
+            }
+
+            // 1b. Per-slot GQA Attention (non-fused LoRA), then shared O-proj across all N rows.
+            for shard in &mut self.shards {
+                let lw = &shard.layers[l];
+                let q_row = shard.q_share * self.hp.head_dim;
+                for &(slot, row_off, r, _, is_tree) in specs {
+                    let kv = &shard.slot_kvs[slot][l];
+                    let pos_ptr = shard.work.step_meta.at(STEP_POS_WORDS + row_off);
+                    let q_ptr = shard.work.q.at(row_off * q_row);
+                    let gate_ptr = shard.work.attn_gate.at(row_off * q_row);
+                    let out_ptr = shard.work.attn_out.at(row_off * q_row);
+                    if is_tree {
+                        shard.gpu.muse_gqa_attention_tree(
+                            q_ptr,
+                            kv.k.base(),
+                            kv.v.base(),
+                            kv.rows as u64,
+                            pos_ptr,
+                            shard.work.step_meta.at(STEP_ROPE_WORDS + row_off),
+                            shard.work.step_meta.at(STEP_ANC_WORDS + row_off * 4),
+                            window,
+                            Some(gate_ptr),
+                            r as u64,
+                            shard.q_share as u64,
+                            shard.kv_share as u64,
+                            head_dim,
+                            attn_scale,
+                            kv.kv_q8,
+                            Some(&shard.work.attn_scratch),
+                            out_ptr,
+                        )?;
+                    } else {
+                        shard.gpu.muse_gqa_attention(
+                            q_ptr,
+                            kv.k.base(),
+                            kv.v.base(),
+                            kv.rows as u64,
+                            pos_ptr,
+                            window,
+                            Some(gate_ptr),
+                            r as u64,
+                            shard.q_share as u64,
+                            shard.kv_share as u64,
+                            head_dim,
+                            attn_scale,
+                            kv.kv_q8,
+                            Some(&shard.work.attn_scratch),
+                            out_ptr,
+                        )?;
+                    }
+                }
+
+                // Shared O-projection (+ LoRA if attached) across all N rows.
+                if use_part {
+                    let fused_send = n <= 8 || (matches!(lw.attn_output.kind, 8 | 12 | 13 | 14 | 23) && lw.attn_output.cols % 256 == 0);
+                    if let Some(site) = &lw.lora_attn_output {
+                        let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                        if hip_wmma {
+                            shard.gpu.muse_lora_proj_a(
+                                shard.work.attn_out.base() as P,
+                                false,
+                                n as u64,
+                                site.cols,
+                                site.a.base() as P,
+                                site.rank,
+                                lora_t.base(),
+                            )?;
+                            shard.gpu.muse_wmma_linear_send_lora(
+                                0,
+                                &lw.attn_output.buffer,
+                                lw.attn_output.kind,
+                                lw.attn_output.rows,
+                                lw.attn_output.cols,
+                                shard.work.attn_out.base(),
+                                n as u64,
+                                shard.work.sub_part.base(),
+                                site.b.base() as P,
+                                lora_t.base() as P,
+                                site.rank,
+                                &shard.work.scratch,
+                            )?;
+                        } else {
+                            linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                            shard.gpu.muse_lora_add_send(
+                                0,
+                                shard.work.attn_out.base() as P,
+                                false,
+                                n as u64,
+                                site.cols,
+                                site.a.base() as P,
+                                site.b.base() as P,
+                                site.rank,
+                                w,
+                                shard.work.sub_part.base(),
+                                lora_t.base(),
+                            )?;
+                        }
+                    } else if hip_wmma {
+                        shard.gpu.muse_wmma_linear_send(
+                            0,
+                            &lw.attn_output.buffer,
+                            lw.attn_output.kind,
+                            lw.attn_output.rows,
+                            lw.attn_output.cols,
+                            shard.work.attn_out.base(),
+                            n as u64,
+                            shard.work.sub_part.base(),
+                        )?;
+                    } else if fused_send {
+                        shard.gpu.linear_send(
+                            0,
+                            &lw.attn_output.buffer,
+                            lw.attn_output.kind,
+                            lw.attn_output.rows,
+                            lw.attn_output.cols,
+                            shard.work.attn_out.base(),
+                            n as u64,
+                            shard.work.sub_part.base(),
+                        )?;
+                    } else {
+                        linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                        shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
+                    }
+                } else {
+                    let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
+                    if let (true, Some(site)) = (hip_wmma, &lw.lora_attn_output) {
+                        let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                        shard.gpu.muse_lora_proj_a(
+                            shard.work.attn_out.base() as P,
+                            false,
+                            n as u64,
+                            site.cols,
+                            site.a.base() as P,
+                            site.rank,
+                            lora_t.base(),
+                        )?;
+                        shard.gpu.muse_wmma_linear_lora(
+                            &lw.attn_output.buffer,
+                            lw.attn_output.kind,
+                            lw.attn_output.rows,
+                            lw.attn_output.cols,
+                            shard.work.attn_out.base(),
+                            n as u64,
+                            dst,
+                            site.b.base() as P,
+                            lora_t.base() as P,
+                            site.rank,
+                            &shard.work.scratch,
+                        )?;
+                    } else {
+                        if hip_wmma {
+                            let item = [as_linear(&lw.attn_output, shard.work.attn_out.base(), dst)];
+                            shard.gpu.muse_wmma_linears(&item, n as u64, lw.attn_output.cols, w, &shard.work.scratch)?;
+                        } else {
+                            linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                        }
+                        add_lora(&mut shard.gpu, lw.lora_attn_output.as_ref(), shard.lora_t.as_ref(), shard.work.attn_out.base() as P, false, n, w, dst)?;
+                    }
+                }
+            }
+
+            if multi && !use_part {
+                sum_shards(&mut self.shards, linked, link_cap, n, self.hp.width, half, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
+            }
+
+            // 1c. Shared Post-Attn Norm + Pre-FFN Norm + SwiGLU FFN across all N rows.
+            for shard in &mut self.shards {
+                let lw = &shard.layers[l];
+                if use_part {
+                    shard.gpu.muse_post_add_pre_norm_part(
+                        0,
+                        shard.work.sub_part.base(),
+                        &lw.post_attn_norm,
+                        self.hp.post_norm_eps,
+                        shard.work.x.base(),
+                        Some((&lw.ffn_norm, self.hp.rms_eps, shard.work.normed.base())),
+                        n as u64,
+                        w,
+                    )?;
+                } else {
+                    shard.gpu.muse_post_add_pre_norm(
+                        shard.work.sub_out.base(),
+                        &lw.post_attn_norm,
+                        self.hp.post_norm_eps,
+                        shard.work.x.base(),
+                        Some((&lw.ffn_norm, self.hp.rms_eps, shard.work.normed.base())),
+                        n as u64,
+                        w,
+                    )?;
+                }
+                let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
+                let LayerFfn::Resident { gate, up, down } = &shard.layers[l].ffn else {
+                    return Err("Muse-Glimmer E2 batch requires resident FFN layers".into());
+                };
+                let lora_ffn = shard.layers[l].lora_ffn_down.as_ref();
+                let fused_gate_up_done = if n >= 2
+                    && n <= MAX_VERIFY_ROWS
+                    && hip_wmma
+                    && matches!(gate.kind, 8 | 12)
+                    && gate.kind == up.kind
+                {
+                    let lora_arg = match lora_ffn {
+                        Some(site) => {
+                            let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                            Some((site.a.base() as P, site.rank, lora_t.base()))
+                        }
+                        None => None,
+                    };
+                    shard.gpu.muse_fused_gate_up_swiglu_steps(
+                        &gate.buffer,
+                        gate.kind,
+                        &up.buffer,
+                        up.kind,
+                        gate.rows,
+                        gate.cols,
+                        n as u64,
+                        shard.work.normed.base() as P,
+                        shard.work.ffn_hidden.base(),
+                        lora_arg,
+                    )?
+                } else {
+                    false
+                };
+                if fused_gate_up_done {
+                    if let Some(site) = lora_ffn {
+                        let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                        if use_part {
+                            shard.gpu.muse_wmma_linear_send_lora(
+                                0,
+                                &down.buffer,
+                                down.kind,
+                                down.rows,
+                                down.cols,
+                                shard.work.ffn_hidden.base(),
+                                n as u64,
+                                shard.work.sub_part.base(),
+                                site.b.base() as P,
+                                lora_t.base() as P,
+                                site.rank,
+                                &shard.work.scratch,
+                            )?;
+                        } else {
+                            shard.gpu.muse_wmma_linear_lora(
+                                &down.buffer,
+                                down.kind,
+                                down.rows,
+                                down.cols,
+                                shard.work.ffn_hidden.base(),
+                                n as u64,
+                                dst,
+                                site.b.base() as P,
+                                lora_t.base() as P,
+                                site.rank,
+                                &shard.work.scratch,
+                            )?;
+                        }
+                    } else if use_part {
+                        shard.gpu.muse_wmma_linear_send(
+                            0,
+                            &down.buffer,
+                            down.kind,
+                            down.rows,
+                            down.cols,
+                            shard.work.ffn_hidden.base(),
+                            n as u64,
+                            shard.work.sub_part.base(),
+                        )?;
+                    } else {
+                        let item = [as_linear(down, shard.work.ffn_hidden.base(), dst)];
+                        shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                    }
+                } else {
+                    let items = [
+                        as_linear(gate, shard.work.normed.base(), shard.work.ffn_gate.base()),
+                        as_linear(up, shard.work.normed.base(), shard.work.ffn_up.base()),
+                    ];
+                    if hip_wmma {
+                        shard.gpu.muse_wmma_linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
+                    } else {
+                        shard.gpu.linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
+                    }
+                    if let (true, Some(site)) = (hip_wmma, lora_ffn) {
+                        let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                        shard.gpu.muse_swiglu_lora_a(
+                            shard.work.ffn_gate.base() as P,
+                            shard.work.ffn_up.base() as P,
+                            n as u64,
+                            shard.ffn_share as u64,
+                            site.a.base() as P,
+                            site.rank,
+                            shard.work.ffn_hidden.base(),
+                            lora_t.base(),
+                        )?;
+                        if use_part {
+                            shard.gpu.muse_wmma_linear_send_lora(
+                                0,
+                                &down.buffer,
+                                down.kind,
+                                down.rows,
+                                down.cols,
+                                shard.work.ffn_hidden.base(),
+                                n as u64,
+                                shard.work.sub_part.base(),
+                                site.b.base() as P,
+                                lora_t.base() as P,
+                                site.rank,
+                                &shard.work.scratch,
+                            )?;
+                        } else {
+                            shard.gpu.muse_wmma_linear_lora(
+                                &down.buffer,
+                                down.kind,
+                                down.rows,
+                                down.cols,
+                                shard.work.ffn_hidden.base(),
+                                n as u64,
+                                dst,
+                                site.b.base() as P,
+                                lora_t.base() as P,
+                                site.rank,
+                                &shard.work.scratch,
+                            )?;
+                        }
+                    } else {
+                        shard.gpu.swiglu(
+                            shard.work.ffn_gate.base(),
+                            shard.work.ffn_up.base(),
+                            n as u64,
+                            shard.ffn_share as u64,
+                            0.0,
+                            None,
+                            shard.work.ffn_hidden.base(),
+                        )?;
+                        if use_part {
+                            let fused_send = n <= 8 || (matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
+                            if let Some(site) = lora_ffn {
+                                let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                                linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                                shard.gpu.muse_lora_add_send(
+                                    0,
+                                    shard.work.ffn_hidden.base() as P,
+                                    false,
+                                    n as u64,
+                                    site.cols,
+                                    site.a.base() as P,
+                                    site.b.base() as P,
+                                    site.rank,
+                                    w,
+                                    shard.work.sub_part.base(),
+                                    lora_t.base(),
+                                )?;
+                            } else if hip_wmma {
+                                shard.gpu.muse_wmma_linear_send(
+                                    0,
+                                    &down.buffer,
+                                    down.kind,
+                                    down.rows,
+                                    down.cols,
+                                    shard.work.ffn_hidden.base(),
+                                    n as u64,
+                                    shard.work.sub_part.base(),
+                                )?;
+                            } else if fused_send {
+                                shard.gpu.linear_send(
+                                    0,
+                                    &down.buffer,
+                                    down.kind,
+                                    down.rows,
+                                    down.cols,
+                                    shard.work.ffn_hidden.base(),
+                                    n as u64,
+                                    shard.work.sub_part.base(),
+                                )?;
+                            } else {
+                                linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                                shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
+                            }
+                        } else if hip_wmma {
+                            let item = [as_linear(down, shard.work.ffn_hidden.base(), dst)];
+                            shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                            add_lora(&mut shard.gpu, lora_ffn, shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
+                        } else {
+                            linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                            add_lora(&mut shard.gpu, lora_ffn, shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
+                        }
+                    }
+                }
+            }
+
+            if multi && !use_part {
+                sum_shards(&mut self.shards, linked, link_cap, n, self.hp.width, half, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
+            }
+
+            // 1d. Post-FFN Norm + next layer Pre-Attn Norm (or fused output_norm into head_in).
+            let has_next = l + 1 < self.hp.layers;
+            for shard in &mut self.shards {
+                let post_w = &shard.layers[l].post_ffw_norm;
+                let pre = if has_next {
+                    Some((&shard.layers[l + 1].attn_norm, self.hp.rms_eps, shard.work.normed.base()))
+                } else {
+                    Some((&shard.output_norm, self.hp.rms_eps, shard.work.head_in.base()))
+                };
+                if use_part {
+                    shard.gpu.muse_post_add_pre_norm_part(
+                        0,
+                        shard.work.sub_part.base(),
+                        post_w,
+                        self.hp.post_norm_eps,
+                        shard.work.x.base(),
+                        pre,
+                        n as u64,
+                        w,
+                    )?;
+                } else {
+                    shard.gpu.muse_post_add_pre_norm(
+                        shard.work.sub_out.base(),
+                        post_w,
+                        self.hp.post_norm_eps,
+                        shard.work.x.base(),
+                        pre,
+                        n as u64,
+                        w,
+                    )?;
+                }
+            }
+        }
+
+        // 2. Shared lm_head across all N rows (output_norm already fused into head_in).
+        self.run_head(n, true, true)
     }
 
     /// Forward pass returning logits for the last token of `tokens`.
@@ -1800,74 +3152,33 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     fn read_verify_top(&mut self, n: usize, top_k: usize) -> Result<Vec<Vec<(f32, u32)>>> {
-        let apply_softcap = self.logits_need_softcap;
-        if apply_softcap && self.hp.logit_scale <= 0.0 {
+        if self.logits_need_softcap && self.hp.logit_scale <= 0.0 {
             self.ensure_logits_softcapped()?;
         }
         let check_part = self.shards.len() >= 2 && self.last_used_part;
-        for shard in &mut self.shards {
-            let k_shard = top_k.min(shard.vocab_rows);
-            let status_off = n * k_shard * 2;
-            shard.gpu.muse_topk_rows(
-                shard.work.logits.base(),
-                n as u64,
-                shard.vocab_rows as u64,
-                k_shard as u64,
-                shard.vocab_first as u32,
-                &shard.work.topk_scratch,
-                shard.work.topk_out.base(),
-                shard.work.topk_out.at(n * k_shard),
-            )?;
-            let read_words = if check_part {
-                shard.gpu.part_status(shard.work.topk_out.at(status_off))?;
-                status_off + 1
-            } else {
-                status_off
-            };
-            shard.gpu.read_start(&shard.work.topk_out, 0, (read_words * 4) as u64)?;
-        }
-
-        let mut rows: Vec<Vec<(f32, u32)>> = vec![Vec::with_capacity(top_k * self.shards.len()); n];
-        let mut part_failed = false;
-        for shard in &mut self.shards {
-            let k_shard = top_k.min(shard.vocab_rows);
-            let status_off = n * k_shard * 2;
-            let words = status_off + usize::from(check_part);
-            let pack = &mut shard.topk_host[..words];
-            shard.gpu.read_finish(pack)?;
-            if check_part && pack[status_off] != 0 {
-                part_failed = true;
-            }
-            let ids_off = n * k_shard;
-            for r in 0..n {
-                for j in 0..k_shard {
-                    let id = pack[ids_off + r * k_shard + j];
-                    if id != u32::MAX {
-                        rows[r].push((f32::from_bits(pack[r * k_shard + j]), id));
-                    }
-                }
-            }
-        }
+        let softcap = self.logits_need_softcap.then_some(crate::arch::common::LogitSoftcap {
+            scale: self.hp.logit_scale,
+            softcap: self.hp.final_logit_softcap,
+        });
+        let mut views: Vec<crate::arch::common::TopkShard<'_>> = self
+            .shards
+            .iter_mut()
+            .map(|s| crate::arch::common::TopkShard {
+                gpu: &mut s.gpu,
+                logits: &s.work.logits,
+                topk_scratch: &s.work.topk_scratch,
+                topk_out: &s.work.topk_out,
+                topk_host: &mut s.topk_host,
+                vocab_first: s.vocab_first,
+                vocab_rows: s.vocab_rows,
+            })
+            .collect();
+        let (rows, part_failed) = crate::arch::common::read_sharded_topk(&mut views, n, top_k, check_part, softcap)?;
         if part_failed {
             self.part_dirty = true;
-            return Err("Muse-Glimmer two-GPU part link timed out".into());
+            return Err(format!("Muse-Glimmer two-GPU {}", crate::arch::served::PART_LINK_VOID_SUFFIX));
         }
         self.check_links(false, self.last_used_link)?;
-        let scale = self.hp.logit_scale;
-        let softcap = self.hp.final_logit_softcap;
-        for row in &mut rows {
-            row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            row.truncate(top_k);
-            if self.logits_need_softcap {
-                for (logit, _) in row.iter_mut() {
-                    let mut v = *logit * scale;
-                    if softcap > 0.0 {
-                        v = softcap * (v / softcap).tanh();
-                    }
-                    *logit = v;
-                }
-            }
-        }
         Ok(rows)
     }
 
@@ -1895,87 +3206,35 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     fn read_verify_top_z(&mut self, n: usize, top_k: usize, temperature: f64) -> Result<(Vec<Vec<(f32, u32)>>, Vec<f64>)> {
-        let inv_temp = (1.0 / temperature) as f32;
         let check_part = self.shards.len() >= 2 && self.last_used_part;
-        let (logit_scale, softcap) = if self.logits_need_softcap {
-            (self.hp.logit_scale, self.hp.final_logit_softcap)
+        let softcap = Some(if self.logits_need_softcap {
+            crate::arch::common::LogitSoftcap {
+                scale: self.hp.logit_scale,
+                softcap: self.hp.final_logit_softcap,
+            }
         } else {
-            (1.0f32, 0.0f32)
-        };
-        for shard in &mut self.shards {
-            let k_shard = top_k.min(shard.vocab_rows);
-            let ids_off = n * k_shard;
-            let z_off = ids_off * 2;
-            let status_off = z_off + n;
-            shard.gpu.muse_topk_rows_z_softcap(
-                shard.work.logits.base(),
-                n as u64,
-                shard.vocab_rows as u64,
-                k_shard as u64,
-                shard.vocab_first as u32,
-                inv_temp,
-                logit_scale,
-                softcap,
-                &shard.work.topk_scratch,
-                shard.work.topk_out.base(),
-                shard.work.topk_out.at(ids_off),
-                shard.work.topk_out.at(z_off),
-            )?;
-            let read_words = if check_part {
-                shard.gpu.part_status(shard.work.topk_out.at(status_off))?;
-                status_off + 1
-            } else {
-                status_off
-            };
-            shard.gpu.read_start(&shard.work.topk_out, 0, (read_words * 4) as u64)?;
-        }
-
-        let mut rows: Vec<Vec<(f32, u32)>> = vec![Vec::with_capacity(top_k * self.shards.len()); n];
-        let mut shard_mz: Vec<Vec<(f32, f32)>> = vec![Vec::with_capacity(self.shards.len()); n];
-        let mut part_failed = false;
-        for shard in &mut self.shards {
-            let k_shard = top_k.min(shard.vocab_rows);
-            let ids_off = n * k_shard;
-            let z_off = ids_off * 2;
-            let status_off = z_off + n;
-            let words = status_off + usize::from(check_part);
-            let pack = &mut shard.topk_host[..words];
-            shard.gpu.read_finish(pack)?;
-            if check_part && pack[status_off] != 0 {
-                part_failed = true;
-            }
-            for r in 0..n {
-                let m_s = f32::from_bits(pack[r * k_shard]);
-                let z_s = f32::from_bits(pack[z_off + r]);
-                shard_mz[r].push((m_s, z_s));
-                for j in 0..k_shard {
-                    let id = pack[ids_off + r * k_shard + j];
-                    if id != u32::MAX {
-                        rows[r].push((f32::from_bits(pack[r * k_shard + j]), id));
-                    }
-                }
-            }
-        }
+            crate::arch::common::LogitSoftcap::NONE
+        });
+        let mut views: Vec<crate::arch::common::TopkShard<'_>> = self
+            .shards
+            .iter_mut()
+            .map(|s| crate::arch::common::TopkShard {
+                gpu: &mut s.gpu,
+                logits: &s.work.logits,
+                topk_scratch: &s.work.topk_scratch,
+                topk_out: &s.work.topk_out,
+                topk_host: &mut s.topk_host,
+                vocab_first: s.vocab_first,
+                vocab_rows: s.vocab_rows,
+            })
+            .collect();
+        let (rows, totals, part_failed) =
+            crate::arch::common::read_sharded_topk_z(&mut views, n, top_k, temperature, check_part, softcap)?;
         if part_failed {
             self.part_dirty = true;
-            return Err("Muse-Glimmer two-GPU part link timed out".into());
+            return Err(format!("Muse-Glimmer two-GPU {}", crate::arch::served::PART_LINK_VOID_SUFFIX));
         }
         self.check_links(false, self.last_used_link)?;
-        let mut totals = vec![0.0f64; n];
-        for (r, row) in rows.iter_mut().enumerate() {
-            row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            row.truncate(top_k);
-            if let Some(&(global_max, _)) = row.first() {
-                let gm = f64::from(global_max);
-                let mut sum = 0.0f64;
-                for &(m_s, z_s) in &shard_mz[r] {
-                    if z_s > 0.0 && m_s.is_finite() {
-                        sum += f64::from(z_s) * ((f64::from(m_s) - gm) / temperature).exp();
-                    }
-                }
-                totals[r] = sum;
-            }
-        }
         Ok((rows, totals))
     }
 
@@ -2019,10 +3278,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if n > self.settings.batch {
             return Err(format!("Muse-Glimmer batch {n} exceeds configured batch {}", self.settings.batch));
         }
-        if self.position + n > self.settings.context {
+        let ctx_limit = self.active_context_limit();
+        if self.position + n > ctx_limit {
             return Err(format!(
-                "Muse-Glimmer context overflow: {} + {n} > {}",
-                self.position, self.settings.context
+                "Muse-Glimmer context overflow: {} + {n} > {ctx_limit}",
+                self.position
             ));
         }
         let is_tree = tree.is_some();
@@ -2097,19 +3357,41 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 self.prefetch_first_host_ffn(host_ffn_start)?;
             }
             let use_base_key = can_graph_decode && self.dflash.is_none();
+            let slot_tag = self.graph_slot_tag() << 40;
             let (key, warm) = if use_base_key {
-                (1u64, self.graph_warm)
+                let w = if self.combined_single { self.combined_graph_warm } else { self.graph_warm };
+                (slot_tag | 1u64, w)
             } else if is_tree {
-                (150u64 + n as u64, self.verify_tree_graph_warm[n])
+                let w = if self.combined_single {
+                    self.combined_verify_tree_graph_warm[n]
+                } else {
+                    self.verify_tree_graph_warm[n]
+                };
+                (slot_tag | (150u64 + n as u64), w)
             } else {
-                (100u64 + n as u64, self.verify_graph_warm[n])
+                let w = if self.combined_single {
+                    self.combined_verify_graph_warm[n]
+                } else {
+                    self.verify_graph_warm[n]
+                };
+                (slot_tag | (100u64 + n as u64), w)
             };
             if !warm {
                 self.run_body_range(pos0, n, all_logits, is_tree, 0, host_ffn_start, true, full_graph)?;
                 if use_base_key {
-                    self.graph_warm = true;
+                    if self.combined_single {
+                        self.combined_graph_warm = true;
+                    } else {
+                        self.graph_warm = true;
+                    }
                 } else if is_tree {
-                    self.verify_tree_graph_warm[n] = true;
+                    if self.combined_single {
+                        self.combined_verify_tree_graph_warm[n] = true;
+                    } else {
+                        self.verify_tree_graph_warm[n] = true;
+                    }
+                } else if self.combined_single {
+                    self.combined_verify_graph_warm[n] = true;
                 } else {
                     self.verify_graph_warm[n] = true;
                 }
@@ -2252,7 +3534,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
             if part_failed {
                 self.part_dirty = true;
-                return Err("Muse-Glimmer two-GPU part link timed out".into());
+                return Err(format!("Muse-Glimmer two-GPU {}", crate::arch::served::PART_LINK_VOID_SUFFIX));
             }
             self.check_links(false, self.last_used_link)?;
         } else {
@@ -2333,6 +3615,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         // 1. Layers `start_layer..end_layer`.
         for l in start_layer..end_layer {
+            if n >= 64 {
+                crate::progress::touch();
+            }
             let attn_lora = self.shards[0].layers[l].lora_attn_output.is_some();
             let down_lora = self.shards[0].layers[l].lora_ffn_down.is_some();
             // Optional DFlash2 target-layer input tap (`inpL` before layer `l`) in 1 fused kernel launch.
@@ -3790,7 +5075,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if snap.kv.len() != self.shards.len() {
             return Err("muse-glimmer snapshot shard count mismatch".into());
         }
-        if snap.position > self.settings.context {
+        if snap.position > self.active_context_limit() {
             return Err("muse-glimmer snapshot position exceeds context".into());
         }
         for (si, shard_kv) in snap.kv.iter().enumerate() {
@@ -4132,5 +5417,19 @@ mod tests {
             assert_eq!(fk, &full_flat_k);
             assert_eq!(fv, &full_flat_v);
         }
+    }
+
+    #[test]
+    fn snapshot_from_bytes_rejects_oversized_counts_without_allocating() {
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&1u64.to_le_bytes()); // position
+        bad.extend_from_slice(&u64::MAX.to_le_bytes()); // forged huge hist_len
+        assert!(Snapshot::from_bytes(&bad).is_err());
+
+        let mut bad_shards = Vec::new();
+        bad_shards.extend_from_slice(&0u64.to_le_bytes());
+        bad_shards.extend_from_slice(&0u64.to_le_bytes());
+        bad_shards.extend_from_slice(&(1u64 << 40).to_le_bytes()); // forged huge shard_count
+        assert!(Snapshot::from_bytes(&bad_shards).is_err());
     }
 }

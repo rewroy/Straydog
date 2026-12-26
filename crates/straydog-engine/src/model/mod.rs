@@ -18,6 +18,10 @@ use std::time::Instant;
 use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 
+use crate::arch::served::{
+    AdmissionState, ParallelMode, SlotLayout, SlotStatus, StepBudget, StepOutcome, StepPhase,
+    HOST_KEEP_FREE, MAX_AUTO_PARALLEL,
+};
 use crate::assist;
 use crate::banks::{BankLocks, Copies, GaveBack, LockMode, Locked, PinnedMemory, Refusal};
 use crate::constraint::{self, Constraint, Suppression};
@@ -175,6 +179,68 @@ fn stem_of(agreed: usize, reused: usize, root: usize) -> Option<usize> {
 /// Recurrent-state slots after the checkpoints' for parked sequences: one parked, one for the
 /// live sequence it trades places with.
 const PARK_SLOTS: [usize; 2] = [CHECKPOINTS.len(), CHECKPOINTS.len() + 1];
+/// First recurrent checkpoint slot reserved for S1 concurrent slots when `--parallel > 1`.
+const CONCURRENT_SLOT_BASE: usize = CHECKPOINTS.len() + PARK_SLOTS.len();
+
+/// Pure placement planner for `qwen4exp` (`Qwen3.8-Flash-Next` / `Qwen4-35B-A3B`) S1 slots.
+/// - `Single`: always `(1, Single, None)` (0 extra checkpoint slots, zero overhead).
+/// - `Auto`: selects `MAX_AUTO_PARALLEL` (`2`, `IndependentFull`) only when host memory and
+///   `state_budget` comfortably hold concurrent slot copies and recurrent checkpoints without
+///   risking OS pressure; otherwise clamps to `Single`.
+/// - `Fixed(n)`: honors explicit user request up to `16`, clamping if RAM cannot hold the
+///   recurrent checkpoint buffers.
+pub(crate) fn plan_qwen_parallel(
+    mode: ParallelMode,
+    host_avail: u64,
+    state_budget: u64,
+    recurrent_bytes: u64,
+) -> (usize, SlotLayout, Option<String>) {
+    match mode {
+        ParallelMode::Single => (1, SlotLayout::Single, None),
+        ParallelMode::Auto => {
+            let need_state = (512u64 << 20).max(recurrent_bytes.saturating_mul(4));
+            let need_avail = HOST_KEEP_FREE
+                .saturating_add(4u64 << 30)
+                .saturating_add(recurrent_bytes.saturating_mul(MAX_AUTO_PARALLEL as u64));
+            let avail_ok = host_avail == 0 || host_avail >= need_avail;
+            if state_budget >= need_state && avail_ok {
+                (MAX_AUTO_PARALLEL, SlotLayout::IndependentFull, None)
+            } else {
+                (1, SlotLayout::Single, None)
+            }
+        }
+        ParallelMode::Fixed(requested) => {
+            let cap = requested.clamp(1, 16);
+            if cap <= 1 {
+                return (1, SlotLayout::Single, None);
+            }
+            let max_by_avail = if host_avail == 0 || recurrent_bytes == 0 {
+                cap
+            } else {
+                let headroom = host_avail.saturating_sub(HOST_KEEP_FREE);
+                (headroom / recurrent_bytes.max(1)) as usize
+            };
+            let max_by_state = if recurrent_bytes == 0 {
+                cap
+            } else {
+                (state_budget / recurrent_bytes.max(1)) as usize
+            };
+            let chosen = cap.min(max_by_avail).min(max_by_state);
+            if chosen >= 2 {
+                let warn = (chosen < requested).then(|| {
+                    format!("explicit --parallel {requested} clamped to {chosen} due to host RAM/state budget")
+                });
+                (chosen, SlotLayout::IndependentFull, warn)
+            } else {
+                (
+                    1,
+                    SlotLayout::Single,
+                    Some(format!("explicit --parallel {requested} did not fit in host RAM/state budget; falling back to single slot")),
+                )
+            }
+        }
+    }
+}
 /// A live sequence is parked when a prompt departs from it at least this far below its end.
 const PARK_MINIMUM: usize = 1024;
 /// Only a system prompt this long is worth a copy.
@@ -364,14 +430,17 @@ pub fn fail_layer_bank_after(loads: u64) {
 /// Whether this load is the one [`fail_layer_bank_after`] asked to fail.
 fn injected_bank_failure() -> bool {
     use std::sync::atomic::Ordering;
-    if BANK_LOADS_BEFORE_FAILURE.load(Ordering::Relaxed) == u64::MAX {
-        return false;
+    let mut left = BANK_LOADS_BEFORE_FAILURE.load(Ordering::Relaxed);
+    loop {
+        if left == u64::MAX {
+            return false;
+        }
+        let next = if left == 0 { u64::MAX } else { left - 1 };
+        match BANK_LOADS_BEFORE_FAILURE.compare_exchange_weak(left, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return left == 0,
+            Err(actual) => left = actual,
+        }
     }
-    BANK_LOADS_BEFORE_FAILURE.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| match left {
-        u64::MAX => None,
-        0 => Some(u64::MAX),
-        left => Some(left - 1),
-    }) == Ok(0)
 }
 
 /// The rows a layer-order batch needs to beat the ordinary path when the banks fit in RAM, on Windows.
@@ -502,6 +571,82 @@ pub fn expert_floor() -> Result<Option<f32>> {
         }
         _ => Ok(None),
     }
+}
+
+/// Parse `STRAYDOG_EXPERT_KEEP` (+ optional `STRAYDOG_EXPERT_KEEP_PENALTY`) before weight loading.
+/// Unset, empty, or `all` is a no-op on every model shape; non-trivial values fail fast on unsupported models.
+fn parse_expert_keep_env(shape: Shape) -> Result<Option<ranking_qwen38::ExpertKeep>> {
+    let raw = match std::env::var("STRAYDOG_EXPERT_KEEP") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => return Err("STRAYDOG_EXPERT_KEEP is not valid UTF-8".into()),
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+        return Ok(None);
+    }
+    if shape != crate::shape::QWEN38 {
+        return Err(format!("--expert-keep is not supported for {} in this engine", shape.model));
+    }
+    let Some(keep_count) = ranking_qwen38::parse_expert_keep(trimmed)? else {
+        return Ok(None);
+    };
+    let mut keep = ranking_qwen38::ExpertKeep::new(keep_count)?;
+    match std::env::var("STRAYDOG_EXPERT_KEEP_PENALTY") {
+        Ok(raw_penalty) if !raw_penalty.trim().is_empty() => {
+            let penalty = ranking_qwen38::parse_expert_keep_penalty(&raw_penalty)?;
+            keep = keep.with_penalty(penalty)?;
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => return Err("STRAYDOG_EXPERT_KEEP_PENALTY is not valid UTF-8".into()),
+    }
+    Ok(Some(keep))
+}
+
+/// Whether hard `--expert-keep` physically compacts resident MoE banks/routers (default on; `STRAYDOG_EXPERT_KEEP_COMPACT=0`
+/// forces the 512-expert bias+mask path for A/B parity testing).
+fn resident_compact_enabled() -> bool {
+    !std::env::var("STRAYDOG_EXPERT_KEEP_COMPACT").ok().is_some_and(|v| {
+        let s = v.trim();
+        s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false")
+    })
+}
+
+/// Pre-placement Verity/chunk-authenticated Qwen3.8 router verification (fail-closed BEFORE model
+/// placement or state/weight VRAM allocation), plus optional compaction + BF16 narrowing of the 48
+/// decoder routers when `compact` is requested.
+fn prepare_expert_keep_routers(weights: &mut Weights, keep: &ranking_qwen38::ExpertKeep, compact: bool) -> Result<()> {
+    let names: Vec<String> = (0..ranking_qwen38::LAYERS).map(|layer| format!("blk.{layer}.ffn_gate_inp.weight")).collect();
+    let loaded = weights.read_verified_tensors(&names)?;
+    let mut raw_routers = Vec::with_capacity(ranking_qwen38::LAYERS);
+    for (layer, (bytes, kind)) in loaded.into_iter().enumerate() {
+        if kind != 0 {
+            return Err(format!("expert_keep: layer {layer} ffn_gate_inp.weight has kind {kind}, expected F32 (0)"));
+        }
+        raw_routers.push(bytes);
+    }
+    ranking_qwen38::verify_qwen38_routers(raw_routers.iter().map(Vec::as_slice))?;
+    if compact {
+        let row_bytes = weights.shape.hidden * 4;
+        for (layer, raw) in raw_routers.iter().enumerate() {
+            let name = &names[layer];
+            let ids = keep.kept_ids(layer)?;
+            let mut compacted = Vec::with_capacity(ids.len() * row_bytes);
+            for id in ids {
+                let start = id * row_bytes;
+                let end = start + row_bytes;
+                let slice = raw.get(start..end).ok_or_else(|| format!("expert_keep: router {name} row {id} out of range"))?;
+                compacted.extend_from_slice(slice);
+            }
+            if crate::gpu::bf16_exact(raw) {
+                let narrowed = crate::gpu::narrow_bf16(&compacted, name)?;
+                weights.set_compact_router(layer, narrowed, 30);
+            } else {
+                weights.set_compact_router(layer, compacted, 0);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The share of the routed experts the slots hold at load from which a partially resident model on HIP starts with two drafts a pass, not one
@@ -1263,6 +1408,24 @@ impl Parked {
     }
 }
 
+/// Parked GPU+host sequence state for an inactive S1 concurrent slot (`slots[active_slot].state` is always `None`).
+struct SlotState {
+    tokens: Vec<u32>,
+    final_hidden: Option<Vec<f32>>,
+    positions: Option<Positions>,
+    images: Vec<ImageSpan>,
+    has_recurrent: bool,
+    dflash2_ring: Option<Vec<crate::gpu::DFlash2RingSnapshot>>,
+}
+
+/// Lifecycle metadata for one `qwen4exp` S1 concurrent slot.
+struct QwenSlotMeta {
+    status: SlotStatus,
+    last_used: Instant,
+    planned_tokens: usize,
+    state: Option<SlotState>,
+}
+
 /// `tokens` with `held`'s tokens over its text, as far as the two spell the same text: only the split into tokens differs there.
 fn same_text<'a>(tokens: &[u32], held: &[u32], bytes: &dyn Fn(u32) -> Option<&'a [u8]>) -> Vec<u32> {
     /// Tokens on either side of a difference: past them the two are taken to have parted.
@@ -1726,6 +1889,10 @@ pub struct Model {
     /// The most bank bytes page-locked at once on Windows, for the GPUs' view of host memory ([`crate::banks::visible_lock_cap`]), as the start
     /// planned it; u64::MAX elsewhere. Every later lock keeps within it.
     visible_cap: u64,
+    /// Optional opt-in routed expert pruning mask (`--expert-keep` / `STRAYDOG_EXPERT_KEEP`, Qwen3.8-Flash-Next).
+    expert_keep: Option<ranking_qwen38::ExpertKeep>,
+    /// True when resident MoE banks and routers were physically compacted to `expert_keep.keep()` experts.
+    expert_keep_compact: bool,
     /// Counts the layer-order passes and the read backs of the banks begun: a read back ([`Model::read_back_banks`]) stops when either begins.
     read_back_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The group's counters when the request began (a request's partial residency counts).
@@ -1749,6 +1916,18 @@ pub struct Model {
     prompt_cold: Option<bool>,
     /// Set only while the warm-up behind "ready" runs its passes ([`Model::set_warm_stop`]): the flag a request's arrival sets.
     warm_stop: Option<&'static std::sync::atomic::AtomicBool>,
+    /// Total S1 concurrent slots (`1` for `Single`, `>= 2` for `IndependentFull`).
+    total_slots: usize,
+    /// Active S1 slot layout.
+    slot_layout: SlotLayout,
+    /// Currently active S1 slot whose sequence state resides live on the GPUs.
+    active_slot: usize,
+    /// Most recently completed `Kept` slot (protected against LRU eviction when another `Kept` slot exists).
+    last_kept_slot: Option<usize>,
+    /// Per-S1-slot metadata and parked state (`slots[active_slot].state` is always `None`).
+    slots: Vec<QwenSlotMeta>,
+    /// Wall-clock seconds of the most recent S1 slot switch (for adaptive quantum sizing, P1-6).
+    last_switch_seconds: f64,
 }
 
 /// A measurement of what a verification pass costs by its rows (examples/prefill --force-rows): the rows are the sequence's next
@@ -1796,9 +1975,25 @@ impl Model {
         self.group.backends.first_mut()
     }
 
+    /// Lightweight synchronous health probe across every GPU backend in this model's group.
+    pub fn check_device_health(&mut self) -> Result<()> {
+        self.group.backends.iter_mut().try_for_each(crate::gpu::Backend::check_health)
+    }
+
     /// Place the model on the group's GPUs, then read and authenticate the weights into the
     /// placement (see `crate::load`); `progress` follows the reading.
-    pub fn new(weights: Weights, mut group: Group, settings: &Settings, progress: Progress) -> Result<Model> {
+    pub fn new(weights: Weights, group: Group, settings: &Settings, progress: Progress) -> Result<Model> {
+        Self::new_with_parallel(weights, group, settings, ParallelMode::Single, progress)
+    }
+
+    /// [`Model::new`] with explicit concurrent S1 slot planning (`--parallel <1|N|auto>`).
+    pub fn new_with_parallel(
+        mut weights: Weights,
+        mut group: Group,
+        settings: &Settings,
+        parallel: ParallelMode,
+        progress: Progress,
+    ) -> Result<Model> {
         let mut clock = Instant::now();
         let context = settings.context;
         if !(1..=weights.shape.context).contains(&context) {
@@ -1813,12 +2008,18 @@ impl Model {
         if group.shape() != weights.shape {
             return Err(format!("Straydog GPUs were made for {}, not the {} weights", group.shape().model, weights.shape.model));
         }
+        let requested_expert_keep = parse_expert_keep_env(weights.shape)?;
+        validate_geometry(&weights)?;
+        let compact_requested = requested_expert_keep.as_ref().is_some_and(|k| k.is_hard() && resident_compact_enabled());
+        if let Some(ref keep) = requested_expert_keep {
+            prepare_expert_keep_routers(&mut weights, keep, compact_requested)?;
+        }
+        let hard_keep_count = compact_requested.then(|| requested_expert_keep.as_ref().unwrap().keep());
         crate::host::commit_note("start");
-        let (layer_bytes, tail) = weights.placement_bytes(group.expert_parallel()?);
+        let (layer_bytes, tail) = weights.placement_bytes_for(group.expert_parallel()?, hard_keep_count);
         group.balance_layers(&layer_bytes, tail)?;
         let drafting = settings.speculative > 0 && weights.drafter;
         let keep_drafter = settings.speculative > 0 && weights.has_drafter();
-        validate_geometry(&weights)?;
         let derived = settings.prefill_batch_size == DERIVED_BATCH;
         let asked = if derived { derived_batch(weights.shape, group.backends.len(), group.memory()?.1) } else { settings.prefill_batch_size };
         if asked > group.logical_capacity() {
@@ -1843,14 +2044,14 @@ impl Model {
             // The layers in parts on two GPUs that hold them so (Group::enable_parts), else split by layers.
             let mut placed = (None, None);
             if group.enable_parts()? {
-                placed = resident_placement(&weights, &group, context64, asked, drafting, keep_drafter, fits)?;
+                placed = resident_placement(&weights, &group, context64, asked, drafting, keep_drafter, fits, hard_keep_count)?;
                 if placed.0.is_none() {
                     group.disable_parts()?;
                 }
             }
             if placed.0.is_none() {
                 // (none fitting either way, the note stays the parts' when they were tried: the placement a little more VRAM gives)
-                let split = working_split(&weights, &mut group, context64, asked, drafting, keep_drafter, fits)?;
+                let split = working_split(&weights, &mut group, context64, asked, drafting, keep_drafter, fits, hard_keep_count)?;
                 placed = (split.0, if split.0.is_some() { split.1 } else { placed.1.or(split.1) });
             }
             placement_note = placed.1;
@@ -1863,7 +2064,7 @@ impl Model {
                 // (and Qwen4 alone on one RDNA4 GPU, its layers whole)
                 let alone = cfg!(feature = "hip") && weights.shape.model == crate::bundle::QWEN4 && group.backends.len() == 1;
                 if (derived || named) && (group.parts() || alone) {
-                    (wide, wide_note) = wide_placement(&weights, &group, context64, batch, keep, drafting, host)?;
+                    (wide, wide_note) = wide_placement(&weights, &group, context64, batch, keep, drafting, host, hard_keep_count)?;
                 }
                 // Every routed expert and the whole shared expert on both GPUs where the VRAM the placement leaves holds them beside its
                 // state and its widest batch (Group::set_experts_both): a prompt batch's experts of each device's own rows without the
@@ -1873,7 +2074,7 @@ impl Model {
                     && std::env::var("STRAYDOG_EXPERTS_BOTH").map_or(true, |value| value != "0") {
                     group.set_experts_both(true);
                     let planned = group.planned_state_bytes(context64, batch.max(wide) as u64, drafting, host)?;
-                    if group.pin_lack_model(&planned_resident_requirements(&weights, keep), Some(&planned))? != 0 {
+                    if group.pin_lack_model_for(&planned_resident_requirements(&weights, keep, hard_keep_count), Some(&planned), hard_keep_count.map(|k| k as u64))? != 0 {
                         group.set_experts_both(false);
                     }
                 }
@@ -1943,9 +2144,36 @@ impl Model {
         if state_bytes > settings.state_budget_bytes {
             return Err(format!("Straydog context state needs {state_bytes} bytes, over its RAM budget"));
         }
+        let (total_slots, slot_layout, parallel_warn) = plan_qwen_parallel(
+            parallel,
+            crate::host::available_bytes(),
+            settings.state_budget_bytes,
+            recurrent_bytes,
+        );
+        if let Some(warn) = parallel_warn {
+            eprintln!("WARN Straydog qwen4exp parallel: {warn}");
+        }
+        if total_slots > 1 {
+            eprintln!(
+                "Straydog qwen4exp S1 slots: {} ({}, mode {:?})",
+                total_slots,
+                slot_layout.as_str(),
+                parallel
+            );
+        }
         let reserve_context = if spill_kv { start as u64 } else { context64 };
         group.reserve_model_state(reserve_context, batch.max(wide) as u64, drafting, host)?;
-        let checkpoint_bytes = group.reserve_checkpoints(CHECKPOINTS.len() + PARK_SLOTS.len())?;
+        let checkpoint_slots_count = CONCURRENT_SLOT_BASE + if total_slots > 1 { total_slots } else { 0 };
+        let checkpoint_bytes = group.reserve_checkpoints(checkpoint_slots_count)?;
+        let now = Instant::now();
+        let slots: Vec<QwenSlotMeta> = (0..total_slots)
+            .map(|_| QwenSlotMeta {
+                status: SlotStatus::Free,
+                last_used: now,
+                planned_tokens: 0,
+                state: None,
+            })
+            .collect();
         let mut load_seconds = vec![("state", lap(&mut clock))];
         crate::host::commit_note("states and checkpoints");
         let devices = group.backends.len();
@@ -2026,6 +2254,8 @@ impl Model {
             profile: std::env::var_os("DS41_PROFILE").map(|_| Profile::new(true)),
             pass_seconds: [0.0; PARTIAL_ROWS],
             passes_with_draft: 0,
+            expert_keep: requested_expert_keep,
+            expert_keep_compact: false,
             drafts: 0,
             width: None,
             copy_width: None,
@@ -2077,10 +2307,18 @@ impl Model {
             rope_table: false,
             prompt_cold: None,
             warm_stop: None,
+            total_slots,
+            slot_layout,
+            active_slot: 0,
+            last_kept_slot: None,
+            slots,
+            last_switch_seconds: 0.0,
         };
         // Placement allocates every weight before any is read; reading then fills them.
         model.group.defer_uploads();
         model.resident = model.prepare_resident_moe()?;
+        // Pre-verified compact router buffers were already uploaded via `Data::Inline` (or are unused on hybrid fallback).
+        model.weights_mut().clear_compact_routers();
         if !model.resident {
             let start = starting_kv(context);
             let growing = model.group.batch_capacity() == 256 && !model.group.parts() && context > start;
@@ -2141,6 +2379,38 @@ impl Model {
         model.group.experts_finalize()?;
         load_seconds.push(("expert layout", lap(&mut clock)));
         crate::host::commit_note("read");
+        // Apply opt-in Qwen3.8 routed expert pruning (`--expert-keep` / `STRAYDOG_EXPERT_KEEP`).
+        // Routers were already verified against `verify_qwen38_routers` before placement/VRAM allocation.
+        if let Some(keep) = model.expert_keep.clone() {
+            let compacted = model.resident && keep.is_hard() && resident_compact_enabled();
+            if compacted {
+                model.expert_keep_compact = true;
+            } else {
+                for layer in 0..ranking_qwen38::LAYERS {
+                    let prefix = format!("blk.{layer}.");
+                    let bias = keep.router_bias(layer)?;
+                    model.group.set_moe_router_bias(&prefix, &bias)?;
+                    if keep.is_hard() {
+                        let mask: Vec<u8> = (0..ranking_qwen38::EXPERTS).map(|e| u8::from(keep.allows(layer, e))).collect();
+                        model.group.set_moe_active_mask(&prefix, &mask)?;
+                    }
+                }
+            }
+            eprintln!(
+                "Straydog expert-keep: Qwen3.8-Flash-Next keeping {}/{} experts per layer (table {}, mode {})",
+                keep.keep(),
+                ranking_qwen38::EXPERTS,
+                keep.table_id(),
+                if compacted {
+                    "hard compact".into()
+                } else {
+                    match keep.penalty() {
+                        Some(delta) => format!("soft -{delta}"),
+                        None => "hard -1e30".into(),
+                    }
+                },
+            );
+        }
         // Host K/V page-locked on a thread of its own meanwhile (see `Backend::prefetch_host_states`).
         model.group.finish_model_state()?;
         load_seconds.push(("host_state", lap(&mut clock)));
@@ -2329,8 +2599,57 @@ impl Model {
         self.pass_clock = seconds;
     }
 
+    /// Active expert-keep summary `(keep, table_id, compact)` when `--expert-keep` is enabled on Qwen3.8.
+    pub fn expert_keep_info(&self) -> Option<(usize, String, bool)> {
+        self.expert_keep.as_ref().map(|k| (k.keep(), k.table_id().to_string(), self.expert_keep_compact))
+    }
+
     pub fn info(&self) -> Result<Value> {
         self.group.info()
+    }
+
+    /// What the dashboard shows of the model beside its speed ([`crate::overview`]): what its memory holds and where its experts are now, and with
+    /// `built` how it is built, which does not change. A part that cannot be told is null; no request fails for it.
+    pub fn overview(&self, built: bool) -> Value {
+        let mut shown = json!({"memory": self.memory_overview().unwrap_or_default(), "experts": self.experts_overview().unwrap_or_default()});
+        if built {
+            shown["structure"] = self.weights.structure.clone();
+        }
+        shown
+    }
+
+    /// The host reads a partially resident model's routed experts from their banks, those VRAM holds a copy of too.
+    fn memory_overview(&self) -> Result<Value> {
+        Ok(crate::overview::memory(&self.group.held()?, &[(crate::gpu::ledger::EXPERTS, self.banks_bytes)]))
+    }
+
+    fn experts_overview(&self) -> Result<Value> {
+        let (layers, experts) = (self.weights.shape.layers, self.weights.shape.experts);
+        let mut shown: BTreeMap<usize, crate::overview::Layer> = BTreeMap::new();
+        if !self.partial {
+            if self.expert_keep_compact {
+                if let Some(keep) = &self.expert_keep {
+                    return Ok(crate::overview::experts(&(0..layers).map(|layer| {
+                        let places: String = (0..experts).map(|e| if keep.allows(layer, e) { 'v' } else { 'd' }).collect();
+                        (layer, crate::overview::Layer { places, ..Default::default() })
+                    }).collect()));
+                }
+            }
+            let resident = crate::overview::Layer { places: "v".repeat(experts), ..Default::default() };
+            return Ok(crate::overview::experts(&(0..layers).map(|layer| (layer, resident.clone())).collect()));
+        }
+        for (layer, places) in self.group.expert_places()? {
+            // (Backend::expert_places' 0, 1 and 2)
+            shown.entry(layer).or_default().places = places.iter().map(|&place| ['h', 'v', 'l'][usize::from(place.min(2))]).collect();
+        }
+        for (layer, gpu, host) in self.group.route_counts(false)? {
+            let entry = shown.entry(layer).or_default();
+            entry.served = Some(gpu.iter().map(|&routes| u64::from(routes)).sum());
+            entry.uses = gpu.iter().zip(&host).map(|(gpu, host)| gpu.saturating_add(*host)).collect();
+        }
+        // (the drafter's layer is not the model's)
+        shown.retain(|&layer, _| layer < layers);
+        Ok(crate::overview::experts(&shown))
     }
 
     // ---- operands ----
@@ -2567,8 +2886,12 @@ impl Model {
         Ok(names)
     }
 
+    fn hard_keep_count(&self) -> Option<usize> {
+        self.expert_keep.as_ref().filter(|k| k.is_hard() && resident_compact_enabled()).map(|k| k.keep())
+    }
+
     fn resident_requirements(&self, drafter: bool) -> Vec<(String, u64)> {
-        planned_resident_requirements(&self.weights, drafter)
+        planned_resident_requirements(&self.weights, drafter, self.hard_keep_count())
     }
 
     // ---- placement ----
@@ -2576,10 +2899,11 @@ impl Model {
     /// Full residency: pin every layer's banks, router and shared expert, once the whole
     /// weight footprint fits every GPU.
     fn prepare_resident_moe(&mut self) -> Result<bool> {
-        if !self.group.can_pin_model(&self.resident_requirements(false), None)? {
+        let active_experts = self.hard_keep_count().map(|k| k as u64);
+        if !self.group.can_pin_model_for(&self.resident_requirements(false), None, active_experts)? {
             return Ok(false);
         }
-        if self.weights.has_drafter() && !self.group.can_pin_model(&self.resident_requirements(true), None)? {
+        if self.weights.has_drafter() && !self.group.can_pin_model_for(&self.resident_requirements(true), None, active_experts)? {
             self.weights_mut().drop_drafter();
         }
         for layer in self.weights.layers() {
@@ -2591,6 +2915,9 @@ impl Model {
     /// A layer's banks, router and shared expert pinned.
     fn register_resident_layer(&mut self, layer: usize) -> Result<()> {
         let prefix = format!("blk.{layer}.");
+        let compact_keep = self.expert_keep.as_ref().filter(|k| k.is_hard() && resident_compact_enabled() && layer < ranking_qwen38::LAYERS);
+        let kept_ids = compact_keep.map(|k| k.kept_ids(layer)).transpose()?;
+        let active_experts = kept_ids.as_ref().map_or(self.weights.shape.experts as u64, |ids| ids.len() as u64);
         let mut operands = Vec::new();
         for role in ["gate", "up", "down"] {
             let name = format!("{prefix}ffn_{role}_exps.weight");
@@ -2602,11 +2929,24 @@ impl Model {
         for role in ["gate", "up", "down"] {
             operands.push(self.q8_projection(&format!("{prefix}ffn_{role}_shexp.weight"))?);
         }
-        operands.push(self.router(&format!("{prefix}ffn_gate_inp.weight"))?);
+        if kept_ids.is_some() {
+            let name = format!("{prefix}ffn_gate_inp.weight");
+            let (bytes, kind) = self.weights.compact_router(layer)
+                .ok_or_else(|| format!("expert_keep: missing pre-verified compact router for layer {layer}"))?;
+            operands.push(Operand {
+                key: format!("{name}:compact{active_experts}"),
+                data: Data::Inline(bytes),
+                kind,
+                rows: active_experts,
+                cols: self.weights.shape.hidden as u64,
+            });
+        } else {
+            operands.push(self.router(&format!("{prefix}ffn_gate_inp.weight"))?);
+        }
         operands.push(self.mix_row(&format!("{prefix}ffn_gate_inp_shexp.weight"))?);
         // SAFETY of the borrow: operands point into the weights, which outlive the group.
         let operands: Vec<Operand<'static>> = unsafe { std::mem::transmute(operands) };
-        self.group.register_resident_moe(&prefix, &operands, self.weights.shape.experts as u64)
+        self.group.register_resident_moe_kept(&prefix, &operands, active_experts, kept_ids.as_deref())
     }
 
     /// The MTP layer as one more partially resident layer: its most used experts in the slots, by the same scores as every layer's,
@@ -2709,8 +3049,8 @@ impl Model {
 const EVEN_SPLIT: usize = 25;
 
 /// Full-residency pinned weight requirements (including DFlash2 weights and scratch overhead when `drafter` is kept).
-fn planned_resident_requirements(weights: &Weights, drafter: bool) -> Vec<(String, u64)> {
-    let mut reqs = weights.resident_requirements(drafter && weights.has_drafter());
+fn planned_resident_requirements(weights: &Weights, drafter: bool, hard_keep: Option<usize>) -> Vec<(String, u64)> {
+    let mut reqs = weights.resident_requirements_for(drafter && weights.has_drafter(), hard_keep);
     if drafter && weights.dflash2 {
         reqs.push(("@dflash2:state".into(), dflash2::DFLASH2_STATE_OVERHEAD));
     }
@@ -2719,9 +3059,10 @@ fn planned_resident_requirements(weights: &Weights, drafter: bool) -> Vec<(Strin
 
 /// The layer split and its full-residency placement (see [`resident_placement`]): the split
 /// balancing bytes moves toward [`EVEN_SPLIT`] while the placement stays as good.
-fn working_split(weights: &Weights, group: &mut Group, context: u64, prefill: usize, drafting: bool, keep_drafter: bool, vram_kv: bool)
-                 -> Result<(Option<(bool, bool, usize)>, Option<String>)> {
-    let placed = resident_placement(weights, group, context, prefill, drafting, keep_drafter, vram_kv)?;
+#[allow(clippy::too_many_arguments)]
+fn working_split(weights: &Weights, group: &mut Group, context: u64, prefill: usize, drafting: bool, keep_drafter: bool, vram_kv: bool,
+                 hard_keep: Option<usize>) -> Result<(Option<(bool, bool, usize)>, Option<String>)> {
+    let placed = resident_placement(weights, group, context, prefill, drafting, keep_drafter, vram_kv, hard_keep)?;
     let (Some(baseline), Some(balanced)) = (placed.0, group.split()) else { return Ok(placed) };
     if !group.expert_parallel()? || balanced <= EVEN_SPLIT {
         return Ok(placed);
@@ -2729,7 +3070,7 @@ fn working_split(weights: &Weights, group: &mut Group, context: u64, prefill: us
     let as_good = |(keep, host, batch): (bool, bool, usize)| keep >= baseline.0 && (!host || baseline.1) && batch >= baseline.2;
     for split in EVEN_SPLIT..balanced {
         group.set_split(split)?;
-        let placement = resident_placement(weights, group, context, prefill, drafting, keep_drafter, vram_kv)?;
+        let placement = resident_placement(weights, group, context, prefill, drafting, keep_drafter, vram_kv, hard_keep)?;
         if placement.0.is_some_and(as_good) {
             return Ok(placement);
         }
@@ -2827,16 +3168,18 @@ fn placement_candidates(prefill: usize, vram_kv: bool) -> Vec<(bool, usize)> {
 /// The first placement that fits, of `placement_candidates`; with the MTP drafter, then without. With it, what the first choice lacked, when it was not taken:
 /// a placement depends on the VRAM left, and the start's line says what a little more would have bought. None fitting, the note says
 /// what the least of them (the last) lacked: what full residency needs.
-fn resident_placement(weights: &Weights, group: &Group, context: u64, prefill: usize, drafting: bool, keep_drafter: bool, vram_kv: bool)
-                      -> Result<(Option<(bool, bool, usize)>, Option<String>)> {
+#[allow(clippy::too_many_arguments)]
+fn resident_placement(weights: &Weights, group: &Group, context: u64, prefill: usize, drafting: bool, keep_drafter: bool, vram_kv: bool,
+                      hard_keep: Option<usize>) -> Result<(Option<(bool, bool, usize)>, Option<String>)> {
     let candidates = placement_candidates(prefill, vram_kv);
     let keeps: &[bool] = if keep_drafter { &[true, false] } else { &[false] };
     let (mut first, mut last): (Option<String>, Option<String>) = (None, None);
+    let active_experts = hard_keep.map(|k| k as u64);
     for keep in keeps {
         for (host, batch) in &candidates {
             let planned = group.planned_state_bytes(context, *batch as u64, drafting && *keep, *host)?;
-            let requirements = planned_resident_requirements(weights, *keep);
-            let lack = group.pin_lack_model(&requirements, Some(&planned))?;
+            let requirements = planned_resident_requirements(weights, *keep, hard_keep);
+            let lack = group.pin_lack_model_for(&requirements, Some(&planned), active_experts)?;
             if lack == 0 {
                 return Ok((Some((*keep, *host, *batch)), first));
             }
@@ -2863,19 +3206,21 @@ fn resident_placement(weights: &Weights, group: &Group, context: u64, prefill: u
 /// leaves, so what the wider workspaces take is taken from its growth (beyond the 64th of the budget it starts at). `STRAYDOG_PREFILL_WIDE` names the rows
 /// to try instead (`off`: none). The workspaces are allocated at that width once (a wide batch runs the experts in chunks of `MOE_CHUNK_ROWS`, so what
 /// grows with the rows is the decoder's rows and the MTP layer's), and decode never sees them.
-fn wide_placement(weights: &Weights, group: &Group, context: u64, batch: usize, keep: bool, drafting: bool, host: bool)
-                  -> Result<(usize, Option<String>)> {
+#[allow(clippy::too_many_arguments)]
+fn wide_placement(weights: &Weights, group: &Group, context: u64, batch: usize, keep: bool, drafting: bool, host: bool,
+                  hard_keep: Option<usize>) -> Result<(usize, Option<String>)> {
     let rows: Vec<usize> = match std::env::var("STRAYDOG_PREFILL_WIDE").ok().as_deref() {
         Some("off" | "0") => return Ok((0, None)),
         Some(rows) => rows.parse().ok().into_iter().collect(),
         None if group.parts() => WIDE_ROWS.to_vec(),
         None => vec![QWEN4_ONE_GPU_WIDE_ROWS],
     };
-    let requirements = planned_resident_requirements(weights, keep);
+    let requirements = planned_resident_requirements(weights, keep, hard_keep);
+    let active_experts = hard_keep.map(|k| k as u64);
     let mut note = None;
     for rows in rows.into_iter().filter(|rows| *rows > batch && *rows as u64 <= crate::gpu::PREFILL_ROWS_MAX) {
         let planned = group.planned_state_bytes(context, rows as u64, drafting && keep, host)?;
-        let lack = group.pin_lack_model(&requirements, Some(&planned))?;
+        let lack = group.pin_lack_model_for(&requirements, Some(&planned), active_experts)?;
         if lack == 0 {
             return Ok((rows, note));
         }
@@ -2947,6 +3292,9 @@ mod checkpoint;
 mod dflash2;
 mod generate;
 mod prefill;
+pub mod ranking_qwen38;
+
+pub use generate::QwenTask;
 
 #[cfg(all(test, feature = "prefill-observer", any(feature = "hip", feature = "cuda")))]
 #[path = "../layer_prefill_diagnostics.rs"]

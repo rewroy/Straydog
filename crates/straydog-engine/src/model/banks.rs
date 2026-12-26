@@ -28,9 +28,19 @@ impl Model {
             return Err("a model that holds all its experts has no slots to warm up".into());
         }
         let (layers, experts) = routed(self.weights.shape);
+        let hard_keep = self.expert_keep.as_ref().filter(|k| k.is_hard());
         if prior.total() > 0 {
             for layer in 0..layers {
-                let rates = prior.rates(layer);
+                let mut rates = prior.rates(layer);
+                if let Some(keep) = hard_keep {
+                    if layer < ranking_qwen38::LAYERS {
+                        for (expert, rate) in rates.iter_mut().enumerate() {
+                            if !keep.allows(layer, expert) {
+                                *rate = 0.0;
+                            }
+                        }
+                    }
+                }
                 if rates.iter().any(|&rate| rate > 0.0) {
                     self.group.seed_scores(layer, &rates)?;
                 }
@@ -50,7 +60,15 @@ impl Model {
         };
         let memory = self.weights.host_memory_bytes;
         let budget = crate::host::within_free(u64::MAX, 0, crate::host::prefetch_available_bytes(), memory);
-        let hints = routes::plan_hints(&prior.ranked(), 0, budget, &banks);
+        let ranked: Vec<(usize, usize)> = match hard_keep {
+            Some(keep) => prior
+                .ranked()
+                .into_iter()
+                .filter(|&(layer, expert)| layer >= ranking_qwen38::LAYERS || keep.allows(layer, expert))
+                .collect(),
+            None => prior.ranked(),
+        };
+        let hints = routes::plan_hints(&ranked, 0, budget, &banks);
         Ok(WarmStart { slots, held, swapped: self.group.swapped_experts()?, hints })
     }
 
@@ -133,8 +151,15 @@ impl Model {
                 // (ranked by the routes that went to the host, not all of them: an expert VRAM's slots hold is neither the CPU's to read in a
                 // decode nor a prompt's to move, and a tier of the most routed overall held copies of those; the two tiers apart, as the
                 // expert store keeps them, experts.rs)
+                let hard_keep = self.expert_keep.as_ref().filter(|k| k.is_hard());
                 if let Some(chosen) = crate::banks::tier_within(&self.tier_sizes, &expert_bytes, self.weights.shape.experts, self.tier_budget,
-                                                                &|layer, expert| prior.host_used(layer, expert)) {
+                                                                &|layer, expert| {
+                                                                    if hard_keep.is_some_and(|k| layer < ranking_qwen38::LAYERS && !k.allows(layer, expert)) {
+                                                                        0
+                                                                    } else {
+                                                                        prior.host_used(layer, expert)
+                                                                    }
+                                                                }) {
                     let mut layers: Vec<usize> = (0..self.weights.shape.layers).filter(|layer| !chosen[*layer].is_empty()).collect();
                     crate::banks::order_by_host_routes(&mut layers, |layer| prior.host_routes(layer));
                     let experts: usize = chosen.iter().map(Vec::len).sum();
@@ -691,6 +716,9 @@ impl Model {
         if let Some(failure) = &self.layer_prefill_restore_failure { return Err(failure.clone()); }
         self.history.clear();
         self.final_hidden = None;
+        if let Some(meta) = self.slots.get_mut(self.active_slot) {
+            meta.planned_tokens = 0;
+        }
         self.reset_dflash2(0)?;
         self.group.reset_state()
     }

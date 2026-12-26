@@ -113,25 +113,7 @@ int sd_buffer_copy_peer(void* to, void* target, void* from, const void* source, 
             check(hipMemcpyAsync(target, source, size_t(bytes), hipMemcpyDeviceToDevice, b.stream));
             return 0;
         }
-        static std::mutex mutex;
-        static std::vector<std::pair<int, int>> linked;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (std::find(linked.begin(), linked.end(), std::make_pair(a.ordinal, b.ordinal)) == linked.end()) {
-                for (auto [x, y] : {std::make_pair(a.ordinal, b.ordinal), std::make_pair(b.ordinal, a.ordinal)}) {
-                    int can = 0;
-                    check(hipDeviceCanAccessPeer(&can, x, y));
-                    if (can)
-                        on_device(x, [&]() {
-                            const hipError_t state = hipDeviceEnablePeerAccess(y, 0);
-                            if (state == hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
-                            else check(state);
-                        });
-                }
-                linked.emplace_back(a.ordinal, b.ordinal);
-                linked.emplace_back(b.ordinal, a.ordinal);
-            }
-        }
+        (void)ensure_peer_pair(a.ordinal, b.ordinal, false);
         on_device(a.ordinal, [&]() { check(hipEventRecord(a.handoff, a.stream)); });
         on_device(b.ordinal, [&]() {
             check(hipStreamWaitEvent(b.stream, a.handoff, 0));
@@ -140,8 +122,8 @@ int sd_buffer_copy_peer(void* to, void* target, void* from, const void* source, 
         });
         on_device(a.ordinal, [&]() { check(hipStreamWaitEvent(a.stream, b.handoff, 0)); });
 #if !defined(__HIPCC__)
-        on_device(a.ordinal, [&]() { flush_launches(a); });
-        on_device(b.ordinal, [&]() { flush_launches(b); });
+        on_device(a.ordinal, [&]() { flush_if_not_capturing(a); });
+        on_device(b.ordinal, [&]() { flush_if_not_capturing(b); });
 #endif
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -877,72 +859,91 @@ int sd_op_sparse_attention(void* handle, const float* q, const float* raw, uint6
     if (shares > 1 && scratch_bytes < need + share_bytes) shares = 1;
     const size_t share_keys = (stride + shares * attention_keys - 1) / (shares * attention_keys) * attention_keys;
 #if defined(__HIPCC__)
-    // An FP16 prompt pass on RDNA4: both products through WMMA, every head of a row in one block
-    // (ds_attention_wmma.hpp). Decode and verify passes (up to gemv_verify_vectors rows) keep the F32 kernels below.
+    // An FP16 prompt pass or half_decode pass on RDNA4: both products through WMMA, every head of a row in one block
+    // (ds_attention_wmma.hpp). Decode/verify rows (1..6) split the KV span into up to 4 shares to saturate every CU.
     const size_t wmma_chunks = (stride + ds_attention_chunk - 1) / ds_attention_chunk;
     const size_t wmma_need = score_bytes + size_t(rows * heads) * wmma_chunks * 8;
-    if (value.rdna4 && value.half_gemm && rows > uint64_t(gemv_verify_vectors) && dim % 64 == 0 && (heads == 32 || heads == 64) && scratch &&
+    const bool wmma_prefill = value.rdna4 && value.half_gemm && rows > uint64_t(gemv_verify_vectors);
+    // For verify passes, 4-kernel WMMA split-K pays off from rows >= 4 with long sparse KV spans (rows 1..3 keep the 2-kernel exact F32 P@V).
+    const bool wmma_decode = value.rdna4 && value.half_decode && rows >= 4 && rows <= uint64_t(gemv_verify_vectors) && stride >= 1024;
+    if ((wmma_prefill || wmma_decode) && dim % 64 == 0 && (heads == 32 || heads == 64) && scratch &&
         scratch_bytes >= wmma_need && stride * sizeof(float*) <= 32 * 1024) {
-        op_span(value, scratch, wmma_need, "attention scratch");
-        float* scores = scratch;
-        auto* partial = reinterpret_cast<float2*>(reinterpret_cast<uint8_t*>(scratch) + score_bytes);
-        const size_t pairs = size_t(rope_dims / 2);
-        double2* forward = nullptr;
-        double2* inverse = nullptr;
-        if (pairs) {
-            attention_turns_reserve(value, size_t(rows), pairs);
-            forward = value.attention_turns;
-            inverse = forward + value.attention_turns_rows * pairs;
-            const bool filled = value.attention_turns_ready && value.attention_turns_ready_rows == size_t(rows) &&
-                                value.attention_turns_ready_pairs == pairs;
-            value.attention_turns_ready = false;
-            if (!filled)
-                op_attention_turns_kernel<<<unsigned(rows), 64, 0, value.stream>>>(positions, frequencies, pairs, forward, inverse);
-        } else {
-            value.attention_turns_ready = false;
-        }
-        const dim3 score_grid{unsigned(wmma_chunks), unsigned(rows)}, weight_grid{1, unsigned(rows)}, out_grid{unsigned(dim / 64), unsigned(rows)};
-        const size_t keys_bytes = size_t(stride) * sizeof(float*);
-        // Where the scratch holds them past the scores: the rows' queries in FP16, made once a row (ds_attention_query_rows), the
-        // operands each scores block made of q again (some ten blocks a row, the rotated columns in double, from F32): the same bits.
-        // (A 16,384-row pass on an R9700: scores 381 -> 292 us a batch of 256 rows, the queries 47 us; the weights in FP16 too, the
-        // output kernel's operands, saved it nothing: 415 -> 428 us. 2026-11-21.)
         const size_t queries_at = (wmma_need + 255) / 256 * 256, query_bytes = size_t(rows * heads * dim) * 2;
-        if (scratch_bytes >= queries_at + query_bytes) {
-            op_span(value, scratch, queries_at + query_bytes, "attention scratch");
-            auto* queries = reinterpret_cast<_Float16*>(reinterpret_cast<uint8_t*>(scratch) + queries_at);
-            ds_attention_query_rows<<<unsigned(rows), 256, 0, value.stream>>>(q, size_t(heads), size_t(dim), pairs, forward, queries);
-            check(hipGetLastError());
-            #define SD_DS_ATTENTION_PREPARED(HM) \
-                ds_attention_scores_wmma<HM, true, 1><<<score_grid, 128, 0, value.stream>>>(q, raw, size_t(raw_rows), positions, \
-                    size_t(window), compressed, selected, size_t(selections), size_t(heads), size_t(dim), scale, pairs, forward, stride, \
-                    scores, partial, queries); \
+        const size_t wmma_shares = wmma_decode ? std::min<size_t>(4, (stride + 255) / 256) : 1;
+        const size_t wmma_share_keys = ((stride + wmma_shares * ds_attention_chunk - 1) / (wmma_shares * ds_attention_chunk)) * ds_attention_chunk;
+        const size_t sums_at = (queries_at + query_bytes + 255) / 256 * 256;
+        const size_t wmma_share_bytes = wmma_shares > 1 ? size_t(rows * wmma_shares * heads * dim) * 4 : 0;
+        const bool can_split = wmma_shares == 1 || (scratch_bytes >= sums_at + wmma_share_bytes &&
+            wmma_share_keys * sizeof(float*) <= 32 * 1024 && (value.attention_tiles || !value.op_recording));
+        if (wmma_prefill || (wmma_decode && can_split && scratch_bytes >= queries_at + query_bytes)) {
+            constexpr size_t tile_capacity = 16384;
+            if (wmma_shares > 1 && !value.attention_tiles) {
+                value.attention_tiles = static_cast<unsigned*>(allocate(value, tile_capacity * 4));
+                check(hipMemsetAsync(value.attention_tiles, 0, tile_capacity * 4, value.stream));
+            }
+            op_span(value, scratch, wmma_need, "attention scratch");
+            float* scores = scratch;
+            auto* partial = reinterpret_cast<float2*>(reinterpret_cast<uint8_t*>(scratch) + score_bytes);
+            const size_t pairs = size_t(rope_dims / 2);
+            double2* forward = nullptr;
+            double2* inverse = nullptr;
+            if (pairs) {
+                attention_turns_reserve(value, size_t(rows), pairs);
+                forward = value.attention_turns;
+                inverse = forward + value.attention_turns_rows * pairs;
+                const bool filled = value.attention_turns_ready && value.attention_turns_ready_rows == size_t(rows) &&
+                                    value.attention_turns_ready_pairs == pairs;
+                value.attention_turns_ready = false;
+                if (!filled)
+                    op_attention_turns_kernel<<<unsigned(rows), 64, 0, value.stream>>>(positions, frequencies, pairs, forward, inverse);
+            } else {
+                value.attention_turns_ready = false;
+            }
+            const dim3 score_grid{unsigned(wmma_chunks), unsigned(rows)};
+            const dim3 out_grid{unsigned(dim / 64), unsigned(rows)};
+            const size_t keys_bytes = size_t(stride) * sizeof(float*);
+            if (scratch_bytes >= queries_at + query_bytes) {
+                op_span(value, scratch, wmma_shares > 1 ? sums_at + wmma_share_bytes : queries_at + query_bytes, "attention scratch");
+                auto* queries = reinterpret_cast<_Float16*>(reinterpret_cast<uint8_t*>(scratch) + queries_at);
+                float* wmma_sums = wmma_shares > 1 ? reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(scratch) + sums_at) : nullptr;
+                ds_attention_query_rows<<<unsigned(rows), 256, 0, value.stream>>>(q, size_t(heads), size_t(dim), pairs, forward, queries);
+                check(hipGetLastError());
+                #define SD_DS_ATTENTION_PREPARED(HM) \
+                    ds_attention_scores_wmma<HM, true, 1><<<score_grid, 128, 0, value.stream>>>(q, raw, size_t(raw_rows), positions, \
+                        size_t(window), compressed, selected, size_t(selections), size_t(heads), size_t(dim), scale, pairs, forward, stride, \
+                        scores, partial, queries); \
+                    check(hipGetLastError()); \
+                    ds_attention_weights_wmma<HM><<<dim3(wmma_decode ? HM * 4 : 1, unsigned(rows)), 256, 0, value.stream>>>(scores, partial, wmma_chunks, positions, size_t(window), \
+                        size_t(selections), sinks, size_t(heads), stride); \
+                    check(hipGetLastError()); \
+                    if (wmma_shares > 1) \
+                        ds_attention_output_wmma_split<HM, 1><<<dim3(unsigned(dim / 64), unsigned(rows * wmma_shares)), 128, wmma_share_keys * sizeof(float*), value.stream>>>( \
+                            scores, partial, wmma_chunks, raw, size_t(raw_rows), positions, size_t(window), compressed, selected, size_t(selections), \
+                            size_t(heads), size_t(dim), pairs, inverse, stride, wmma_shares, wmma_share_keys, wmma_sums, value.attention_tiles, out); \
+                    else \
+                        ds_attention_output_wmma<HM, 1><<<out_grid, 128, keys_bytes, value.stream>>>(scores, partial, wmma_chunks, raw, \
+                            size_t(raw_rows), positions, size_t(window), compressed, selected, size_t(selections), size_t(heads), size_t(dim), pairs, \
+                            inverse, stride, out);
+                if (heads == 32) { SD_DS_ATTENTION_PREPARED(2) } else { SD_DS_ATTENTION_PREPARED(4) }
+                #undef SD_DS_ATTENTION_PREPARED
+                check(hipGetLastError());
+                return 0;
+            }
+            #define SD_DS_ATTENTION(HM) \
+                ds_attention_scores_wmma<HM><<<score_grid, 128, 0, value.stream>>>(q, raw, size_t(raw_rows), positions, size_t(window), \
+                    compressed, selected, size_t(selections), size_t(heads), size_t(dim), scale, pairs, forward, stride, scores, partial); \
                 check(hipGetLastError()); \
-                ds_attention_weights_wmma<HM><<<weight_grid, 256, 0, value.stream>>>(scores, partial, wmma_chunks, positions, size_t(window), \
+                ds_attention_weights_wmma<HM><<<dim3(1, unsigned(rows)), 256, 0, value.stream>>>(scores, partial, wmma_chunks, positions, size_t(window), \
                     size_t(selections), sinks, size_t(heads), stride); \
                 check(hipGetLastError()); \
-                ds_attention_output_wmma<HM, 1><<<out_grid, 128, keys_bytes, value.stream>>>(scores, partial, wmma_chunks, raw, \
-                    size_t(raw_rows), positions, size_t(window), compressed, selected, size_t(selections), size_t(heads), size_t(dim), pairs, \
-                    inverse, stride, out);
-            if (heads == 32) { SD_DS_ATTENTION_PREPARED(2) } else { SD_DS_ATTENTION_PREPARED(4) }
-            #undef SD_DS_ATTENTION_PREPARED
+                ds_attention_output_wmma<HM><<<out_grid, 128, keys_bytes, value.stream>>>(scores, partial, wmma_chunks, raw, size_t(raw_rows), \
+                    positions, size_t(window), compressed, selected, size_t(selections), size_t(heads), size_t(dim), pairs, inverse, \
+                    stride, out);
+            if (heads == 32) { SD_DS_ATTENTION(2) } else { SD_DS_ATTENTION(4) }
+            #undef SD_DS_ATTENTION
             check(hipGetLastError());
             return 0;
         }
-        #define SD_DS_ATTENTION(HM) \
-            ds_attention_scores_wmma<HM><<<score_grid, 128, 0, value.stream>>>(q, raw, size_t(raw_rows), positions, size_t(window), \
-                compressed, selected, size_t(selections), size_t(heads), size_t(dim), scale, pairs, forward, stride, scores, partial); \
-            check(hipGetLastError()); \
-            ds_attention_weights_wmma<HM><<<weight_grid, 256, 0, value.stream>>>(scores, partial, wmma_chunks, positions, size_t(window), \
-                size_t(selections), sinks, size_t(heads), stride); \
-            check(hipGetLastError()); \
-            ds_attention_output_wmma<HM><<<out_grid, 128, keys_bytes, value.stream>>>(scores, partial, wmma_chunks, raw, size_t(raw_rows), \
-                positions, size_t(window), compressed, selected, size_t(selections), size_t(heads), size_t(dim), pairs, inverse, \
-                stride, out);
-        if (heads == 32) { SD_DS_ATTENTION(2) } else { SD_DS_ATTENTION(4) }
-        #undef SD_DS_ATTENTION
-        check(hipGetLastError());
-        return 0;
     }
 #endif
     if (dim % 64 == 0 && scratch && scratch_bytes >= need && share_keys * sizeof(float*) <= 32 * 1024 && rows * shares <= 65535) {
@@ -1234,21 +1235,10 @@ __global__ void sum_devices_kernel(DeviceParts list, unsigned devices, size_t co
 extern "C++" {
 // Peer access, once per pair (a device without it cannot take part).
 static void link_peers(const std::vector<Device*>& list) {
-    static std::mutex mutex;
-    static std::vector<std::pair<int, int>> linked;
-    std::lock_guard<std::mutex> lock(mutex);
     for (Device* a : list)
         for (Device* b : list) {
-            if (a == b || std::find(linked.begin(), linked.end(), std::make_pair(a->ordinal, b->ordinal)) != linked.end()) continue;
-            int can = 0;
-            check(hipDeviceCanAccessPeer(&can, a->ordinal, b->ordinal));
-            if (!can) throw std::runtime_error("Straydog devices without peer access cannot sum their parts");
-            on_device(a->ordinal, [&]() {
-                const hipError_t state = hipDeviceEnablePeerAccess(b->ordinal, 0);
-                if (state == hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
-                else check(state);
-            });
-            linked.emplace_back(a->ordinal, b->ordinal);
+            if (a == b) continue;
+            ensure_peer_access(a->ordinal, b->ordinal, true, "Straydog devices without peer access cannot sum their parts");
         }
 }
 } // extern "C++"
@@ -1279,7 +1269,7 @@ int sd_op_sum_devices(void* const* handles, float* const* outs, const float* con
                 });
             // Either link sum may wait for the other device's flag.
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
             return 0;
         }
@@ -1292,7 +1282,7 @@ int sd_op_sum_devices(void* const* handles, float* const* outs, const float* con
             });
         // A consumer's stream waits for each peer's parts_ready event below.
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         for (size_t i = 0; i < devices; ++i)
             on_device(list[i]->ordinal, [&]() {
@@ -1305,7 +1295,7 @@ int sd_op_sum_devices(void* const* handles, float* const* outs, const float* con
                 check(hipEventRecord(list[i]->parts_read, list[i]->stream));
             });
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -1315,16 +1305,16 @@ struct DeviceHalfParts { const __half* parts[sum_devices_max]; };
 __global__ void sum_to_half_kernel(const float* __restrict__ src, __half* __restrict__ dst, size_t count) {
     const size_t i4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t base = i4 * 4;
-    if (base + 4 <= count) {
+    if (base + 4 <= count && (uintptr_t(src + base) & 15u) == 0 && (uintptr_t(dst + base) & 7u) == 0) {
         const float4 v = *reinterpret_cast<const float4*>(src + base);
         uint2 packed;
-        const __half2 h0 = __floats2half2_rn(v.x, v.y);
-        const __half2 h1 = __floats2half2_rn(v.z, v.w);
+        const __half2 h0 = floats_to_half2_rn_sat(v.x, v.y);
+        const __half2 h1 = floats_to_half2_rn_sat(v.z, v.w);
         std::memcpy(&packed.x, &h0, 4);
         std::memcpy(&packed.y, &h1, 4);
         *reinterpret_cast<uint2*>(dst + base) = packed;
     } else {
-        for (size_t j = base; j < count; ++j) dst[j] = __float2half_rn(src[j]);
+        for (size_t j = base; j < count && j < base + 4; ++j) dst[j] = float_to_half_rn_sat(src[j]);
     }
 }
 
@@ -1332,24 +1322,33 @@ __global__ void sum_devices_half_kernel(DeviceHalfParts list, unsigned devices, 
     const size_t i4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t base = i4 * 4;
     if (base >= count) return;
-    if (base + 4 <= count) {
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    if (base + 4 <= count && (uintptr_t(out + base) & 15u) == 0) {
+        bool parts_aligned = true;
         #pragma unroll
         for (unsigned d = 0; d < sum_devices_max; ++d) {
-            if (d < devices) {
-                const uint64_t raw = link_load64(list.parts[d] + base);
-                uint32_t lo = uint32_t(raw), hi = uint32_t(raw >> 32);
-                __half2 h0, h1;
-                std::memcpy(&h0, &lo, 4);
-                std::memcpy(&h1, &hi, 4);
-                const float2 f0 = __half22float2(h0);
-                const float2 f1 = __half22float2(h1);
-                s0 += f0.x; s1 += f0.y; s2 += f1.x; s3 += f1.y;
-            }
+            if (d < devices && (uintptr_t(list.parts[d] + base) & 7u) != 0) parts_aligned = false;
         }
-        *reinterpret_cast<float4*>(out + base) = make_float4(s0, s1, s2, s3);
-    } else {
-        for (size_t j = base; j < count; ++j) {
+        if (parts_aligned) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            #pragma unroll
+            for (unsigned d = 0; d < sum_devices_max; ++d) {
+                if (d < devices) {
+                    const uint64_t raw = link_load64(list.parts[d] + base);
+                    uint32_t lo = uint32_t(raw), hi = uint32_t(raw >> 32);
+                    __half2 h0, h1;
+                    std::memcpy(&h0, &lo, 4);
+                    std::memcpy(&h1, &hi, 4);
+                    const float2 f0 = __half22float2(h0);
+                    const float2 f1 = __half22float2(h1);
+                    s0 += f0.x; s1 += f0.y; s2 += f1.x; s3 += f1.y;
+                }
+            }
+            *reinterpret_cast<float4*>(out + base) = make_float4(s0, s1, s2, s3);
+            return;
+        }
+    }
+    {
+        for (size_t j = base; j < count && j < base + 4; ++j) {
             float sum = 0.0f;
             for (unsigned d = 0; d < devices; ++d) {
                 const uint16_t bits = *reinterpret_cast<const volatile uint16_t*>(list.parts[d] + j);
@@ -1389,7 +1388,7 @@ int sd_op_sum_devices_half(void* const* handles, float* const* outs, const float
             });
         }
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         for (size_t i = 0; i < devices; ++i) {
             on_device(list[i]->ordinal, [&]() {
@@ -1410,7 +1409,7 @@ int sd_op_sum_devices_half(void* const* handles, float* const* outs, const float
             });
         }
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -1443,7 +1442,7 @@ int sd_op_sum_devices_start(void* const* handles, const float* const* parts, flo
                 check(hipEventRecord(d->sum_queued, d->stream));
             });
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         for (size_t i = 0; i < 2; ++i)
             on_device(list[i]->ordinal, [&]() {
@@ -1487,7 +1486,7 @@ int sd_op_sum_devices_finish(void* const* handles, float* const* outs, const flo
                 check(hipGetLastError());
             });
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -1506,7 +1505,7 @@ int sd_devices_settle(void* const* handles, uint64_t devices) {
                     if (other != d && other->parts_read) check(hipStreamWaitEvent(d->stream, other->parts_read, 0));
             });
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -1604,7 +1603,7 @@ int sd_op_gather_columns(void* const* handles, void* const* outs, const void* co
                 check(hipEventRecord(d->parts_ready, d->stream));
             });
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         for (size_t i = 0; i < devices; ++i)
             on_device(list[i]->ordinal, [&]() {
@@ -1625,7 +1624,7 @@ int sd_op_gather_columns(void* const* handles, void* const* outs, const void* co
                 check(hipEventRecord(list[i]->parts_read, list[i]->stream));
             });
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -1684,6 +1683,9 @@ __global__ void gather_owned_vec4_kernel(DeviceColumns list, unsigned devices, u
 #endif
 }
 
+int sd_op_link_gather_owned(void* handle, const float* part, uint64_t rows, uint64_t my_first, uint64_t peer_first,
+                            uint64_t share, uint64_t full, float* out);
+
 int sd_op_gather_owned(void* const* handles, float* const* outs, const float* const* parts, const uint64_t* firsts, uint64_t devices,
                        uint64_t rows, uint64_t share, uint64_t full) {
     try {
@@ -1709,7 +1711,20 @@ int sd_op_gather_owned(void* const* handles, float* const* outs, const float* co
             all.parts[i] = parts[i];
             all.firsts[i] = firsts[i];
         }
-        // What the sum link takes goes over it as a sum (no host event, so a graph can record it).
+        // Two devices with a sum link and disjoint halves covering every column: exchange only each device's
+        // owned half over the link (half the PCIe traffic, no host event, no addition, graph-capturable).
+        if (devices == 2 && list[0]->sums.peer == list[1] && share * 2 == full && size_t(rows * share) <= list[0]->sums.capacity) {
+            for (size_t i = 0; i < 2; ++i)
+                on_device(list[i]->ordinal, [&]() {
+                    if (sd_op_link_gather_owned(handles[i], parts[i], rows, firsts[i], firsts[1 - i], share, full, outs[i]))
+                        throw std::runtime_error(last_error);
+                });
+#if !defined(__HIPCC__)
+            for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
+#endif
+            return 0;
+        }
+        // Fallback: what the sum link takes goes over it as a sum (no host event, so a graph can record it).
         if (devices == 2 && list[0]->sums.peer == list[1] && count <= list[0]->sums.capacity)
             return sd_op_sum_devices(handles, outs, parts, devices, rows * full);
         link_peers(list);
@@ -1719,7 +1734,7 @@ int sd_op_gather_owned(void* const* handles, float* const* outs, const float* co
                 check(hipEventRecord(d->parts_ready, d->stream));
             });
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         for (size_t i = 0; i < devices; ++i)
             on_device(list[i]->ordinal, [&]() {
@@ -1740,7 +1755,7 @@ int sd_op_gather_owned(void* const* handles, float* const* outs, const float* co
                 check(hipEventRecord(list[i]->parts_read, list[i]->stream));
             });
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -1833,11 +1848,12 @@ int sd_op_experts(void* handle, const uint64_t* bases, uint64_t slot_bytes, cons
         plan.inline_count = uint32_t(value.inline_routes_count);
         // (a pass of a few rows: an expert's routes together, up to gemv_verify_vectors tokens)
         if (bases && rows >= 2 && rows <= uint64_t(gemv_verify_vectors) && (part.stages & 1) && !part.send) {
+            const size_t max_group = rows <= 4 ? 4 : size_t(gemv_verify_vectors);
             uint64_t taken = 0;
             for (size_t route = 0; route < routes; ++route) {
                 if (!bases[route] || ((taken >> route) & 1ull)) continue;
                 uint64_t list = 0xffffffffffffff00ull | uint64_t(route);
-                for (size_t other = route + 1, n = 1; other < routes && n < size_t(gemv_verify_vectors); ++other)
+                for (size_t other = route + 1, n = 1; other < routes && n < max_group; ++other)
                     if (bases[other] == bases[route]) {
                         list = (list & ~(0xffull << (8 * n))) | (uint64_t(other) << (8 * n));
                         taken |= 1ull << other;

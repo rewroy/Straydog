@@ -15,6 +15,7 @@
 //! Weights stay memory-mapped on host (0 permanent VRAM) and stream one ViT layer at a time onto
 //! GPU 0 inside temporary buffers released immediately after encoding.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
@@ -27,6 +28,7 @@ use straydog_gguf::{ModelHeader, TensorInfo};
 use crate::formats;
 use crate::gpu::Backend;
 use crate::ops::Buffer;
+use crate::pinned::Pinned;
 use crate::vision::Rgb;
 
 pub const PATCH: usize = 14;
@@ -356,11 +358,43 @@ struct ResidentWeights {
     mm2: Buffer,
 }
 
-/// Muse-Glimmer vision encoder backed by a memory-mapped `mmproj-*.gguf` file.
+enum VisionBacking {
+    Mmap(Mmap),
+    Pinned(Pinned),
+}
+
+impl VisionBacking {
+    fn len(&self) -> usize {
+        match self {
+            VisionBacking::Mmap(m) => m.len(),
+            VisionBacking::Pinned(p) => p.shard0_len(),
+        }
+    }
+
+    fn read_range(&self, offset: usize, bytes: usize) -> Result<Cow<'_, [u8]>, String> {
+        match self {
+            VisionBacking::Mmap(m) => {
+                let end = offset.checked_add(bytes).ok_or("vision tensor offset overflow")?;
+                let slice = m.get(offset..end).ok_or("vision tensor out of file bounds")?;
+                Ok(Cow::Borrowed(slice))
+            }
+            VisionBacking::Pinned(p) => Ok(Cow::Owned(p.read_verified_range(offset, bytes)?)),
+        }
+    }
+
+    fn check_unchanged(&self) -> Result<(), String> {
+        match self {
+            VisionBacking::Mmap(_) => Ok(()),
+            VisionBacking::Pinned(p) => p.check_unchanged(),
+        }
+    }
+}
+
+/// Muse-Glimmer vision encoder backed by a `mmproj-*.gguf` file (either verified [`Pinned`] or local `Mmap`).
 /// Optionally preloaded into VRAM via [`preload_on`](Self::preload_on) when free VRAM permits,
 /// falling back seamlessly to 0-permanent-VRAM layer streaming otherwise.
 pub struct Encoder {
-    mmap: Mmap,
+    backing: VisionBacking,
     pgrid: usize,
     swap_pos_wh: bool,
     /// Summed `v.patch_embd.weight + v.patch_embd.weight.1` transposed to `[WIDTH][PATCH*PATCH*3]` F32.
@@ -436,12 +470,12 @@ pub fn find_mmproj(root: &Path) -> Option<PathBuf> {
     None
 }
 
-fn decode_f32_tensor(mmap: &Mmap, info: &TensorInfo, name: &str) -> Result<Vec<f32>, String> {
-    let start = info.offset as usize;
-    let end = start.checked_add(info.bytes as usize).ok_or_else(|| format!("{name}: offset overflow"))?;
-    let raw = mmap.get(start..end).ok_or_else(|| format!("{name}: out of file bounds"))?;
+fn decode_f32_tensor(backing: &VisionBacking, info: &TensorInfo, name: &str) -> Result<Vec<f32>, String> {
+    let raw = backing
+        .read_range(info.offset as usize, info.bytes as usize)
+        .map_err(|e| format!("{name}: {e}"))?;
     let mut out = Vec::new();
-    formats::decode_into(info.quant_type, raw, &mut out).map_err(|e| format!("{name}: {e}"))?;
+    formats::decode_into(info.quant_type, &raw, &mut out).map_err(|e| format!("{name}: {e}"))?;
     Ok(out)
 }
 
@@ -449,6 +483,18 @@ impl Encoder {
     pub fn open(path: &Path) -> Result<Self, String> {
         let mut file = File::open(path).map_err(|e| format!("open Muse-Glimmer mmproj {}: {e}", path.display()))?;
         let header: ModelHeader = straydog_gguf::inspect(&mut file).map_err(|e| format!("inspect Muse-Glimmer mmproj: {e}"))?;
+        // SAFETY: read-only mmap held alive for the lifetime of Encoder.
+        let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap Muse-Glimmer mmproj: {e}"))? };
+        Self::open_from(&header, VisionBacking::Mmap(mmap))
+    }
+
+    /// Open a verified pinned Muse-Glimmer vision projector opened via [`Pinned::open`].
+    pub fn open_pinned(pinned: Pinned) -> Result<Self, String> {
+        let header = pinned.header.clone();
+        Self::open_from(&header, VisionBacking::Pinned(pinned))
+    }
+
+    fn open_from(header: &ModelHeader, backing: VisionBacking) -> Result<Self, String> {
         let text = |k: &str| header.metadata.get(k).and_then(|v| v.text());
         let num = |k: &str| header.metadata.get(k).and_then(|v| v.integer());
         let proj_type = text("clip.vision.projector_type").unwrap_or("");
@@ -469,8 +515,7 @@ impl Encoder {
                 return Err(format!("Muse-Glimmer mmproj {k} != {expected} (got {:?})", num(k)));
             }
         }
-        // SAFETY: read-only mmap held alive for the lifetime of Encoder.
-        let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap Muse-Glimmer mmproj: {e}"))? };
+        let file_len = backing.len();
         let tmap: HashMap<&str, &TensorInfo> = header.tensors.iter().map(|t| (t.name.as_str(), t)).collect();
         let get = |name: &str| -> Result<&TensorInfo, String> {
             tmap.get(name).copied().ok_or_else(|| format!("Muse-Glimmer mmproj missing tensor '{name}'"))
@@ -482,7 +527,7 @@ impl Encoder {
             }
             let start = t.offset as usize;
             let end = start.checked_add(t.bytes as usize).ok_or_else(|| format!("{name}: overflow"))?;
-            if end > mmap.len() {
+            if end > file_len {
                 return Err(format!("{name}: out of bounds"));
             }
             Ok(TensorSlice { offset: start, bytes: t.bytes as usize, kind: t.quant_type, cols, rows })
@@ -495,7 +540,12 @@ impl Encoder {
             if t.quant_type != 0 {
                 return Err(format!("Muse-Glimmer mmproj '{name}' expected F32, got kind {}", t.quant_type));
             }
-            Ok(TensorSlice { offset: t.offset as usize, bytes: t.bytes as usize, kind: 0, cols: len, rows: 1 })
+            let start = t.offset as usize;
+            let end = start.checked_add(t.bytes as usize).ok_or_else(|| format!("{name}: overflow"))?;
+            if end > file_len {
+                return Err(format!("{name}: out of bounds"));
+            }
+            Ok(TensorSlice { offset: start, bytes: t.bytes as usize, kind: 0, cols: len, rows: 1 })
         };
 
         // Patch embedding: sum v.patch_embd.weight + optional v.patch_embd.weight.1 and transpose
@@ -504,9 +554,9 @@ impl Encoder {
         if p0_info.dimensions != [PATCH as u64, PATCH as u64, 3, WIDTH as u64] {
             return Err(format!("unexpected v.patch_embd.weight shape {:?}", p0_info.dimensions));
         }
-        let mut p0 = decode_f32_tensor(&mmap, p0_info, "v.patch_embd.weight")?;
+        let mut p0 = decode_f32_tensor(&backing, p0_info, "v.patch_embd.weight")?;
         if let Some(&p1_info) = tmap.get("v.patch_embd.weight.1") {
-            let p1 = decode_f32_tensor(&mmap, p1_info, "v.patch_embd.weight.1")?;
+            let p1 = decode_f32_tensor(&backing, p1_info, "v.patch_embd.weight.1")?;
             if p1.len() != p0.len() {
                 return Err("v.patch_embd.weight.1 length mismatch".into());
             }
@@ -535,12 +585,12 @@ impl Encoder {
         if pgrid * pgrid != pos_count {
             return Err(format!("v.position_embd.weight count {pos_count} is not a square"));
         }
-        let pos_embd = decode_f32_tensor(&mmap, pos_info, "v.position_embd.weight")?;
+        let pos_embd = decode_f32_tensor(&backing, pos_info, "v.position_embd.weight")?;
 
-        let pre_ln_w = decode_f32_tensor(&mmap, get("v.pre_ln.weight")?, "v.pre_ln.weight")?;
-        let pre_ln_b = decode_f32_tensor(&mmap, get("v.pre_ln.bias")?, "v.pre_ln.bias")?;
-        let post_ln_w = decode_f32_tensor(&mmap, get("v.post_ln.weight")?, "v.post_ln.weight")?;
-        let post_ln_b = decode_f32_tensor(&mmap, get("v.post_ln.bias")?, "v.post_ln.bias")?;
+        let pre_ln_w = decode_f32_tensor(&backing, get("v.pre_ln.weight")?, "v.pre_ln.weight")?;
+        let pre_ln_b = decode_f32_tensor(&backing, get("v.pre_ln.bias")?, "v.pre_ln.bias")?;
+        let post_ln_w = decode_f32_tensor(&backing, get("v.post_ln.weight")?, "v.post_ln.weight")?;
+        let post_ln_b = decode_f32_tensor(&backing, get("v.post_ln.bias")?, "v.post_ln.bias")?;
 
         let mut blocks = Vec::with_capacity(DEPTH);
         for l in 0..DEPTH {
@@ -569,7 +619,7 @@ impl Encoder {
         let mm2 = slice_2d("mm.2.weight", ADAPTER, ROW)?;
 
         Ok(Self {
-            mmap,
+            backing,
             pgrid,
             swap_pos_wh,
             patch_weight,
@@ -631,27 +681,27 @@ impl Encoder {
             let mut blocks = Vec::with_capacity(self.blocks.len());
             for blk in &self.blocks {
                 blocks.push(ResidentBlock {
-                    ln1_w: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.ln1_w))?,
-                    ln1_b: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.ln1_b))?,
-                    ln2_w: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.ln2_w))?,
-                    ln2_b: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.ln2_b))?,
-                    q_w: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.q_w))?,
-                    q_b: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.q_b))?,
-                    k_w: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.k_w))?,
-                    k_b: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.k_b))?,
-                    v_w: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.v_w))?,
-                    v_b: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.v_b))?,
-                    out_w: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.out_w))?,
-                    out_b: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.out_b))?,
-                    up_w: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.up_w))?,
-                    up_b: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.up_b))?,
-                    down_w: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.down_w))?,
-                    down_b: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.down_b))?,
+                    ln1_w: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.ln1_w)?)?,
+                    ln1_b: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.ln1_b)?)?,
+                    ln2_w: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.ln2_w)?)?,
+                    ln2_b: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.ln2_b)?)?,
+                    q_w: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.q_w)?)?,
+                    q_b: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.q_b)?)?,
+                    k_w: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.k_w)?)?,
+                    k_b: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.k_b)?)?,
+                    v_w: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.v_w)?)?,
+                    v_b: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.v_b)?)?,
+                    out_w: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.out_w)?)?,
+                    out_b: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.out_b)?)?,
+                    up_w: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.up_w)?)?,
+                    up_b: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.up_b)?)?,
+                    down_w: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.down_w)?)?,
+                    down_b: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.down_b)?)?,
                 });
             }
-            let mm0 = up_bytes(gpu, &mut allocated, self.slice_bytes(self.mm0))?;
-            let mm1 = up_bytes(gpu, &mut allocated, self.slice_bytes(self.mm1))?;
-            let mm2 = up_bytes(gpu, &mut allocated, self.slice_bytes(self.mm2))?;
+            let mm0 = up_bytes(gpu, &mut allocated, &self.slice_bytes(self.mm0)?)?;
+            let mm1 = up_bytes(gpu, &mut allocated, &self.slice_bytes(self.mm1)?)?;
+            let mm2 = up_bytes(gpu, &mut allocated, &self.slice_bytes(self.mm2)?)?;
             Ok(ResidentWeights {
                 patch_weight,
                 pre_ln_w,
@@ -678,8 +728,8 @@ impl Encoder {
         }
     }
 
-    fn slice_bytes(&self, s: TensorSlice) -> &[u8] {
-        &self.mmap[s.offset..s.offset + s.bytes]
+    fn slice_bytes(&self, s: TensorSlice) -> Result<Cow<'_, [u8]>, String> {
+        self.backing.read_range(s.offset, s.bytes)
     }
 
     /// Build `[n_tok, PATCH_VALUES]` normalized pixels and `[n_tok, WIDTH]` interpolated position
@@ -733,16 +783,17 @@ impl Encoder {
     }
 
     /// Encode one or more prepared images on GPU 0 using temporary buffers (0 permanent VRAM).
-    pub fn encode_all_on(&self, gpu: &mut Backend, images: &[&Prepared]) -> Result<Vec<Vec<f32>>, String> {
+    pub fn encode_all_on(&self, gpu: &mut Backend, images: &[&Prepared], half_gemm: bool) -> Result<Vec<Vec<f32>>, String> {
         if images.is_empty() {
             return Ok(Vec::new());
         }
+        self.backing.check_unchanged()?;
         let started = Instant::now();
         let mut results = Vec::with_capacity(images.len());
         let mut total_tokens = 0usize;
         for &img in images {
             total_tokens += img.tokens();
-            results.push(self.encode_one(gpu, img)?);
+            results.push(self.encode_one(gpu, img, half_gemm)?);
         }
         if results.iter().any(|r| !r.iter().all(|v| v.is_finite())) {
             return Err("Muse-Glimmer vision encoder produced non-finite values".into());
@@ -756,109 +807,145 @@ impl Encoder {
         Ok(results)
     }
 
-    fn encode_one(&self, gpu: &mut Backend, img: &Prepared) -> Result<Vec<f32>, String> {
+    fn encode_one(&self, gpu: &mut Backend, img: &Prepared, half_gemm: bool) -> Result<Vec<f32>, String> {
         let layout = build_layout(img.patch_h(), img.patch_w(), self.pgrid);
         let n_tok = layout.n_tok;
         let n_out = layout.n_out;
         let (pixels, pos_emb) = self.build_inputs(img, &layout);
-
-        if let Some(res) = &self.resident {
-            return self.encode_one_resident(gpu, res, &layout, &pixels, &pos_emb);
-        }
-
-        // Allocate temporary device buffers (released before returning so permanent VRAM stays 0).
-        let max_w_bytes = self
-            .blocks
-            .iter()
-            .flat_map(|b| [b.q_w.bytes, b.k_w.bytes, b.v_w.bytes, b.out_w.bytes, b.up_w.bytes, b.down_w.bytes])
-            .chain([self.mm0.bytes, self.mm1.bytes, self.mm2.bytes, self.patch_weight.len() * 4])
-            .max()
-            .unwrap_or(0) as u64;
+        let res = self.resident.as_ref();
 
         let chunk = n_tok.min(FFN_CHUNK);
         let mid_elems = (chunk * FFN).max(n_tok * WIDTH).max(n_out * MERGED).max(n_out * ROW);
 
         let mut bufs: Vec<Buffer> = Vec::new();
+        let alloc = |gpu: &mut Backend, bufs: &mut Vec<Buffer>, bytes: u64| -> Result<Buffer, String> {
+            let b = gpu.buffer(bytes)?;
+            bufs.push(b);
+            Ok(b)
+        };
         let run_res = (|| -> Result<Vec<f32>, String> {
-            let b_x = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_norm = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_q = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_k = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_v = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_qh = gpu.buffer((n_tok * WIDTH * 2) as u64)?;
-            let b_kh = gpu.buffer((n_tok * WIDTH * 2) as u64)?;
-            let b_vh = gpu.buffer((n_tok * WIDTH * 2) as u64)?;
-            let b_mid = gpu.buffer((mid_elems * 4) as u64)?;
-            let b_pos_w = gpu.buffer((n_tok * 4) as u64)?;
-            let b_pos_h = gpu.buffer((n_tok * 4) as u64)?;
-            let b_w = gpu.buffer(max_w_bytes.max(256))?;
-            let b_w2 = gpu.buffer(max_w_bytes.max(256))?;
-            let b_vec0 = gpu.buffer((FFN * 4) as u64)?;
-            let b_vec1 = gpu.buffer((FFN * 4) as u64)?;
-            let b_vec2 = gpu.buffer((WIDTH * 4) as u64)?;
-            let b_scratch = gpu.buffer(SCRATCH_BYTES)?;
-            let b_pixels = gpu.buffer((n_tok * PATCH_VALUES * 4) as u64)?;
+            let b_x = alloc(gpu, &mut bufs, (n_tok * WIDTH * 4) as u64)?;
+            let b_norm = alloc(gpu, &mut bufs, (n_tok * WIDTH * 4) as u64)?;
+            let b_q = alloc(gpu, &mut bufs, (n_tok * WIDTH * 4) as u64)?;
+            let b_k = alloc(gpu, &mut bufs, (n_tok * WIDTH * 4) as u64)?;
+            let b_v = alloc(gpu, &mut bufs, (n_tok * WIDTH * 4) as u64)?;
+            let b_qh = alloc(gpu, &mut bufs, (n_tok * WIDTH * 2) as u64)?;
+            let b_kh = alloc(gpu, &mut bufs, (n_tok * WIDTH * 2) as u64)?;
+            let b_vh = alloc(gpu, &mut bufs, (n_tok * WIDTH * 2) as u64)?;
+            let b_mid = alloc(gpu, &mut bufs, (mid_elems * 4) as u64)?;
+            let b_pos_w = alloc(gpu, &mut bufs, (n_tok * 4) as u64)?;
+            let b_pos_h = alloc(gpu, &mut bufs, (n_tok * 4) as u64)?;
+            let b_scratch = alloc(gpu, &mut bufs, SCRATCH_BYTES)?;
+            let b_pixels = alloc(gpu, &mut bufs, (n_tok * PATCH_VALUES * 4) as u64)?;
 
-            // Keep references for cleanup on exit.
-            let res = (|| -> Result<Vec<f32>, String> {
-                gpu.write_buffer(&b_pos_w, 0, &layout.pos_w)?;
-                gpu.write_buffer(&b_pos_h, 0, &layout.pos_h)?;
-                gpu.write_buffer(&b_pixels, 0, &pixels)?;
-                gpu.write_buffer(&b_w, 0, &self.patch_weight)?;
-                gpu.write_buffer(&b_x, 0, &pos_emb)?;
+            // Allocate streaming staging slots only when weights are not preloaded in VRAM.
+            let stream_slots = if res.is_none() {
+                let max_w_bytes = self
+                    .blocks
+                    .iter()
+                    .flat_map(|b| [b.q_w.bytes, b.k_w.bytes, b.v_w.bytes, b.out_w.bytes, b.up_w.bytes, b.down_w.bytes])
+                    .chain([self.mm0.bytes, self.mm1.bytes, self.mm2.bytes, self.patch_weight.len() * 4])
+                    .max()
+                    .unwrap_or(0) as u64;
+                Some((
+                    alloc(gpu, &mut bufs, max_w_bytes.max(256))?,
+                    alloc(gpu, &mut bufs, max_w_bytes.max(256))?,
+                    alloc(gpu, &mut bufs, (FFN * 4) as u64)?,
+                    alloc(gpu, &mut bufs, (FFN * 4) as u64)?,
+                    alloc(gpu, &mut bufs, (WIDTH * 4) as u64)?,
+                ))
+            } else {
+                None
+            };
 
-                // 1. Patch projection: b_norm = pixels @ patch_weight^T, then x = pos_emb + b_norm
-                gpu.linear_gemm(
-                    &b_w,
-                    0, // F32
-                    WIDTH as u64,
-                    PATCH_VALUES as u64,
-                    0,
-                    b_pixels.base(),
-                    PATCH_VALUES as u64,
-                    n_tok as u64,
-                    b_norm.base(),
-                    WIDTH as u64,
-                    &b_scratch,
-                    true,
-                )?;
-                gpu.muse_vision_res_add_bias(b_x.base(), b_norm.base() as P, None, n_tok as u64, WIDTH as u64)?;
+            let stage_f32 = |gpu: &mut Backend, resident: Option<Buffer>, vals: &[f32], slot: Option<Buffer>| -> Result<Buffer, String> {
+                if let Some(buf) = resident {
+                    return Ok(buf);
+                }
+                let dst = slot.expect("streaming slot allocated");
+                gpu.write_buffer(&dst, 0, vals)?;
+                Ok(dst)
+            };
+            let stage_slice = |gpu: &mut Backend, resident: Option<Buffer>, ts: TensorSlice, slot: Option<Buffer>| -> Result<Buffer, String> {
+                if let Some(buf) = resident {
+                    return Ok(buf);
+                }
+                let dst = slot.expect("streaming slot allocated");
+                gpu.write_buffer(&dst, 0, &*self.slice_bytes(ts)?)?;
+                Ok(dst)
+            };
+            let s_w0 = stream_slots.map(|s| s.0);
+            let s_w1 = stream_slots.map(|s| s.1);
+            let s_v0 = stream_slots.map(|s| s.2);
+            let s_v1 = stream_slots.map(|s| s.3);
+            let s_v2 = stream_slots.map(|s| s.4);
 
-                // 2. Pre-LayerNorm
-                gpu.write_buffer(&b_vec0, 0, &self.pre_ln_w)?;
-                gpu.write_buffer(&b_vec1, 0, &self.pre_ln_b)?;
+            gpu.write_buffer(&b_pos_w, 0, &layout.pos_w)?;
+            gpu.write_buffer(&b_pos_h, 0, &layout.pos_h)?;
+            gpu.write_buffer(&b_pixels, 0, &pixels)?;
+            gpu.write_buffer(&b_x, 0, &pos_emb)?;
+
+            // 1. Patch projection: b_norm = pixels @ patch_weight^T, then x = pos_emb + b_norm
+            let w_patch = stage_f32(gpu, res.map(|r| r.patch_weight), &self.patch_weight, s_w0)?;
+            gpu.linear_gemm(
+                &w_patch,
+                0,
+                WIDTH as u64,
+                PATCH_VALUES as u64,
+                0,
+                b_pixels.base(),
+                PATCH_VALUES as u64,
+                n_tok as u64,
+                b_norm.base(),
+                WIDTH as u64,
+                &b_scratch,
+                half_gemm,
+            )?;
+            gpu.muse_vision_res_add_bias(b_x.base(), b_norm.base() as P, None, n_tok as u64, WIDTH as u64)?;
+
+            // 2. Pre-LayerNorm
+            let pre_w = stage_f32(gpu, res.map(|r| r.pre_ln_w), &self.pre_ln_w, s_v0)?;
+            let pre_b = stage_f32(gpu, res.map(|r| r.pre_ln_b), &self.pre_ln_b, s_v1)?;
+            gpu.muse_vision_layer_norm(
+                b_x.base() as P,
+                pre_w.base() as P,
+                pre_b.base() as P,
+                n_tok as u64,
+                WIDTH as u64,
+                LAYER_NORM_EPS,
+                b_x.base(),
+            )?;
+
+            // 3. 50 ViT layers (resident VRAM or streamed on demand from mmap)
+            let global_off = [0u64];
+            let global_len = [n_tok as u64];
+            for (l, blk) in self.blocks.iter().enumerate() {
+                let rblk = res.map(|r| &r.blocks[l]);
+                let ln1_w = stage_slice(gpu, rblk.map(|r| r.ln1_w), blk.ln1_w, s_v0)?;
+                let ln1_b = stage_slice(gpu, rblk.map(|r| r.ln1_b), blk.ln1_b, s_v1)?;
                 gpu.muse_vision_layer_norm(
                     b_x.base() as P,
-                    b_vec0.base() as P,
-                    b_vec1.base() as P,
+                    ln1_w.base() as P,
+                    ln1_b.base() as P,
                     n_tok as u64,
                     WIDTH as u64,
                     LAYER_NORM_EPS,
-                    b_x.base(),
+                    b_norm.base(),
                 )?;
 
-                // 3. 50 ViT layers (stream each weight matrix on demand from mmap)
-                let global_off = [0u64];
-                let global_len = [n_tok as u64];
-                for (l, blk) in self.blocks.iter().enumerate() {
-                    // ln1(x) -> b_norm
-                    gpu.write_buffer(&b_vec0, 0, self.slice_bytes(blk.ln1_w))?;
-                    gpu.write_buffer(&b_vec1, 0, self.slice_bytes(blk.ln1_b))?;
-                    gpu.muse_vision_layer_norm(
-                        b_x.base() as P,
-                        b_vec0.base() as P,
-                        b_vec1.base() as P,
-                        n_tok as u64,
-                        WIDTH as u64,
-                        LAYER_NORM_EPS,
-                        b_norm.base(),
-                    )?;
-
-                    // Q, K, V projections
+                // Q, K, V projections (batched when resident; streamed sequentially otherwise)
+                if let Some(rblk) = rblk {
+                    let qkv = [
+                        crate::ops::Linear { weights: rblk.q_w, kind: blk.q_w.kind, rows: blk.q_w.rows as u64, cols: blk.q_w.cols as u64, first_row: 0, input: b_norm.base(), output: b_q.base() },
+                        crate::ops::Linear { weights: rblk.k_w, kind: blk.k_w.kind, rows: blk.k_w.rows as u64, cols: blk.k_w.cols as u64, first_row: 0, input: b_norm.base(), output: b_k.base() },
+                        crate::ops::Linear { weights: rblk.v_w, kind: blk.v_w.kind, rows: blk.v_w.rows as u64, cols: blk.v_w.cols as u64, first_row: 0, input: b_norm.base(), output: b_v.base() },
+                    ];
+                    gpu.linears(&qkv, n_tok as u64, WIDTH as u64, WIDTH as u64, &b_scratch)?;
+                } else {
                     for (ts, dst) in [(blk.q_w, b_q.base()), (blk.k_w, b_k.base()), (blk.v_w, b_v.base())] {
-                        gpu.write_buffer(&b_w, 0, self.slice_bytes(ts))?;
+                        let w_buf = stage_slice(gpu, None, ts, s_w0)?;
                         gpu.linear_gemm(
-                            &b_w,
+                            &w_buf,
                             ts.kind,
                             ts.rows as u64,
                             ts.cols as u64,
@@ -869,495 +956,218 @@ impl Encoder {
                             dst,
                             WIDTH as u64,
                             &b_scratch,
-                            true,
+                            half_gemm,
                         )?;
                     }
-                    gpu.write_buffer(&b_vec0, 0, self.slice_bytes(blk.q_b))?;
-                    gpu.write_buffer(&b_vec1, 0, self.slice_bytes(blk.k_b))?;
-                    gpu.write_buffer(&b_vec2, 0, self.slice_bytes(blk.v_b))?;
-                    gpu.muse_vision_bias_rope_qkv(
-                        b_q.base() as P,
-                        b_k.base() as P,
-                        b_v.base() as P,
-                        b_vec0.base() as P,
-                        b_vec1.base() as P,
-                        b_vec2.base() as P,
-                        b_pos_w.base() as P,
-                        b_pos_h.base() as P,
-                        n_tok as u64,
-                        HEADS as u64,
-                        HEAD_DIM as u64,
-                        ROPE_THETA,
-                        b_qh.base(),
-                        b_kh.base(),
-                        b_vh.base(),
-                    )?;
-
-                    // Global attention every 4th layer and on final layer; else sparse 32x32 windows.
-                    let is_global = (l + 1) % SPARSE_FACTOR == 0 || l == DEPTH - 1;
-                    let (w_off, w_len): (&[u64], &[u64]) = if is_global {
-                        (&global_off, &global_len)
-                    } else {
-                        (&layout.win_offsets, &layout.win_lens)
-                    };
-                    gpu.muse_vision_attn(
-                        b_qh.base() as P,
-                        b_kh.base() as P,
-                        b_vh.base() as P,
-                        w_off,
-                        w_len,
-                        n_tok as u64,
-                        HEADS as u64,
-                        HEAD_DIM as u64,
-                        &b_scratch,
-                        b_norm.base(),
-                    )?;
-
-                    // attn_out + residual
-                    gpu.write_buffer(&b_w, 0, self.slice_bytes(blk.out_w))?;
-                    gpu.linear_gemm(
-                        &b_w,
-                        blk.out_w.kind,
-                        blk.out_w.rows as u64,
-                        blk.out_w.cols as u64,
-                        0,
-                        b_norm.base(),
-                        WIDTH as u64,
-                        n_tok as u64,
-                        b_q.base(),
-                        WIDTH as u64,
-                        &b_scratch,
-                        true,
-                    )?;
-                    gpu.write_buffer(&b_vec0, 0, self.slice_bytes(blk.out_b))?;
-                    gpu.muse_vision_res_add_bias(
-                        b_x.base(),
-                        b_q.base() as P,
-                        Some(b_vec0.base() as P),
-                        n_tok as u64,
-                        WIDTH as u64,
-                    )?;
-
-                    // ln2(x) -> b_norm
-                    gpu.write_buffer(&b_vec0, 0, self.slice_bytes(blk.ln2_w))?;
-                    gpu.write_buffer(&b_vec1, 0, self.slice_bytes(blk.ln2_b))?;
-                    gpu.muse_vision_layer_norm(
-                        b_x.base() as P,
-                        b_vec0.base() as P,
-                        b_vec1.base() as P,
-                        n_tok as u64,
-                        WIDTH as u64,
-                        LAYER_NORM_EPS,
-                        b_norm.base(),
-                    )?;
-
-                    // FFN in chunks of FFN_CHUNK rows to cap temporary VRAM: up -> bias+gelu -> down -> res+bias
-                    gpu.write_buffer(&b_w, 0, self.slice_bytes(blk.up_w))?;
-                    gpu.write_buffer(&b_w2, 0, self.slice_bytes(blk.down_w))?;
-                    gpu.write_buffer(&b_vec0, 0, self.slice_bytes(blk.up_b))?;
-                    gpu.write_buffer(&b_vec1, 0, self.slice_bytes(blk.down_b))?;
-                    for off in (0..n_tok).step_by(FFN_CHUNK) {
-                        let c = (n_tok - off).min(FFN_CHUNK);
-                        gpu.linear_gemm(
-                            &b_w,
-                            blk.up_w.kind,
-                            blk.up_w.rows as u64,
-                            blk.up_w.cols as u64,
-                            0,
-                            b_norm.at(off * WIDTH),
-                            WIDTH as u64,
-                            c as u64,
-                            b_mid.base(),
-                            FFN as u64,
-                            &b_scratch,
-                            true,
-                        )?;
-                        gpu.muse_vision_bias_gelu(
-                            b_mid.base() as P,
-                            Some(b_vec0.base() as P),
-                            c as u64,
-                            FFN as u64,
-                            b_mid.base(),
-                        )?;
-                        gpu.linear_gemm(
-                            &b_w2,
-                            blk.down_w.kind,
-                            blk.down_w.rows as u64,
-                            blk.down_w.cols as u64,
-                            0,
-                            b_mid.base(),
-                            FFN as u64,
-                            c as u64,
-                            b_q.at(off * WIDTH),
-                            WIDTH as u64,
-                            &b_scratch,
-                            true,
-                        )?;
-                    }
-                    gpu.muse_vision_res_add_bias(
-                        b_x.base(),
-                        b_q.base() as P,
-                        Some(b_vec1.base() as P),
-                        n_tok as u64,
-                        WIDTH as u64,
-                    )?;
                 }
-
-                // 4. Post-LayerNorm
-                gpu.write_buffer(&b_vec0, 0, &self.post_ln_w)?;
-                gpu.write_buffer(&b_vec1, 0, &self.post_ln_b)?;
-                gpu.muse_vision_layer_norm(
-                    b_x.base() as P,
-                    b_vec0.base() as P,
-                    b_vec1.base() as P,
-                    n_tok as u64,
-                    WIDTH as u64,
-                    LAYER_NORM_EPS,
-                    b_x.base(),
-                )?;
-
-                // 5. Un-permute + 2x2 channel-outer pixel shuffle -> b_mid [n_out, 6144]
-                gpu.write_buffer(&b_pos_w, 0, &layout.gather)?;
-                gpu.muse_vision_pixel_shuffle(
-                    b_x.base() as P,
+                let q_b = stage_slice(gpu, rblk.map(|r| r.q_b), blk.q_b, s_v0)?;
+                let k_b = stage_slice(gpu, rblk.map(|r| r.k_b), blk.k_b, s_v1)?;
+                let v_b = stage_slice(gpu, rblk.map(|r| r.v_b), blk.v_b, s_v2)?;
+                gpu.muse_vision_bias_rope_qkv(
+                    b_q.base() as P,
+                    b_k.base() as P,
+                    b_v.base() as P,
+                    q_b.base() as P,
+                    k_b.base() as P,
+                    v_b.base() as P,
                     b_pos_w.base() as P,
-                    n_out as u64,
-                    WIDTH as u64,
-                    b_mid.base(),
-                )?;
-
-                // 6. 3-layer Adapter + LLM projection: mm.0 (6144->4096) -> GELU -> mm.1 (4096->4096) -> GELU -> mm.2 (4096->6656)
-                // b_q has capacity n_tok * 1536 = 4 * n_out * 1536 = n_out * 6144 >= n_out * 4096!
-                gpu.write_buffer(&b_w, 0, self.slice_bytes(self.mm0))?;
-                gpu.linear_gemm(
-                    &b_w,
-                    self.mm0.kind,
-                    ADAPTER as u64,
-                    MERGED as u64,
-                    0,
-                    b_mid.base(),
-                    MERGED as u64,
-                    n_out as u64,
-                    b_q.base(),
-                    ADAPTER as u64,
-                    &b_scratch,
-                    true,
-                )?;
-                gpu.muse_vision_bias_gelu(b_q.base() as P, None, n_out as u64, ADAPTER as u64, b_q.base())?;
-
-                gpu.write_buffer(&b_w, 0, self.slice_bytes(self.mm1))?;
-                gpu.linear_gemm(
-                    &b_w,
-                    self.mm1.kind,
-                    ADAPTER as u64,
-                    ADAPTER as u64,
-                    0,
-                    b_q.base(),
-                    ADAPTER as u64,
-                    n_out as u64,
-                    b_k.base(),
-                    ADAPTER as u64,
-                    &b_scratch,
-                    true,
-                )?;
-                gpu.muse_vision_bias_gelu(b_k.base() as P, None, n_out as u64, ADAPTER as u64, b_k.base())?;
-
-                gpu.write_buffer(&b_w, 0, self.slice_bytes(self.mm2))?;
-                gpu.linear_gemm(
-                    &b_w,
-                    self.mm2.kind,
-                    ROW as u64,
-                    ADAPTER as u64,
-                    0,
-                    b_k.base(),
-                    ADAPTER as u64,
-                    n_out as u64,
-                    b_mid.base(),
-                    ROW as u64,
-                    &b_scratch,
-                    true,
-                )?;
-
-                let mut out = vec![0.0f32; n_out * ROW];
-                gpu.read_buffer(&b_mid, 0, &mut out)?;
-                Ok(out)
-            })();
-
-            bufs.extend([
-                b_x, b_norm, b_q, b_k, b_v, b_qh, b_kh, b_vh, b_mid, b_pos_w, b_pos_h, b_w, b_w2,
-                b_vec0, b_vec1, b_vec2, b_scratch, b_pixels,
-            ]);
-            res
-        })();
-
-        for buf in bufs {
-            let _ = gpu.release_buffer(buf);
-        }
-        run_res
-    }
-
-    fn encode_one_resident(
-        &self,
-        gpu: &mut Backend,
-        res: &ResidentWeights,
-        layout: &ImageLayout,
-        pixels: &[f32],
-        pos_emb: &[f32],
-    ) -> Result<Vec<f32>, String> {
-        let n_tok = layout.n_tok;
-        let n_out = layout.n_out;
-        let chunk = n_tok.min(FFN_CHUNK);
-        let mid_elems = (chunk * FFN).max(n_tok * WIDTH).max(n_out * MERGED).max(n_out * ROW);
-
-        let mut bufs: Vec<Buffer> = Vec::new();
-        let run_res = (|| -> Result<Vec<f32>, String> {
-            let b_x = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_norm = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_q = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_k = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_v = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_qh = gpu.buffer((n_tok * WIDTH * 2) as u64)?;
-            let b_kh = gpu.buffer((n_tok * WIDTH * 2) as u64)?;
-            let b_vh = gpu.buffer((n_tok * WIDTH * 2) as u64)?;
-            let b_mid = gpu.buffer((mid_elems * 4) as u64)?;
-            let b_pos_w = gpu.buffer((n_tok * 4) as u64)?;
-            let b_pos_h = gpu.buffer((n_tok * 4) as u64)?;
-            let b_scratch = gpu.buffer(SCRATCH_BYTES)?;
-            let b_pixels = gpu.buffer((n_tok * PATCH_VALUES * 4) as u64)?;
-
-            let out = (|| -> Result<Vec<f32>, String> {
-                gpu.write_buffer(&b_pos_w, 0, &layout.pos_w)?;
-                gpu.write_buffer(&b_pos_h, 0, &layout.pos_h)?;
-                gpu.write_buffer(&b_pixels, 0, pixels)?;
-                gpu.write_buffer(&b_x, 0, pos_emb)?;
-
-                gpu.linear_gemm(
-                    &res.patch_weight,
-                    0,
-                    WIDTH as u64,
-                    PATCH_VALUES as u64,
-                    0,
-                    b_pixels.base(),
-                    PATCH_VALUES as u64,
+                    b_pos_h.base() as P,
                     n_tok as u64,
+                    HEADS as u64,
+                    HEAD_DIM as u64,
+                    ROPE_THETA,
+                    b_qh.base(),
+                    b_kh.base(),
+                    b_vh.base(),
+                )?;
+
+                // Global attention every 4th layer and on final layer; else sparse 32x32 windows.
+                let is_global = (l + 1) % SPARSE_FACTOR == 0 || l == DEPTH - 1;
+                let (w_off, w_len): (&[u64], &[u64]) = if is_global {
+                    (&global_off, &global_len)
+                } else {
+                    (&layout.win_offsets, &layout.win_lens)
+                };
+                gpu.muse_vision_attn(
+                    b_qh.base() as P,
+                    b_kh.base() as P,
+                    b_vh.base() as P,
+                    w_off,
+                    w_len,
+                    n_tok as u64,
+                    HEADS as u64,
+                    HEAD_DIM as u64,
+                    &b_scratch,
+                    b_norm.base(),
+                )?;
+
+                // attn_out + residual
+                let out_w = stage_slice(gpu, rblk.map(|r| r.out_w), blk.out_w, s_w0)?;
+                gpu.linear_gemm(
+                    &out_w,
+                    blk.out_w.kind,
+                    blk.out_w.rows as u64,
+                    blk.out_w.cols as u64,
+                    0,
                     b_norm.base(),
                     WIDTH as u64,
+                    n_tok as u64,
+                    b_q.base(),
+                    WIDTH as u64,
                     &b_scratch,
-                    true,
+                    half_gemm,
                 )?;
-                gpu.muse_vision_res_add_bias(b_x.base(), b_norm.base() as P, None, n_tok as u64, WIDTH as u64)?;
+                let out_b = stage_slice(gpu, rblk.map(|r| r.out_b), blk.out_b, s_v0)?;
+                gpu.muse_vision_res_add_bias(
+                    b_x.base(),
+                    b_q.base() as P,
+                    Some(out_b.base() as P),
+                    n_tok as u64,
+                    WIDTH as u64,
+                )?;
+
+                // ln2(x) -> b_norm
+                let ln2_w = stage_slice(gpu, rblk.map(|r| r.ln2_w), blk.ln2_w, s_v0)?;
+                let ln2_b = stage_slice(gpu, rblk.map(|r| r.ln2_b), blk.ln2_b, s_v1)?;
                 gpu.muse_vision_layer_norm(
                     b_x.base() as P,
-                    res.pre_ln_w.base() as P,
-                    res.pre_ln_b.base() as P,
+                    ln2_w.base() as P,
+                    ln2_b.base() as P,
                     n_tok as u64,
                     WIDTH as u64,
                     LAYER_NORM_EPS,
-                    b_x.base(),
+                    b_norm.base(),
                 )?;
 
-                let global_off = [0u64];
-                let global_len = [n_tok as u64];
-                for (l, (blk, rblk)) in self.blocks.iter().zip(&res.blocks).enumerate() {
-                    gpu.muse_vision_layer_norm(
-                        b_x.base() as P,
-                        rblk.ln1_w.base() as P,
-                        rblk.ln1_b.base() as P,
-                        n_tok as u64,
+                // FFN in chunks of FFN_CHUNK rows to cap temporary VRAM: up -> bias+gelu -> down -> res+bias
+                let up_w = stage_slice(gpu, rblk.map(|r| r.up_w), blk.up_w, s_w0)?;
+                let down_w = stage_slice(gpu, rblk.map(|r| r.down_w), blk.down_w, s_w1)?;
+                let up_b = stage_slice(gpu, rblk.map(|r| r.up_b), blk.up_b, s_v0)?;
+                let down_b = stage_slice(gpu, rblk.map(|r| r.down_b), blk.down_b, s_v1)?;
+                for off in (0..n_tok).step_by(FFN_CHUNK) {
+                    let c = (n_tok - off).min(FFN_CHUNK);
+                    gpu.linear_gemm(
+                        &up_w,
+                        blk.up_w.kind,
+                        blk.up_w.rows as u64,
+                        blk.up_w.cols as u64,
+                        0,
+                        b_norm.at(off * WIDTH),
                         WIDTH as u64,
-                        LAYER_NORM_EPS,
-                        b_norm.base(),
-                    )?;
-                    let qkv = [
-                        crate::ops::Linear { weights: rblk.q_w, kind: blk.q_w.kind, rows: blk.q_w.rows as u64, cols: blk.q_w.cols as u64, first_row: 0, input: b_norm.base(), output: b_q.base() },
-                        crate::ops::Linear { weights: rblk.k_w, kind: blk.k_w.kind, rows: blk.k_w.rows as u64, cols: blk.k_w.cols as u64, first_row: 0, input: b_norm.base(), output: b_k.base() },
-                        crate::ops::Linear { weights: rblk.v_w, kind: blk.v_w.kind, rows: blk.v_w.rows as u64, cols: blk.v_w.cols as u64, first_row: 0, input: b_norm.base(), output: b_v.base() },
-                    ];
-                    gpu.linears(&qkv, n_tok as u64, WIDTH as u64, WIDTH as u64, &b_scratch)?;
-                    gpu.muse_vision_bias_rope_qkv(
-                        b_q.base() as P,
-                        b_k.base() as P,
-                        b_v.base() as P,
-                        rblk.q_b.base() as P,
-                        rblk.k_b.base() as P,
-                        rblk.v_b.base() as P,
-                        b_pos_w.base() as P,
-                        b_pos_h.base() as P,
-                        n_tok as u64,
-                        HEADS as u64,
-                        HEAD_DIM as u64,
-                        ROPE_THETA,
-                        b_qh.base(),
-                        b_kh.base(),
-                        b_vh.base(),
-                    )?;
-                    let is_global = (l + 1) % SPARSE_FACTOR == 0 || l == DEPTH - 1;
-                    let (w_off, w_len): (&[u64], &[u64]) = if is_global {
-                        (&global_off, &global_len)
-                    } else {
-                        (&layout.win_offsets, &layout.win_lens)
-                    };
-                    gpu.muse_vision_attn(
-                        b_qh.base() as P,
-                        b_kh.base() as P,
-                        b_vh.base() as P,
-                        w_off,
-                        w_len,
-                        n_tok as u64,
-                        HEADS as u64,
-                        HEAD_DIM as u64,
+                        c as u64,
+                        b_mid.base(),
+                        FFN as u64,
                         &b_scratch,
-                        b_norm.base(),
+                        half_gemm,
+                    )?;
+                    gpu.muse_vision_bias_gelu(
+                        b_mid.base() as P,
+                        Some(up_b.base() as P),
+                        c as u64,
+                        FFN as u64,
+                        b_mid.base(),
                     )?;
                     gpu.linear_gemm(
-                        &rblk.out_w,
-                        blk.out_w.kind,
-                        blk.out_w.rows as u64,
-                        blk.out_w.cols as u64,
+                        &down_w,
+                        blk.down_w.kind,
+                        blk.down_w.rows as u64,
+                        blk.down_w.cols as u64,
                         0,
-                        b_norm.base(),
-                        WIDTH as u64,
-                        n_tok as u64,
-                        b_q.base(),
+                        b_mid.base(),
+                        FFN as u64,
+                        c as u64,
+                        b_q.at(off * WIDTH),
                         WIDTH as u64,
                         &b_scratch,
-                        true,
-                    )?;
-                    gpu.muse_vision_res_add_bias(
-                        b_x.base(),
-                        b_q.base() as P,
-                        Some(rblk.out_b.base() as P),
-                        n_tok as u64,
-                        WIDTH as u64,
-                    )?;
-                    gpu.muse_vision_layer_norm(
-                        b_x.base() as P,
-                        rblk.ln2_w.base() as P,
-                        rblk.ln2_b.base() as P,
-                        n_tok as u64,
-                        WIDTH as u64,
-                        LAYER_NORM_EPS,
-                        b_norm.base(),
-                    )?;
-                    for off in (0..n_tok).step_by(FFN_CHUNK) {
-                        let c = (n_tok - off).min(FFN_CHUNK);
-                        gpu.linear_gemm(
-                            &rblk.up_w,
-                            blk.up_w.kind,
-                            blk.up_w.rows as u64,
-                            blk.up_w.cols as u64,
-                            0,
-                            b_norm.at(off * WIDTH),
-                            WIDTH as u64,
-                            c as u64,
-                            b_mid.base(),
-                            FFN as u64,
-                            &b_scratch,
-                            true,
-                        )?;
-                        gpu.muse_vision_bias_gelu(
-                            b_mid.base() as P,
-                            Some(rblk.up_b.base() as P),
-                            c as u64,
-                            FFN as u64,
-                            b_mid.base(),
-                        )?;
-                        gpu.linear_gemm(
-                            &rblk.down_w,
-                            blk.down_w.kind,
-                            blk.down_w.rows as u64,
-                            blk.down_w.cols as u64,
-                            0,
-                            b_mid.base(),
-                            FFN as u64,
-                            c as u64,
-                            b_q.at(off * WIDTH),
-                            WIDTH as u64,
-                            &b_scratch,
-                            true,
-                        )?;
-                    }
-                    gpu.muse_vision_res_add_bias(
-                        b_x.base(),
-                        b_q.base() as P,
-                        Some(rblk.down_b.base() as P),
-                        n_tok as u64,
-                        WIDTH as u64,
+                        half_gemm,
                     )?;
                 }
-
-                gpu.muse_vision_layer_norm(
-                    b_x.base() as P,
-                    res.post_ln_w.base() as P,
-                    res.post_ln_b.base() as P,
+                gpu.muse_vision_res_add_bias(
+                    b_x.base(),
+                    b_q.base() as P,
+                    Some(down_b.base() as P),
                     n_tok as u64,
                     WIDTH as u64,
-                    LAYER_NORM_EPS,
-                    b_x.base(),
                 )?;
-                gpu.write_buffer(&b_pos_w, 0, &layout.gather)?;
-                gpu.muse_vision_pixel_shuffle(
-                    b_x.base() as P,
-                    b_pos_w.base() as P,
-                    n_out as u64,
-                    WIDTH as u64,
-                    b_mid.base(),
-                )?;
-                gpu.linear_gemm(
-                    &res.mm0,
-                    self.mm0.kind,
-                    ADAPTER as u64,
-                    MERGED as u64,
-                    0,
-                    b_mid.base(),
-                    MERGED as u64,
-                    n_out as u64,
-                    b_q.base(),
-                    ADAPTER as u64,
-                    &b_scratch,
-                    true,
-                )?;
-                gpu.muse_vision_bias_gelu(b_q.base() as P, None, n_out as u64, ADAPTER as u64, b_q.base())?;
-                gpu.linear_gemm(
-                    &res.mm1,
-                    self.mm1.kind,
-                    ADAPTER as u64,
-                    ADAPTER as u64,
-                    0,
-                    b_q.base(),
-                    ADAPTER as u64,
-                    n_out as u64,
-                    b_k.base(),
-                    ADAPTER as u64,
-                    &b_scratch,
-                    true,
-                )?;
-                gpu.muse_vision_bias_gelu(b_k.base() as P, None, n_out as u64, ADAPTER as u64, b_k.base())?;
-                gpu.linear_gemm(
-                    &res.mm2,
-                    self.mm2.kind,
-                    ROW as u64,
-                    ADAPTER as u64,
-                    0,
-                    b_k.base(),
-                    ADAPTER as u64,
-                    n_out as u64,
-                    b_mid.base(),
-                    ROW as u64,
-                    &b_scratch,
-                    true,
-                )?;
+            }
 
-                let mut out = vec![0.0f32; n_out * ROW];
-                gpu.read_buffer(&b_mid, 0, &mut out)?;
-                Ok(out)
-            })();
+            // 4. Post-LayerNorm
+            let post_w = stage_f32(gpu, res.map(|r| r.post_ln_w), &self.post_ln_w, s_v0)?;
+            let post_b = stage_f32(gpu, res.map(|r| r.post_ln_b), &self.post_ln_b, s_v1)?;
+            gpu.muse_vision_layer_norm(
+                b_x.base() as P,
+                post_w.base() as P,
+                post_b.base() as P,
+                n_tok as u64,
+                WIDTH as u64,
+                LAYER_NORM_EPS,
+                b_x.base(),
+            )?;
 
-            bufs.extend([
-                b_x, b_norm, b_q, b_k, b_v, b_qh, b_kh, b_vh, b_mid, b_pos_w, b_pos_h, b_scratch,
-                b_pixels,
-            ]);
-            out
+            // 5. Un-permute + 2x2 channel-outer pixel shuffle -> b_mid [n_out, 6144]
+            gpu.write_buffer(&b_pos_w, 0, &layout.gather)?;
+            gpu.muse_vision_pixel_shuffle(
+                b_x.base() as P,
+                b_pos_w.base() as P,
+                n_out as u64,
+                WIDTH as u64,
+                b_mid.base(),
+            )?;
+
+            // 6. 3-layer Adapter + LLM projection: mm.0 (6144->4096) -> GELU -> mm.1 (4096->4096) -> GELU -> mm.2 (4096->6656)
+            let mm0 = stage_slice(gpu, res.map(|r| r.mm0), self.mm0, s_w0)?;
+            gpu.linear_gemm(
+                &mm0,
+                self.mm0.kind,
+                ADAPTER as u64,
+                MERGED as u64,
+                0,
+                b_mid.base(),
+                MERGED as u64,
+                n_out as u64,
+                b_q.base(),
+                ADAPTER as u64,
+                &b_scratch,
+                half_gemm,
+            )?;
+            gpu.muse_vision_bias_gelu(b_q.base() as P, None, n_out as u64, ADAPTER as u64, b_q.base())?;
+
+            let mm1 = stage_slice(gpu, res.map(|r| r.mm1), self.mm1, s_w0)?;
+            gpu.linear_gemm(
+                &mm1,
+                self.mm1.kind,
+                ADAPTER as u64,
+                ADAPTER as u64,
+                0,
+                b_q.base(),
+                ADAPTER as u64,
+                n_out as u64,
+                b_k.base(),
+                ADAPTER as u64,
+                &b_scratch,
+                half_gemm,
+            )?;
+            gpu.muse_vision_bias_gelu(b_k.base() as P, None, n_out as u64, ADAPTER as u64, b_k.base())?;
+
+            let mm2 = stage_slice(gpu, res.map(|r| r.mm2), self.mm2, s_w0)?;
+            gpu.linear_gemm(
+                &mm2,
+                self.mm2.kind,
+                ROW as u64,
+                ADAPTER as u64,
+                0,
+                b_k.base(),
+                ADAPTER as u64,
+                n_out as u64,
+                b_mid.base(),
+                ROW as u64,
+                &b_scratch,
+                half_gemm,
+            )?;
+
+            let mut out = vec![0.0f32; n_out * ROW];
+            gpu.read_buffer(&b_mid, 0, &mut out)?;
+            Ok(out)
         })();
 
         for buf in bufs {

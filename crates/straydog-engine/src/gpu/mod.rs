@@ -20,6 +20,7 @@ mod dflash2;
 mod exec;
 mod host_rows;
 mod hybrid;
+pub mod ledger;
 mod prefill;
 mod state;
 #[cfg(test)]
@@ -39,7 +40,7 @@ use budget::*;
 pub use cpu_experts::{
     cpu_error, expert_bytes, load_iq_tables, CpuExperts, SpanAbort, SPAN_ABORTED,
 };
-pub use dflash2::{dflash2_copy_tap, DFLASH2_GPU_OPERANDS};
+pub use dflash2::{dflash2_copy_tap, DFlash2RingSnapshot, DFLASH2_GPU_OPERANDS};
 #[allow(unused_imports)]
 use cpu_experts::*;
 
@@ -51,6 +52,8 @@ pub use host_rows::{
 };
 #[allow(unused_imports)]
 use host_rows::*;
+
+pub use ledger::{Held, Parts};
 
 /// What a drafter's head says of its row: its most likely token and that token's probability, or, asked for its `top`, those
 /// logits and tokens, most likely first (the probability then 1: the host draws the draft from them).
@@ -78,6 +81,10 @@ pub const HYBRID_WAIT_RECOVERED: &str = "the GPU wait timed out; the interrupted
 pub enum Scores {
     Logits(Vec<f32>),
     Top(Vec<Vec<(f32, u32)>>),
+    TopZ {
+        rows: Vec<Vec<(f32, u32)>>,
+        totals: Vec<f64>,
+    },
 }
 pub type Head = (Vec<i32>, Option<Scores>, Option<Vec<f32>>);
 /// The floats a row of the host exchange holds before its CPU result (gpu/hybrid_slots.hpp hybrid_row_floats).
@@ -127,6 +134,8 @@ pub enum Data<'a> {
     Gather(Vec<Piece<'a>>),
     /// Gather's part of a matrix of a GGML kind, uploaded quantized to Q8_0 (the operand's kind 8; the drafter's projections).
     QuantizeGather(Vec<Piece<'a>>, u32),
+    /// Pre-verified, already-formatted host bytes uploaded immediately even while file-backed uploads are deferred.
+    Inline(&'a [u8]),
     Described,
 }
 
@@ -309,6 +318,14 @@ const PARK_MARGIN: u64 = 512 << 20;
 /// The floats of a row the MTP layer's, the first layer's and the PLE layer's embeddings are staged in (`stage_rows`): the embedding width.
 const STAGED_ROW_FLOATS: u64 = 2560;
 
+/// Resident pre-converted FP16 vision tower weights cached in spare VRAM (`qwen_vision.rs`).
+pub(crate) struct VisionResident {
+    pub key: (u64, Option<std::time::SystemTime>, usize, String),
+    pub buffer: crate::ops::Buffer,
+    pub block_offsets: Vec<([u64; 4], [u64; 8])>,
+    pub merger_offsets: ([u64; 2], [u64; 4]),
+}
+
 /// One device, its stream and an explicit VRAM budget.
 pub struct Backend {
     handle: *mut c_void,
@@ -376,6 +393,12 @@ pub struct Backend {
     deferred: Option<Vec<Pending>>,
     /// The sizes of the Qwen model this device runs ([`Backend::set_shape`]).
     shape: Shape,
+    /// What the load attributed the device's memory to ([`Backend::charge`]).
+    ledger: ledger::Ledger,
+    /// Whether this device is joined to a peer via [`Backend::link_sums`].
+    linked_sums: bool,
+    /// Optional resident Qwen vision tower FP16 weights in spare VRAM (auto-released if VRAM is needed).
+    pub(crate) vision_resident: Option<VisionResident>,
 }
 
 /// Move prompt rows a span left on `from` (layer `from_layer`'s workspace) to `to`'s
@@ -440,7 +463,7 @@ impl Backend {
         if budget >= 2 << 30 {
             output_capacity *= 2;
         }
-        let backend = Backend {
+        let mut backend = Backend {
             handle,
             ordinal,
             cache: HashMap::new(),
@@ -481,9 +504,14 @@ impl Backend {
             pending_host: Vec::new(),
             deferred: None,
             shape: shape::QWEN38,
+            ledger: ledger::Ledger::default(),
+            linked_sums: false,
+            vision_resident: None,
         };
         // SAFETY: a live handle, before any state or layer.
         check(unsafe { ffi::sd_kv_format(backend.handle, KvFormat::selected().row_bytes() as u32) })?;
+        // (the workspaces a device is made with are no model's weights)
+        backend.charge(ledger::WORK);
         Ok(backend)
     }
 
@@ -531,6 +559,9 @@ impl Backend {
             pending_host: Vec::new(),
             deferred: None,
             shape: shape::QWEN38,
+            ledger: ledger::Ledger::default(),
+            linked_sums: false,
+            vision_resident: None,
         }
     }
 
@@ -562,6 +593,14 @@ impl Backend {
 
     pub fn handle(&self) -> *mut c_void {
         self.handle
+    }
+
+    pub fn has_link_sums(&self) -> bool {
+        self.linked_sums
+    }
+
+    pub(crate) fn set_linked_sums(&mut self) {
+        self.linked_sums = true;
     }
 
     /// Allocated bytes and the enforced budget, workspace included.
@@ -624,11 +663,28 @@ impl Backend {
         Ok(value)
     }
 
+    /// Margin kept free beside VRAM allocations (expert pool / vision / prefill).
+    pub(crate) fn slot_margin(&self) -> u64 {
+        self.slot_margin
+    }
+
+    /// Release any cached resident vision weights before another allocation or pool rebuild.
+    /// Keeps ownership if `release_buffer` fails so the allocation is not leaked.
+    pub fn release_vision_resident(&mut self) -> Result<bool> {
+        let Some(buffer) = self.vision_resident.as_ref().map(|r| r.buffer) else {
+            return Ok(false);
+        };
+        self.release_buffer(buffer)?;
+        self.vision_resident = None;
+        Ok(true)
+    }
+
     /// Raise the budget to `budget` and grow the expert pool to what fits then: where it is, its experts kept (sd_expert_slots_grow), or else
     /// placed again with the experts that use it most (as after a K/V growth, [`Backend::grow_kv`]): GPU memory that other programs freed since
     /// the start, under `auto`. The slots before and after (a pool grown where it is holds no expert in the slots it gained until the next
     /// re-pick); a device with no slots placed, or in a long prompt's prefill, only takes the budget.
     pub fn raise_budget(&mut self, budget: u64) -> Result<(u64, u64)> {
+        self.release_vision_resident()?;
         let (before, (_, was)) = (self.slots()?.0, self.memory()?);
         // SAFETY: a live handle and plain values (both here and below).
         check(unsafe { ffi::sd_set_budget(self.handle, budget) })?;
@@ -665,6 +721,7 @@ impl Backend {
     /// changing the budget, retaining the fixed state and the staging space a pass needs.
     /// A refused allocation leaves the smaller budget in force and the pool retryable.
     pub fn resize_budget(&mut self, budget: u64) -> Result<(u64, u64)> {
+        self.release_vision_resident()?;
         let (used, previous) = self.budget_memory()?;
         if budget >= previous {
             return self.raise_budget(budget);
@@ -769,6 +826,12 @@ impl Backend {
         check(unsafe { ffi::sd_expansions_forget(self.handle) }).map(drop)
     }
 
+    /// Pause or resume keeping FP16 expansions in the expansion ring (paused while lent to expert slots).
+    pub fn pause_expansions(&self, paused: bool) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_expansions_pause(self.handle, i32::from(paused)) }).map(drop)
+    }
+
     pub fn configure_decode(&self, q8: bool) -> Result<()> {
         self.decode_options(q8, false)
     }
@@ -831,7 +894,10 @@ impl Backend {
                 if piece.at != 0 {
                     return Err(format!("Straydog part pieces do not fill {}", operand.key));
                 }
-                let (used, budget) = self.budget_memory()?;
+                let (mut used, mut budget) = self.budget_memory()?;
+                if used + size as u64 > budget && self.release_vision_resident()? {
+                    (used, budget) = self.budget_memory()?;
+                }
                 if used + size as u64 > budget {
                     return Err(format!("{} cannot fit in the Straydog VRAM budget", operand.key));
                 }
@@ -858,7 +924,10 @@ impl Backend {
             if quantized.len() != size {
                 return Err(format!("Straydog GPU weight size mismatch: {}", operand.key));
             }
-            let (used, budget) = self.budget_memory()?;
+            let (mut used, mut budget) = self.budget_memory()?;
+            if used + size as u64 > budget && self.release_vision_resident()? {
+                (used, budget) = self.budget_memory()?;
+            }
             if used + size as u64 > budget {
                 return Err(format!("{} cannot fit in the Straydog VRAM budget", operand.key));
             }
@@ -870,7 +939,7 @@ impl Backend {
         }
         let (decoded, quantized, narrowed);
         let (data, decode): (&[u8], Option<u32>) = match &operand.data {
-            Data::Bytes(bytes) => (bytes, None),
+            Data::Bytes(bytes) | Data::Inline(bytes) => (bytes, None),
             Data::Gather(_) | Data::QuantizeGather(..) => unreachable!(),
             Data::Decode(bytes, kind) | Data::Quantize(bytes, kind) if self.deferred.is_some() => (bytes, Some(*kind)),
             Data::Narrow(bytes) if self.deferred.is_some() => (bytes, Some(0)),
@@ -891,7 +960,10 @@ impl Backend {
         if decode.is_none() && data.len() != size {
             return Err(format!("Straydog GPU weight size mismatch: {}", operand.key));
         }
-        let (used, budget) = self.budget_memory()?;
+        let (mut used, mut budget) = self.budget_memory()?;
+        if used + size as u64 > budget && self.release_vision_resident()? {
+            (used, budget) = self.budget_memory()?;
+        }
         if used + size as u64 > budget {
             return Err(format!("{} cannot fit in the Straydog VRAM budget", operand.key));
         }
@@ -926,7 +998,10 @@ impl Backend {
         if placed != size as u64 || !fits {
             return Err(format!("Straydog part pieces do not fill {}", operand.key));
         }
-        let (used, budget) = self.budget_memory()?;
+        let (mut used, mut budget) = self.budget_memory()?;
+        if used + size as u64 > budget && self.release_vision_resident()? {
+            (used, budget) = self.budget_memory()?;
+        }
         if used + size as u64 > budget {
             return Err(format!("{} cannot fit in the Straydog VRAM budget", operand.key));
         }
@@ -1015,7 +1090,10 @@ impl Backend {
             let device = pointer(unsafe { ffi::sd_host_state(self.handle, rows * cols * 4) })?;
             Entry { pointer: device, kind: 0, rows, cols }
         } else {
-            let (used, budget) = self.budget_memory()?;
+            let (mut used, mut budget) = self.budget_memory()?;
+            if used + rows * cols * 4 > budget && self.release_vision_resident()? {
+                (used, budget) = self.budget_memory()?;
+            }
             if used + rows * cols * 4 > budget {
                 return Err(format!("{key} cannot fit in the Straydog VRAM budget"));
             }
@@ -1184,6 +1262,7 @@ impl Backend {
     /// Every layer's K/V to `capacity` positions, a sequence's `valid` kept (see `sd_kv_grow`), where the K/V is: in host memory or in VRAM. The
     /// slots give up the VRAM and take what is left after, so a K/V in VRAM takes its bytes from them for good, a host K/V's longer indexers only.
     pub fn grow_kv(&mut self, capacity: u64, valid: u64) -> Result<()> {
+        self.release_vision_resident()?;
         if kv_cache_retention_requested() && self.slot_stage > 0 && self.long_prefill.is_none() {
             let layers: Vec<u64> = self.states.keys()
                 .filter_map(|key| key.strip_prefix("@qsa:blk.")?.strip_suffix('.')?.parse().ok())
@@ -1399,6 +1478,9 @@ impl Drop for Backend {
         // (a vacant backend has no device to drain or destroy)
         if self.handle.is_null() {
             return;
+        }
+        if let Some(resident) = self.vision_resident.take() {
+            let _ = self.release_buffer(resident.buffer);
         }
         // Finish background slot copies before the host banks they read go away.
         // SAFETY: a live handle, destroyed once; page locks are released after the drain.

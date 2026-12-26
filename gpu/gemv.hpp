@@ -260,7 +260,9 @@ size_t gemv_q8_mixed_input(const Device& d, const FixedGemv& list, const float* 
         }
     }
     const size_t lds = vectors * words * 4;
-    if (!has_bf16 && vectors >= 5 && d.q8_stage && (d.q8_wmma || lds > 32768)) return 0;
+    // When INT8 WMMA is enabled for 5..16 vectors, split mixed lists (e.g. Qwen3.8 QSA Q6_K + BF16)
+    // so Q6_K/Q8_0/Q4_K/Q5_K/IQ4_XS run on gemv_q8_wmma while BF16 runs on the wide BF16 kernel.
+    if (vectors >= 5 && d.q8_stage && (d.q8_wmma || (!has_bf16 && lds > 32768))) return 0;
     return wide && lds <= gemv_q8_lds_limit ? lds : 0;
 }
 template<int V>

@@ -226,7 +226,7 @@ void written(Device& d, const void* pointer) {
 // forgotten (queued on one stream, a GEMM still reading one runs before the expansion that
 // overwrites it). Null when the device keeps none of this matrix.
 const __half* kept_expansion(Device& d, const Matrix& matrix) {
-    if (!d.expansions || d.gemm_checks) return nullptr;
+    if (!d.expansions || d.expansions_paused || d.gemm_checks) return nullptr;
     const size_t bytes = (matrix.rows * matrix.cols * 2 + 255) & ~size_t(255);
     if (bytes > d.expansions_bytes || !in_uploaded(d, matrix.data, matrix.rows * matrix.row_bytes)) return nullptr;
     for (const auto& kept : d.expanded_weights)

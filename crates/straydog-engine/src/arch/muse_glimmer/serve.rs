@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use serde_json::json;
 
-use super::dflash::{estimate_dflash_vram_bytes, find_dflash_gguf, find_dflash_gguf_in};
+use super::dflash::{
+    estimate_dflash_vram_bytes, estimate_dflash_vram_bytes_from_header, find_dflash_gguf, find_dflash_gguf_in,
+};
 use super::lora;
 use super::engine::{
     estimate_vram_bytes, kv_int8_enabled, tree_enabled, Engine, Settings as EngineSettings, Snapshot,
@@ -15,10 +17,13 @@ use super::engine::{
 use super::{Hparams, EOS, EOT, START};
 use crate::arch::checkpoints::{checkpoint_gib_env, checkpoint_slots, CheckpointSlots};
 pub use crate::arch::checkpoints::{CHECKPOINTS, CHECKPOINT_BYTES};
-use crate::arch::served::{self, DraftTree, Draw, Placed, Proposal, Session, Settings, RESERVE};
+use crate::arch::served::{
+    self, DraftTree, Draw, ParallelMode, Placed, Proposal, Session, Settings, SlotLayout,
+    MAX_AUTO_PARALLEL, MIN_SPLIT_CTX, RESERVE,
+};
 use crate::bundle;
 use crate::experts::{Contents, Counts};
-use crate::gpu::Backend;
+use crate::gpu::{ledger, Backend};
 use crate::muse_vision;
 use crate::pinned::Pinned;
 
@@ -52,6 +57,7 @@ pub struct Engines {
     hp: Hparams,
     batch: usize,
     kv_q8: bool,
+    half_gemm: bool,
     checkpoints: CheckpointSlots<Snapshot>,
     captured_pos: Option<usize>,
 }
@@ -114,6 +120,38 @@ impl served::Engines for Engines {
     fn reset(&mut self) {
         self.captured_pos = None;
         self.engine.reset();
+    }
+
+    fn total_slots(&self) -> usize {
+        self.engine.total_slots()
+    }
+
+    fn slot_layout(&self) -> SlotLayout {
+        self.engine.slot_layout()
+    }
+
+    fn slot_context(&self) -> usize {
+        self.engine.slot_context()
+    }
+
+    fn select_slot(&mut self, slot: usize) -> Result<(), String> {
+        self.engine.select_slot(slot)
+    }
+
+    fn reset_slot(&mut self, slot: usize) {
+        self.captured_pos = None;
+        self.engine.reset_slot(slot);
+    }
+
+    fn release_slot(&mut self, slot: usize) -> Result<(), String> {
+        self.captured_pos = None;
+        self.engine.reset_slot(slot);
+        Ok(())
+    }
+
+    fn set_combined_single(&mut self, combined: bool) -> Result<(), String> {
+        self.captured_pos = None;
+        self.engine.set_combined_single(combined)
     }
 
     fn verify_rows(&self) -> usize {
@@ -221,6 +259,66 @@ impl served::Engines for Engines {
         self.engine.rewind_verify_tree(path)
     }
 
+    fn supports_batch_decode(&self) -> bool {
+        self.engine.supports_e2_batch()
+    }
+
+    fn batch_max_total_rows(&self) -> usize {
+        self.engine.e2_max_total_rows()
+    }
+
+    fn forward_batch(
+        &mut self,
+        inputs: &[served::BatchForwardSlot<'_>],
+    ) -> Result<Vec<served::BatchForwardOutput>, String> {
+        let mapped: Vec<super::engine::BatchSlotInput<'_>> = inputs
+            .iter()
+            .map(|inp| super::engine::BatchSlotInput {
+                slot: inp.slot,
+                tokens: inp.tokens,
+                tree: inp.tree,
+                top_k: inp.top_k,
+            })
+            .collect();
+        let outs = self.engine.forward_batch(&mapped)?;
+        Ok(outs
+            .into_iter()
+            .map(|o| served::BatchForwardOutput {
+                slot: o.slot,
+                row_off: o.row_off,
+                rows: o.rows,
+                pos0: o.pos0,
+                read: match o.read {
+                    super::engine::BatchSlotRead::TopK { rows, totals } => {
+                        served::BatchReadPayload::TopK { rows, totals }
+                    }
+                    super::engine::BatchSlotRead::FullLogits(v) => served::BatchReadPayload::FullLogits(v),
+                },
+            })
+            .collect())
+    }
+
+    fn read_batch_logits_slice(&mut self, row_off: usize, rows: usize) -> Result<Vec<f32>, String> {
+        self.engine.read_batch_logits_slice(row_off, rows)
+    }
+
+    fn commit_batch_slot(
+        &mut self,
+        slot: usize,
+        row_off: usize,
+        rows_fed: usize,
+        pos0: usize,
+        path: &[usize],
+        accepted_tokens: &[u32],
+    ) -> Result<(), String> {
+        self.engine
+            .commit_batch_slot(slot, row_off, rows_fed, pos0, path, accepted_tokens)
+    }
+
+    fn sync_batch_slot(&mut self) {
+        self.engine.sync_dflash_slot();
+    }
+
     fn counts(&self) -> (u64, u64, u64) {
         (0, 0, 0)
     }
@@ -249,6 +347,10 @@ impl served::Engines for Engines {
         self.engine.gpus().collect()
     }
 
+    fn check_device_health(&mut self) -> Result<(), String> {
+        self.engine.check_device_health()
+    }
+
     fn settle(&mut self) -> Result<(), String> {
         Ok(())
     }
@@ -257,7 +359,13 @@ impl served::Engines for Engines {
         Ok(true)
     }
 
+    fn is_ram_pressured(&self) -> bool {
+        self.checkpoints.in_ram_pressure()
+    }
+
     fn tend_memory(&mut self) -> Result<(), String> {
+        let avail = crate::host::effective_available_bytes();
+        let _ = self.checkpoints.evict_under_ram_pressure(avail, Snapshot::bytes);
         Ok(())
     }
 
@@ -265,9 +373,43 @@ impl served::Engines for Engines {
         self.vision.is_some()
     }
 
-    fn encode_muse(&mut self, images: &[&muse_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
+    fn shown_layers(&self) -> serde_json::Value {
+        self.engine.shown_layers()
+    }
+
+    fn encode_vision(&mut self, images: &[served::VisionInput<'_>]) -> Result<Vec<Vec<f32>>, String> {
         let encoder = self.vision.as_ref().ok_or("Muse-Glimmer vision encoder (mmproj) is not loaded")?;
-        encoder.encode_all_on(self.engine.gpu0_mut(), images)
+        let prepared: Vec<&muse_vision::Prepared> = images
+            .iter()
+            .map(|img| match img {
+                served::VisionInput::Muse(p) => Ok(*p),
+                _ => Err("Muse-Glimmer vision encoder received incompatible image input".into()),
+            })
+            .collect::<Result<_, String>>()?;
+        encoder.encode_all_on(self.engine.gpu0_mut(), &prepared, self.half_gemm)
+    }
+
+    fn prefix_layout(&self, placement: &serde_json::Value) -> String {
+        let lora_key = placement["lora"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        format!(
+                            "{}@{}",
+                            item["sha256"].as_str().unwrap_or(""),
+                            item["strength"].as_f64().map(|s| s.to_bits()).unwrap_or(0)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        format!(
+            "muse-glimmer checkpoint 2 mode {} devices {} kv_q8 {} lora [{}]",
+            placement["mode"], placement["devices"], placement["kv_q8"], lora_key
+        )
     }
 
     fn set_images(&mut self, spans: Vec<(usize, Arc<Vec<f32>>)>) {
@@ -284,6 +426,22 @@ impl served::Engines for Engines {
 
     fn keep_checkpoint(&mut self, slot: Option<usize>) {
         self.checkpoints.set_kept(slot);
+    }
+
+    fn recent_turn_checkpoint(&mut self, slot: Option<usize>) {
+        self.checkpoints.set_recent_turn(slot);
+    }
+
+    fn pin_checkpoint(&mut self, slot: usize, pinned: bool) {
+        if pinned {
+            self.checkpoints.pin(slot);
+        } else {
+            self.checkpoints.unpin(slot);
+        }
+    }
+
+    fn can_accept_s2(&mut self, required: u64) -> bool {
+        self.checkpoints.can_accept_s2(required, crate::host::effective_available_bytes())
     }
 
     fn holds(&self, slot: usize) -> bool {
@@ -346,6 +504,57 @@ impl served::Engines for Engines {
     }
 }
 
+/// Pure Muse-Glimmer S1 slot planner (Design §3.2 & §3.3 (B)):
+/// - `Auto` ONLY permits Tier H1 (`IndependentFull`) up to `MAX_AUTO_PARALLEL` and NEVER selects `FixedSplit`.
+/// - Explicit `--parallel N` prefers H1 (`IndependentFull`), falling back to `FixedSplit` only when
+///   H1 does not fit, the model is full-resident (`!host_kv`), `slot_rows >= MIN_SPLIT_CTX`, and
+///   per-slot SWA/DFlash/Graph headroom fits in `spare_vram`.
+/// - All host-KV or host-FFN-spill configurations stay `Single`.
+pub(crate) fn plan_muse_parallel(
+    mode: ParallelMode,
+    context: usize,
+    is_resident: bool,
+    host_kv: bool,
+    spare_vram: u64,
+    one_slot_vram: u64,
+    split_extra_vram: u64,
+) -> (usize, SlotLayout, usize) {
+    if !is_resident || host_kv {
+        return (1, SlotLayout::Single, context);
+    }
+    let cap = match mode {
+        ParallelMode::Single => return (1, SlotLayout::Single, context),
+        ParallelMode::Auto => MAX_AUTO_PARALLEL,
+        ParallelMode::Fixed(n) if n <= 1 => return (1, SlotLayout::Single, context),
+        ParallelMode::Fixed(n) => n,
+    };
+    if one_slot_vram > 0 && spare_vram >= one_slot_vram {
+        let extra = (spare_vram / one_slot_vram) as usize;
+        let n = 1usize.saturating_add(extra).min(cap);
+        if n >= 2 {
+            return (n, SlotLayout::IndependentFull, context);
+        }
+    }
+    // `Auto` MUST NEVER choose `FixedSplit` (Design §3.2 P0-1).
+    if matches!(mode, ParallelMode::Auto) {
+        return (1, SlotLayout::Single, context);
+    }
+    let max_by_ctx = context / MIN_SPLIT_CTX;
+    let max_by_vram = if split_extra_vram > 0 {
+        1usize.saturating_add((spare_vram / split_extra_vram) as usize)
+    } else {
+        cap
+    };
+    let n = cap.min(max_by_ctx).min(max_by_vram);
+    if n >= 2 {
+        let slot_rows = (context / n) & !31;
+        if slot_rows >= MIN_SPLIT_CTX {
+            return (n, SlotLayout::FixedSplit, slot_rows);
+        }
+    }
+    (1, SlotLayout::Single, context)
+}
+
 fn pick_batch(settings: &Settings, min_budget: u64, context: usize) -> usize {
     let default_for_vram = if min_budget >= (28 << 30) {
         4096
@@ -362,22 +571,23 @@ fn pick_batch(settings: &Settings, min_budget: u64, context: usize) -> usize {
     }
 }
 
-fn scratch_bytes_for(hp: &Hparams, parts: usize, batch: usize, min_vram: u64) -> u64 {
+fn scratch_bytes_for(hp: &Hparams, parts: usize, batch: usize, min_vram: u64, half_gemm: bool) -> u64 {
     let ffn_share = (hp.ffn / parts.max(1)) as u64;
     let max_cols = ffn_share
         .max(hp.width as u64)
         .max(((hp.heads / parts.max(1)) * hp.head_dim) as u64);
-    let in_fp16 = batch as u64 * max_cols * 2;
+    let elem_bytes = if half_gemm { 2u64 } else { 4u64 };
+    let in_bytes = batch as u64 * max_cols * elem_bytes;
     if min_vram < (24 << 30) {
-        // Ensure staged FP16 input + GEMM weight tiles always fit even with an explicit `--batch-size`.
-        let min_need = in_fp16.saturating_add(16 << 20);
+        // Ensure staged input + GEMM weight tiles always fit even with an explicit `--batch-size`.
+        let min_need = in_bytes.saturating_add(16 << 20);
         let aligned = (min_need + (16 << 20) - 1) & !((16u64 << 20) - 1);
         return aligned.max(DEFAULT_SCRATCH_BYTES);
     }
-    // Keep the largest FFN matrix (`width x ffn_share` FP16) + staged FP16 input (`batch x ffn_share`)
+    // Keep the largest FFN matrix (`width x ffn_share`) + staged input (`batch x ffn_share`)
     // fitting in ONE single aligned BLAS GEMM tile without splitting.
-    let mat_fp16 = hp.width as u64 * ffn_share * 2;
-    let need = mat_fp16.saturating_add(in_fp16).saturating_add(16 << 20);
+    let mat_bytes = hp.width as u64 * ffn_share * elem_bytes;
+    let need = mat_bytes.saturating_add(in_bytes).saturating_add(16 << 20);
     let aligned = (need + (16 << 20) - 1) & !((16u64 << 20) - 1);
     aligned.max(176 << 20)
 }
@@ -410,17 +620,29 @@ pub fn place(
     let requested_batch = pick_batch(settings, min_vram, settings.context);
     let mut batch = requested_batch;
     let parts = settings.devices.len();
-    let dflash_path = if settings.drafts {
-        if let Some(explicit) = settings.drafter.as_deref() {
-            let found = find_dflash_gguf_in(explicit, Some(hp.width)).ok_or_else(|| {
-                format!("no compatible Muse-Glimmer DFlash2 GGUF found at {}", explicit.display())
-            })?;
-            Some(found)
-        } else {
-            find_dflash_gguf(root, &hp)
+    enum DflashOpened {
+        Pinned { pinned: Pinned, name: String },
+        Local(std::path::PathBuf),
+    }
+    let dflash_opened = if !settings.drafts {
+        None
+    } else if let Some(explicit) = settings.drafter.as_deref() {
+        let found = find_dflash_gguf_in(explicit, Some(hp.width)).ok_or_else(|| {
+            format!("no compatible Muse-Glimmer DFlash2 GGUF found at {}", explicit.display())
+        })?;
+        Some(DflashOpened::Local(found))
+    } else if !id.is_local() {
+        match bundle::dflash_gguf_in(root, id)? {
+            Some((source, path)) => {
+                let dir = path.parent().ok_or("Muse-Glimmer DFlash2 drafter has no directory")?;
+                let pinned = Pinned::open(dir, data_dir, &source.pins())
+                    .map_err(|e| format!("Muse-Glimmer DFlash2 drafter: {e}"))?;
+                Some(DflashOpened::Pinned { pinned, name: source.asset.name })
+            }
+            None => None,
         }
     } else {
-        None
+        find_dflash_gguf(root, &hp).map(DflashOpened::Local)
     };
     // (LoRA adapters are read whole here, once: the bytes their SHA-256 is of are the bytes attached)
     let adapters = settings
@@ -430,8 +652,12 @@ pub fn place(
         .collect::<Result<Vec<_>, String>>()?;
     let lora_vram: u64 = adapters.iter().map(|adapter| lora::device_bytes(adapter, parts)).sum();
     let usable_for = |b: usize| -> u64 {
-        let dflash_vram = match &dflash_path {
-            Some(p) => estimate_dflash_vram_bytes(p, parts, b.min(1024).max(MAX_VERIFY_ROWS)).unwrap_or(0),
+        let tap_cap = b.min(1024).max(MAX_VERIFY_ROWS);
+        let dflash_vram = match &dflash_opened {
+            Some(DflashOpened::Pinned { pinned, .. }) => {
+                estimate_dflash_vram_bytes_from_header(&pinned.header, parts, tap_cap).unwrap_or(0)
+            }
+            Some(DflashOpened::Local(p)) => estimate_dflash_vram_bytes(p, parts, tap_cap).unwrap_or(0),
             None => 0,
         };
         min_vram.saturating_sub(RESERVE).saturating_sub(dflash_vram).saturating_sub(lora_vram)
@@ -439,7 +665,7 @@ pub fn place(
     let mut usable_min = usable_for(batch);
 
     // 1. Check full-VRAM residency first.
-    let scratch_bytes = scratch_bytes_for(&hp, parts, batch, min_vram);
+    let scratch_bytes = scratch_bytes_for(&hp, parts, batch, min_vram, settings.half_gemm);
     let kv_q8 = kv_int8_enabled();
     let mut eng_settings = EngineSettings {
         context: settings.context,
@@ -453,25 +679,36 @@ pub fn place(
     };
     let (need_full, _) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
     if need_full > usable_min {
-        // 1b. If an explicit large `--batch-size` pushed a resident model over VRAM, step down the
-        //     prefill batch before spilling KV/FFN weights to host memory.
-        if eng_settings.batch > 2048 {
-            for smaller in [8192usize, 4096, 2048] {
-                if eng_settings.batch <= smaller {
-                    continue;
-                }
-                eng_settings.batch = smaller;
-                eng_settings.scratch_bytes = scratch_bytes_for(&hp, parts, smaller, min_vram);
-                usable_min = usable_for(smaller);
-                if estimate_vram_bytes(&hp, &files, &eng_settings, parts).0 <= usable_min {
-                    break;
-                }
+        // 1b. If a large prefill batch pushed a resident model over VRAM, try stepping down the
+        //     prefill batch to preserve full-VRAM residency. If full-VRAM still does not fit,
+        //     keep the original batch (capped at 2048 below before spilling) so host-staged
+        //     prefill neither wastes VRAM at 4096+ nor pays 4x extra PCIe passes at 256.
+        let mut trial = eng_settings.clone();
+        for smaller in [8192usize, 4096, 2048, 1024, 512, 256] {
+            if trial.batch <= smaller {
+                continue;
             }
-            batch = eng_settings.batch;
+            trial.batch = smaller;
+            trial.scratch_bytes = scratch_bytes_for(&hp, parts, smaller, min_vram, settings.half_gemm);
+            let trial_usable = usable_for(smaller);
+            if estimate_vram_bytes(&hp, &files, &trial, parts).0 <= trial_usable {
+                eng_settings = trial;
+                usable_min = trial_usable;
+                batch = smaller;
+                break;
+            }
         }
     }
     let (need_full, _) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
     if need_full > usable_min {
+        // 1c. Before spilling KV/FFN layers to host memory, cap batches above 2048 to 2048 so
+        //     28+ GiB GPUs do not trade ~1 GiB of extra scratch/ring VRAM for extra host-staged
+        //     FFN layers streamed on every decode step.
+        if eng_settings.batch > 2048 {
+            eng_settings.batch = 2048;
+            eng_settings.scratch_bytes = scratch_bytes_for(&hp, parts, 2048, min_vram, settings.half_gemm);
+            usable_min = usable_for(2048);
+        }
         // 2. Spill Full-attention KV cache to mapped pinned host memory first.
         eng_settings.host_kv = true;
         // 3. Spill trailing layers' dense FFN matrices into contiguous pinned host packs streamed via
@@ -491,7 +728,7 @@ pub fn place(
                 break;
             }
             eng_settings.batch = smaller;
-            eng_settings.scratch_bytes = scratch_bytes_for(&hp, parts, smaller, min_vram);
+            eng_settings.scratch_bytes = scratch_bytes_for(&hp, parts, smaller, min_vram, settings.half_gemm);
             usable_min = usable_for(smaller);
         }
         batch = eng_settings.batch;
@@ -527,21 +764,30 @@ pub fn place(
             "weights": attached.sites,
         }));
     }
+    engine.charge(ledger::WEIGHTS);
     let emit_override = (settings.draft_max > 0).then_some(settings.draft_max);
-    let dflash_info = if let Some(path) = &dflash_path {
-        match engine.attach_dflash_with(path, emit_override) {
+    let dflash_info = if let Some(opened) = &dflash_opened {
+        let (label, attach_res) = match opened {
+            DflashOpened::Pinned { pinned, name } => (
+                name.as_str(),
+                engine.attach_dflash_pinned_with(pinned, emit_override),
+            ),
+            DflashOpened::Local(path) => (
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("dflash.gguf"),
+                engine.attach_dflash_with(path, emit_override),
+            ),
+        };
+        match attach_res {
             Ok((bs, max_drafts)) => {
                 eprintln!(
                     "Straydog Muse-Glimmer: DFlash2 drafter attached from {} (block {}, max {} draft tokens)",
-                    path.file_name().and_then(|n| n.to_str()).unwrap_or("dflash.gguf"),
-                    bs,
-                    max_drafts
+                    label, bs, max_drafts
                 );
                 Some((bs, max_drafts))
             }
             Err(e) => {
-                if settings.drafter.is_some() {
-                    return Err(format!("failed to attach explicit DFlash2 drafter: {e}"));
+                if settings.drafter.is_some() || matches!(opened, DflashOpened::Pinned { .. }) {
+                    return Err(format!("failed to attach DFlash2 drafter: {e}"));
                 }
                 eprintln!("WARN Straydog Muse-Glimmer: skipping DFlash2 drafter ({e})");
                 None
@@ -552,42 +798,57 @@ pub fn place(
     };
     let load_seconds = load_started.elapsed().as_secs_f64();
 
-    let mmproj_path = match settings.mmproj.as_deref() {
-        Some(explicit) => Some(muse_vision::find_mmproj_in(explicit).ok_or_else(|| {
+    let vision_res: Option<(String, Result<muse_vision::Encoder, String>, bool)> = if let Some(explicit) = settings.mmproj.as_deref() {
+        let path = muse_vision::find_mmproj_in(explicit).ok_or_else(|| {
             format!("no compatible Muse-Glimmer vision projector (mmproj) found at {}", explicit.display())
-        })?),
-        None => muse_vision::find_mmproj(root),
+        })?;
+        let label = path.file_name().and_then(|n| n.to_str()).unwrap_or("mmproj.gguf").to_string();
+        Some((label, muse_vision::Encoder::open(&path), true))
+    } else if !id.is_local() {
+        match bundle::mmproj_in(root, id)? {
+            Some((source, path)) => {
+                let dir = path.parent().ok_or("Muse-Glimmer vision projector has no directory")?;
+                let pinned = Pinned::open(dir, data_dir, &source.pins())
+                    .map_err(|e| format!("Muse-Glimmer vision projector: {e}"))?;
+                Some((source.asset.name, muse_vision::Encoder::open_pinned(pinned), true))
+            }
+            None => None,
+        }
+    } else {
+        muse_vision::find_mmproj(root).map(|path| {
+            let label = path.file_name().and_then(|n| n.to_str()).unwrap_or("mmproj.gguf").to_string();
+            (label, muse_vision::Encoder::open(&path), false)
+        })
     };
-    let vision = match &mmproj_path {
-        Some(path) => match muse_vision::Encoder::open(path) {
-            Ok(mut enc) => {
-                let free0 = engine
-                    .gpu0_mut()
-                    .memory()
-                    .map(|(used, budget)| budget.saturating_sub(used))
-                    .unwrap_or(0);
-                let wbytes = enc.weight_bytes();
-                let resident_ok = free0 >= wbytes.saturating_add(4 << 30)
-                    && enc.preload_on(engine.gpu0_mut()).is_ok();
-                eprintln!(
-                    "Straydog Muse-Glimmer: vision projector attached from {} ({})",
-                    path.file_name().and_then(|n| n.to_str()).unwrap_or("mmproj.gguf"),
-                    if resident_ok {
-                        format!("{:.2} GiB VRAM resident", wbytes as f64 / (1u64 << 30) as f64)
-                    } else {
-                        "0 permanent VRAM, layer-streamed".to_string()
-                    }
-                );
-                Some(enc)
-            }
-            Err(e) => {
-                if settings.mmproj.is_some() {
-                    return Err(e);
+    let vision = match vision_res {
+        Some((label, Ok(mut enc), _)) => {
+            let free0 = engine
+                .gpu0_mut()
+                .memory()
+                .map(|(used, budget)| budget.saturating_sub(used))
+                .unwrap_or(0);
+            let wbytes = enc.weight_bytes();
+            let resident_ok = free0 >= wbytes.saturating_add(4 << 30)
+                && enc.preload_on(engine.gpu0_mut()).is_ok();
+            engine.charge(ledger::WEIGHTS);
+            eprintln!(
+                "Straydog Muse-Glimmer: vision projector attached from {} ({})",
+                label,
+                if resident_ok {
+                    format!("{:.2} GiB VRAM resident", wbytes as f64 / (1u64 << 30) as f64)
+                } else {
+                    "0 permanent VRAM, layer-streamed".to_string()
                 }
-                eprintln!("WARN Straydog Muse-Glimmer: skipping vision projector ({e})");
-                None
+            );
+            Some(enc)
+        }
+        Some((_, Err(e), strict)) => {
+            if strict {
+                return Err(e);
             }
-        },
+            eprintln!("WARN Straydog Muse-Glimmer: skipping vision projector ({e})");
+            None
+        }
         None => None,
     };
 
@@ -623,6 +884,45 @@ pub fn place(
     };
 
     let is_resident = eng_settings.host_ffn_layers == 0;
+    // Plan multi-slot S1 VRAM placement AFTER vision resident and FP16 expansion cache are already
+    // allocated so `N=1` residency is never degraded by even a single byte (Design §3.2).
+    if settings.parallel != ParallelMode::Single && is_resident && !eng_settings.host_kv {
+        let min_free = engine
+            .gpus()
+            .filter_map(|gpu| gpu.memory().ok().map(|(used, budget)| budget.saturating_sub(used)))
+            .min()
+            .unwrap_or(0);
+        // Reserve 512 MiB headroom on every GPU for driver/runtime scratch and graph instantiations.
+        let spare_vram = min_free.saturating_sub(512 << 20);
+        let one_slot_vram = engine.one_slot_vram_bytes();
+        let split_extra_vram = engine.fixed_split_extra_vram_bytes();
+        let (planned_slots, planned_layout, planned_slot_rows) = plan_muse_parallel(
+            settings.parallel,
+            settings.context,
+            is_resident,
+            eng_settings.host_kv,
+            spare_vram,
+            one_slot_vram,
+            split_extra_vram,
+        );
+        if planned_slots >= 2 {
+            match engine.configure_slots(planned_slots, planned_layout, planned_slot_rows) {
+                Ok(()) => {
+                    eprintln!(
+                        "Straydog Muse-Glimmer: S1 parallel {} slots ({}, slot_ctx={})",
+                        engine.total_slots(),
+                        engine.slot_layout().as_str(),
+                        engine.slot_context(),
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "WARN Straydog Muse-Glimmer: falling back to Single S1 slot ({err})"
+                    );
+                }
+            }
+        }
+    }
     let mode_label = match (parts > 1, is_resident, eng_settings.host_kv) {
         (true, true, false) => "tp-resident",
         (true, true, true) => "tp-resident-host-kv",
@@ -652,6 +952,9 @@ pub fn place(
         "layers": hp.layers,
         "swa_layers": hp.swa_layers(),
         "full_layers": hp.full_layers(),
+        "total_slots": engine.total_slots(),
+        "slot_layout": engine.slot_layout().as_str(),
+        "slot_context": engine.slot_context(),
     });
     if let Some((bs, max_drafts)) = dflash_info {
         placement["dflash2"] = json!({"block_size": bs, "max_drafts": max_drafts});
@@ -673,6 +976,7 @@ pub fn place(
             hp: hp.clone(),
             batch,
             kv_q8,
+            half_gemm: settings.half_gemm,
             checkpoints: CheckpointSlots::new(slots, ckpt_budget),
             captured_pos: None,
         },
@@ -741,14 +1045,17 @@ mod tests {
     fn scratch_bytes_scales_with_explicit_batch_on_small_vram() {
         let hp = sample_hp();
         // Default 1024 on 16 GiB keeps DEFAULT_SCRATCH_BYTES (64 MiB).
-        assert_eq!(scratch_bytes_for(&hp, 1, 1024, 16 << 30), DEFAULT_SCRATCH_BYTES);
+        assert_eq!(scratch_bytes_for(&hp, 1, 1024, 16 << 30, true), DEFAULT_SCRATCH_BYTES);
         // Explicit 2048 or 4096 on 16 GiB must hold staged FP16 input (`batch * ffn * 2`) + GEMM tiles.
-        let s2048 = scratch_bytes_for(&hp, 1, 2048, 16 << 30);
+        let s2048 = scratch_bytes_for(&hp, 1, 2048, 16 << 30, true);
         assert!(s2048 >= 2048u64 * hp.ffn as u64 * 2 + (16 << 20), "s2048={s2048}");
-        let s4096 = scratch_bytes_for(&hp, 1, 4096, 16 << 30);
+        let s4096 = scratch_bytes_for(&hp, 1, 4096, 16 << 30, true);
         assert!(s4096 >= 4096u64 * hp.ffn as u64 * 2 + (16 << 20), "s4096={s4096}");
+        // FP32 GEMM scales input bytes to 4 B/elem.
+        let s2048_f32 = scratch_bytes_for(&hp, 1, 2048, 16 << 30, false);
+        assert!(s2048_f32 >= 2048u64 * hp.ffn as u64 * 4 + (16 << 20), "s2048_f32={s2048_f32}");
         // 32 GiB keeps full single-tile GEMM budget unchanged.
-        let s32 = scratch_bytes_for(&hp, 2, 4096, 32 << 30);
+        let s32 = scratch_bytes_for(&hp, 2, 4096, 32 << 30, true);
         assert!(s32 >= 176 << 20);
     }
 
@@ -784,5 +1091,53 @@ mod tests {
         // Missing token cleanly disables root checkpointing instead of guessing IDs.
         let empty = ModelHeader { metadata: BTreeMap::new(), ..header };
         assert!(muse_root_end(&empty).is_empty());
+    }
+
+    #[test]
+    fn plan_muse_parallel_respects_auto_no_fixed_split_and_vram_budget() {
+        let ctx = 262_144;
+        let one_slot = 2u64 << 30;
+        let split_extra = 256u64 << 20;
+
+        // Single mode stays Single regardless of abundant VRAM.
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Single, ctx, true, false, 16 << 30, one_slot, split_extra),
+            (1, SlotLayout::Single, ctx)
+        );
+        // Host-KV or host-FFN spill always stays Single.
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Auto, ctx, true, true, 16 << 30, one_slot, split_extra),
+            (1, SlotLayout::Single, ctx)
+        );
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Fixed(2), ctx, false, false, 16 << 30, one_slot, split_extra),
+            (1, SlotLayout::Single, ctx)
+        );
+        // Auto selects H1 IndependentFull capped at MAX_AUTO_PARALLEL when full slot fits.
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Auto, ctx, true, false, 10 << 30, one_slot, split_extra),
+            (MAX_AUTO_PARALLEL, SlotLayout::IndependentFull, ctx)
+        );
+        // Auto MUST NEVER choose FixedSplit when spare VRAM is below one full slot (e.g. after
+        // vision resident + FP16 expansion cache leave 1 GiB spare).
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Auto, ctx, true, false, 1 << 30, one_slot, split_extra),
+            (1, SlotLayout::Single, ctx)
+        );
+        // Explicit --parallel 2 chooses FixedSplit when H1 doesn't fit but context/2 >= 32,768.
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Fixed(2), ctx, true, false, 1 << 30, one_slot, split_extra),
+            (2, SlotLayout::FixedSplit, 131_072)
+        );
+        // Explicit --parallel 4 with 65,536 context clamps to 2 (MIN_SPLIT_CTX = 32,768).
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Fixed(4), 65_536, true, false, 1 << 30, one_slot, split_extra),
+            (2, SlotLayout::FixedSplit, 32_768)
+        );
+        // Explicit --parallel 2 with 32,768 context cannot split (32,768 / 2 < MIN_SPLIT_CTX).
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Fixed(2), 32_768, true, false, 1 << 30, one_slot, split_extra),
+            (1, SlotLayout::Single, 32_768)
+        );
     }
 }

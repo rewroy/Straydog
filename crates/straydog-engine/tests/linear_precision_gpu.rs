@@ -207,7 +207,11 @@ fn cast_checks_detect_finite_input_overflow() {
     gpu.linear_gemm(&weights, 0, 2, 256, 0, input.base(), 0, steps as u64, output.base(), 0, &scratch, true).unwrap();
     let counts = gpu.gemm_checks().unwrap();
     assert_eq!(counts[0], 0, "the source value was finite");
-    assert_eq!(counts[1], 1);
+    assert_eq!(counts[1], 0, "the cast saturates: its FP16 value is finite");
     assert_eq!(counts[2], 1, "one finite activation overflows FP16");
     assert_eq!(counts[4], 0, "finite weights");
+    // (the row of the overflow: FP16's largest value and 255 ones, each by 0.25)
+    let sums = read(&mut gpu, &output, steps * 2);
+    assert_eq!(sums[..2], [0.25 * (65_504.0 + 255.0); 2], "the GEMM reads the saturated value");
+    assert!(sums[2..].iter().all(|&sum| sum == 64.0), "the other rows are as they were");
 }

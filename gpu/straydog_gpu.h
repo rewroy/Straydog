@@ -60,6 +60,8 @@ int sd_expansions(void* handle, uint64_t bytes);
 int sd_expansions_at(void* handle, void* pointer, uint64_t bytes);
 /* Forget every kept expansion: the ring's bytes are another's until the next prompt pass expands into it again. */
 int sd_expansions_forget(void* handle);
+/* Temporarily disable (paused != 0) or re-enable (paused == 0) using the expansion ring while its buffer is lent out. */
+int sd_expansions_pause(void* handle, int paused);
 int sd_write(void* handle, void* pointer, const void* data, uint64_t bytes);
 void* sd_filler_create(void* handle);
 void sd_filler_destroy(void* filler);
@@ -105,6 +107,12 @@ int sd_hybrid_wait_check(void* handle);
 int sd_hybrid_route_check(void* handle, const void* router, int router_kind, const void* gate, int gate_kind, uint64_t experts, uint64_t rows,
                           const float* input, uint32_t repeats, uint32_t assist, int* fused, float* scores, int32_t* selected,
                           float* probabilities, float* exported);
+int sd_hybrid_route_check_bias(void* handle, const void* router, int router_kind, const void* gate, int gate_kind, uint64_t experts, uint64_t rows,
+                               const float* input, uint32_t repeats, uint32_t assist, const float* router_bias, int* fused, float* scores,
+                               int32_t* selected, float* probabilities, float* exported);
+int sd_hybrid_route_check_mask(void* handle, const void* router, int router_kind, const void* gate, int gate_kind, uint64_t experts, uint64_t rows,
+                               const float* input, uint32_t repeats, uint32_t assist, const float* router_bias, const uint8_t* active_mask,
+                               int* fused, float* scores, int32_t* selected, float* probabilities, float* exported);
 /* Development, one-off (tests/resident_cost.rs): what the decode gate and up launch of a partially resident layer costs on CUDA, run with the engine's own
    kernels on a plan formed by hand over synthetic bytes. The modes, `selected`, `slot_of` and the 32 `out` doubles are described at the function in
    kernels.cpp; HIP has none. */
@@ -687,9 +695,11 @@ int sd_hybrid_usage(void* handle, uint64_t restore);
 // top: each row's `top` (at most 64) greatest logits into best (top values, then top token indices as int32 bits), most likely first.
 // input null: the rows of layer `layer`'s decoder workspace, handed back in `rows`.
 int sd_output_head(void* handle, void* const* pointers, const int* kinds, uint64_t steps, uint64_t vocabulary, const float* input, int32_t* tokens, float* logits, float* confidence, uint64_t top, float* best, uint64_t layer, float* rows);
+int sd_output_head_z(void* handle, void* const* pointers, const int* kinds, uint64_t steps, uint64_t vocabulary, const float* input, int32_t* tokens, uint64_t top, float* best, float inv_temp, float* z_out, uint64_t layer, float* rows);
 // peer_hc (or null): the head's three HyperConnection operands on the peer, the rows those of a layer in parts (input null): the peer mixes the
 // rows it holds itself for its half of the head instead of waiting for this device's.
 int sd_output_head_split(void* handle, void* const* pointers, const int* kinds, uint64_t steps, uint64_t vocabulary, uint64_t split, void* peer_head, const float* input, int32_t* tokens, float* logits, float* confidence, uint64_t top, float* best, uint64_t layer, float* rows, void* const* peer_hc);
+int sd_output_head_split_z(void* handle, void* const* pointers, const int* kinds, uint64_t steps, uint64_t vocabulary, uint64_t split, void* peer_head, const float* input, int32_t* tokens, uint64_t top, float* best, float inv_temp, float* z_out, uint64_t layer, float* rows, void* const* peer_hc);
 // A decode row's head: the four head operands (the HyperConnection's norm, down and up, and the vocabulary matrix), the row of 4 x hidden and the
 // `vocabulary` logits, in one wait; an error where one is not finite. `logits` has room for vocabulary + 64 floats (the device's verdicts follow them).
 int sd_decode_head(void* handle, void* const* pointers, const int* kinds, uint64_t vocabulary, const float* input, float* logits);
@@ -752,6 +762,10 @@ int sd_hybrid_route_floor(void* handle, float floor);
 /* Whether a prompt batch's experts beyond the slots with the fewest rows go to the CPU (on by default; prompt_cpu_share). */
 int sd_hybrid_prompt_share(void* handle, int on);
 void* sd_hybrid_moe_create(void* handle, void* const* pointers, const int* kinds, const int* routed_kinds, uint64_t experts, const uint8_t* const* host, void* workspace, uint64_t capacity);
+/* Attach (or clear with NULL `bias`) a per-expert F32 selection-only router bias to a resident or hybrid MoE plan. */
+int sd_moe_router_bias(void* handle, void* plan, const void* bias, uint64_t experts);
+/* Attach (or clear with NULL `mask_dev`) a per-expert uint8 hard-exclusion active mask (1 = active, 0 = pruned) to a MoE plan. */
+int sd_moe_active_mask(void* handle, void* plan, const void* mask_dev, const uint8_t* mask_host, uint64_t experts);
 /* `mirror` is 0 to start without the page-locked staging mirror. Layer order gathers through that mirror, so it stays off. */
 int sd_expert_slots(void* handle, uint64_t cache, uint64_t stage, uint64_t slot_bytes, int mirror);
 /* A K/V growth takes the VRAM of the expert slots for its longer indexers (release) and gives back what is left (restore, `cache` slots). */
@@ -828,6 +842,8 @@ int sd_hybrid_prompt_cpu(void* handle, uint64_t* routes);
 int sd_hybrid_gpu_timing(void* handle, uint64_t* layer_ns, uint64_t* experts_ns);
 /* Warm start: a partially resident layer's decode and verification rows routed to each of its experts since the last clear, to the device (the expert held a slot) then to the host, into `out` (room for `room` values); the experts counted (0: a plan of another kind, -1: failure); `clear` zeroes them after. */
 int sd_hybrid_routes(void* handle, void* plan, uint32_t* out, uint64_t room, int clear);
+/* Where a partially resident layer's experts are: 1 in a slot, 2 on its way into one, 0 on the host alone, into `out` (room for `room` values); the experts written (0: a plan of another kind, -1: failure). Reads the host's table alone: the GPU is not waited for. */
+int sd_hybrid_places(void* handle, void* plan, uint8_t* out, uint64_t room);
 /* The layer's experts' scores set from `rates`, the routes a token to each of `experts`, as the moving average they come to at that rate. */
 int sd_hybrid_seed(void* handle, void* plan, const double* rates, uint64_t experts);
 /* One bounded refresh of the expert slots by those scores, never waiting for its copies: the swaps still on their way after it (0: none wanted), the pool's size and its occupation. */
@@ -1061,6 +1077,9 @@ int sd_dflash2_draft(void* handle, uint64_t start_pos, uint64_t block_size, cons
                      float* hidden_proj_out, float* hidden_out);
 int sd_dflash2_head(void* handle, const void* head_weight, int head_kind, uint64_t vocabulary, uint64_t split,
                     void* peer_head, uint64_t rows, unsigned int top_count, float* best_out, float* hidden_proj_out);
+int sd_dflash2_ring_info(void* handle, uint64_t* ring_begin, uint64_t* ring_end, uint64_t* bytes_out);
+int sd_dflash2_save_ring(void* handle, void* dst, uint64_t bytes, uint64_t* ring_begin, uint64_t* ring_end);
+int sd_dflash2_restore_ring(void* handle, const void* src, uint64_t bytes, uint64_t ring_begin, uint64_t ring_end);
 
 /* Inkling-2-Mini (inkling2_loop): a device's weights, by pointer, and a pass of token rows. A matrix's rows are its outputs, its
  * cols its inputs, kind its GGML type; the routed experts are experts x rows x cols. */

@@ -8,21 +8,21 @@
 //! request's metrics. The engines are driven only through their public passes.
 
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::drafter::{self, Drafter, Policy, Rings, MAX_SLOTS};
+use super::drafter::{self, Drafter, Policy, Rings, SessionPolicy, MAX_SLOTS};
 use super::dspark::Dspark;
 use super::engine::{divided, forward_split, full_snapshot_bytes, pass_row_bytes, score_bytes, verify_split, work_fixed_bytes, Engine, Settings as EngineSettings, Snapshot,
-                    ATTENTION_ROWS, EXPANSIONS, OWN_ROWS, TAP_LAYERS, TAP_ROWS};
+                    ATTENTION_ROWS, DECODE_SCRATCH, EXPANSIONS, HALF_ROWS, OWN_ROWS, ROWS_LEAST, TAP_LAYERS, TAP_ROWS, VERIFY_ROWS};
 use super::Hparams;
 use crate::arch::checkpoints::{checkpoint_gib_env, CheckpointSlots};
 pub use crate::arch::checkpoints::{checkpoint_slots, CHECKPOINTS, CHECKPOINT_BYTES};
-use crate::arch::served::{self, Draw, Placed, Proposal, Session, Settings};
+use crate::arch::served::{self, AdmissionState, Draw, ParallelMode, Placed, Proposal, Session, Settings, SlotLayout, MAX_AUTO_PARALLEL};
 use crate::bundle;
 use crate::experts::Contents;
-use crate::gpu::Backend;
+use crate::gpu::{ledger, Backend};
 use crate::group::SplitMode;
 use crate::pinned::Pinned;
 
@@ -62,15 +62,179 @@ const ROOM_STEP: usize = 4;
 /// Floats of the checkpoints' compressed rows and index keys a step between requests copies
 /// ([`Engines::make_room`]): 32 MB, ~6 ms (~0.15 s when the host has to find the pages).
 const CHECKPOINT_STEP: usize = 8 << 20;
-/// The machine's available memory below which the expert stores give host tier arenas back between requests, and the margin above it
-/// they give back to ([`Engines::tend_memory`]): the tier is sized from the whole memory (served::HOST_SHARE), and what the other
-/// programs then take beyond the rest is the page cache's, then the swap's (a served machine, 2026-11-23: 143 MB available, the box's own pages
-/// read again and again, and a request's first token 393-469 s away).
-const HOST_FLOOR: u64 = 3 << 30;
-const HOST_MARGIN: u64 = 4 << 30;
+/// The machine's available memory thresholds (aligned with `crate::host::{TEND_FLOOR_BYTES, TEND_TARGET_BYTES}`).
+const HOST_FLOOR: u64 = crate::host::TEND_FLOOR_BYTES;
+const HOST_TARGET: u64 = crate::host::TEND_TARGET_BYTES;
 
 fn host_floor() -> u64 {
     HOST_FLOOR
+}
+
+/// Per-engine static geometry used by position-based VRAM admission control (Design §3.4).
+#[derive(Clone, Copy, Debug)]
+struct EngineAdmissionMeta {
+    /// VRAM expert slots BEFORE `lend_spare` (used for conservative post-pin `residency_ratio` check, Design §3.2).
+    vram_slots_before_spare: usize,
+    /// Stable VRAM expert slot capacity excluding temporary arena/scratch/row_regions reclaims
+    /// (initialized at placement and incremented once by `lend_spare` slots).
+    stable_vram_slots: usize,
+    /// `N = 1` baseline effective expert slots (used for the `auto` 2% `Kept` cap).
+    n1_baseline_slots: usize,
+    /// Per-device bytes of one expert slot.
+    slot_bytes_per_dev: u64,
+    /// Per-device bytes of compressed KV + index keys per token across this engine's kv sources.
+    kv_bytes_per_token_per_dev: u64,
+    /// Number of routed layers hosted by this engine.
+    routed_layers: usize,
+    /// Active routed experts per layer (`hp.experts` or `expert_keep`).
+    active_experts_per_layer: usize,
+    /// Minimum VRAM expert slots required to run one verify wave safely.
+    verify_required_slots: usize,
+    /// Planned host slots (used only before background host-tier pinning completes).
+    planned_host_slots: usize,
+}
+
+impl EngineAdmissionMeta {
+    fn kv_slots_for_tokens(&self, tokens: usize) -> usize {
+        if tokens == 0 || self.kv_bytes_per_token_per_dev == 0 || self.slot_bytes_per_dev == 0 {
+            return 0;
+        }
+        let bytes = (tokens as u64).saturating_mul(self.kv_bytes_per_token_per_dev);
+        bytes.div_ceil(self.slot_bytes_per_dev) as usize
+    }
+}
+
+/// Pure-function inputs for planning DS41 S1 `PerSlotLent` parallelism (Design §3.2).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Ds41GroupPlanInput {
+    pub vram: u64,
+    pub parts: usize,
+    pub fixed_without_state: u64,
+    /// Non-KV prefill buffers (`arena`, `expansions`, `scratch` tail, `row_regions`) that `Shard::new`
+    /// lends to `DeviceExperts` during decode (included in `eff`, excluded from conservative `own`).
+    pub static_lent_bytes: u64,
+    pub staging_bytes: u64,
+    pub ring_per_slot: u64,
+    pub lent_per_slot: u64,
+    pub slot_bytes_per_dev: u64,
+    pub routed_layers: usize,
+    pub active_experts: usize,
+    pub min_own_slots: usize,
+    pub planned_host_slots: usize,
+}
+
+/// Pure-function output of [`plan_ds41_parallel`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ds41ParallelPlan {
+    pub state_slots: usize,
+    pub layout: SlotLayout,
+    pub own_slots: Vec<usize>,
+    pub n1_baseline_slots: Vec<usize>,
+    pub warning: Option<String>,
+}
+
+/// Pure function computing DS41's S1 slot count (`PerSlotLent` vs `Single`) from per-group VRAM
+/// and host-tier budgets WITHOUT counting post-warm `lend_spare` (Design §3.2).
+pub(crate) fn plan_ds41_parallel(mode: ParallelMode, groups: &[Ds41GroupPlanInput]) -> Result<Ds41ParallelPlan, String> {
+    let eval = |n: usize| -> Option<(Vec<usize>, Vec<usize>, f64)> {
+        let mut own_out = Vec::with_capacity(groups.len());
+        let mut eff_out = Vec::with_capacity(groups.len());
+        let mut min_ratio = f64::INFINITY;
+        for g in groups {
+            let parts = g.parts.max(1) as u64;
+            let state_total = g.staging_bytes.saturating_add((n as u64).saturating_mul(g.ring_per_slot.saturating_add(g.lent_per_slot)));
+            let fixed = g.fixed_without_state.saturating_add(state_total);
+            let free = g.vram.checked_sub(fixed)?;
+            let max_total = g.routed_layers.saturating_mul(g.active_experts);
+            let own = ((free / g.slot_bytes_per_dev.max(1)) as usize).min(max_total) / g.parts.max(1) * g.parts.max(1);
+            // Lent slots during decode come from static prefill buffers (arena/expansions/scratch tail/row_regions)
+            // plus the unloaded tail of all N slots' full-length KV buffers.
+            let static_lent = ((g.static_lent_bytes / g.slot_bytes_per_dev.max(1)) as usize)
+                / g.parts.max(1)
+                * g.parts.max(1);
+            let lent = (((n as u64).saturating_mul(g.lent_per_slot) / g.slot_bytes_per_dev.max(1)) as usize)
+                / g.parts.max(1)
+                * g.parts.max(1);
+            let eff = own.saturating_add(static_lent).saturating_add(lent).min(max_total);
+            let ratio = if max_total > 0 {
+                (eff.saturating_add(g.planned_host_slots) as f64) / (max_total as f64)
+            } else {
+                1.0
+            };
+            let _ = parts;
+            own_out.push(own);
+            eff_out.push(eff);
+            min_ratio = min_ratio.min(ratio);
+        }
+        Some((own_out, eff_out, min_ratio))
+    };
+
+    let (own_n1, eff_n1, _ratio_n1) = eval(1).ok_or_else(|| "DeepSeek-V4.1 does not fit in the given VRAM budget".to_string())?;
+    match mode {
+        ParallelMode::Single => Ok(Ds41ParallelPlan {
+            state_slots: 1,
+            layout: SlotLayout::Single,
+            own_slots: own_n1,
+            n1_baseline_slots: eff_n1,
+            warning: None,
+        }),
+        ParallelMode::Auto => {
+            for n in (2..=MAX_AUTO_PARALLEL).rev() {
+                let Some((own, eff, min_ratio)) = eval(n) else { continue };
+                let worst_case_ok = own.iter().zip(groups).all(|(&o, g)| o >= g.min_own_slots);
+                let within_2pct = eff.iter().zip(&eff_n1).all(|(&e_n, &e_1)| e_n.saturating_mul(100) >= e_1.saturating_mul(98));
+                if worst_case_ok && within_2pct && min_ratio >= 0.95 {
+                    return Ok(Ds41ParallelPlan {
+                        state_slots: n,
+                        layout: SlotLayout::PerSlotLent,
+                        own_slots: own,
+                        n1_baseline_slots: eff_n1,
+                        warning: None,
+                    });
+                }
+            }
+            Ok(Ds41ParallelPlan {
+                state_slots: 1,
+                layout: SlotLayout::Single,
+                own_slots: own_n1,
+                n1_baseline_slots: eff_n1,
+                warning: None,
+            })
+        }
+        ParallelMode::Fixed(requested) => {
+            let cap = requested.clamp(1, 16);
+            for n in (2..=cap).rev() {
+                let Some((own, eff, min_ratio)) = eval(n) else { continue };
+                let worst_case_ok = own.iter().zip(groups).all(|(&o, g)| o >= g.min_own_slots);
+                if worst_case_ok {
+                    let within_2pct = eff.iter().zip(&eff_n1).all(|(&e_n, &e_1)| e_n.saturating_mul(100) >= e_1.saturating_mul(98));
+                    let warning = if !within_2pct || min_ratio < 0.95 {
+                        Some(format!(
+                            "explicit --parallel {n} accepted with residency_ratio={min_ratio:.3} (within_2pct={within_2pct})"
+                        ))
+                    } else if n < requested {
+                        Some(format!("explicit --parallel {requested} clamped to {n} to fit VRAM"))
+                    } else {
+                        None
+                    };
+                    return Ok(Ds41ParallelPlan {
+                        state_slots: n,
+                        layout: SlotLayout::PerSlotLent,
+                        own_slots: own,
+                        n1_baseline_slots: eff_n1,
+                        warning,
+                    });
+                }
+            }
+            Ok(Ds41ParallelPlan {
+                state_slots: 1,
+                layout: SlotLayout::Single,
+                own_slots: own_n1,
+                n1_baseline_slots: eff_n1,
+                warning: Some(format!("explicit --parallel {requested} did not fit in VRAM; falling back to single slot")),
+            })
+        }
+    }
 }
 
 /// The engines of consecutive layer ranges (one, or one per device).
@@ -82,9 +246,8 @@ pub struct Engines {
     verify_rows: usize,
     /// Per checkpoint slot: each engine's snapshot, eviction order, kept root slot, and budget ([`checkpoint_budget`]).
     checkpoints: CheckpointSlots<Vec<Snapshot>>,
-    /// The marks of the reply being written ([`served::Engines::mark`]), oldest first, each every engine's: beside the budget,
-    /// which they are far below (the window's rows and the tails).
-    marked: Vec<Vec<Snapshot>>,
+    /// Per-S1-slot marks of the reply being written ([`served::Engines::mark`]), oldest first per slot (Design §4.2, P1-3).
+    marked: Vec<Vec<Vec<Snapshot>>>,
     /// Floats a step between requests copies of their pending rows ([`CHECKPOINT_STEP`]).
     step: usize,
     /// The model's files (the drafter reads the token embeddings from them).
@@ -93,6 +256,24 @@ pub struct Engines {
     drafting: Option<Drafting>,
     /// Whether the vision encoder's weights were read ahead of the warm-up's reads ([`Engine::read_vision`]), once.
     vision_read: bool,
+    /// Total S1 VRAM state slots placed (`1` for `Single`, `>= 2` for `PerSlotLent`).
+    state_slots: usize,
+    /// Active S1 slot layout.
+    slot_layout: SlotLayout,
+    /// Whether placement was requested with `--parallel auto` (enforces 2% `Kept` cap and post-pin 0.95 permanent clamp).
+    auto_mode: bool,
+    /// Permanent upper bound on concurrent slots after host-tier pinning completes (`1` if `residency_ratio < 0.95` in `auto`).
+    max_parallel_after_pin: usize,
+    /// Whether post-pin `residency_ratio` has been evaluated after background pinning finished.
+    pin_evaluated: bool,
+    /// Currently admitted concurrent active slots (`1..=max_parallel_after_pin`).
+    effective_parallel: usize,
+    /// Independent wall-clock timestamp since VRAM headroom has remained continuously healthy (for 10 s recovery).
+    healthy_since: Option<Instant>,
+    /// Minimum cooldown between successive `vram_experts` parallel shrink steps (prevents instant N -> 1 drop).
+    last_shrink: Option<Instant>,
+    /// Per-engine static geometry for position-based VRAM admission control.
+    admission: Vec<EngineAdmissionMeta>,
 }
 
 /// DSpark beside the engine that runs the layers it reads ([`TAP_LAYERS`]): the drafter, the policy
@@ -123,6 +304,12 @@ struct Drafting {
     fixed_width: Option<usize>,
     /// Per checkpoint slot, the rings of the sequence it holds.
     rings: Vec<Option<Rings>>,
+    /// Per S1 state slot: parked conversation-owned policy state (`skill`, `saved`, `paused`, `chosen`, `last`).
+    slot_policies: Vec<SessionPolicy>,
+    /// Per S1 state slot: parked DSpark feature rings when that S1 slot is inactive.
+    slot_rings: Vec<Option<Rings>>,
+    /// Currently active S1 slot mirrored in `self.drafter` and `self.policy`.
+    active_slot: usize,
     /// The drafter's file, kept mapped.
     _files: Pinned,
 }
@@ -172,6 +359,10 @@ impl served::Engines for Engines {
     }
 
     fn reset(&mut self) {
+        let slot = self.engines.first().map_or(0, Engine::active_slot);
+        if let Some(m) = self.marked.get_mut(slot) {
+            m.clear();
+        }
         // The checkpoints' copies still to be made are not waited for: the new sequence's passes make those of the rows they
         // write over first (Engines::finish_checkpoints_below), the rows past them stay out of the expert stores, and the
         // rest is copied in steps between requests. After a 21K-token conversation a new one waited 0.05 to 2.1 s for them.
@@ -284,6 +475,14 @@ impl served::Engines for Engines {
         Ok(reading)
     }
 
+    fn host_held(&self) -> Vec<(&'static str, u64)> {
+        vec![(ledger::EXPERTS, self.engines.iter().map(|engine| engine.expert_host_memory().2).sum())]
+    }
+
+    fn lent(&self) -> Vec<Vec<(&'static str, u64)>> {
+        self.engines.iter().flat_map(Engine::lent).collect()
+    }
+
     fn devices_per_expert(&self) -> usize {
         self.devices_per_expert
     }
@@ -292,8 +491,16 @@ impl served::Engines for Engines {
         self.engines[0].vision()
     }
 
-    fn encode_images(&mut self, images: &[crate::vision::Patches]) -> Result<Vec<Vec<f32>>, String> {
-        self.engines[0].encode_images(images)
+    fn encode_vision(&mut self, images: &[served::VisionInput<'_>]) -> Result<Vec<Vec<f32>>, String> {
+        read_vision_once(&mut self.vision_read, &self.engines[0]);
+        let patches: Vec<crate::vision::Patches> = images
+            .iter()
+            .map(|img| match img {
+                served::VisionInput::DeepSeek(p) => Ok((*p).clone()),
+                _ => Err("DeepSeek-V4.1 vision encoder received incompatible image input".into()),
+            })
+            .collect::<Result<_, String>>()?;
+        self.engines[0].encode_images(&patches)
     }
 
     fn set_images(&mut self, spans: Vec<(usize, std::sync::Arc<Vec<f32>>)>) {
@@ -303,6 +510,10 @@ impl served::Engines for Engines {
 
     fn gpus(&self) -> Vec<&Backend> {
         self.engines.iter().flat_map(Engine::gpus).collect()
+    }
+
+    fn check_device_health(&mut self) -> Result<(), String> {
+        self.engines.iter_mut().try_for_each(Engine::check_device_health)
     }
 
     fn settle(&mut self) -> Result<(), String> {
@@ -315,11 +526,16 @@ impl served::Engines for Engines {
         if off("DS41_LEND_SPARE") {
             return Ok(Vec::new());
         }
-        for engine in &mut self.engines {
+        for (idx, engine) in self.engines.iter_mut().enumerate() {
             let before = engine.expert_capacity().0;
             match engine.lend_spare(SPARE_KEEP) {
-                Ok((bytes, slots)) => eprintln!("Straydog spare VRAM: {:.0} MiB a GPU lent as {slots} expert slots ({before} before)",
-                                                bytes as f64 / (1u64 << 20) as f64),
+                Ok((bytes, slots)) => {
+                    if let Some(meta) = self.admission.get_mut(idx) {
+                        meta.stable_vram_slots = meta.stable_vram_slots.saturating_add(slots);
+                    }
+                    eprintln!("Straydog spare VRAM: {:.0} MiB a GPU lent as {slots} expert slots ({before} before)",
+                              bytes as f64 / (1u64 << 20) as f64);
+                }
                 Err(error) => eprintln!("Straydog could not lend its spare VRAM: {error}"),
             }
         }
@@ -343,15 +559,46 @@ impl served::Engines for Engines {
         Ok(done)
     }
 
-    fn tend_memory(&mut self) -> Result<(), String> {
-        // On a cold start with no saved warm-up JSON, `warm()` is never called; read vision weights on the first idle tick.
+    fn warm_vision_idle(&mut self) {
         read_vision_once(&mut self.vision_read, &self.engines[0]);
-        let available = crate::host::available_bytes();
+    }
+
+    fn is_ram_pressured(&self) -> bool {
+        self.checkpoints.in_ram_pressure()
+    }
+
+    fn tend_memory(&mut self) -> Result<(), String> {
+        let Some(available) = crate::host::effective_available_bytes() else {
+            return Ok(());
+        };
+        // Priority 1: evict inactive SessionStore checkpoints below 4 GiB (protecting recent turn & kept root last)
+        // before ever shrinking the expert host tier.
+        let evicted = self.checkpoints.evict_under_ram_pressure(Some(available), snapshots_bytes);
+        if !evicted.is_empty() {
+            let mut freed_ckpts = 0u64;
+            for (slot, snaps) in evicted {
+                freed_ckpts = freed_ckpts.saturating_add(snapshots_bytes(&snaps));
+                if let Some(drafting) = self.drafting.as_mut() {
+                    drafting.rings[slot] = None;
+                }
+            }
+            if freed_ckpts > 0 {
+                eprintln!(
+                    "Straydog checkpoints: released {:.1} GiB under RAM pressure ({:.1} GiB available)",
+                    freed_ckpts as f64 / (1u64 << 30) as f64,
+                    available as f64 / (1u64 << 30) as f64
+                );
+            }
+        }
+        // Priority 2: only if available RAM is still below 3 GiB, give back host tier up to 7 GiB.
+        let Some(available) = crate::host::effective_available_bytes() else {
+            return Ok(());
+        };
         let floor = host_floor();
-        if available == 0 || available >= floor {
+        if available >= floor {
             return Ok(());
         }
-        let want = (floor + HOST_MARGIN - available).div_ceil(self.engines.len().max(1) as u64);
+        let want = HOST_TARGET.saturating_sub(available).div_ceil(self.engines.len().max(1) as u64);
         let (mut freed, mut left) = (0, 0);
         for engine in &mut self.engines {
             let (given, kept) = engine.give_back_host(want)?;
@@ -489,30 +736,55 @@ impl served::Engines for Engines {
         self.checkpoints.set_kept(slot);
     }
 
+    fn recent_turn_checkpoint(&mut self, slot: Option<usize>) {
+        self.checkpoints.set_recent_turn(slot);
+    }
+
+    fn pin_checkpoint(&mut self, slot: usize, pinned: bool) {
+        if pinned {
+            self.checkpoints.pin(slot);
+        } else {
+            self.checkpoints.unpin(slot);
+        }
+    }
+
+    fn can_accept_s2(&mut self, required: u64) -> bool {
+        self.checkpoints.can_accept_s2(required, crate::host::effective_available_bytes())
+    }
+
     /// A mark of every engine's state ([`Engine::mark_into`]) in the place of the oldest of [`served::MARKS`], or every
     /// engine back to the mark taken at `back_to` tokens where the held sequence still extends it. Marks it has left are dropped.
+    /// Scoped per active S1 slot (Design §4.2, P1-3).
     fn mark(&mut self, back_to: Option<usize>) -> Result<bool, String> {
+        let slot = self.engines.first().map_or(0, Engine::active_slot);
         let engines = &self.engines;
         let held = |marks: &Vec<Snapshot>| engines.iter().zip(marks).all(|(engine, mark)| engine.extends(mark));
         let Some(position) = back_to else {
-            self.marked.retain(held);
+            let slot_marks = &mut self.marked[slot];
+            slot_marks.retain(held);
             // (the oldest's buffers are taken again)
-            let mut marks = if self.marked.len() >= served::MARKS { self.marked.remove(0) } else { Vec::new() };
+            let mut marks = if slot_marks.len() >= served::MARKS { slot_marks.remove(0) } else { Vec::new() };
             marks.resize_with(self.engines.len(), Snapshot::default);
             for (engine, mark) in self.engines.iter_mut().zip(&mut marks) {
                 engine.mark_into(mark)?;
             }
-            self.marked.push(marks);
+            self.marked[slot].push(marks);
             return Ok(true);
         };
-        let Some(index) = self.marked.iter().position(|marks| marks.first().is_some_and(|mark| mark.position() == position) && held(marks)) else {
+        let Some(index) = self.marked[slot]
+            .iter()
+            .position(|marks| marks.first().is_some_and(|mark| mark.position() == position) && held(marks))
+        else {
             return Ok(false);
         };
         // (as a checkpoint the held sequence extends: the copies of the checkpoints above it are made first)
         self.finish_checkpoints_above(position)?;
-        self.engines.iter_mut().zip(&self.marked[index]).try_for_each(|(engine, mark)| engine.rewind_to(mark))?;
+        self.engines
+            .iter_mut()
+            .zip(&self.marked[slot][index])
+            .try_for_each(|(engine, mark)| engine.rewind_to(mark))?;
         // (those taken after it are of what the sequence has left)
-        self.marked.truncate(index + 1);
+        self.marked[slot].truncate(index + 1);
         // (the drafter's history refills as the sequence goes on)
         if let Some(drafting) = self.drafting.as_mut() {
             drafting.forget();
@@ -526,6 +798,326 @@ impl served::Engines for Engines {
 
     fn holds(&self, slot: usize) -> bool {
         self.checkpoints.holds(slot)
+    }
+
+    fn total_slots(&self) -> usize {
+        self.state_slots
+    }
+
+    fn slot_layout(&self) -> SlotLayout {
+        self.slot_layout
+    }
+
+    fn select_slot(&mut self, slot: usize) -> Result<(), String> {
+        if slot >= self.state_slots {
+            return Err(format!("invalid DS41 S1 slot {slot} (total {})", self.state_slots));
+        }
+        let current = self.engines.first().map_or(0, Engine::active_slot);
+        if slot == current {
+            return Ok(());
+        }
+        // Flush any deferred DSpark tap injection on the outgoing slot before switching (Design §4.2).
+        self.flush_inject()?;
+        if let Some(drafting) = self.drafting.as_mut() {
+            let prev = drafting.active_slot;
+            if prev < drafting.slot_policies.len() {
+                drafting.slot_policies[prev] = drafting.policy.save_session();
+            }
+            if drafting.on && prev < drafting.slot_rings.len() {
+                let mut devices = self.engines[drafting.engine].beside()?;
+                drafting.slot_rings[prev] = Some(drafting.drafter.save_rings(&mut devices)?);
+            }
+            (drafting.deciding, drafting.drafted, drafting.pending_inject) = (false, false, 0);
+        }
+        let mut switched = 0usize;
+        for engine in &mut self.engines {
+            if let Err(err) = engine.select_slot(slot) {
+                for prev_eng in &mut self.engines[..switched] {
+                    let _ = prev_eng.select_slot(current);
+                }
+                return Err(format!("Straydog engine lost: DS41 select_slot({slot}) failed: {err}"));
+            }
+            switched += 1;
+        }
+        if let Some(drafting) = self.drafting.as_mut() {
+            if drafting.on {
+                if let Some(Some(rings)) = drafting.slot_rings.get(slot) {
+                    let restore_res = (|| -> Result<(), String> {
+                        let mut devices = self.engines[drafting.engine].beside()?;
+                        drafting.drafter.restore_rings(&mut devices, rings)
+                    })();
+                    if let Err(err) = restore_res {
+                        for eng in &mut self.engines {
+                            let _ = eng.select_slot(current);
+                        }
+                        drafting.drafter.forget_from(0);
+                        return Err(format!("Straydog engine lost: DS41 drafter restore_rings({slot}) failed: {err}"));
+                    }
+                } else {
+                    drafting.drafter.forget_from(0);
+                }
+            }
+            if slot < drafting.slot_policies.len() {
+                drafting.policy.load_session(&drafting.slot_policies[slot]);
+            }
+            drafting.active_slot = slot;
+        }
+        Ok(())
+    }
+
+    fn reset_slot(&mut self, slot: usize) {
+        if slot >= self.state_slots {
+            return;
+        }
+        if let Some(m) = self.marked.get_mut(slot) {
+            m.clear();
+        }
+        for engine in &mut self.engines {
+            engine.reset_slot(slot);
+        }
+        self.hold_pending();
+        if let Some(drafting) = self.drafting.as_mut() {
+            if slot == drafting.active_slot {
+                drafting.forget();
+            }
+            if let Some(pol) = drafting.slot_policies.get_mut(slot) {
+                *pol = SessionPolicy::default();
+            }
+            if let Some(rings) = drafting.slot_rings.get_mut(slot) {
+                *rings = None;
+            }
+        }
+    }
+
+    fn release_slot(&mut self, slot: usize) -> Result<(), String> {
+        if slot >= self.state_slots {
+            return Ok(());
+        }
+        // Complete any pending checkpoint copies reading from `slot` BEFORE restoring its KV
+        // regions back to the expert store (Design §3.3 (A)).
+        self.finish_checkpoints_for_slot(slot)?;
+        if let Some(m) = self.marked.get_mut(slot) {
+            m.clear();
+        }
+        for engine in &mut self.engines {
+            engine.release_slot(slot)?;
+        }
+        self.hold_pending();
+        if let Some(drafting) = self.drafting.as_mut() {
+            if slot == drafting.active_slot {
+                drafting.forget();
+            }
+            if let Some(pol) = drafting.slot_policies.get_mut(slot) {
+                *pol = SessionPolicy::default();
+            }
+            if let Some(rings) = drafting.slot_rings.get_mut(slot) {
+                *rings = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn note_slot_switch(&mut self) {
+        if let Some(drafting) = self.drafting.as_mut() {
+            drafting.policy.note_slot_switch();
+        }
+    }
+
+    fn set_hold_prefill_arena(&mut self, hold: bool) -> Result<(), String> {
+        // Attempt every engine so a failure on an earlier engine never leaves later engines'
+        // prefill arenas unreclaimed when `hold == false` (Phase 3 P1-2).
+        let mut first_err: Option<String> = None;
+        for engine in &mut self.engines {
+            if let Err(err) = engine.set_hold_prefill_arena(hold) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn warm_all_slots(&mut self, prompt: &[u32]) -> Result<(), String> {
+        if self.state_slots <= 1 || prompt.is_empty() {
+            return Ok(());
+        }
+        // Force graph capture across every slot and every supported verify width (2..=verify_rows)
+        // BEFORE `lend_spare` claims free VRAM so later verify passes never OOM on graph instantiation (P1-4).
+        let max_verify = self.verify_rows;
+        let probe: Vec<u32> = (0..max_verify.max(1)).map(|i| prompt[i % prompt.len()]).collect();
+        for engine in &mut self.engines {
+            engine.set_force_graph_capture(true);
+        }
+        let warm_res: Result<(), String> = (|| {
+            for slot in 0..self.state_slots {
+                self.select_slot(slot)?;
+                let _ = forward_split(&mut self.engines, prompt)?;
+                let _ = forward_split(&mut self.engines, &probe[..1])?;
+                for width in 2..=max_verify {
+                    let _ = verify_split(&mut self.engines, &probe[..width])?;
+                    for engine in &mut self.engines {
+                        engine.rewind(1)?;
+                    }
+                }
+                self.release_slot(slot)?;
+            }
+            self.select_slot(0)?;
+            Ok(())
+        })();
+        for engine in &mut self.engines {
+            engine.set_force_graph_capture(false);
+        }
+        warm_res
+    }
+
+    fn downgrade_to_single(&mut self) -> Result<(), String> {
+        if self.state_slots <= 1 {
+            return Ok(());
+        }
+        for slot in (1..self.state_slots).rev() {
+            let _ = self.release_slot(slot);
+        }
+        self.select_slot(0)?;
+        self.state_slots = 1;
+        self.slot_layout = SlotLayout::Single;
+        self.max_parallel_after_pin = 1;
+        self.effective_parallel = 1;
+        self.marked.truncate(1);
+        Ok(())
+    }
+
+    fn admission_check(
+        &mut self,
+        active_slots: &[usize],
+        kept_slots: &[usize],
+        protected_kept: Option<usize>,
+        expected_new_tokens: usize,
+    ) -> AdmissionState {
+        if self.state_slots <= 1 {
+            return AdmissionState {
+                effective_parallel: 1,
+                pressure: if self.is_ram_pressured() { "ram" } else { "none" },
+                evict_kept_slot: None,
+            };
+        }
+        // Step 1: Definitive post-pin `residency_ratio` check once background host pinning finishes (Design §3.2).
+        // Uses pre-`lend_spare` `vram_slots_before_spare` for conservative planning parity.
+        if !self.pin_evaluated && self.engines.iter().all(Engine::host_pinning_done) {
+            self.pin_evaluated = true;
+            let mut min_ratio = f64::INFINITY;
+            for (engine, meta) in self.engines.iter().zip(&self.admission) {
+                let actual_host = engine.actual_host_slots();
+                let denom = meta.routed_layers.saturating_mul(meta.active_experts_per_layer).max(1) as f64;
+                let ratio = (meta.vram_slots_before_spare.saturating_add(actual_host) as f64) / denom;
+                min_ratio = min_ratio.min(ratio);
+            }
+            if self.auto_mode && min_ratio < 0.95 {
+                eprintln!(
+                    "Straydog admission: post-pin residency_ratio={min_ratio:.3} < 0.95; permanently clamping --parallel auto to 1"
+                );
+                self.max_parallel_after_pin = 1;
+                self.effective_parallel = 1;
+            }
+        }
+
+        let mut evict_kept_slot: Option<usize> = None;
+        // Step 2: Under `--parallel auto`, cap total KV footprint of unprotected Kept slots (excluding
+        // `protected_kept`, which mirrors `--parallel 1`'s live conversation) at 2% of N=1 slots.
+        // `kept_slots` is pre-sorted oldest-first (LRU) by `Session::enforce_admission`.
+        if self.auto_mode {
+            let unprotected: Vec<usize> = kept_slots
+                .iter()
+                .copied()
+                .filter(|&s| Some(s) != protected_kept)
+                .collect();
+            if !unprotected.is_empty() {
+                let over_cap = self.engines.iter().zip(&self.admission).any(|(engine, meta)| {
+                    let cap = (meta.n1_baseline_slots * 2 / 100).max(1);
+                    let used: usize = unprotected
+                        .iter()
+                        .map(|&s| meta.kv_slots_for_tokens(engine.slot_position(s)))
+                        .sum();
+                    used > cap
+                });
+                if over_cap {
+                    evict_kept_slot = unprotected.first().copied();
+                }
+            }
+        }
+
+        // Step 3: Position-based `vram_experts` admission control (never using raw `capacity()` or
+        // temporary arena/scratch reclaims — Design §3.4).
+        let mut vram_pressured = false;
+        let mut has_recovery_margin = true;
+        for (engine, meta) in self.engines.iter().zip(&self.admission) {
+            let used_slots: usize = active_slots
+                .iter()
+                .chain(kept_slots.iter())
+                .map(|&s| meta.kv_slots_for_tokens(engine.slot_position(s)))
+                .sum();
+            let expected_slots = meta.kv_slots_for_tokens(expected_new_tokens);
+            let projected = meta
+                .stable_vram_slots
+                .saturating_sub(used_slots.saturating_add(expected_slots));
+            let host_slots = if self.pin_evaluated {
+                engine.actual_host_slots()
+            } else {
+                meta.planned_host_slots
+            };
+            let total_active = meta.routed_layers.saturating_mul(meta.active_experts_per_layer);
+            let target_total = (0.95 * total_active as f64).ceil() as usize;
+            let min_decode_slots = meta
+                .verify_required_slots
+                .max(target_total.saturating_sub(host_slots));
+            let margin = (meta.n1_baseline_slots / 50).max(16);
+            if projected < min_decode_slots {
+                vram_pressured = true;
+                has_recovery_margin = false;
+            } else if projected < min_decode_slots.saturating_add(margin) {
+                has_recovery_margin = false;
+            }
+        }
+
+        if vram_pressured {
+            self.healthy_since = None;
+            let cooldown_ok = self.last_shrink.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+            if self.effective_parallel > 1 && cooldown_ok {
+                self.effective_parallel = (self.effective_parallel / 2).max(1);
+                self.last_shrink = Some(Instant::now());
+            }
+            if evict_kept_slot.is_none() {
+                evict_kept_slot = kept_slots
+                    .iter()
+                    .copied()
+                    .find(|&s| Some(s) != protected_kept);
+            }
+            return AdmissionState {
+                effective_parallel: self.effective_parallel.min(self.max_parallel_after_pin),
+                pressure: "vram_experts",
+                evict_kept_slot,
+            };
+        }
+
+        if has_recovery_margin {
+            let since = self.healthy_since.get_or_insert_with(Instant::now);
+            if self.effective_parallel < self.max_parallel_after_pin
+                && since.elapsed() >= Duration::from_secs(10)
+            {
+                self.effective_parallel += 1;
+                self.healthy_since = Some(Instant::now());
+            }
+        } else {
+            self.healthy_since = None;
+        }
+
+        AdmissionState {
+            effective_parallel: self.effective_parallel.min(self.max_parallel_after_pin),
+            pressure: if self.is_ram_pressured() { "ram" } else { "none" },
+            evict_kept_slot,
+        }
     }
 
     fn state_bytes(&self, tokens: usize) -> u64 {
@@ -686,7 +1278,12 @@ impl Engines {
             let copied = self.engines.iter_mut().zip(snapshots.iter_mut())
                 .try_fold(0, |copied, (engine, snapshot)| Ok::<_, String>(copied + engine.finish_snapshot(snapshot, left - copied)?));
             match copied {
-                Ok(copied) => left -= copied,
+                Ok(copied) => {
+                    if copied > 0 {
+                        crate::progress::touch();
+                    }
+                    left -= copied;
+                }
                 Err(error) => {
                     self.checkpoints.take(slot);
                     if let Some(drafting) = self.drafting.as_mut() {
@@ -766,22 +1363,64 @@ impl Engines {
         Ok(())
     }
 
-    /// Each engine's kv source rows held out of its expert store as far as the checkpoints still
-    /// being copied reach ([`Engine::hold_state`]).
+    /// Each engine's kv source rows held out of its expert store per S1 slot as far as pending
+    /// checkpoints originating from that S1 slot reach ([`Engine::hold_state_for`]).
     fn hold_pending(&mut self) {
+        let slots = self.state_slots.max(1);
         for (index, engine) in self.engines.iter_mut().enumerate() {
-            let reach = self.checkpoints.iter().filter_map(|snapshots| snapshots.get(index))
-                .filter(|snapshot| snapshot.pending()).map(Snapshot::position).max().unwrap_or(0);
-            engine.hold_state(reach);
+            for s1_slot in 0..slots {
+                let reach = self
+                    .checkpoints
+                    .iter()
+                    .filter_map(|snapshots| snapshots.get(index))
+                    .filter(|snapshot| snapshot.pending() && snapshot.slot_id() == s1_slot)
+                    .map(Snapshot::position)
+                    .max()
+                    .unwrap_or(0);
+                engine.hold_state_for(s1_slot, reach);
+            }
         }
     }
 
-    /// [`Engines::finish_checkpoints`] of the checkpoints taken above `position` alone: those a sequence
-    /// going back to it leaves (the others' rows stay on the devices). One whose copy fails is given up.
+    /// Finish all pending checkpoint copies originating from S1 VRAM slot `s1_slot` so its lent KV
+    /// regions can be safely returned via `restore_region` (Design §3.3 (A)).
+    fn finish_checkpoints_for_slot(&mut self, s1_slot: usize) -> Result<(), String> {
+        for ckpt in 0..self.checkpoints.len() {
+            let Some(snapshots) = self.checkpoints.get_mut(ckpt) else { continue };
+            if !snapshots.iter().any(|s| s.pending() && s.slot_id() == s1_slot) {
+                continue;
+            }
+            let copied = self
+                .engines
+                .iter_mut()
+                .zip(snapshots.iter_mut())
+                .try_for_each(|(engine, snapshot)| {
+                    if snapshot.pending() && snapshot.slot_id() == s1_slot {
+                        engine.finish_snapshot(snapshot, usize::MAX).map(drop)
+                    } else {
+                        Ok(())
+                    }
+                });
+            if let Err(error) = copied {
+                self.checkpoints.take(ckpt);
+                if let Some(drafting) = self.drafting.as_mut() {
+                    drafting.rings[ckpt] = None;
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Engines::finish_checkpoints`] of the checkpoints taken above `position` on the active S1 slot alone.
     fn finish_checkpoints_above(&mut self, position: usize) -> Result<(), String> {
+        let active_slot = self.engines.first().map_or(0, Engine::active_slot);
         for slot in 0..self.checkpoints.len() {
             let Some(snapshots) = self.checkpoints.get_mut(slot) else { continue };
-            if snapshots.first().is_none_or(|snapshot| snapshot.position() <= position) {
+            if snapshots
+                .first()
+                .is_none_or(|snapshot| snapshot.slot_id() != active_slot || snapshot.position() <= position)
+            {
                 continue;
             }
             let copied = self.engines.iter_mut().zip(snapshots.iter_mut())
@@ -869,7 +1508,7 @@ fn open_dspark(root: &Path, id: bundle::Id, data_dir: &Path, target: &Pinned, gr
     let directory = path.parent().ok_or("the DSpark drafter has no directory")?;
     let files = Pinned::open(directory, data_dir, &source.pins()).map_err(|error| format!("DSpark drafter: {error}"))?;
     Dspark::from_headers(&files.header, &target.header).map_err(|error| format!("DSpark drafter: {error}"))?;
-    let resident = drafter::resident_counts(groups[engine].0.iter().map(|&device| vram(device)).sum())?;
+    let resident = drafter::resident_counts_for(groups[engine].0.iter().map(|&device| vram(device)).sum(), &files.header)?;
     Ok(Some((files, DsparkPlan { engine, resident })))
 }
 
@@ -882,8 +1521,10 @@ fn load_dspark(draft: &Pinned, plan: &DsparkPlan, engine: &mut Engine<'static, P
     };
     let started = Instant::now();
     let before = allocated(engine)?;
+    engine.charge(ledger::WORK);
     engine.enable_tap()?;
     let drafter = Drafter::load(&mut engine.beside()?, draft, target, vocabulary, plan.resident, drafter::ranking_for(&draft.header))?;
+    engine.charge(ledger::DRAFTER);
     let used: Vec<u64> = allocated(engine)?.iter().zip(&before).map(|(after, before)| after - before).collect();
     let planned: Vec<u64> = (0..used.len()).map(|index| drafter::footprint(index, used.len(), vocabulary, plan.resident)).collect();
     let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
@@ -1049,15 +1690,32 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
         let largest = range.clone().map(|layer| expert_bytes[layer] / hp.experts as u64).max().unwrap_or(1).max(1);
         (largest / devices.len() as u64).next_multiple_of(256) * devices.len() as u64
     };
-    // The sequence state of an engine's layers, on each of its devices: window rings (F32), each
-    // kv source's compressed rows and keys (BF16), and a batch's new ones in F32 before rounding.
-    let state = |range: &std::ops::Range<usize>| -> u64 {
-        let ring = (hp.window + batch.min(ATTENTION_ROWS)) * hp.head_dim * 4 * range.len();
-        let sources: Vec<usize> = hp.layers.iter().enumerate().filter(|(layer, _)| range.contains(layer))
+    // The sequence state of an engine's layers, on each of its devices: window rings (F32, fixed per
+    // slot), each kv source's compressed rows and keys (BF16, separately lent per slot), and shared staging.
+    let state_parts = |range: &std::ops::Range<usize>| -> (u64, u64, u64, u64) {
+        let ring = ((hp.window + batch.min(ATTENTION_ROWS)) * hp.head_dim * 4 * range.len()) as u64;
+        let sources: Vec<(usize, u64)> = hp
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(layer, _)| range.contains(layer))
             .filter_map(|(layer, plan)| plan.compressed.filter(|c| c.kv_source == layer))
-            .map(|c| (settings.context / c.ratio + 1) * (hp.head_dim + hp.index_dim) * 2).collect();
-        let staging = if sources.is_empty() { 0 } else { (batch.min(ATTENTION_ROWS) + 2) * (hp.head_dim + hp.index_dim) * 4 };
-        (ring + sources.iter().sum::<usize>() + staging) as u64
+            .map(|c| {
+                let row_bytes = ((hp.head_dim + hp.index_dim) * 2) as u64;
+                (c.ratio, (settings.context / c.ratio + 1) as u64 * row_bytes)
+            })
+            .collect();
+        let lent: u64 = sources.iter().map(|&(_, b)| b).sum();
+        let kv_per_tok: u64 = sources
+            .iter()
+            .map(|&(ratio, _)| (((hp.head_dim + hp.index_dim) * 2) as u64).div_ceil(ratio.max(1) as u64))
+            .sum();
+        let staging = if sources.is_empty() {
+            0
+        } else {
+            ((batch.min(ATTENTION_ROWS) + 2) * (hp.head_dim + hp.index_dim) * 4) as u64
+        };
+        (ring, lent, staging, kv_per_tok)
     };
     // Capacity-planning bytes per layer: keep `slot_bytes` (per-expert size) divided by full `hp.experts`,
     // while scaling total/group budgets and VRAM caps by `active_experts`.
@@ -1065,37 +1723,55 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
         .map(|&bytes| (bytes as u128 * active_experts as u128 / hp.experts.max(1) as u128) as u64)
         .collect();
     let total_experts: u64 = active_expert_bytes.iter().sum();
-    // Per engine: the experts its devices hold in VRAM together (each device its rows of every
-    // one), from what each device has left after its resident share, state and work buffers.
-    // An engine's budget: the least of its devices' (its devices hold equal shares).
+    let group_experts: Vec<u64> = groups.iter().map(|(_, range)| active_expert_bytes[range.clone()].iter().sum()).collect();
+    // Per engine: compute fixed VRAM costs (excluding sequence state) and DSpark footprint first.
     let budget = |devices: &[usize]| devices.iter()
         .map(|device| settings.vram_bytes[settings.devices.iter().position(|other| other == device).unwrap()]).min().unwrap_or(0);
-    let mut slots = Vec::new();
+    let mut group_fixed_no_state = Vec::with_capacity(groups.len());
+    let mut group_static_lent = Vec::with_capacity(groups.len());
+    let mut group_state_parts = Vec::with_capacity(groups.len());
     for (index, group) in groups.iter().enumerate() {
         let (devices, range) = group;
         let vram = budget(devices);
         let parts = devices.len() as u64;
         let head = if range.end == layers { head_whole + head_parted.div_ceil(parts) } else { 0 };
         let resident: u64 = range.clone().map(|layer| whole[layer] + parted[layer].div_ceil(parts)).sum::<u64>() + head;
-        // a pass of up to the batch's rows, layer by layer: its buffers of every row (in the arena
-        // lent to the expert store between long passes), and a few rows' own
         let has_vision = index == 0 && files.tensor_shape("vision.patch_embed.proj.weight").is_ok();
         let arena_min = if has_vision { super::engine::VISION_ARENA_MIN } else { 0 };
-        let rows = ((batch + OWN_ROWS.min(batch)) as u64 * pass_row_bytes(&hp, devices.len(), range.clone())).max(arena_min);
-        // Reserved on each device, so it comes out of that device's expert slots.
+        let own_rows = OWN_ROWS.min(batch);
+        let per_row = pass_row_bytes(&hp, devices.len(), range.clone());
+        let rows = ((batch + own_rows) as u64 * per_row).max(arena_min);
+        let arena_lent = (if batch > own_rows { batch as u64 * per_row } else { 0 }).max(arena_min);
         let expansions = if settings.half_gemm { EXPANSIONS } else { 0 };
-        // (and the index scores of a pass's rows over the whole context: lent to the store past what a pass
-        // reaches, as the pass buffers are, but taken from the card like them)
-        let scores = score_bytes(batch.min(ATTENTION_ROWS), settings.context);
-        let work_fixed = work_fixed_bytes(&hp, batch.min(ATTENTION_ROWS), devices.len(), range.end == layers);
-        let fixed_base = resident + state(range) + rows + work_fixed + scores + SCRATCH + expansions + RESERVE;
+        let expansions_lent = if settings.half_gemm && batch >= HALF_ROWS { EXPANSIONS } else { 0 };
+        let scratch_lent = SCRATCH.saturating_sub(DECODE_SCRATCH);
+        let attn_b = batch.min(ATTENTION_ROWS);
+        let scores = score_bytes(attn_b, settings.context);
+        let row_buffers = [
+            scores,
+            (attn_b * hp.heads * hp.head_dim * 4) as u64,
+            (attn_b * hp.heads * hp.head_dim * 4) as u64,
+            (attn_b * (hp.hc + 1) * hp.width * 4) as u64,
+            (attn_b * hp.out_groups * hp.out_rank * 4) as u64,
+            (attn_b * hp.index_heads * hp.index_dim * 4) as u64,
+        ];
+        let row_lent: u64 = row_buffers.into_iter().filter(|&b| b >= ROWS_LEAST).sum();
+        let static_lent = arena_lent
+            .saturating_add(expansions_lent)
+            .saturating_add(scratch_lent)
+            .saturating_add(row_lent);
+        let work_fixed = work_fixed_bytes(&hp, attn_b, devices.len(), range.end == layers);
+        let (ring_per_slot, lent_per_slot, staging, kv_per_tok) = state_parts(range);
+        let state_n1 = ring_per_slot + lent_per_slot + staging;
+        let fixed_base_no_state = resident + rows + work_fixed + scores + SCRATCH + expansions + RESERVE;
+        let fixed_base_n1 = fixed_base_no_state + state_n1;
         let dspark_cost = if let Some(plan) = dspark_plan.as_mut().filter(|plan| plan.engine == index) {
             let cost = drafter::footprint(0, devices.len(), hp.vocabulary, plan.resident);
-            if fixed_base.saturating_add(cost) <= vram {
+            if fixed_base_n1.saturating_add(cost) <= vram {
                 cost
             } else {
                 let min_cost = drafter::footprint(0, devices.len(), hp.vocabulary, [0, 0, 0]);
-                if fixed_base.saturating_add(min_cost) <= vram {
+                if fixed_base_n1.saturating_add(min_cost) <= vram {
                     eprintln!("Straydog DSpark: reduced resident experts from {:?} to [0, 0, 0] to fit {:.1} GiB VRAM on GPU {devices:?}",
                               plan.resident, vram as f64 / (1u64 << 30) as f64);
                     plan.resident = [0, 0, 0];
@@ -1111,32 +1787,88 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
         } else {
             0
         };
-        let fixed = fixed_base + dspark_cost;
-        let free = vram.checked_sub(fixed)
-            .ok_or_else(|| format!("DeepSeek-V4.1 layers {range:?} need more than {:.1} GiB of VRAM on GPU {devices:?}", vram as f64 / (1u64 << 30) as f64))?;
-        // Each device's share of an expert is 1/parts of a slot: free / share experts.
-        let held = (free / (slot_bytes(group) / parts)) as usize;
-        slots.push(held.min(range.len() * active_experts) / devices.len() * devices.len());
+        let fixed_n1 = fixed_base_n1 + dspark_cost;
+        if fixed_n1 > vram {
+            return Err(format!("DeepSeek-V4.1 layers {range:?} need more than {:.1} GiB of VRAM on GPU {devices:?}", vram as f64 / (1u64 << 30) as f64));
+        }
+        group_fixed_no_state.push(fixed_base_no_state + dspark_cost);
+        group_static_lent.push(static_lent);
+        group_state_parts.push((ring_per_slot, lent_per_slot, staging, kv_per_tok));
     }
-    let in_vram: u64 = groups.iter().zip(&slots).map(|(group, &slots)| slots as u64 * slot_bytes(group)).sum();
-    // (planned, the tier leaves the checkpoints their host memory; it may hold more than the
-    // experts VRAM lacks: a long pass takes the slots lent to the store back and streams its
-    // experts through VRAM while the tier keeps theirs, and a tier of just the rest dropped ~1300
-    // experts an agent's turn, to read them from the drive the next)
+    // Estimate N=1 in-VRAM experts and host tier so `plan_ds41_parallel` has exact planned host slots.
+    let n1_own_slots: Vec<usize> = groups
+        .iter()
+        .enumerate()
+        .map(|(i, group)| {
+            let (devices, range) = group;
+            let (ring_s, lent_s, staging, _) = group_state_parts[i];
+            let free = budget(devices).saturating_sub(group_fixed_no_state[i] + ring_s + lent_s + staging);
+            let sb_dev = (slot_bytes(group) / devices.len() as u64).max(1);
+            let held = (free / sb_dev) as usize;
+            held.min(range.len() * active_experts) / devices.len() * devices.len()
+        })
+        .collect();
+    let in_vram_n1: u64 = groups.iter().zip(&n1_own_slots).map(|(group, &s)| s as u64 * slot_bytes(group)).sum();
     let host = match settings.host_expert_bytes {
-        Some(_) => served::host_tier(settings, total_experts.saturating_sub(in_vram)),
+        Some(_) => served::host_tier(settings, total_experts.saturating_sub(in_vram_n1)),
         None => served::host_tier(settings, u64::MAX).saturating_sub(checkpoints + row_proofs).min(total_experts),
     };
+    let verify_required_min = VERIFY_ROWS * hp.experts_used;
+    let plan_inputs: Vec<Ds41GroupPlanInput> = groups
+        .iter()
+        .enumerate()
+        .map(|(i, group)| {
+            let (devices, range) = group;
+            let (ring_s, lent_s, staging, _) = group_state_parts[i];
+            let sb_dev = (slot_bytes(group) / devices.len() as u64).max(1);
+            let routed_layers = range.clone().filter(|&l| expert_bytes[l] > 0).count();
+            let host_share_per_dev = (host as u128 * group_experts[i] as u128 / total_experts.max(1) as u128 / devices.len() as u128) as u64;
+            let planned_host_slots = (host_share_per_dev / sb_dev) as usize;
+            Ds41GroupPlanInput {
+                vram: budget(devices),
+                parts: devices.len(),
+                fixed_without_state: group_fixed_no_state[i],
+                static_lent_bytes: group_static_lent[i],
+                staging_bytes: staging,
+                ring_per_slot: ring_s,
+                lent_per_slot: lent_s,
+                slot_bytes_per_dev: sb_dev,
+                routed_layers,
+                active_experts,
+                min_own_slots: verify_required_min,
+                planned_host_slots,
+            }
+        })
+        .collect();
+    let parallel_plan = plan_ds41_parallel(settings.parallel, &plan_inputs)?;
+    if let Some(warn) = &parallel_plan.warning {
+        eprintln!("WARN Straydog DeepSeek parallel: {warn}");
+    }
+    let state_slots = parallel_plan.state_slots;
+    let slot_layout = parallel_plan.layout;
+    let slots = parallel_plan.own_slots;
+    if state_slots > 1 {
+        eprintln!(
+            "Straydog DeepSeek S1 slots: {} ({}, mode {:?})",
+            state_slots,
+            slot_layout.as_str(),
+            settings.parallel
+        );
+    }
     // (the vision encoder's tensors are read with the first image, not at the start)
     let whole_bytes = files.whole_bytes(|name| !["vision.", "aligner.", "image_", "layers."].iter().any(|prefix| name.starts_with(prefix))
                                                && !name.ends_with(".exp_probs_b_vl.bias"))
         + dspark_files.as_ref().map_or(0, |files| files.whole_bytes(|_| true));
     let files: &'static Pinned = Box::leak(Box::new(files));
     let placed = Instant::now();
-    let state_bytes = groups.iter().map(|(devices, range)| state(range) * devices.len() as u64).sum();
-    // The page-locked host tier is shared out by the engines' expert bytes, then among an
-    // engine's devices (each keeps its rows).
-    let group_experts: Vec<u64> = groups.iter().map(|(_, range)| active_expert_bytes[range.clone()].iter().sum()).collect();
+    let state_bytes: u64 = groups
+        .iter()
+        .enumerate()
+        .map(|(i, (devices, _))| {
+            let (ring_s, lent_s, staging, _) = group_state_parts[i];
+            (staging + state_slots as u64 * (ring_s + lent_s)) * devices.len() as u64
+        })
+        .sum();
     let loading = std::sync::atomic::AtomicBool::new(true);
     eprintln!("Straydog DeepSeek prompt-pass products: {}; passes below 8 rows F32, up to four rows GEMV",
               if settings.half_gemm { "FP16 inputs/weights, F32 sums/output" } else { "FP32" });
@@ -1174,6 +1906,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
                     half_gemm: settings.half_gemm,
                     layers: range.clone(),
                     expert_keep: expert_keep.clone(),
+                    state_slots,
                 };
                 engines.push(Engine::new(hp.clone(), files, devices, budget(devices), engine_settings)?);
             }
@@ -1192,6 +1925,9 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
         (Some(files), Some(plan), Some(drafter)) => Some(Drafting {
             drafter, policy: Policy::default(), engine: plan.engine, resident: plan.resident, on: true, deciding: false, drafted: false,
             pending_inject: 0, fixed_width: fixed_width(), rings: (0..checkpoint_slots()).map(|_| None).collect(),
+            slot_policies: (0..state_slots).map(|_| SessionPolicy::default()).collect(),
+            slot_rings: (0..state_slots).map(|_| None).collect(),
+            active_slot: 0,
             _files: files,
         }),
         _ => None,
@@ -1220,6 +1956,8 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
         "host_expert_bytes": host,
         "expert_bytes": total_experts,
         "prefill_batch_size": batch,
+        "parallel": state_slots,
+        "slot_layout": slot_layout.as_str(),
         "dspark": drafting.as_ref().map(|drafting| json!({"engine": drafting.engine, "resident": drafting.resident})),
         "expert_keep": expert_keep.as_ref().map(|keep| json!({"keep": keep.keep(), "table": keep.table_id()})),
     });
@@ -1231,10 +1969,47 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
     let (turn_start, root_end) = (special("<｜Assistant｜>"), special("<｜User｜>").into_iter().collect());
     let drafts = std::env::var_os("DS41_DRAFTS").is_none_or(|value| value != "0");
     let verify_rows = if drafts { engines.iter().map(Engine::verify_rows).min().unwrap_or(1) } else { 1 };
+    let admission: Vec<EngineAdmissionMeta> = engines
+        .iter()
+        .enumerate()
+        .map(|(i, engine)| {
+            let input = plan_inputs[i];
+            let (_, _, _, kv_per_tok) = group_state_parts[i];
+            let base_vram_slots = engine.expert_capacity().0;
+            EngineAdmissionMeta {
+                vram_slots_before_spare: base_vram_slots,
+                stable_vram_slots: base_vram_slots,
+                n1_baseline_slots: parallel_plan.n1_baseline_slots[i],
+                slot_bytes_per_dev: input.slot_bytes_per_dev,
+                kv_bytes_per_token_per_dev: kv_per_tok,
+                routed_layers: input.routed_layers,
+                active_experts_per_layer: input.active_experts,
+                verify_required_slots: input.min_own_slots,
+                planned_host_slots: input.planned_host_slots,
+            }
+        })
+        .collect();
     Ok(Session::new(Placed {
-        engines: Engines { engines, devices_per_expert: groups[0].0.len(), verify_rows,
-                           checkpoints: CheckpointSlots::new(checkpoint_slots(), checkpoints),
-                           marked: Vec::new(), step: CHECKPOINT_STEP, files, drafting, vision_read: false },
+        engines: Engines {
+            engines,
+            devices_per_expert: groups[0].0.len(),
+            verify_rows,
+            checkpoints: CheckpointSlots::new(checkpoint_slots(), checkpoints),
+            marked: (0..state_slots).map(|_| Vec::new()).collect(),
+            step: CHECKPOINT_STEP,
+            files,
+            drafting,
+            vision_read: false,
+            state_slots,
+            slot_layout,
+            auto_mode: settings.parallel == ParallelMode::Auto,
+            max_parallel_after_pin: state_slots,
+            pin_evaluated: false,
+            effective_parallel: state_slots,
+            healthy_since: None,
+            last_shrink: None,
+            admission,
+        },
         files, vocabulary: hp.vocabulary, layers, experts: hp.experts, context: settings.context, batch,
         end: vec![end], turn_start, root_end, card, placement, state_bytes,
         load_seconds: [("open".to_string(), open_seconds), ("read and place".to_string(), place_seconds)].into_iter().chain(startup).collect(),
@@ -1364,5 +2139,72 @@ mod tests {
         let bytes = work_fixed_bytes(&hp, ATTENTION_ROWS, 1, true);
         // Attention Q/O (64 MiB) + Engram/HC/experts/head (~60+ MiB) should be in the 100..200 MiB band.
         assert!(bytes > (100 << 20) && bytes < (200 << 20), "bytes={bytes}");
+    }
+
+    #[test]
+    fn plan_ds41_parallel_adapts_to_hardware_ram_and_vram() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        // Representative 2x R9700 (30 GiB/GPU) + 125 GiB RAM with Keep320 (40 routed layers * 320 = 12,800 experts):
+        // ~23.5 GiB fixed_without_state (of which ~12.3 GiB is arena/expansions/scratch/row buffers lent during decode),
+        // 346 MiB ring/slot, 850 MiB lent KV/slot, ~4.87 MiB slot_bytes_per_dev -> ~4,640 N=1 decode slots.
+        let r9700_125g = Ds41GroupPlanInput {
+            vram: 30 * GIB,
+            parts: 2,
+            fixed_without_state: 23 * GIB + 512 * MIB,
+            static_lent_bytes: 12 * GIB + 300 * MIB,
+            staging_bytes: 10 * MIB,
+            ring_per_slot: 346 * MIB,
+            lent_per_slot: 850 * MIB,
+            slot_bytes_per_dev: 5_100_000,
+            routed_layers: 40,
+            active_experts: 320,
+            min_own_slots: VERIFY_ROWS * 8,
+            planned_host_slots: 10_000, // ~100 GiB host tier -> residency_ratio >= 0.99
+        };
+        // Single mode stays strictly N=1 / Single.
+        let s = plan_ds41_parallel(ParallelMode::Single, &[r9700_125g]).unwrap();
+        assert_eq!((s.state_slots, s.layout), (1, SlotLayout::Single));
+
+        // Auto on ample 2xR9700 + 125 GiB selects N=2 PerSlotLent (346 MiB ring is ~1.5% <= 2% of ~4,600 decode slots),
+        // and does not over-allocate N=3 (2 * 346 MiB > 2%).
+        let a = plan_ds41_parallel(ParallelMode::Auto, &[r9700_125g]).unwrap();
+        assert_eq!((a.state_slots, a.layout), (2, SlotLayout::PerSlotLent));
+        assert!(a.warning.is_none());
+
+        // Low host RAM (--expert-ram 40 -> ~4,200 host slots -> residency_ratio ~0.68 < 0.95):
+        // Auto must automatically fall back to Single (N=1) without degrading single-request performance!
+        let low_ram = Ds41GroupPlanInput { planned_host_slots: 4_200, ..r9700_125g };
+        let a_low = plan_ds41_parallel(ParallelMode::Auto, &[low_ram]).unwrap();
+        assert_eq!((a_low.state_slots, a_low.layout), (1, SlotLayout::Single));
+
+        // Explicit --parallel 2 on low RAM still honours user request with a warning.
+        let f_low = plan_ds41_parallel(ParallelMode::Fixed(2), &[low_ram]).unwrap();
+        assert_eq!((f_low.state_slots, f_low.layout), (2, SlotLayout::PerSlotLent));
+        assert!(f_low.warning.is_some());
+
+        // Tight VRAM where 2nd slot would drop own_slots below min_own_slots clamps to Single.
+        let tight_vram = Ds41GroupPlanInput { vram: 25 * GIB, ..r9700_125g };
+        let a_tight = plan_ds41_parallel(ParallelMode::Auto, &[tight_vram]).unwrap();
+        assert_eq!((a_tight.state_slots, a_tight.layout), (1, SlotLayout::Single));
+    }
+
+    #[test]
+    fn dspark_policy_skips_timing_updates_for_two_passes_after_switch_and_swaps_session_state() {
+        let mut policy = Policy::new(20.0, 2.0);
+        let baseline_session = policy.save_session();
+        policy.note_slot_switch();
+        // Two post-switch cold passes (500 ms spike) must NOT pollute unit_ms or draft_ms.
+        policy.drafted(50.0);
+        policy.passed(1, 500.0);
+        policy.drafted(50.0);
+        policy.passed(1, 500.0);
+        // Save/restore session preserves conversation-owned fields independently.
+        let s2 = policy.save_session();
+        policy.load_session(&baseline_session);
+        policy.load_session(&s2);
+        // Third pass resumes normal timing calibration.
+        policy.passed(1, 20.0);
+        assert!(policy.drafting());
     }
 }

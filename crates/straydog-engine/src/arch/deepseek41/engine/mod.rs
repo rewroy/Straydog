@@ -48,7 +48,7 @@ use super::{Gating, Hparams, Rope};
 use crate::arch::{Tensor, Tensors};
 use crate::experts::{select, taken_up_to, Counts, DeviceExperts, Layout, Role};
 use crate::formats;
-use crate::gpu::{Backend, Result};
+use crate::gpu::{ledger, Backend, Result};
 use crate::ops::{self, Buffer, Linear};
 use crate::transfer::Stream;
 
@@ -153,6 +153,9 @@ pub struct Settings {
     pub layers: std::ops::Range<usize>,
     /// Optional routed-expert keep table for DeepSeek-V4.1-Flash-1214 (None: all experts exact).
     pub expert_keep: Option<Arc<super::ranking_1214::ExpertKeep>>,
+    /// Number of independent full-length S1 VRAM state slots (each separately lent via `lend_region`).
+    /// 0 or 1 places the standard single-slot layout with zero overhead.
+    pub state_slots: usize,
 }
 
 #[derive(Clone)]
@@ -271,7 +274,7 @@ impl RowRegion {
 const STATE_AHEAD: usize = 4096;
 const STATE_KEEP: usize = 16384;
 /// The least batch buffer worth lending to the expert store (about a slot).
-const ROWS_LEAST: u64 = 4 << 20;
+pub(super) const ROWS_LEAST: u64 = 4 << 20;
 
 /// A BF16 state buffer as the kernels take it: its address with bit 0 set (gpu/ops.hpp state_tag).
 fn state_tagged(buffer: &Buffer) -> M {
@@ -402,6 +405,22 @@ pub const VERIFY_ROWS: usize = SLOT_ROWS;
 /// Rows the fused router (the router's GEMV and its routes in one launch) takes at once, and publishes to the route mailbox.
 const ROUTER_ROWS: usize = SLOT_ROWS;
 
+/// Per-S1-slot device-side KV buffers parked when inactive (swapped into `Shard` in O(1) on switch).
+struct ShardSlot {
+    rings: BTreeMap<usize, Buffer>,
+    sources: BTreeMap<usize, SourceRows>,
+    state_regions: Vec<StateRegion>,
+}
+
+/// Per-S1-slot engine cursor parked when inactive (swapped into `Engine` in O(1) on switch).
+struct EngineSlot {
+    position: usize,
+    history: Vec<u32>,
+    sources: BTreeMap<usize, Source>,
+    held: usize,
+    width_passes: [u32; VERIFY_ROWS + 1],
+}
+
 /// One device's share of the engine: its weights (its parts of the split ones), its copy of the
 /// sequence state and work buffers, and its expert store.
 struct Shard {
@@ -416,6 +435,8 @@ struct Shard {
     scratch: Buffer,
     rings: BTreeMap<usize, Buffer>,
     sources: BTreeMap<usize, SourceRows>,
+    /// Inactive S1 state slots (`inactive_slots[active_slot]` is always `None`).
+    inactive_slots: Vec<Option<ShardSlot>>,
     /// A batch's new compressed rows, then their index keys, in F32 (none without kv sources).
     staging: Option<Buffer>,
     plain: Buffer,
@@ -437,6 +458,10 @@ struct Shard {
     expansions: Option<Buffer>,
     expansion_region: Option<usize>,
     expansions_back: bool,
+    /// The tail of `scratch` past [`DECODE_SCRATCH`], lent to the expert store during decode/verify
+    /// (reclaimed partially for short prompts and fully for long prompts).
+    scratch_region: Option<usize>,
+    scratch_reclaimed: u64,
     /// The kv sources' buffers lent to the store too.
     state_regions: Vec<StateRegion>,
     /// And the batch buffers a pass fills only as far as its rows (the index scores, queries, attended rows).
@@ -457,6 +482,10 @@ struct Shard {
 /// expands it again. 512 MiB holds `engram_kv` and that layer together (about 496 MiB at the fullest
 /// layer); the next layer starts over the ring.
 pub const EXPANSIONS: u64 = 512 << 20;
+/// Permanent decode/verify scratch kept unreclaimed (sparse attention for <= 6 rows needs < 8 MiB).
+pub(crate) const DECODE_SCRATCH: u64 = 16 << 20;
+/// Scratch ceiling for short prompts (7..=OWN_ROWS), leaving the rest of the 512 MiB scratch lent.
+pub(super) const SHORT_PROMPT_SCRATCH: u64 = 80 << 20;
 /// Passes of a width before its layers' graphs start to be recorded, one layer a pass.
 const GRAPHS_AFTER: usize = 16;
 
@@ -490,7 +519,7 @@ const GEMM_MIN_BATCH: u64 = 8;
 /// added 36 to 88 (two R9700, UD-IQ1_M, `--vram 30`): 12 tokens 358-403 ms, 20 tokens 534-562, 28 tokens 651-682, 32 tokens 728,
 /// against 233-324 ms for 36 to 88. At 8 the same requests take 144-155, 189-200, 201-237 and 252 ms, and a new conversation of 36
 /// tokens 328 ms where it took 401.
-const HALF_ROWS: usize = 8;
+pub(crate) const HALF_ROWS: usize = 8;
 /// A wave's group and tile lists for the grouped WMMA kernels (32 experts' groups and their 64-row
 /// tiles of up to a pass's routes take ~11 KB).
 const SLOT_TABLE_BYTES: u64 = 64 << 10;
@@ -594,6 +623,12 @@ pub struct Engine<'a, T: Tensors> {
     sums_dirty: bool,
     /// Passes run so far by their rows, to [`VERIFY_ROWS`].
     width_passes: [u32; VERIFY_ROWS + 1],
+    /// When true (during startup `warm_all_slots` before `lend_spare`), capture verify graphs
+    /// immediately on the first pass instead of waiting for `GRAPHS_AFTER + layer` (P1-4).
+    force_graph_capture: bool,
+    /// When true (Phase 3 Policy A: concurrent multi-pass prefill + decode), keep the prefill
+    /// `arena` reclaimed across interleaved decode passes to avoid 10 GiB/GPU reclaim/restore churn.
+    hold_prefill_arena: bool,
     /// The devices' GEMM policy as last set: FP16 operands (see [`Settings::half_gemm`]).
     half_policy: Option<bool>,
     /// With DS41_PROFILE set: seconds per phase, the GPUs synchronized at each phase's end
@@ -623,6 +658,12 @@ pub struct Engine<'a, T: Tensors> {
     /// How far the sequence of a checkpoint still being copied reached ([`Engine::hold_state`]): its
     /// kv source rows stay out of the expert store until the copy is done.
     held: usize,
+    /// Currently active S1 state slot (`0..state_slots`).
+    active_slot: usize,
+    /// Total placed S1 state slots (`>= 1`).
+    state_slots: usize,
+    /// Parked engine-side slot state (`slots_meta[active_slot]` is always `None`).
+    slots_meta: Vec<Option<EngineSlot>>,
     /// Seconds each step of its start took (each device's, the dense weights'), for the load steps
     /// a server reports.
     pub startup: Vec<(String, f64)>,
@@ -838,6 +879,25 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         let index_ratio = hp.layers.iter().enumerate()
             .filter_map(|(layer, plan)| plan.compressed.filter(|c| c.index_source == layer).map(|c| c.ratio)).min().unwrap_or(1).max(1);
+        let state_slots = settings.state_slots.max(1);
+        let slots_meta: Vec<Option<EngineSlot>> = (0..state_slots)
+            .map(|slot| {
+                if slot == 0 {
+                    None
+                } else {
+                    Some(EngineSlot {
+                        position: 0,
+                        history: Vec::new(),
+                        sources: sources
+                            .iter()
+                            .map(|(&layer, s)| (layer, Source { ratio: s.ratio, groups: 0, tail: 0 }))
+                            .collect(),
+                        held: 0,
+                        width_passes: [0; VERIFY_ROWS + 1],
+                    })
+                }
+            })
+            .collect();
         let mut engine = Engine {
             ring: hp.window + settings.batch,
             index_ratio,
@@ -863,6 +923,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
             link_dirty: false,
             sums_dirty: false,
             width_passes: [0; VERIFY_ROWS + 1],
+            force_graph_capture: false,
+            hold_prefill_arena: false,
             half_policy: None,
             profile: std::env::var_os("DS41_PROFILE").map(|_| (std::time::Instant::now(), BTreeMap::new())),
             profile_sync: std::env::var("DS41_PROFILE").is_ok_and(|value| !value.starts_with("host")),
@@ -874,6 +936,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
             views: ViewCounter::new(std::env::var_os("DS41_COUNT_VIEWS").is_some()),
             primed: None,
             held: 0,
+            active_slot: 0,
+            state_slots,
+            slots_meta,
             startup,
         };
         if std::env::var("DS41_PROFILE").is_ok_and(|value| value == "host+stamps") {
@@ -883,7 +948,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let khz = gpu.debug_clock_khz()? as f64;
             engine.stamps = Some(Stamps { buffer, khz, last_end: None, experts: [0; 3] });
         }
+        engine.charge(ledger::WORK);
         let (reading, uploading) = engine.upload_dense()?;
+        engine.charge(ledger::WEIGHTS);
         engine.startup.extend([("dense read".to_string(), reading), ("dense upload after".to_string(), uploading)]);
         let staging = std::time::Instant::now();
         for shard in &mut engine.shards {
@@ -990,6 +1057,18 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     let halves: Vec<u8> = tensor.data.chunks_exact(4)
                         .flat_map(|bytes| crate::vision::bf16(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])).to_le_bytes())
                         .collect();
+                    if !send(&|| Resident::Made(placed.clone(), 30, tensor.dims.clone(), halves.clone())) {
+                        break;
+                    }
+                    continue;
+                }
+                // F32 routers whose weights are exact BF16 values go up as BF16: half the VRAM (~157 MiB/GPU -> +32 expert slots)
+                // and half the per-pass router bandwidth with identical values.
+                if tensor.kind == 0 && placed.ends_with(".ffn_gate_inp.weight") && crate::gpu::bf16_exact(tensor.data) {
+                    let halves = match crate::gpu::narrow_bf16(tensor.data, &placed) {
+                        Ok(halves) => halves,
+                        Err(err) => { taken = Err(err.into()); break; }
+                    };
                     if !send(&|| Resident::Made(placed.clone(), 30, tensor.dims.clone(), halves.clone())) {
                         break;
                     }
@@ -1186,6 +1265,106 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.position
     }
 
+    pub fn active_slot(&self) -> usize {
+        self.active_slot
+    }
+
+    pub(crate) fn set_force_graph_capture(&mut self, on: bool) {
+        self.force_graph_capture = on;
+    }
+
+    /// Control whether the prefill `arena` stays reclaimed across interleaved decode passes
+    /// (Design §7.2 Policy A). Disabling unconditionally restores any reclaimed arena across all
+    /// shards back to the expert store (even if `hold` was already false, e.g. after a cancelled
+    /// solo prefill — Phase 3 P1-2) so idle / `N=1` execution recovers full VRAM expert slots.
+    pub(crate) fn set_hold_prefill_arena(&mut self, hold: bool) -> Result<()> {
+        if hold && self.hold_prefill_arena {
+            return Ok(());
+        }
+        self.hold_prefill_arena = hold;
+        if !hold {
+            let mut first_err: Option<String> = None;
+            for shard in &mut self.shards {
+                if let Some(region) = shard.arena_region.filter(|_| shard.reclaimed > 0) {
+                    match shard.gpu.mark(Stream::Compute) {
+                        Ok(after) => {
+                            shard.experts.restore_region(region, after, 0);
+                            shard.reclaimed = 0;
+                        }
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn state_slots(&self) -> usize {
+        self.state_slots
+    }
+
+    /// Logical token position of S1 slot `slot` (used by position-based VRAM admission control).
+    pub fn slot_position(&self, slot: usize) -> usize {
+        if slot == self.active_slot {
+            self.position
+        } else {
+            self.slots_meta
+                .get(slot)
+                .and_then(Option::as_ref)
+                .map_or(0, |meta| meta.position)
+        }
+    }
+
+    /// Switch the engine's active S1 VRAM slot to `slot` in O(1) without touching other slots' KV.
+    pub fn select_slot(&mut self, slot: usize) -> Result<()> {
+        if slot >= self.state_slots {
+            return Err(format!("invalid DS41 S1 slot {slot} (total {})", self.state_slots).into());
+        }
+        if slot == self.active_slot {
+            return Ok(());
+        }
+        let prev = self.active_slot;
+        // Clear transient per-pass scratch/schedule state before switching slots (Design §4.2).
+        self.rewind = None;
+        self.capture = None;
+        self.pass_keep = None;
+        self.captured = None;
+        self.primed = None;
+
+        let next_meta = self.slots_meta[slot]
+            .take()
+            .ok_or("DS41 target S1 slot metadata missing")?;
+        let prev_meta = EngineSlot {
+            position: std::mem::replace(&mut self.position, next_meta.position),
+            history: std::mem::replace(&mut self.history, next_meta.history),
+            sources: std::mem::replace(&mut self.sources, next_meta.sources),
+            held: std::mem::replace(&mut self.held, next_meta.held),
+            width_passes: std::mem::replace(&mut self.width_passes, next_meta.width_passes),
+        };
+        self.slots_meta[prev] = Some(prev_meta);
+
+        for shard in &mut self.shards {
+            let next_shard = shard.inactive_slots[slot]
+                .take()
+                .ok_or("DS41 target S1 shard slot missing")?;
+            let prev_shard = ShardSlot {
+                rings: std::mem::replace(&mut shard.rings, next_shard.rings),
+                sources: std::mem::replace(&mut shard.sources, next_shard.sources),
+                state_regions: std::mem::replace(&mut shard.state_regions, next_shard.state_regions),
+            };
+            shard.inactive_slots[prev] = Some(prev_shard);
+        }
+        self.active_slot = slot;
+        Ok(())
+    }
+
     /// Keep the kv source rows a sequence of `tokens` reaches out of the expert store, whatever the
     /// sequence's own length: those of a checkpoint whose copy a new sequence has not waited for
     /// ([`Engine::finish_snapshot_below`]). 0 when no copy is pending.
@@ -1193,15 +1372,70 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.held = tokens;
     }
 
+    /// Slot-scoped [`Engine::hold_state`]: protects pending checkpoint source rows on S1 slot `slot`.
+    pub fn hold_state_for(&mut self, slot: usize, tokens: usize) {
+        if slot == self.active_slot {
+            self.held = tokens;
+        } else if let Some(Some(meta)) = self.slots_meta.get_mut(slot) {
+            meta.held = tokens;
+        }
+    }
+
     /// The devices this engine runs on, one per shard (memory and identity for reports).
     pub fn gpus(&self) -> impl Iterator<Item = &Backend> {
         self.shards.iter().map(|shard| &shard.gpu)
+    }
+
+    /// Synchronous health probe across all shards' GPU backends.
+    pub fn check_device_health(&mut self) -> Result<()> {
+        self.shards.iter_mut().try_for_each(|shard| shard.gpu.check_health())
+    }
+
+    /// Count what each device allocated since the last charge as `part`'s ([`Backend::charge`]).
+    pub fn charge(&mut self, part: &'static str) {
+        self.shards.iter_mut().for_each(|shard| shard.gpu.charge(part));
+    }
+
+    /// Each device's work and K/V bytes that its expert store has as slots now. (The spare VRAM lent for good is the experts' already.)
+    pub fn lent(&self) -> impl Iterator<Item = Vec<(&'static str, u64)>> + '_ {
+        self.shards.iter().map(|shard| {
+            let work = shard.arena_region.into_iter().chain(shard.expansion_region).chain(shard.scratch_region)
+                .chain(shard.row_regions.iter().map(|rows| rows.region));
+            let state_bytes: u64 = shard
+                .state_regions
+                .iter()
+                .chain(
+                    shard
+                        .inactive_slots
+                        .iter()
+                        .flatten()
+                        .flat_map(|slot| slot.state_regions.iter()),
+                )
+                .map(|state| shard.experts.lent_bytes(state.region))
+                .sum();
+            vec![(ledger::WORK, work.map(|region| shard.experts.lent_bytes(region)).sum()),
+                 (ledger::STATE, state_bytes)]
+        })
     }
 
     /// How many experts the devices hold in VRAM and can keep in the host tier (each device its
     /// rows of the same experts).
     pub fn expert_capacity(&self) -> (usize, usize) {
         self.shards.first().map_or((0, 0), |shard| shard.experts.capacity())
+    }
+
+    /// Whether every shard's background host-tier pinning has completed/stopped.
+    pub fn host_pinning_done(&self) -> bool {
+        self.shards.iter().all(|shard| shard.experts.host_pinning_done())
+    }
+
+    /// Actual host-tier expert slots backed by currently pinned host RAM (minimum across shards).
+    pub fn actual_host_slots(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.experts.actual_host_slots())
+            .min()
+            .unwrap_or(0)
     }
 
     /// Lend each device's expert store, for good, the VRAM its card has free beyond `keep` and its
@@ -1219,7 +1453,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if bytes == 0 || bytes == u64::MAX {
             return Ok((0, 0));
         }
+        self.charge(ledger::WORK);
         let regions = self.shards.iter_mut().map(|shard| shard.gpu.buffer(bytes)).collect::<Result<Vec<_>>>()?;
+        self.charge(ledger::EXPERTS);
         let mut made = None;
         for (shard, region) in self.shards.iter_mut().zip(regions) {
             let (_, slots) = shard.experts.lend_region(region)?;
@@ -1349,7 +1585,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok((freed, self.shards.iter().map(|shard| shard.experts.host_tier_bytes()).sum()))
     }
 
-    /// Forget the sequence (the caches' contents stay, as warm experts do).
+    /// Forget the active slot's sequence (the caches' contents stay, as warm experts do).
     pub fn reset(&mut self) {
         self.position = 0;
         self.history.clear();
@@ -1360,6 +1596,50 @@ impl<'a, T: Tensors> Engine<'a, T> {
             source.groups = 0;
             source.tail = 0;
         }
+    }
+
+    /// Forget only S1 slot `slot`'s sequence without disturbing other slots.
+    pub fn reset_slot(&mut self, slot: usize) {
+        if slot == self.active_slot {
+            self.reset();
+        } else if let Some(Some(meta)) = self.slots_meta.get_mut(slot) {
+            meta.position = 0;
+            meta.history.clear();
+            for source in meta.sources.values_mut() {
+                source.groups = 0;
+                source.tail = 0;
+            }
+        }
+    }
+
+    /// Reset S1 slot `slot` AND return all of its reclaimed KV `state_regions` back to the expert
+    /// store (`restore_region(..., 0)`), called on `Kept -> Free` after pending checkpoints finish
+    /// (Design §3.3 (A)).
+    pub fn release_slot(&mut self, slot: usize) -> Result<()> {
+        if slot >= self.state_slots {
+            return Ok(());
+        }
+        self.reset_slot(slot);
+        self.hold_state_for(slot, 0);
+        for shard in &mut self.shards {
+            let regions = if slot == self.active_slot {
+                Some(&mut shard.state_regions)
+            } else {
+                shard.inactive_slots.get_mut(slot).and_then(Option::as_mut).map(|s| &mut s.state_regions)
+            };
+            let Some(regions) = regions else { continue };
+            let any_reclaimed = regions.iter().any(|s| s.reclaimed > 0);
+            if any_reclaimed {
+                let after = shard.gpu.mark(Stream::Compute)?;
+                for state in regions {
+                    if state.reclaimed > 0 {
+                        shard.experts.restore_region(state.region, after, 0);
+                        state.reclaimed = 0;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
 }
@@ -1376,6 +1656,7 @@ mod tests {
             windows: vec![(0, vec![1.5; 8]), (1, vec![-2.0, 3.25])],
             rows: vec![(2, [vec![0.5; 4], vec![1.0; 2], vec![7.0; 3], vec![]]), (5, [vec![], vec![9.0], vec![-1.0; 2], vec![2.5]])],
             pending: false,
+            slot_id: 0,
         };
         let bytes = snapshot.to_bytes().unwrap();
         assert_eq!(super::Snapshot::from_bytes(&bytes).unwrap(), snapshot);

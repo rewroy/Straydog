@@ -58,23 +58,37 @@ impl Shard {
         let ring = hp.window + b;
         let floats = |gpu: &mut Backend, count: usize| gpu.buffer((count.max(1) * 4) as u64);
         let halves = |gpu: &mut Backend, count: usize| gpu.buffer((count.max(1) * 2) as u64);
-        let rings = range.clone().map(|layer| Ok((layer, floats(&mut gpu, ring * hp.head_dim)?))).collect::<Result<BTreeMap<_, _>>>()?;
-        let mut sources = BTreeMap::new();
-        for (layer, plan) in hp.layers.iter().enumerate().filter(|(layer, _)| range.contains(layer)) {
-            if let Some(c) = plan.compressed.filter(|c| c.kv_source == layer) {
-                let groups = settings.context / c.ratio + 1;
-                sources.insert(layer, SourceRows {
-                    rows: halves(&mut gpu, groups * hp.head_dim)?,
-                    keys: halves(&mut gpu, groups * hp.index_dim)?,
-                    tail_kv: floats(&mut gpu, hp.head_dim)?,
-                    tail_gate: floats(&mut gpu, hp.head_dim)?,
-                    pass_kv: floats(&mut gpu, (VERIFY_ROWS + 1) * hp.head_dim)?,
-                    pass_gate: floats(&mut gpu, (VERIFY_ROWS + 1) * hp.head_dim)?,
-                    mark_kv: floats(&mut gpu, hp.head_dim)?,
-                    mark_gate: floats(&mut gpu, hp.head_dim)?,
-                });
+        let alloc_slot_state = |gpu: &mut Backend| -> Result<(BTreeMap<usize, Buffer>, BTreeMap<usize, SourceRows>)> {
+            let rings = range
+                .clone()
+                .map(|layer| Ok((layer, floats(gpu, ring * hp.head_dim)?)))
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            let mut sources = BTreeMap::new();
+            for (layer, plan) in hp.layers.iter().enumerate().filter(|(layer, _)| range.contains(layer)) {
+                if let Some(c) = plan.compressed.filter(|c| c.kv_source == layer) {
+                    let groups = settings.context / c.ratio + 1;
+                    sources.insert(layer, SourceRows {
+                        rows: halves(gpu, groups * hp.head_dim)?,
+                        keys: halves(gpu, groups * hp.index_dim)?,
+                        tail_kv: floats(gpu, hp.head_dim)?,
+                        tail_gate: floats(gpu, hp.head_dim)?,
+                        pass_kv: floats(gpu, (VERIFY_ROWS + 1) * hp.head_dim)?,
+                        pass_gate: floats(gpu, (VERIFY_ROWS + 1) * hp.head_dim)?,
+                        mark_kv: floats(gpu, hp.head_dim)?,
+                        mark_gate: floats(gpu, hp.head_dim)?,
+                    });
+                }
             }
+            Ok((rings, sources))
+        };
+        let state_slots = settings.state_slots.max(1);
+        gpu.charge(ledger::WORK);
+        let (rings, sources) = alloc_slot_state(&mut gpu)?;
+        let mut extra_slot_buffers = Vec::with_capacity(state_slots.saturating_sub(1));
+        for _ in 1..state_slots {
+            extra_slot_buffers.push(alloc_slot_state(&mut gpu)?);
         }
+        gpu.charge(ledger::STATE);
         // A batch's new compressed rows and index keys in F32 before they are rounded into the state
         let staging = if sources.is_empty() { None } else { Some(floats(&mut gpu, (b + 2) * (hp.head_dim + hp.index_dim))?) };
         let identity: Vec<f32> = (0..r).flat_map(|_| (0..hc).map(|j| f32::from(u8::from(j == 0)))).collect();
@@ -167,9 +181,11 @@ impl Shard {
         gpu.write_buffer(&compressed_buffer, 0, &compressed)?;
         let building = std::time::Instant::now();
         let buffers = (building - started).as_secs_f64() - initialized - gemm_warm.iter().sum::<f64>();
+        gpu.charge(ledger::WORK);
         let mut experts = DeviceExperts::new(&mut gpu, layout, Reader::shared(), settings.expert_slots * parts,
                                              settings.host_expert_bytes)?;
         let store = building.elapsed().as_secs_f64();
+        gpu.charge(ledger::EXPERTS);
         let shape = RowShape {
             hc, w, k, ff, top_k: hp.index_top_k, chosen: work.chosen.keys().copied().collect(), blocks, split: parts > 1, capacity: r,
         };
@@ -179,20 +195,45 @@ impl Shard {
             Some(arena) => Some(experts.lend_region(arena)?.0),
             None => None,
         };
-        // The expansions' ring holds experts between prompt passes.
+        // The expansions' ring holds experts between prompt passes (paused until reclaimed by a multi-batch prompt).
         let expansion_region = match expansions {
-            Some(ring) => Some(experts.lend_region(ring)?.0),
+            Some(ring) => {
+                gpu.pause_expansions(true)?;
+                Some(experts.lend_region(ring)?.0)
+            }
             None => None,
         };
-        // The kv sources' compressed rows and index keys past the sequence's reach hold experts
-        // too: a pass takes back what it reaches, a shorter sequence gives the rest back.
-        let mut state_regions = Vec::new();
-        for (&layer, rows) in &sources {
-            let ratio = hp.layers[layer].compressed.map_or(1, |c| c.ratio);
-            for (buffer, dim) in [(rows.rows, hp.head_dim), (rows.keys, hp.index_dim)] {
-                let (region, _) = experts.lend_region(buffer)?;
-                state_regions.push(StateRegion { region, ratio, row_bytes: (dim * 2) as u64, bytes: buffer.bytes, reclaimed: 0 });
+        // The tail of `scratch` past DECODE_SCRATCH (496 MiB/GPU on default 512 MiB scratch) holds
+        // ~100 extra expert slots during decode/verify and is reclaimed only for prompt passes.
+        let scratch_region = if scratch.bytes > DECODE_SCRATCH {
+            Some(experts.lend_region(scratch.slice(DECODE_SCRATCH, scratch.bytes - DECODE_SCRATCH))?.0)
+        } else {
+            None
+        };
+        // The kv sources' compressed rows and index keys past each S1 slot's reach hold experts
+        // too: every slot's full-length buffers are lent separately via `lend_region` so slots
+        // never collide or fragment (Design §3.3 (A)).
+        let lend_sources = |experts: &mut DeviceExperts, src: &BTreeMap<usize, SourceRows>| -> Result<Vec<StateRegion>> {
+            let mut regions = Vec::new();
+            for (&layer, rows) in src {
+                let ratio = hp.layers[layer].compressed.map_or(1, |c| c.ratio);
+                for (buffer, dim) in [(rows.rows, hp.head_dim), (rows.keys, hp.index_dim)] {
+                    let (region, _) = experts.lend_region(buffer)?;
+                    regions.push(StateRegion { region, ratio, row_bytes: (dim * 2) as u64, bytes: buffer.bytes, reclaimed: 0 });
+                }
             }
+            Ok(regions)
+        };
+        let state_regions = lend_sources(&mut experts, &sources)?;
+        let mut inactive_slots: Vec<Option<ShardSlot>> = Vec::with_capacity(state_slots);
+        inactive_slots.push(None);
+        for (slot_rings, slot_sources) in extra_slot_buffers {
+            let slot_regions = lend_sources(&mut experts, &slot_sources)?;
+            inactive_slots.push(Some(ShardSlot {
+                rings: slot_rings,
+                sources: slot_sources,
+                state_regions: slot_regions,
+            }));
         }
         // The batch buffers are sized for ATTENTION_ROWS rows (the index scores for each row's groups of
         // the whole context), and a pass fills the first rows it has.
@@ -213,9 +254,9 @@ impl Shard {
             tap: None,
             checks,
             rows,
-            gpu, dense: HashMap::new(), shared: HashMap::new(), scratch, rings, sources, staging, plain: plain_buffer,
+            gpu, dense: HashMap::new(), shared: HashMap::new(), scratch, rings, sources, inactive_slots, staging, plain: plain_buffer,
             compressed_rope: compressed_buffer, own: work.clone(), work, arena, shape, reclaimed: 0, arena_region, expansions, expansion_region,
-            expansions_back: false, state_regions, row_regions, experts,
+            expansions_back: false, scratch_region, scratch_reclaimed: 0, state_regions, row_regions, experts,
             image_bias: None,
         })
     }
@@ -265,6 +306,15 @@ impl Shard {
         self.dense.get(name).cloned().ok_or_else(|| format!("tensor {name} is not resident"))
     }
 
+    /// Currently accessible prefix of `scratch` (excluding the tail lent to the expert store).
+    pub(super) fn active_scratch(&self) -> Buffer {
+        if self.scratch_region.is_some() {
+            self.scratch.slice(0, (DECODE_SCRATCH + self.scratch_reclaimed).min(self.scratch.bytes))
+        } else {
+            self.scratch
+        }
+    }
+
     pub(super) fn upload(&mut self, name: String, kind: u32, dims: Vec<usize>, data: &[u8]) -> Result<()> {
         let buffer = self.gpu.upload_bytes(data)?;
         self.dense.insert(name, Dense { buffer, kind, dims });
@@ -274,7 +324,7 @@ impl Shard {
     /// out = W . input over `steps` rows (a whole resident 2D tensor).
     pub(super) fn linear(&mut self, name: &str, input: P, steps: usize, out: M) -> Result<()> {
         let weight = self.dense(name)?;
-        let scratch = self.scratch;
+        let scratch = self.active_scratch();
         self.gpu.linear(&weight.buffer, weight.kind, weight.dims[1] as u64, weight.dims[0] as u64, 0, input, 0, steps as u64, out, 0,
                         &scratch)
     }

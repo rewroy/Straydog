@@ -691,6 +691,7 @@ fn lent_regions_go_back_each_on_its_own() {
     assert_eq!(store.lend_region(first).unwrap(), (0, 4));
     assert_eq!(store.lend_region(second).unwrap(), (1, 8));
     assert_eq!(store.lent_slots(), (12, 12));
+    assert_eq!((store.lent_bytes(0), store.lent_bytes(1)), (slot_bytes * 4, slot_bytes * 8));
     let fill = |gpu: &mut Backend, store: &mut DeviceExperts, batches: &[std::ops::Range<usize>], held: &[(u64, u64)], what: &str| {
         for batch in batches {
             let batch: Vec<usize> = batch.clone().collect();
@@ -708,6 +709,7 @@ fn lent_regions_go_back_each_on_its_own() {
     let (base, five) = (second.base() as u64, slot_bytes * 5);
     store.reclaim_region(&mut gpu, 1, five).unwrap();
     assert_eq!(store.lent_slots(), (7, 12));
+    assert_eq!((store.lent_bytes(0), store.lent_bytes(1)), (slot_bytes * 4, slot_bytes * 3));
     let floats = five / 4;
     let ones = gpu.buffer(floats * 4).unwrap();
     gpu.write_buffer(&ones, 0, &vec![1.0f32; floats as usize]).unwrap();
@@ -719,13 +721,16 @@ fn lent_regions_go_back_each_on_its_own() {
     let after = gpu.mark(straydog_engine::transfer::Stream::Compute).unwrap();
     store.restore_region(1, after, slot_bytes * 2);
     assert_eq!(store.lent_slots(), (10, 12));
+    assert_eq!((store.lent_bytes(0), store.lent_bytes(1)), (slot_bytes * 4, slot_bytes * 6));
     fill(&mut gpu, &mut store, &[40..48, 8..16, 16..24], &[(base, base + slot_bytes * 2)], "after part of it came back");
     // The first region back whole, and given back whole (the region the arena's reclaim and restore take).
     store.reclaim(&mut gpu, slot_bytes * 4).unwrap();
     assert_eq!(store.lent_slots(), (6, 12));
+    assert_eq!((store.lent_bytes(0), store.lent_bytes(1)), (0, slot_bytes * 6));
     let after = gpu.mark(straydog_engine::transfer::Stream::Compute).unwrap();
     store.restore(after);
     assert_eq!(store.lent_slots(), (10, 12));
+    assert_eq!((store.lent_bytes(0), store.lent_bytes(1)), (slot_bytes * 4, slot_bytes * 6));
     fill(&mut gpu, &mut store, &[0..8, 24..32], &[(base, base + slot_bytes * 2)], "after the first region came back");
     store.settle(&mut gpu).unwrap();
     drop(store);

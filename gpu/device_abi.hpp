@@ -594,6 +594,18 @@ int sd_expansions_forget(void* handle) {
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
+int sd_expansions_pause(void* handle, int paused) {
+    try {
+        auto& value = device(handle);
+        value.expansions_paused = paused != 0;
+        if (value.expansions_paused) {
+            value.expanded_weights.clear();
+            value.expansions_at = 0;
+        }
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
 int sd_expansions(void* handle, uint64_t bytes) {
     try {
         auto& value = device(handle);
@@ -755,11 +767,7 @@ int sd_release(void* handle, void* pointer) {
         auto found = value.allocations.find(pointer);
         if (found == value.allocations.end()) throw std::runtime_error("unknown Straydog allocation");
         if (pointer == value.layer_prefill_storage) throw std::runtime_error("cannot release an active layer prefill bank");
-        written(value, pointer);
-        if (value.kv_prefetching && (pointer == value.kv_stage || pointer == value.kv_stage_owner)) {
-            check(hipStreamSynchronize(value.kv_stream));
-            value.kv_prefetching = false;
-        }
+        if (pointer == value.expansions) throw std::runtime_error("cannot release active Straydog expansions");
         for (const auto& entry : value.resident) {
             const auto& plan=*entry.second;
             if (plan.table==pointer || plan.workspace==pointer ||
@@ -771,9 +779,19 @@ int sd_release(void* handle, void* pointer) {
             if (std::find(dependencies.begin(),dependencies.end(),pointer)!=dependencies.end())
                 throw std::runtime_error("cannot release a Straydog decoder dependency");
         }
+        written(value, pointer);
+        if (value.kv_prefetching && (pointer == value.kv_stage || pointer == value.kv_stage_owner)) {
+            check(hipStreamSynchronize(value.kv_stream));
+            value.kv_prefetching = false;
+        }
+        bool synced_for_graph = false;
         for (auto graph=value.graphs.begin();graph!=value.graphs.end();) {
             const auto& dependencies=graph->second.dependencies;
             if (std::find(dependencies.begin(),dependencies.end(),pointer)!=dependencies.end()) {
+                if (!synced_for_graph) {
+                    check(hipStreamSynchronize(value.stream));
+                    synced_for_graph = true;
+                }
                 check(hipGraphExecDestroy(graph->second.executable));
                 check(hipGraphDestroy(graph->second.graph));
                 graph=value.graphs.erase(graph);
@@ -799,7 +817,9 @@ int sd_release(void* handle, void* pointer) {
         value.f16_soa.erase(static_cast<const uint8_t*>(pointer));
         value.f16_promoted.erase(static_cast<const uint8_t*>(pointer));
         value.q8_no_repack.erase(static_cast<const uint8_t*>(pointer));
-        if (value.q4k_prepacked_input == static_cast<const float*>(pointer)) {
+        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(pointer);
+        const uintptr_t prepacked_addr = reinterpret_cast<uintptr_t>(value.q4k_prepacked_input);
+        if (value.q4k_prepacked_input && prepacked_addr >= base_addr && prepacked_addr - base_addr < found->second) {
             value.q4k_prepacked_input = nullptr;
             value.q4k_prepacked_cols = 0;
         }

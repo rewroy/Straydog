@@ -1576,7 +1576,7 @@ impl Model {
             // and no penalty read the whole rows here, 1 MB a row to the host and a softmax over the vocabulary)
             let top = if sampling.presence_penalty != 0.0 || sampling.top_candidates().is_some() { sampling.target_read_top().unwrap_or(0) } else { 0 };
             let ((targets, mut scores, _), hidden) = self.group.backends[last].output_head_rows(&tools.head, crate::gpu::Rows::Layer(self.weights.shape.layers - 1), rows, sampling.needs_logits(),
-                                                                                               top, false, None, None)?;
+                                                                                               top, false, None, None, None)?;
             let mut head_wall = clock.elapsed().as_secs_f64();
             self.phase("verify: head", &mut clock);
             let accepting = Instant::now();
@@ -1589,7 +1589,7 @@ impl Model {
                 // Layer 47's retained rows are still live: do not queue a draft or replay a model layer before this head-only read.
                 let rereading = Instant::now();
                 let ((_, full, _), _) = self.group.backends[last].output_head_rows(&tools.head, crate::gpu::Rows::Layer(self.weights.shape.layers - 1), rows,
-                                                                                true, 0, false, None, None)?;
+                                                                                true, 0, false, None, None, None)?;
                 scores = match full {
                     Some(full @ Scores::Logits(_)) => Some(full),
                     _ => return Err("Straydog pipeline head returned no full logits".into()),

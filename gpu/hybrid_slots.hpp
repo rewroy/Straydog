@@ -1730,12 +1730,21 @@ void release_prefill_bank_behind(Device& d) {
     plan.layer_prefill = false;
     d.layer_prefill_plan = nullptr;
 }
+static size_t prefill_bank_experts(const ResidentMoe& plan) {
+    return plan.active_mask.empty() ? plan.experts : plan.active_count;
+}
+static bool prefill_bank_active(const ResidentMoe& plan, size_t expert) {
+    return plan.active_mask.empty() || plan.active_mask[expert] != 0;
+}
+static size_t prefill_bank_slot(const ResidentMoe& plan, size_t expert) {
+    return plan.active_mask.empty() ? expert : size_t(plan.active_slot[expert]);
+}
 // Whether a pool of `bytes` holds two of `layer`'s banks, so that one loads while the other's layer computes.
 bool prefill_bank_halves(Device& d, size_t layer, size_t bytes) {
     const auto decoder = d.decoder.find(layer);
     if (decoder == d.decoder.end()) throw std::runtime_error("invalid layer prefill bank layer");
     const auto& plan = *d.resident.at(decoder->second.moe);
-    return plan.experts * expert_slot_bytes(plan) <= ((bytes / 2) & ~size_t(255));
+    return prefill_bank_experts(plan) * expert_slot_bytes(plan) <= ((bytes / 2) & ~size_t(255));
 }
 // Points the device's table at a loaded bank, behind its copies on the device's stream.
 static void point_prefill_bank(Device& d, ResidentMoe& plan, void* storage, uint8_t* bank, int use, bool halves) {
@@ -1745,10 +1754,14 @@ static void point_prefill_bank(Device& d, ResidentMoe& plan, void* storage, uint
     const size_t entry = expert_slot_bytes(plan);
     std::vector<std::pair<size_t, const uint8_t*>> loaded;
     size_t copied = 0;
-    // (an expert a slot holds through the pass was not copied into the bank: load_prefill_bank)
+    // (an expert a slot holds through the pass was not copied into the bank: load_prefill_bank; pruned experts stay null)
     for (size_t expert = 0; expert < plan.experts; ++expert) {
+        if (!prefill_bank_active(plan, expert)) {
+            loaded.emplace_back(expert, nullptr);
+            continue;
+        }
         const bool held = plan.slot_of[expert] >= 0;
-        loaded.emplace_back(expert, held ? plan.weights[expert * 3].data : bank + expert * entry);
+        loaded.emplace_back(expert, held ? plan.weights[expert * 3].data : bank + prefill_bank_slot(plan, expert) * entry);
         copied += !held;
     }
     d.layer_prefill_plan = &plan;
@@ -1770,7 +1783,7 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
     if (decoder == d.decoder.end() || allocation == d.allocations.end() || bytes > allocation->second || d.qwen_parts != 1)
         throw std::runtime_error("invalid layer prefill bank storage");
     auto& plan = *d.resident.at(decoder->second.moe);
-    const size_t entry = expert_slot_bytes(plan), required = plan.experts * entry;
+    const size_t entry = expert_slot_bytes(plan), required = prefill_bank_experts(plan) * entry;
     if (d.bank_loader) d.bank_loader->wait();   // (a bank loaded ahead on its thread: its copies are issued)
     // (the load before's copies have landed before this one fills the staging again, and before its caller lets that layer's registration go:
     // issued a layer's compute ago, they are done by now, where waiting for them at their own load's end kept the host from queueing the
@@ -1819,8 +1832,9 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
     // (the experts a slot still holds through the pass, a pool lent in part (sd_expert_slots_lend), are read in their slots: only the others
     // are copied, and point_prefill_bank points the table at the slots for those. Listed here: the copies may run on the loader's thread)
     std::vector<size_t> absent;
-    absent.reserve(plan.experts);
-    for (size_t expert = 0; expert < plan.experts; ++expert) if (plan.slot_of[expert] < 0) absent.push_back(expert);
+    absent.reserve(prefill_bank_experts(plan));
+    for (size_t expert = 0; expert < plan.experts; ++expert)
+        if (prefill_bank_active(plan, expert) && plan.slot_of[expert] < 0) absent.push_back(expert);
     auto copies = [&d, &plan, layer, required, entry, bank, use, after_free, from_copies, locked_sources, c0 = copied[0], c1 = copied[1], c2 = copied[2],
                    experts = std::move(absent)]() {
     const uint8_t* const own[3] = {c0, c1, c2};
@@ -1846,12 +1860,14 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
 #endif
         for (size_t at = 0; at < experts.size();) {
             size_t end = at + 1;
-            while (end < experts.size() && experts[end] == experts[end - 1] + 1) ++end;
+            while (end < experts.size() && experts[end] == experts[end - 1] + 1
+                   && prefill_bank_slot(plan, experts[end]) == prefill_bank_slot(plan, experts[end - 1]) + 1) ++end;
             const size_t first = experts[at], count = end - at;
+            const size_t first_slot = prefill_bank_slot(plan, first);
             offset = 0;
             for (size_t role = 0; role < 3; ++role) {
                 const uint8_t* from = (locked_sources ? sources[role] : plan.host[role]) + first * plan.host_bytes[role];
-                check(hipMemcpy2DAsync(bank + first * entry + offset, entry, from, plan.host_bytes[role], plan.host_bytes[role],
+                check(hipMemcpy2DAsync(bank + first_slot * entry + offset, entry, from, plan.host_bytes[role], plan.host_bytes[role],
                                        count, hipMemcpyHostToDevice, d.copy_stream));
                 offset += plan.host_bytes[role];
             }
@@ -1896,7 +1912,7 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
             const uint64_t submit_started = layer_trace_tick();
 #endif
             for (size_t i = 0; i < count; ++i)
-                check(hipMemcpyAsync(bank + experts[first + i] * entry, targets[i], entry, hipMemcpyHostToDevice, d.copy_stream));
+                check(hipMemcpyAsync(bank + prefill_bank_slot(plan, experts[first + i]) * entry, targets[i], entry, hipMemcpyHostToDevice, d.copy_stream));
 #if defined(STRAYDOG_PREFILL_OBSERVER)
             trace.submit_ns += layer_trace_tick() - submit_started;
             trace.after_copy(buffer);

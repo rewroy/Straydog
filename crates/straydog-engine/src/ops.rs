@@ -312,6 +312,7 @@ impl Backend {
         if pointer.is_null() {
             return Err(straydog_gpu::last_error().to_string());
         }
+        self.count_host(bytes);
         Ok(Buffer { pointer, bytes })
     }
 
@@ -1139,7 +1140,10 @@ impl Backend {
     /// Join two devices for [`link_sum`](Self::link_sum), with inboxes of `capacity` floats.
     pub fn link_sums(first: &mut Backend, second: &mut Backend, capacity: u64) -> Result<()> {
         // SAFETY: two live handles.
-        check(unsafe { ffi::sd_link_sums(first.handle(), second.handle(), capacity) })
+        check(unsafe { ffi::sd_link_sums(first.handle(), second.handle(), capacity) })?;
+        first.set_linked_sums();
+        second.set_linked_sums();
+        Ok(())
     }
 
     /// out = this device's part + the linked device's part of the same sum (`count` floats; out may

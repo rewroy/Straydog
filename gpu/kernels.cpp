@@ -326,7 +326,7 @@ void expand_device(const Device& d, const Matrix& item, float* output, hipStream
 
 __global__ void cast_half(const float* input, __half* output, size_t count) {
     const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index < count) output[index] = __float2half(input[index]);
+    if (index < count) output[index] = float_to_half_sat(input[index]);
 }
 
 // A K/V row's values as they are read: FP16, or Q8_0's int8 times its block's scale. `kv_row`: the row's bytes, its format.
@@ -344,7 +344,7 @@ __device__ __forceinline__ uint2 kv_half4(const kv_t* row, size_t column, unsign
     const float scale = kv_scale(row, column);
     uint32_t halves[4];
     #pragma unroll
-    for (unsigned b = 0; b < 4; ++b) halves[b] = __half_as_ushort(__float2half_rn(float(int8_t(word >> (8 * b))) * scale));
+    for (unsigned b = 0; b < 4; ++b) halves[b] = __half_as_ushort(float_to_half_rn_sat(float(int8_t(word >> (8 * b))) * scale));
     return uint2{halves[0] | halves[1] << 16, halves[2] | halves[3] << 16};
 }
 // A value to store. Q8_0 takes its block's scale from the largest magnitude of the block's 32 values, which the 32 lanes of a warp
@@ -356,14 +356,14 @@ __device__ __forceinline__ KvValue kv_encode(float value, unsigned kv_row) {
     if (kv_row != kv_row_q8) return out;
     float top = fabsf(value);
     for (unsigned offset = 16; offset; offset /= 2) top = fmaxf(top, __shfl_xor(top, offset, 32));
-    out.scale = __float2half_rn(top / 127.0f);
+    out.scale = float_to_half_rn_sat(top / 127.0f);
     const float scale = __half2float(out.scale);
     const int q = scale > 0.0f ? __float2int_rn(value / scale) : 0;
     out.q = q > 127 ? 127 : q < -127 ? -127 : q;
     return out;
 }
 __device__ __forceinline__ void kv_put(kv_t* row, size_t column, const KvValue& value, unsigned kv_row) {
-    if (kv_row != kv_row_q8) { reinterpret_cast<__half*>(row)[column] = __float2half_rn(value.value); return; }
+    if (kv_row != kv_row_q8) { reinterpret_cast<__half*>(row)[column] = float_to_half_rn_sat(value.value); return; }
     reinterpret_cast<int8_t*>(row)[column] = int8_t(value.q);
     if (column % 32 == 0) reinterpret_cast<__half*>(row + 256)[column / 32] = value.scale;
 }
@@ -1021,6 +1021,21 @@ int sd_output_head(void* handle,void* const* pointers,const int* kinds,uint64_t 
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
+int sd_output_head_z(void* handle,void* const* pointers,const int* kinds,uint64_t steps,uint64_t vocabulary,
+                     const float* input,int32_t* tokens,uint64_t top,float* best,float inv_temp,float* z_out,
+                     uint64_t layer,float* rows) {
+    try {
+        if (!pointers || !kinds || !top || top > head_top_max || !best || !z_out || (!input && !rows))
+            throw std::runtime_error("invalid Straydog output head");
+        Device& d=device(handle);
+        with_qwen_model(d.qwen_model,[&](auto m) {
+            using M=decltype(m);
+            output_head<M>(d,pointers,kinds,size_t(steps),size_t(vocabulary),input,tokens,nullptr,nullptr,head_source<M>(d,input,layer),
+                           unsigned(top),best,input ? nullptr : rows,0,false,nullptr,0,nullptr,inv_temp,z_out);
+        });
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
 // The head with rows [0, split) evaluated by the linked peer from its copy `peer_head`.
 int sd_output_head_split(void* handle,void* const* pointers,const int* kinds,uint64_t steps,uint64_t vocabulary,
                          uint64_t split,void* peer_head,const float* input,int32_t* tokens,float* logits,
@@ -1042,6 +1057,30 @@ int sd_output_head_split(void* handle,void* const* pointers,const int* kinds,uin
             output_head_split<M>(d,pointers,kinds,size_t(steps),size_t(vocabulary),size_t(split),peer_head,input,
                                  tokens,logits,confidence,head_source<M>(d,input,layer),unsigned(top),best,input ? nullptr : rows,
                                  HeadRows{},false,peer_rows ? peer_hc : nullptr,peer_rows);
+        });
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
+int sd_output_head_split_z(void* handle,void* const* pointers,const int* kinds,uint64_t steps,uint64_t vocabulary,
+                           uint64_t split,void* peer_head,const float* input,int32_t* tokens,
+                           uint64_t top,float* best,float inv_temp,float* z_out,uint64_t layer,float* rows,void* const* peer_hc) {
+    try {
+        if (!pointers || !kinds || !top || top > head_top_max || !best || !z_out || (!input && !rows))
+            throw std::runtime_error("invalid Straydog output head");
+        Device& d=device(handle);
+        with_qwen_model(d.qwen_model,[&](auto m) {
+            using M=decltype(m);
+            const float* peer_rows=nullptr;
+            if (peer_hc && !input && d.link.peer) {
+                auto own=d.decoder.find(size_t(layer));
+                auto other=d.link.peer->decoder.find(size_t(layer));
+                if (own!=d.decoder.end() && other!=d.link.peer->decoder.end() && own->second.parts==2 && other->second.parts==2 &&
+                    own->second.verified==steps && other->second.verified==steps)
+                    peer_rows=verify_layout<M>(other->second.workspace).hidden;
+            }
+            output_head_split<M>(d,pointers,kinds,size_t(steps),size_t(vocabulary),size_t(split),peer_head,input,
+                                 tokens,nullptr,nullptr,head_source<M>(d,input,layer),unsigned(top),best,input ? nullptr : rows,
+                                 HeadRows{},false,peer_rows ? peer_hc : nullptr,peer_rows,inv_temp,z_out);
         });
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }

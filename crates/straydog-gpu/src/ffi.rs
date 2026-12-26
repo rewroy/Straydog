@@ -121,6 +121,7 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn sd_expansions_forget(handle: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int;
+    pub fn sd_expansions_pause(handle: *mut ::std::os::raw::c_void, paused: ::std::os::raw::c_int) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn sd_write(
@@ -284,6 +285,47 @@ unsafe extern "C" {
         input: *const f32,
         repeats: u32,
         assist: u32,
+        fused: *mut ::std::os::raw::c_int,
+        scores: *mut f32,
+        selected: *mut i32,
+        probabilities: *mut f32,
+        exported: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_hybrid_route_check_bias(
+        handle: *mut ::std::os::raw::c_void,
+        router: *const ::std::os::raw::c_void,
+        router_kind: ::std::os::raw::c_int,
+        gate: *const ::std::os::raw::c_void,
+        gate_kind: ::std::os::raw::c_int,
+        experts: u64,
+        rows: u64,
+        input: *const f32,
+        repeats: u32,
+        assist: u32,
+        router_bias: *const f32,
+        fused: *mut ::std::os::raw::c_int,
+        scores: *mut f32,
+        selected: *mut i32,
+        probabilities: *mut f32,
+        exported: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_hybrid_route_check_mask(
+        handle: *mut ::std::os::raw::c_void,
+        router: *const ::std::os::raw::c_void,
+        router_kind: ::std::os::raw::c_int,
+        gate: *const ::std::os::raw::c_void,
+        gate_kind: ::std::os::raw::c_int,
+        experts: u64,
+        rows: u64,
+        input: *const f32,
+        repeats: u32,
+        assist: u32,
+        router_bias: *const f32,
+        active_mask: *const u8,
         fused: *mut ::std::os::raw::c_int,
         scores: *mut f32,
         selected: *mut i32,
@@ -607,6 +649,14 @@ unsafe extern "C" {
         scratch: *mut f32,
         scratch_bytes: u64,
         half_precision: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_repack_q8_soa(
+        handle: *mut ::std::os::raw::c_void,
+        weights: *const ::std::os::raw::c_void,
+        rows: u64,
+        cols: u64,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -2375,6 +2425,23 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_output_head_z(
+        handle: *mut ::std::os::raw::c_void,
+        pointers: *const *mut ::std::os::raw::c_void,
+        kinds: *const ::std::os::raw::c_int,
+        steps: u64,
+        vocabulary: u64,
+        input: *const f32,
+        tokens: *mut i32,
+        top: u64,
+        best: *mut f32,
+        inv_temp: f32,
+        z_out: *mut f32,
+        layer: u64,
+        rows: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_output_head_split(
         handle: *mut ::std::os::raw::c_void,
         pointers: *const *mut ::std::os::raw::c_void,
@@ -2389,6 +2456,26 @@ unsafe extern "C" {
         confidence: *mut f32,
         top: u64,
         best: *mut f32,
+        layer: u64,
+        rows: *mut f32,
+        peer_hc: *const *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_output_head_split_z(
+        handle: *mut ::std::os::raw::c_void,
+        pointers: *const *mut ::std::os::raw::c_void,
+        kinds: *const ::std::os::raw::c_int,
+        steps: u64,
+        vocabulary: u64,
+        split: u64,
+        peer_head: *mut ::std::os::raw::c_void,
+        input: *const f32,
+        tokens: *mut i32,
+        top: u64,
+        best: *mut f32,
+        inv_temp: f32,
+        z_out: *mut f32,
         layer: u64,
         rows: *mut f32,
         peer_hc: *const *mut ::std::os::raw::c_void,
@@ -2661,6 +2748,23 @@ unsafe extern "C" {
     ) -> *mut ::std::os::raw::c_void;
 }
 unsafe extern "C" {
+    pub fn sd_moe_router_bias(
+        handle: *mut ::std::os::raw::c_void,
+        plan: *mut ::std::os::raw::c_void,
+        bias: *const ::std::os::raw::c_void,
+        experts: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_moe_active_mask(
+        handle: *mut ::std::os::raw::c_void,
+        plan: *mut ::std::os::raw::c_void,
+        mask_dev: *const ::std::os::raw::c_void,
+        mask_host: *const u8,
+        experts: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_expert_slots(
         handle: *mut ::std::os::raw::c_void,
         cache: u64,
@@ -2871,6 +2975,14 @@ unsafe extern "C" {
         out: *mut u32,
         room: u64,
         clear: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_hybrid_places(
+        handle: *mut ::std::os::raw::c_void,
+        plan: *mut ::std::os::raw::c_void,
+        out: *mut u8,
+        room: u64,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -3382,6 +3494,32 @@ unsafe extern "C" {
     pub fn sd_dflash2_reset(
         handle: *mut ::std::os::raw::c_void,
         floor_pos: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_ring_info(
+        handle: *mut ::std::os::raw::c_void,
+        ring_begin: *mut u64,
+        ring_end: *mut u64,
+        bytes_out: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_save_ring(
+        handle: *mut ::std::os::raw::c_void,
+        dst: *mut ::std::os::raw::c_void,
+        bytes: u64,
+        ring_begin: *mut u64,
+        ring_end: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_restore_ring(
+        handle: *mut ::std::os::raw::c_void,
+        src: *const ::std::os::raw::c_void,
+        bytes: u64,
+        ring_begin: u64,
+        ring_end: u64,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -3929,14 +4067,6 @@ unsafe extern "C" {
         width: u64,
         eps: f32,
         out: *mut f32,
-    ) -> ::std::os::raw::c_int;
-}
-unsafe extern "C" {
-    pub fn sd_repack_q8_soa(
-        handle: *mut ::std::os::raw::c_void,
-        weights: *const ::std::os::raw::c_void,
-        rows: u64,
-        cols: u64,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {

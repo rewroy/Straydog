@@ -164,7 +164,7 @@ __global__ void __launch_bounds__(128) ds_attention_scores_wmma(
 
 // A row's softmax, once: each head's denominator into its first partial's x, each score into its weight (0 past a masked key), in place.
 // The output's blocks of a row then read them: a row has dim / 64 blocks, and each computing them was most of what they did.
-// Grid (1, rows), 256 threads.
+// Grid (1, rows) for prefill, or (HM * 4, rows) for small decode/verify rows (4 heads per block) so CUs stay saturated.
 template<int HM>
 __global__ void __launch_bounds__(256) ds_attention_weights_wmma(
         float* scores, float2* partial, size_t chunks, const int32_t* positions, size_t window, size_t selections, const float* sinks,
@@ -172,26 +172,31 @@ __global__ void __launch_bounds__(256) ds_attention_weights_wmma(
 #if defined(__gfx1200__) || defined(__gfx1201__)
     constexpr int H = HM * 16;
     const size_t row = blockIdx.y;
+    const size_t per_block = (heads + gridDim.x - 1) / gridDim.x;
+    const size_t h0 = size_t(blockIdx.x) * per_block;
+    if (h0 >= heads) return;
+    const size_t h_count = std::min(per_block, heads - h0);
     const int64_t p = positions[row];
     const int64_t first = p - int64_t(window) + 1 < 0 ? 0 : p - int64_t(window) + 1;
     const size_t total = size_t(p - first + 1) + selections;
     const unsigned t = threadIdx.x;
     __shared__ float tops[H];
-    if (t < H && t < heads) {
-        float2* parts = partial + (row * heads + t) * chunks;
-        float top = sinks[t];
+    if (t < h_count) {
+        const size_t h = h0 + t;
+        float2* parts = partial + (row * heads + h) * chunks;
+        float top = sinks[h];
         for (size_t c = 0; c < chunks; ++c) top = fmaxf(top, parts[c].x);
-        float denominator = expf(sinks[t] - top);
+        float denominator = expf(sinks[h] - top);
         for (size_t c = 0; c < chunks; ++c)
             if (parts[c].y > 0.0f) denominator += parts[c].y * expf(parts[c].x - top);
         tops[t] = top;
         parts[0].x = denominator;
     }
     __syncthreads();
-    for (size_t at = t; at < heads * total; at += blockDim.x) {
-        const size_t h = at / total, k = at % total;
-        float& score = scores[(row * heads + h) * stride + k];
-        score = score == -INFINITY ? 0.0f : expf(score - tops[h]);
+    for (size_t at = t; at < h_count * total; at += blockDim.x) {
+        const size_t lh = at / total, k = at % total;
+        float& score = scores[(row * heads + h0 + lh) * stride + k];
+        score = score == -INFINITY ? 0.0f : expf(score - tops[lh]);
     }
 #endif
 }
@@ -288,6 +293,131 @@ __global__ void __launch_bounds__(128) ds_attention_output_wmma(
         for (int i = 0; i < 8; ++i) {
             const unsigned head = m * 16 + half * 8 + i;
             float o = acc[m][i] / denominators[head];
+            const float other = __shfl_xor(o, 1, 32);
+            if (col >= rotated) {
+                const double2 g = inverse[row * pairs + (col - rotated) / 2];
+                const bool even = (col - rotated) % 2 == 0;
+                const double a = even ? o : other, b = even ? other : o;
+                o = even ? float(a * g.x - b * g.y) : float(a * g.y + b * g.x);
+            }
+            if (head < heads) out[(row * heads + head) * dim + col] = o;
+        }
+#endif
+}
+
+// Split-K WMMA weighted sums for decode/verify rows (1..6): grid (dim / 64, rows * shares), 128 threads,
+// all HM * 16 heads per block (reading each KV row once instead of once per 8-head slice). Each share accumulates
+// `share_keys` keys into `sums` and the last share of each (row, d0) tile reduces `sums` in share order, divides by
+// the head denominator, applies inverse RoPE, and writes `out`.
+template<int HM, int BUFFERS = 1>
+__global__ void __launch_bounds__(128) ds_attention_output_wmma_split(
+        const float* weights, const float2* partial, size_t chunks, const float* raw, size_t raw_rows, const int32_t* positions,
+        size_t window, const float* compressed, const int32_t* selected, size_t selections, size_t heads,
+        size_t dim, size_t pairs, const double2* inverse, size_t stride, size_t shares, size_t share_keys,
+        float* sums, unsigned* tiles, float* out) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr int H = HM * 16, KS = 64, L = ds_attention_lds, PW = H * KS / 128;
+    const size_t row = blockIdx.y / shares, share = blockIdx.y % shares, d0 = size_t(blockIdx.x) * 64;
+    const int64_t p = positions[row];
+    const int64_t first = p - int64_t(window) + 1 < 0 ? 0 : p - int64_t(window) + 1;
+    const size_t raw_count = size_t(p - first + 1), full_total = raw_count + selections;
+    const size_t begin = share * share_keys, total = std::min(full_total, begin + share_keys);
+    const unsigned t = threadIdx.x, lane = t % 32, wave = t / 32, half = lane / 16;
+    __shared__ float denominators[H];
+    __shared__ __attribute__((aligned(16))) _Float16 ps[BUFFERS][H][L];
+    __shared__ __attribute__((aligned(16))) _Float16 vt[BUFFERS][64][L];
+    __shared__ bool last;
+    extern __shared__ const float* keys[];
+    for (size_t index = begin + t; index < total; index += blockDim.x)
+        keys[index - begin] = attention_key(index, raw_count, first, raw, raw_rows, compressed, selected + row * selections, full_total, dim);
+    if (t < H && t < heads) denominators[t] = partial[(row * heads + t) * chunks].x;
+    __syncthreads();
+    moe_float8 acc[HM] = {};
+    if (begin < total) {
+        float pw[PW];
+        float4 va[8];
+        const unsigned vkey = t / 2, vc0 = (t % 2) * 32;
+        auto load = [&](size_t k0) {
+            #pragma unroll
+            for (int j = 0; j < PW; ++j) {
+                const unsigned at = t + j * 128, h = at / KS, k = at % KS;
+                const size_t index = k0 + k;
+                pw[j] = h < heads && index < total ? weights[(row * heads + h) * stride + index] : 0.0f;
+            }
+            const size_t index = k0 + vkey;
+            const float* key = index < total ? keys[index - begin] : nullptr;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                va[j] = state_float4(key, d0 + vc0 + 4 * j);
+        };
+        auto store = [&](int buffer) {
+            #pragma unroll
+            for (int j = 0; j < PW; ++j) {
+                const unsigned at = t + j * 128;
+                ps[buffer][at / KS][at % KS] = _Float16(pw[j]);
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                vt[buffer][vc0 + 4 * j][vkey] = _Float16(va[j].x);
+                vt[buffer][vc0 + 4 * j + 1][vkey] = _Float16(va[j].y);
+                vt[buffer][vc0 + 4 * j + 2][vkey] = _Float16(va[j].z);
+                vt[buffer][vc0 + 4 * j + 3][vkey] = _Float16(va[j].w);
+            }
+        };
+        load(begin);
+        store(0);
+        __syncthreads();
+        for (size_t k0 = begin, step = 0; k0 < total; k0 += KS, ++step) {
+            const int buffer = BUFFERS == 2 ? int(step & 1) : 0;
+            const bool more = k0 + KS < total;
+            if (more) load(k0 + KS);
+            #pragma unroll
+            for (int kk = 0; kk < KS; kk += 16) {
+                const moe_half8 b = *reinterpret_cast<const moe_half8*>(&vt[buffer][wave * 16 + lane % 16][kk + 8 * half]);
+                #pragma unroll
+                for (int m = 0; m < HM; ++m) {
+                    const moe_half8 a = *reinterpret_cast<const moe_half8*>(&ps[buffer][m * 16 + lane % 16][kk + 8 * half]);
+                    acc[m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc[m]);
+                }
+            }
+            if (BUFFERS == 1) {
+                if (more) {
+                    __syncthreads();
+                    store(0);
+                }
+            } else if (more) {
+                store(buffer ^ 1);
+            }
+            __syncthreads();
+        }
+    }
+    const size_t col = d0 + wave * 16 + lane % 16, rotated = dim - 2 * pairs;
+    #pragma unroll
+    for (int m = 0; m < HM; ++m)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const unsigned head = m * 16 + half * 8 + i;
+            if (head < heads) sums[((row * shares + share) * heads + head) * dim + col] = acc[m][i];
+        }
+    __threadfence();
+    __syncthreads();
+    unsigned* tile = tiles + row * gridDim.x + blockIdx.x;
+    if (t == 0) last = atomicAdd(tile, 1u) == shares - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (t == 0) *tile = 0;
+    #pragma unroll
+    for (int m = 0; m < HM; ++m)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const unsigned head = m * 16 + half * 8 + i;
+            float total_val = 0.0f;
+            if (head < heads) {
+                for (size_t other = 0; other < shares; ++other)
+                    total_val += hc_step_load(sums + ((row * shares + other) * heads + head) * dim + col);
+            }
+            float o = total_val / denominators[head < heads ? head : 0];
             const float other = __shfl_xor(o, 1, 32);
             if (col >= rotated) {
                 const double2 g = inverse[row * pairs + (col - rotated) / 2];

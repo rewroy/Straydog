@@ -370,3 +370,366 @@ mod reserve_stage_retry_tests {
         assert_eq!(stage_only_minimum(fixed, 2, 65536, 4096, true), raw_floor + 32768 + (2 << 20));
     }
 }
+
+#[cfg(test)]
+mod output_head_z_tests {
+    use super::{bytemuck_bytes, Backend, Operand, Scores, VERIFY_MAX};
+
+    #[test]
+    fn output_head_z_matches_cpu_and_handles_temp_replay_and_nan() {
+        let Ok(mut gpu) = Backend::new(0, 512 << 20) else { return };
+        let shape = crate::shape::QWEN38;
+        gpu.set_shape(shape).unwrap();
+        let h = shape.hidden;
+        let s = shape.hc_width();
+        let r = shape.hc_rank;
+        let vocab = 1024usize;
+
+        let norm = vec![1.0f32; s];
+        let down: Vec<f32> = (0..r * s).map(|i| (((i * 37) % 19) as f32 - 9.0) * 1e-3).collect();
+        let up: Vec<f32> = (0..s * r).map(|i| (((i * 29) % 17) as f32 - 8.0) * 1e-3).collect();
+        let head: Vec<f32> = (0..vocab * h).map(|i| (((i * 53) % 23) as f32 - 11.0) * 2e-3).collect();
+        let operands = vec![
+            Operand::bytes("test.hc_norm", bytemuck_bytes(&norm), 0, 1, s as u64),
+            Operand::bytes("test.hc_down", bytemuck_bytes(&down), 0, r as u64, s as u64),
+            Operand::bytes("test.hc_up", bytemuck_bytes(&up), 0, s as u64, r as u64),
+            Operand::bytes("test.output", bytemuck_bytes(&head), 0, vocab as u64, h as u64),
+        ];
+
+        // Build VERIFY_MAX distinct rows; test both steps=1 and steps=VERIFY_MAX, plus two temperatures
+        // (verifying CUDA graph replay reads updated inv_temp from device memory).
+        let rows_all: Vec<f32> = (0..VERIFY_MAX * s)
+            .map(|i| (((i * 41 + 7) % 31) as f32 - 15.0) * 0.05)
+            .collect();
+
+        for &steps in &[1usize, VERIFY_MAX] {
+            let input = &rows_all[..steps * s];
+            let (full_tokens, full_scores, _) = gpu.output_head(&operands, input, true, 0, false, None, None).unwrap();
+            let Some(Scores::Logits(full_logits)) = full_scores else { panic!("expected full logits") };
+            for &temp in &[0.8f64, 1.4f64] {
+                let inv_temp = (1.0 / temp) as f32;
+                let (z_tokens, z_scores, _) =
+                    gpu.output_head(&operands, input, true, 32, false, None, Some(inv_temp)).unwrap();
+                assert_eq!(z_tokens, full_tokens);
+                let Some(Scores::TopZ { rows, totals }) = z_scores else { panic!("expected TopZ") };
+                assert_eq!(rows.len(), steps);
+                assert_eq!(totals.len(), steps);
+                for row_idx in 0..steps {
+                    let row = &full_logits[row_idx * vocab..(row_idx + 1) * vocab];
+                    let mut pairs: Vec<(f32, u32)> = row.iter().enumerate().map(|(i, &v)| (v, i as u32)).collect();
+                    pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                    assert_eq!(rows[row_idx], pairs[..32]);
+                    let peak = f64::from(pairs[0].0);
+                    let ref_z: f64 = row.iter().map(|&v| ((f64::from(v) - peak) * f64::from(inv_temp)).exp()).sum();
+                    let rel = (totals[row_idx] - ref_z).abs() / ref_z;
+                    assert!(rel < 1e-4, "steps={steps} temp={temp} row={row_idx}: gpu={} ref={} rel={rel}", totals[row_idx], ref_z);
+                }
+            }
+        }
+
+        // Invalid inv_temp values must be rejected explicitly (never silently downgraded to Top).
+        let one_row = &rows_all[..s];
+        assert!(gpu.output_head(&operands, one_row, true, 32, false, None, Some(0.0)).is_err());
+        assert!(gpu.output_head(&operands, one_row, true, 32, false, None, Some(f32::NAN)).is_err());
+        assert!(gpu.output_head(&operands, one_row, true, 32, false, None, Some(f32::INFINITY)).is_err());
+        assert!(gpu.output_head(&operands, one_row, true, 32, true, None, Some(1.0)).is_err());
+
+        // Non-finite host input is rejected upfront; GPU-produced NaN logits (e.g. NaN head weight)
+        // must not read out-of-bounds and must yield NaN Z.
+        let nan_row = vec![f32::NAN; s];
+        assert!(gpu.output_head(&operands, &nan_row, true, 16, false, None, Some(1.0)).is_err());
+
+        let nan_head = vec![f32::NAN; vocab * h];
+        let mut nan_operands = operands.clone();
+        nan_operands[3] = Operand::bytes("test.output_nan", bytemuck_bytes(&nan_head), 0, vocab as u64, h as u64);
+        let (_toks, nan_scores, _) = gpu.output_head(&nan_operands, one_row, true, 16, false, None, Some(1.0)).unwrap();
+        let Some(Scores::TopZ { totals, .. }) = nan_scores else { panic!("expected TopZ") };
+        assert!(totals[0].is_nan(), "expected NaN Z on NaN logits, got {}", totals[0]);
+    }
+}
+
+#[cfg(test)]
+mod wave4_gpu_tests {
+    use super::{bytemuck_bytes, Backend, Operand, VisionResident};
+    use crate::formats;
+
+    #[test]
+    fn vision_resident_releases_on_explicit_release_and_make_room() {
+        let Ok(mut gpu) = Backend::new(0, 64 << 20) else { return };
+        let used0 = gpu.memory().unwrap().0;
+        let buf = gpu.buffer_unset(16 << 20).unwrap();
+        gpu.vision_resident = Some(VisionResident {
+            key: (1, None, 2560, "test".into()),
+            buffer: buf,
+            block_offsets: Vec::new(),
+            merger_offsets: ([0; 2], [0; 4]),
+        });
+        assert!(gpu.memory().unwrap().0 >= used0 + (16 << 20));
+        assert!(gpu.release_vision_resident().unwrap());
+        assert!(gpu.vision_resident.is_none());
+        assert_eq!(gpu.memory().unwrap().0, used0);
+        assert!(!gpu.release_vision_resident().unwrap());
+
+        // Re-attach and verify make_room drops resident cache when free VRAM is tight.
+        let buf2 = gpu.buffer_unset(32 << 20).unwrap();
+        gpu.vision_resident = Some(VisionResident {
+            key: (2, None, 2560, "test2".into()),
+            buffer: buf2,
+            block_offsets: Vec::new(),
+            merger_offsets: ([0; 2], [0; 4]),
+        });
+        let let_go = gpu.make_room(40 << 20).unwrap();
+        assert!(!let_go, "evicting vision_resident alone should satisfy make_room");
+        assert!(gpu.vision_resident.is_none());
+    }
+
+    #[test]
+    fn dflash2_ring_save_restore_roundtrip_including_wraparound() {
+        let Ok(mut gpu) = Backend::new(0, 512 << 20) else { return };
+        gpu.set_shape(crate::shape::QWEN38).unwrap();
+
+        let q8_bytes = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+            let mut vals = vec![0.0f32; rows * cols];
+            for (i, v) in vals.iter_mut().enumerate().step_by(97) {
+                *v = (((i + seed) % 13) as f32 - 6.0) * 0.05;
+            }
+            formats::quantize_q8_0(&vals)
+        };
+        let f32_bytes = |len: usize, val: f32| -> Vec<u8> {
+            bytemuck_bytes(&vec![val; len]).to_vec()
+        };
+
+        let hidden = 2560usize;
+        let feat = 5 * hidden;
+        let q_dim = 4096usize;
+        let kv_dim = 1024usize;
+        let inter = 7680usize;
+        let conv_proj = 640usize;
+
+        let b_fc = q8_bytes(hidden, feat, 1);
+        let b_hnorm = f32_bytes(hidden, 1.0);
+        let b_norm = f32_bytes(hidden, 1.0);
+        let b_hproj = q8_bytes(256, hidden, 2);
+        let b_cbase = f32_bytes(4 * hidden, 0.25);
+        let b_kproj = q8_bytes(conv_proj, hidden, 3);
+        let b_q = q8_bytes(q_dim, hidden, 4);
+        let b_k = q8_bytes(kv_dim, hidden, 5);
+        let b_v = q8_bytes(kv_dim, hidden, 6);
+        let b_o = q8_bytes(hidden, q_dim, 7);
+        let b_qknorm = f32_bytes(128, 1.0);
+        let b_gate = q8_bytes(inter, hidden, 8);
+        let b_down = q8_bytes(hidden, inter, 9);
+
+        let op_fc = Operand::bytes("df2.fc", &b_fc, 8, hidden as u64, feat as u64);
+        let op_hnorm = Operand::bytes("df2.hnorm", &b_hnorm, 0, 1, hidden as u64);
+        let op_norm = Operand::bytes("df2.norm", &b_norm, 0, 1, hidden as u64);
+        let op_hproj = Operand::bytes("df2.hproj", &b_hproj, 8, 256, hidden as u64);
+        let op_conv_base = Operand::bytes("df2.cbase", &b_cbase, 0, 1, (4 * hidden) as u64);
+        let op_kproj = Operand::bytes("df2.kproj", &b_kproj, 8, conv_proj as u64, hidden as u64);
+        let op_q = Operand::bytes("df2.q", &b_q, 8, q_dim as u64, hidden as u64);
+        let op_k = Operand::bytes("df2.k", &b_k, 8, kv_dim as u64, hidden as u64);
+        let op_v = Operand::bytes("df2.v", &b_v, 8, kv_dim as u64, hidden as u64);
+        let op_o = Operand::bytes("df2.o", &b_o, 8, hidden as u64, q_dim as u64);
+        let op_qknorm = Operand::bytes("df2.qknorm", &b_qknorm, 0, 1, 128);
+        let op_gate = Operand::bytes("df2.gate", &b_gate, 8, inter as u64, hidden as u64);
+        let op_down = Operand::bytes("df2.down", &b_down, 8, hidden as u64, inter as u64);
+
+        let mut ops = Vec::with_capacity(crate::gpu::DFLASH2_GPU_OPERANDS);
+        ops.extend([op_fc, op_hnorm.clone(), op_norm, op_hproj]);
+        for _ in 0..crate::dflash2::LAYERS {
+            ops.extend([
+                op_hnorm.clone(), op_conv_base.clone(), op_kproj.clone(),
+                op_q.clone(), op_k.clone(), op_v.clone(), op_o.clone(),
+                op_qknorm.clone(), op_qknorm.clone(),
+                op_hnorm.clone(), op_conv_base.clone(), op_kproj.clone(),
+                op_gate.clone(), op_gate.clone(), op_down.clone(),
+            ]);
+        }
+        gpu.dflash2_create(&ops).unwrap();
+
+        // 1. Empty ring save/restore roundtrip.
+        let empty = gpu.dflash2_save_ring().unwrap();
+        assert_eq!((empty.ring_begin, empty.ring_end, empty.data.len()), (0, 0, 0));
+        gpu.dflash2_restore_ring(&empty).unwrap();
+
+        // 2. Wrap-around across the 2048-position boundary: [2040, 2060) spans slots 2040..2048 and 0..12.
+        let rows = 20usize;
+        let tap: Vec<f32> = (0..rows * feat).map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.02).collect();
+        gpu.dflash2_ingest_host(&tap, 2040, rows).unwrap();
+        let snap1 = gpu.dflash2_save_ring().unwrap();
+        assert_eq!((snap1.ring_begin, snap1.ring_end), (2040, 2060));
+        assert_eq!(snap1.data.len(), crate::dflash2::LAYERS * 2 * rows * kv_dim * 2);
+        assert!(snap1.data.iter().any(|&b| b != 0), "ingested KV ring should be non-zero");
+
+        // Reset to different position, overwrite some slots, then restore snap1 and verify bit-exact match.
+        gpu.dflash2_reset(0).unwrap();
+        let other: Vec<f32> = vec![0.123; 4 * feat];
+        gpu.dflash2_ingest_host(&other, 0, 4).unwrap();
+        gpu.dflash2_restore_ring(&snap1).unwrap();
+        let snap2 = gpu.dflash2_save_ring().unwrap();
+        assert_eq!((snap2.ring_begin, snap2.ring_end), (2040, 2060));
+        assert_eq!(snap2.data, snap1.data, "wrap-around DFlash2 ring restore must be bit-exact");
+
+        // 3. Invalid buffer length must fail without corrupting ring bounds.
+        let mut bad = snap1;
+        bad.data.pop();
+        assert!(gpu.dflash2_restore_ring(&bad).is_err());
+    }
+
+    #[test]
+    fn moe_router_bias_validates_bounds_and_attaches_to_plan() {
+        let Ok(mut gpu) = Backend::new(0, 512 << 20) else { return };
+        let shape = crate::shape::QWEN38;
+        gpu.set_shape(shape).unwrap();
+        gpu.configure_gemm(2, true).unwrap();
+        gpu.state("@moe:workspace", 16 * super::MOE_ROW + 65536, 1, false).unwrap();
+        let (h, w, e) = (shape.hidden, shape.expert_width, shape.experts);
+        let sh_gate = vec![0u8; w * h * 4];
+        let sh_down = vec![0u8; h * w * 4];
+        let router = vec![0u8; e * h * 4];
+        let mix = vec![0u8; h * 4];
+        let ops = [
+            Operand::bytes("rb.sh_gate", &sh_gate, 0, w as u64, h as u64),
+            Operand::bytes("rb.sh_up", &sh_gate, 0, w as u64, h as u64),
+            Operand::bytes("rb.sh_down", &sh_down, 0, h as u64, w as u64),
+            Operand::bytes("rb.router", &router, 0, e as u64, h as u64),
+            Operand::bytes("rb.mix", &mix, 0, 1, h as u64),
+        ];
+        // Dummy host banks (valid length for 512 experts of IQ4_NL = 18 bytes / 32 vals).
+        let bank_gu = vec![0u8; e * w * (h / 32) * 18];
+        let bank_dn = vec![0u8; e * h * (w / 32) * 18];
+        gpu.register_hybrid_moe("blk.0.", &ops, [&bank_gu, &bank_gu, &bank_dn], e as u64, [20, 20, 20]).unwrap();
+
+        let keep = crate::model::ranking_qwen38::ExpertKeep::new(320).unwrap();
+        let bias = keep.router_bias(0).unwrap();
+        assert_eq!(gpu.set_moe_router_bias("blk.0.", &bias).unwrap(), 1);
+        // Mismatched length must fail cleanly before mutating cache.
+        assert!(gpu.set_moe_router_bias("blk.0.", &bias[..e - 1]).is_err());
+        // Overwriting an already-attached bias with updated values succeeds cleanly.
+        let keep256 = crate::model::ranking_qwen38::ExpertKeep::new(256).unwrap();
+        let bias256 = keep256.router_bias(0).unwrap();
+        assert_eq!(gpu.set_moe_router_bias("blk.0.", &bias256).unwrap(), 1);
+        // Unknown prefix returns 0 attached plans.
+        assert_eq!(gpu.set_moe_router_bias("blk.99.", &bias).unwrap(), 0);
+
+        // Active mask validation: attach valid 320-expert mask, reject wrong length, reject < top_k active, overwrite cleanly.
+        let mask320: Vec<u8> = (0..e).map(|ex| u8::from(keep.allows(0, ex))).collect();
+        assert_eq!(gpu.set_moe_active_mask("blk.0.", &mask320).unwrap(), 1);
+        assert!(gpu.set_moe_active_mask("blk.0.", &mask320[..e - 1]).is_err());
+        let mut too_few = vec![0u8; e];
+        for b in &mut too_few[..5] { *b = 1; }
+        assert!(gpu.set_moe_active_mask("blk.0.", &too_few).is_err());
+        let mask256: Vec<u8> = (0..e).map(|ex| u8::from(keep256.allows(0, ex))).collect();
+        assert_eq!(gpu.set_moe_active_mask("blk.0.", &mask256).unwrap(), 1);
+        assert_eq!(gpu.set_moe_active_mask("blk.99.", &mask256).unwrap(), 0);
+    }
+
+    #[test]
+    fn resident_moe_compact_odd_keep_registers_and_matches_masked_routing() {
+        let Ok(mut gpu) = Backend::new(0, 1024 << 20) else { return };
+        let shape = crate::shape::QWEN38;
+        gpu.set_shape(shape).unwrap();
+        gpu.configure_gemm(2, true).unwrap();
+        gpu.prefill_capacity = 16;
+        gpu.state("@moe:workspace", 16 * super::MOE_ROW + 65536, 1, false).unwrap();
+        let (h, w, full_e) = (shape.hidden, shape.expert_width, shape.experts);
+        let keep_n = 321usize; // Odd keep count verifies dynamic non-even experts and TP=2 half geometry.
+        let keep = crate::model::ranking_qwen38::ExpertKeep::new(keep_n).unwrap();
+        let kept_ids = keep.kept_ids(0).unwrap();
+
+        // Build deterministic F32 router weights (exact BF16 values) with intentional ties among kept experts.
+        let mut router_f32 = vec![0.0f32; full_e * h];
+        for e in 0..full_e {
+            let v = if e % 17 == 0 { 0.5f32 } else { ((e as i32 * 37 % 61) - 30) as f32 * 0.03125 };
+            for c in 0..h {
+                router_f32[e * h + c] = if c % 8 == 0 { v } else { 0.0 };
+            }
+        }
+        let mut compact_router_f32 = Vec::with_capacity(keep_n * h * 4);
+        for &id in &kept_ids {
+            compact_router_f32.extend_from_slice(bytemuck_bytes(&router_f32[id * h..(id + 1) * h]));
+        }
+        let compact_router_bf16 = super::narrow_bf16(&compact_router_f32, "test.compact_router").unwrap();
+
+        // 1) Verify resident MoE registration with compacted 321-expert banks via multi-piece Data::Gather + Data::Inline router
+        //    (both full single-GPU and TP=2 odd rank-1 slice count=161). Use Q2_0 (kind 42: 18 B / 64 vals) to stay compact.
+        let q2_row_h = (h / 64) * 18;
+        let q2_row_w = (w / 64) * 18;
+        let per_gu = w * q2_row_h;
+        let per_dn = h * q2_row_w;
+        let bank_gu: Vec<u8> = (0..keep_n * per_gu).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+        let bank_dn: Vec<u8> = (0..keep_n * per_dn).map(|i| ((i * 11 + 5) & 0xff) as u8).collect();
+        let sh_gu = vec![0u8; per_gu];
+        let sh_dn = vec![0u8; per_dn];
+        let mix = vec![0u8; h * 4];
+        fn gather_split<'a>(key: &str, buf: &'a [u8], rows: u64, cols: u64, split: usize) -> Operand<'a> {
+            Operand {
+                key: key.into(),
+                data: super::Data::Gather(vec![
+                    super::Piece { source: &buf[..split], at: 0, columns: None },
+                    super::Piece { source: &buf[split..], at: split as u64, columns: None },
+                ]),
+                kind: 42,
+                rows,
+                cols,
+            }
+        }
+        let ops_full = [
+            gather_split("c321.gate", &bank_gu, (keep_n * w) as u64, h as u64, 160 * per_gu),
+            gather_split("c321.up", &bank_gu, (keep_n * w) as u64, h as u64, 160 * per_gu),
+            gather_split("c321.down", &bank_dn, (keep_n * h) as u64, w as u64, 160 * per_dn),
+            Operand::bytes("c321.sh_gate", &sh_gu, 42, w as u64, h as u64),
+            Operand::bytes("c321.sh_up", &sh_gu, 42, w as u64, h as u64),
+            Operand::bytes("c321.sh_down", &sh_dn, 42, h as u64, w as u64),
+            Operand { key: "c321.router".into(), data: super::Data::Inline(&compact_router_bf16), kind: 30, rows: keep_n as u64, cols: h as u64 },
+            Operand::bytes("c321.mix", &mix, 0, 1, h as u64),
+        ];
+        gpu.register_resident_moe("blk.0.", &ops_full, keep_n as u64, 0, keep_n as u64, true, false).unwrap();
+
+        // Also validate odd TP=2 second half (first=160, count=161, experts=321) via Data::Gather + Data::Inline.
+        let count1 = 161usize;
+        let ops_part = [
+            gather_split("c321p.gate", &bank_gu[..count1 * per_gu], (count1 * w) as u64, h as u64, 80 * per_gu),
+            gather_split("c321p.up", &bank_gu[..count1 * per_gu], (count1 * w) as u64, h as u64, 80 * per_gu),
+            gather_split("c321p.down", &bank_dn[..count1 * per_dn], (count1 * h) as u64, w as u64, 80 * per_dn),
+            Operand::bytes("c321p.sh_gate", &sh_gu, 42, w as u64, h as u64),
+            Operand::bytes("c321p.sh_up", &sh_gu, 42, w as u64, h as u64),
+            Operand::bytes("c321p.sh_down", &sh_dn, 42, h as u64, w as u64),
+            Operand { key: "c321p.router".into(), data: super::Data::Inline(&compact_router_bf16), kind: 30, rows: keep_n as u64, cols: h as u64 },
+            Operand::bytes("c321p.mix", &mix, 0, 1, h as u64),
+        ];
+        gpu.register_resident_moe("blk.1.", &ops_part, keep_n as u64, 160, count1 as u64, true, false).unwrap();
+
+        // 2) Verify routing parity: masked 512-expert router vs compacted 321-expert router (sorted original IDs)
+        //    must select the exact same original expert IDs in identical order (including tie-breaking) and matching probs.
+        let full_router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "test.full_router").unwrap();
+        let x: Vec<f32> = (0..h).map(|c| ((c * 13 % 17) as f32 - 8.0) * 0.125).collect();
+        let mask: Vec<u8> = (0..full_e).map(|e| u8::from(keep.allows(0, e))).collect();
+        let bias = keep.router_bias(0).unwrap();
+        let masked_res = gpu.route_check_with_mask(
+            (&full_router_bf16, 30),
+            (&mix, 0),
+            full_e as u64,
+            &x,
+            Some(&bias),
+            Some(&mask),
+            1,
+            0,
+        ).unwrap();
+        let compact_res = gpu.route_check_with_mask(
+            (&compact_router_bf16, 30),
+            (&mix, 0),
+            keep_n as u64,
+            &x,
+            None,
+            None,
+            1,
+            0,
+        ).unwrap();
+        let mapped_compact_ids: Vec<i32> = compact_res.selected.iter().map(|&cid| kept_ids[cid as usize] as i32).collect();
+        assert_eq!(mapped_compact_ids, masked_res.selected, "compacted routing must preserve exact selected expert IDs & tie-breaking");
+        for (a, b) in compact_res.probabilities.iter().zip(&masked_res.probabilities) {
+            assert!((a - b).abs() < 1e-6, "probability mismatch: compact={a} vs masked={b}");
+        }
+    }
+}

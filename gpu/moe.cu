@@ -32,9 +32,10 @@ void launch_moe_product(int model, unsigned blocks, hipStream_t stream, const fl
     with_qwen_model(model, [&](auto m) { moe_product<decltype(m)><<<blocks, 256, 0, stream>>>(gate_up, routes, product); });
 }
 void launch_resident_route(int model, unsigned blocks, hipStream_t stream, const float* scores, const float* mix, size_t experts, int32_t* selected,
-                           float* probabilities, size_t row_stride, size_t mix_stride) {
+                           float* probabilities, size_t row_stride, size_t mix_stride, const float* router_bias, const uint8_t* active_mask) {
     with_qwen_model(model, [&](auto m) {
-        resident_route<decltype(m)><<<blocks, 256, 0, stream>>>(scores, mix, experts, selected, probabilities, row_stride, mix_stride);
+        resident_route<decltype(m)><<<blocks, 256, 0, stream>>>(scores, mix, experts, selected, probabilities, row_stride, mix_stride,
+                                                                nullptr, 0, nullptr, router_bias, active_mask);
     });
 }
 const void* resident_expert_gemv_function(int model) {

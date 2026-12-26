@@ -280,6 +280,12 @@ struct ResidentMoe {
     std::vector<void*> dependencies;
     void* table=nullptr;
     float* workspace=nullptr;
+    const float* router_bias=nullptr;
+    // Optional hard-exclusion mask (`experts` bytes, 1 = active, 0 = pruned; null/empty = all active).
+    const uint8_t* active_mask_dev=nullptr;
+    std::vector<uint8_t> active_mask;
+    std::vector<int32_t> active_slot;
+    size_t active_count=0;
     size_t experts=0, capacity=0;
     // Original routed bank geometry, before the verified load fills its allocation.
     Matrix routed_banks[2]{};
@@ -890,6 +896,7 @@ struct Device {
     hipStream_t helper_stream = nullptr;
     PeerLink link;
     SumLink sums;
+    bool sums_primed = false;
     Device* part_peer = nullptr;
     PartLink part_links[3];
     std::unordered_map<size_t, void*> helper_moe;   // layer -> this device's expert part, when it helps the owner
@@ -945,6 +952,16 @@ struct Device {
     std::vector<hipEvent_t> deferred_events;
     std::deque<DeferredObservation> deferred;
     size_t deferred_next = 0;
+    // Per-device async pinned ring buffer for grouped MoE metadata (freed in ~Device).
+    struct NemoMetaRing {
+        static constexpr size_t SLOTS = 32;
+        static constexpr size_t SLOT_BYTES = 16384; // up to 1024 experts * 16 B
+        uint8_t* host = nullptr;
+        hipEvent_t events[SLOTS] = {};
+        bool armed[SLOTS] = {};
+        size_t cursor = 0;
+    };
+    NemoMetaRing nemo_meta_ring;
 #if defined(STRAYDOG_PREFILL_OBSERVER)
     sd_prefill_observer prefill_observer = nullptr;
     void* prefill_observer_context = nullptr;
@@ -1045,6 +1062,7 @@ struct Device {
     uint8_t* expansions = nullptr;
     size_t expansions_bytes = 0, expansions_at = 0;
     bool expansions_pin = false;
+    bool expansions_paused = false;
     // Page-locked host copies of recurrent sequence state (conversation checkpoints): pointer -> bytes.
     // Neither VRAM nor mapped state, so they take no budget and no K/V mirror rows.
     std::unordered_map<void*, size_t> checkpoints;
@@ -1362,6 +1380,21 @@ struct Device {
         if (link.counters) cleanup(hipFree(link.counters));
         if (qsa_hist) cleanup(hipFree(qsa_hist));
         if (link.peer) link.peer->link.peer=nullptr;
+        if (sums.peer) {
+            sums.peer->sums.peer = nullptr;
+            sums.peer->sums.peer_inbox = nullptr;
+            sums.peer->sums.peer_flag = nullptr;
+            sums.peer->sums_primed = false;
+        }
+        if (part_peer) {
+            part_peer->part_peer = nullptr;
+        }
+        if (nemo_meta_ring.host) {
+            cleanup(hipHostFree(nemo_meta_ring.host));
+            for (size_t i = 0; i < NemoMetaRing::SLOTS; ++i) {
+                if (nemo_meta_ring.events[i]) cleanup(hipEventDestroy(nemo_meta_ring.events[i]));
+            }
+        }
         for (auto event : io_halves) if (event) cleanup(hipEventDestroy(event));
         if (stream) cleanup(hipStreamDestroy(stream));
         if (helper_stream) cleanup(hipStreamDestroy(helper_stream));
@@ -1821,4 +1854,5 @@ typedef uint2 moe_word2_u __attribute__((aligned(2)));
 typedef moe_word4 moe_word4_u __attribute__((aligned(2)));
 typedef moe_word4 moe_word4_b __attribute__((aligned(1)));   // MXFP4: 17-byte blocks at any byte
 #endif
+#include "peer_common.hpp"
 } // namespace sdgpu

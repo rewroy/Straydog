@@ -83,6 +83,13 @@ impl Backend {
         Ok(state == 1)
     }
 
+    /// Lightweight synchronous health probe on the compute stream (`mark` + blocking `mark_done`).
+    pub fn check_health(&mut self) -> Result<()> {
+        let mark = self.mark(Stream::Compute)?;
+        self.mark_done(mark, true)?;
+        Ok(())
+    }
+
     /// Uploads and their bytes, then downloads and theirs, since the device was created.
     pub fn transfer_counts(&mut self) -> Result<[u64; 4]> {
         let mut counts = [0u64; 4];

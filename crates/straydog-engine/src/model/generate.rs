@@ -2,14 +2,15 @@ use super::*;
 
 impl Model {
     /// The rows through every layer and the head: with `sampling`, each row's logits for the draw, or its `top` greatest
-    /// when the draw can use those (Sampling::target_read_top: penalty candidates still need a host-side completeness proof).
-    pub(super) fn verify(&mut self, tokens: &[u32], sampling: bool, top: usize) -> Result<Verified> {
+    /// when the draw can use those (Sampling::target_read_top / target_read_top_p: penalty or top_p candidates still need a
+    /// host-side completeness proof).
+    pub(super) fn verify(&mut self, tokens: &[u32], sampling: bool, top: usize, inv_temp: Option<f32>) -> Result<Verified> {
         let last = self.weights.shape.layers - 1;
         if !self.partial && self.group.chains_verification() {
             let embeddings = self.verify_chained(tokens)?;
             let mut clock = Instant::now();
             let ((targets, scores, _), hidden) = self.with_operands(Model::head_operands, |group, operands| {
-                group.output_head_chained(operands, last, tokens.len(), sampling, top, false)
+                group.output_head_chained(operands, last, tokens.len(), sampling, top, false, inv_temp)
             })?;
             self.phase("verify: head", &mut clock);
             return Ok((Vec::new(), embeddings, hidden, targets, scores, None));
@@ -21,7 +22,8 @@ impl Model {
         let (targets, scores, hidden) = match rows {
             Some(hidden) => {
                 let (targets, scores, _) = self.with_operands(Model::head_operands, |group, operands| {
-                    if alone { group.output_head_alone(operands, &hidden, sampling, top, false) } else { group.output_head(operands, &hidden, sampling, top, false) }
+                    if alone { group.output_head_alone(operands, &hidden, sampling, top, false, inv_temp) }
+                    else { group.output_head(operands, &hidden, sampling, top, false, inv_temp) }
                 })?;
                 (targets, scores, hidden)
             }
@@ -29,9 +31,9 @@ impl Model {
             None => {
                 let ((targets, scores, _), hidden) = self.with_operands(Model::head_operands, |group, operands| {
                     if alone {
-                        group.output_head_chained_alone(operands, last, tokens.len(), sampling, top, false)
+                        group.output_head_chained_alone(operands, last, tokens.len(), sampling, top, false, inv_temp)
                     } else {
-                        group.output_head_chained(operands, last, tokens.len(), sampling, top, false)
+                        group.output_head_chained(operands, last, tokens.len(), sampling, top, false, inv_temp)
                     }
                 })?;
                 (targets, scores, hidden)
@@ -47,8 +49,8 @@ impl Model {
         let chained = !self.partial && self.group.chains_verification();
         let alone = !chained && self.frozen_now() && self.group.backends.len() == 2;
         let (_, scores, _) = self.with_operands(Model::head_operands, |group, operands| {
-            if alone { group.output_head_alone(operands, hidden, true, 0, false) }
-            else { group.output_head(operands, hidden, true, 0, false) }
+            if alone { group.output_head_alone(operands, hidden, true, 0, false, None) }
+            else { group.output_head(operands, hidden, true, 0, false, None) }
         })?;
         match scores {
             Some(scores @ Scores::Logits(_)) => Ok(scores),
@@ -63,6 +65,7 @@ impl Model {
     pub(super) fn prefill_verified(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         let mut rows = Vec::with_capacity(tokens.len() * self.weights.shape.hc_width());
         for chunk in tokens.chunks(if self.partial { PROMPT_ROWS } else { VERIFY_ROWS }) {
+            crate::progress::touch();
             let (first, embeddings, hidden, _) = self.verify_rows(chunk, false)?;
             let hidden = hidden.ok_or("Straydog verification has no rows")?;
             self.commit(chunk, chunk.len(), &first, &embeddings)?;
@@ -109,6 +112,7 @@ impl Model {
                 Ok(rows)
             });
             for start in (0..tokens.len()).step_by(PROMPT_ROWS) {
+                crate::progress::touch();
                 let end = (start + PROMPT_ROWS).min(tokens.len());
                 let pass = (|| -> Result<Vec<f32>> {
                     let ids: Vec<i64> = tokens[start..end].iter().map(|token| i64::from(*token)).collect();
@@ -151,6 +155,7 @@ impl Model {
     /// where the last span left them. The PLE rows' embeddings come back (a partial acceptance replays them).
     pub(super) fn verify_chained(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         let mut clock = Instant::now();
+        crate::progress::touch();
         self.protect(self.history.len(), self.history.len() + tokens.len())?;
         let position = self.history.len() as u64;
         self.prefetch_ple(&self.history, tokens)?;
@@ -181,6 +186,7 @@ impl Model {
     pub(super) fn verify_rows(&mut self, tokens: &[u32], keep: bool) -> Result<(Vec<f32>, Vec<f32>, Option<Vec<f32>>, Option<f64>)> {
         // (every row verified is written, kept or not)
         let mut clock = Instant::now();
+        crate::progress::touch();
         self.ensure_kv(self.history.len() + tokens.len())?;
         self.protect(self.history.len(), self.history.len() + tokens.len())?;
         let position = self.history.len() as u64;
@@ -288,6 +294,7 @@ impl Model {
         let scores = match scores.filter(|_| sampling.needs_logits()) {
             Some(Scores::Top(top)) if proposed.len() == drafts.len() => return sampling::accept_top_drawn(drafts, proposed, top, sampling, generated, rng),
             Some(Scores::Top(top)) => return sampling::accept_top(drafts, top, sampling, generated, rng),
+            Some(Scores::TopZ { .. }) => unreachable!("Scores::TopZ is resolved via try_accept_top_p before Model::accept"),
             Some(Scores::Logits(logits)) => Some(logits.as_slice()),
             None => None,
         };
@@ -298,6 +305,15 @@ impl Model {
             }
             return (accepted, targets[accepted] as u32);
         };
+        if !drafts.is_empty() && proposed.len() == drafts.len() {
+            if let Some(sparse) = proposed
+                .iter()
+                .map(|p| sampling::sparse_proposal(p, sampling))
+                .collect::<Option<Vec<_>>>()
+            {
+                return sampling::accept_sparse(drafts, &sparse, scores, VOCABULARY, sampling, generated, rng);
+            }
+        }
         sampling::accept(drafts, scores, VOCABULARY, sampling, generated, rng)
     }
 
@@ -613,26 +629,57 @@ impl Model {
             }
             let position = self.history.len() as u64;
             let read_logits = self.forced_rows.as_ref().is_some_and(|forced| forced.read_logits);
-            let top = if read_logits {
-                if held.is_some() || sampling.presence_penalty != 0.0 { 0 } else { sampling.target_read_top().unwrap_or(0) }
-            } else if let Some(held) = held.as_deref() {
-                if held.takes_drafts() { sampling.constrained_read_top().unwrap_or(0) } else { 0 }
-            } else {
-                sampling.target_read_top().unwrap_or(0)
+            let top_p_req = || -> Option<(usize, f32)> {
+                let k = sampling.target_read_top_p().filter(|_| !self.frozen_now())?;
+                let inv = (1.0 / sampling.temperature) as f32;
+                (inv > 0.0 && inv.is_finite()).then_some((k, inv))
             };
-            let (first, embeddings, hidden, targets, mut scores, assist_layers) = self.verify(&rows, sampling.needs_logits() || held.is_some() || read_logits, top)?;
+            let (top, inv_temp) = if read_logits {
+                if held.is_some() || sampling.presence_penalty != 0.0 {
+                    (0, None)
+                } else if let Some(k) = sampling.target_read_top() {
+                    (k, None)
+                } else if let Some((k, inv)) = top_p_req() {
+                    (k, Some(inv))
+                } else {
+                    (0, None)
+                }
+            } else if let Some(held) = held.as_deref() {
+                if held.takes_drafts() { (sampling.constrained_read_top().unwrap_or(0), None) } else { (0, None) }
+            } else if let Some(k) = sampling.target_read_top() {
+                (k, None)
+            } else if let Some((k, inv)) = top_p_req() {
+                (k, Some(inv))
+            } else {
+                (0, None)
+            };
+            let (first, embeddings, hidden, targets, mut scores, assist_layers) = self.verify(&rows, sampling.needs_logits() || held.is_some() || read_logits, top, inv_temp)?;
             let mut clock = Instant::now();
             let held_top = held.is_some() && matches!(scores.as_ref(), Some(Scores::Top(_)));
+            let top_p_z = !held_top && matches!(scores.as_ref(), Some(Scores::TopZ { .. }));
             let penalty_top = !held_top
+                && !top_p_z
                 && (sampling.presence_penalty != 0.0 || (self.frozen_now() && proposed.is_empty()))
                 && matches!(scores.as_ref(), Some(Scores::Top(_)));
             let certified = if let Some(Scores::Top(top)) = scores.as_ref().filter(|_| held_top) {
                 held.as_deref_mut().and_then(|held| held.try_accept_top(&drafts, &proposed, top, VOCABULARY, sampling, &mut generated, rng))
+            } else if let Some(Scores::TopZ { rows: top_rows, totals }) = scores.as_ref().filter(|_| top_p_z) {
+                if !drafts.is_empty() && proposed.len() == drafts.len() {
+                    proposed
+                        .iter()
+                        .map(|p| sampling::sparse_proposal(p, sampling))
+                        .collect::<Option<Vec<_>>>()
+                        .and_then(|sparse| {
+                            sampling::try_accept_top_p_sparse(&drafts, &sparse, top_rows, totals, VOCABULARY, sampling, &mut generated, rng)
+                        })
+                } else {
+                    sampling::try_accept_top_p(&drafts, top_rows, totals, VOCABULARY, sampling, &mut generated, rng)
+                }
             } else if let Some(Scores::Top(top)) = scores.as_ref().filter(|_| penalty_top) {
                 let keyed = self.frozen_now() && proposed.is_empty();
                 self.try_penalty_top(&drafts, &proposed, top, sampling, &mut generated, rng, position, keyed)
             } else { None };
-            if (held_top || penalty_top) && certified.is_none() {
+            if (held_top || top_p_z || penalty_top) && certified.is_none() {
                 self.phase("accept", &mut clock);
                 scores = Some(self.verified_full_scores(&hidden)?);
                 self.phase("verify: head", &mut clock);
@@ -1060,9 +1107,9 @@ impl Model {
         // CUDA credits the previous forward only after its next token is emitted.
         // Some(None) is an outside-round token; None is the initial prefill token.
         let mut pending_assist: Option<Option<f64>> = None;
-        let can_chain = self.group.backends.len() == 1
-            && self.group.chains_verification()
-            && !self.group.parts()
+        let can_chain = self.group.chains_verification()
+            && ((self.group.backends.len() == 1 && !self.group.parts())
+                || (!self.partial && self.group.parts()))
             && !self.dflash2_active()
             && !self.mtp_active()
             && self.images.is_empty()
@@ -1135,11 +1182,13 @@ impl Model {
         Ok(())
     }
 
-    /// Plain single-token decode chained on one device: layer 0 -> PLE -> layers 1..N -> output_head_chained,
-    /// avoiding three host round-trips and full-vocabulary logit download when argmax or top-k suffices.
+    /// Plain single-token decode chained on one device (or TP=2 resident parts):
+    /// layer 0 -> PLE -> layers 1..N -> output_head_chained, avoiding host round-trips
+    /// and full-vocabulary logit download when argmax, top-k, or top-p+Z suffices.
     fn decode_step_chained(&mut self, token: u32, sampling: &Sampling, generated: &mut Generated,
                            rng: &mut Rng) -> Result<(u32, Option<f64>)> {
         let mut assist_layers = None;
+        crate::progress::touch();
         let start = self.history.len();
         if start + 1 > self.context || token as usize >= VOCABULARY {
             return Err("Straydog token or context is out of range".into());
@@ -1147,38 +1196,59 @@ impl Model {
         self.set_rope(start, 1)?;
         self.ensure_kv(start + 1)?;
         self.protect(start, start + 1)?;
-        self.prefetch_ple(&self.history, &[token])?;
-        let token_rows = self.rows_at(start, &[token])?;
         let position = start as u64;
-        let mut clock = Instant::now();
-        self.group.decode_span_queue(0, 1, Some(&tile(&token_rows, self.weights.shape)), position)?;
-        self.phase("step: first layer", &mut clock);
-        let embeddings = self.ple_embeddings(&[token])?;
-        self.phase("step: PLE rows wait", &mut clock);
-        self.with_operands(Model::ple_operands, |group, operands| {
-            group.ple_decode_queue("blk.1.", &embeddings, operands)
-        })?;
-        self.phase("step: PLE layer", &mut clock);
-        let layers = Instant::now();
-        for (index, (begin, end)) in self.group.decoder_spans(1).into_iter().enumerate() {
-            self.group.decode_span_queue(begin, end, None, position)?;
-            self.phase(["step: layers (first device)", "step: layers (second device)"][index.min(1)], &mut clock);
-        }
-        let seconds = layers.elapsed().as_secs_f64();
-        if !cfg!(feature = "cuda") || self.assist_script.is_some() {
-            self.assist_pass(seconds)?;
-        } else if self.assist_probing() {
-            assist_layers = Some(seconds);
-        }
-        self.history.push(token);
-        self.draft_note(&[token]);
-        let last = self.weights.shape.layers - 1;
         let record_logits = self.logits_digests.is_some() || self.logits_capture.is_some();
-        let top = if record_logits { 0 } else { sampling.target_read_top().unwrap_or(0) };
-        let ((targets, scores, _), hidden) = self.with_operands(Model::head_operands, |group, operands| {
-            group.output_head_chained(operands, last, 1, sampling.needs_logits() || record_logits, top, false)
-        })?;
-        self.phase("step: head", &mut clock);
+        let (top, inv_temp) = if record_logits {
+            (0, None)
+        } else if let Some(k) = sampling.target_read_top() {
+            (k, None)
+        } else if let Some(k) = sampling.target_read_top_p() {
+            let inv = (1.0 / sampling.temperature) as f32;
+            if inv > 0.0 && inv.is_finite() {
+                (k, Some(inv))
+            } else {
+                (0, None)
+            }
+        } else {
+            (0, None)
+        };
+        let mut clock = Instant::now();
+        let (targets, scores, hidden) = if self.group.parts() {
+            let (first, embeddings, hidden, targets, scores, _) =
+                self.verify(&[token], sampling.needs_logits() || record_logits, top, inv_temp)?;
+            self.commit(&[token], 1, &first, &embeddings)?;
+            (targets, scores, hidden)
+        } else {
+            self.prefetch_ple(&self.history, &[token])?;
+            let token_rows = self.rows_at(start, &[token])?;
+            self.group.decode_span_queue(0, 1, Some(&tile(&token_rows, self.weights.shape)), position)?;
+            self.phase("step: first layer", &mut clock);
+            let embeddings = self.ple_embeddings(&[token])?;
+            self.phase("step: PLE rows wait", &mut clock);
+            self.with_operands(Model::ple_operands, |group, operands| {
+                group.ple_decode_queue("blk.1.", &embeddings, operands)
+            })?;
+            self.phase("step: PLE layer", &mut clock);
+            let layers = Instant::now();
+            for (index, (begin, end)) in self.group.decoder_spans(1).into_iter().enumerate() {
+                self.group.decode_span_queue(begin, end, None, position)?;
+                self.phase(["step: layers (first device)", "step: layers (second device)"][index.min(1)], &mut clock);
+            }
+            let seconds = layers.elapsed().as_secs_f64();
+            if !cfg!(feature = "cuda") || self.assist_script.is_some() {
+                self.assist_pass(seconds)?;
+            } else if self.assist_probing() {
+                assist_layers = Some(seconds);
+            }
+            self.history.push(token);
+            self.draft_note(&[token]);
+            let last = self.weights.shape.layers - 1;
+            let ((targets, scores, _), hidden) = self.with_operands(Model::head_operands, |group, operands| {
+                group.output_head_chained(operands, last, 1, sampling.needs_logits() || record_logits, top, false, inv_temp)
+            })?;
+            self.phase("step: head", &mut clock);
+            (targets, scores, hidden)
+        };
         if let Some(profile) = self.profile.as_mut() {
             profile.end_pass(1, 0.0);
         }
@@ -1193,7 +1263,18 @@ impl Model {
                 }
             }
         }
-        let picked = if sampling.presence_penalty != 0.0 {
+        let picked = if let Some(Scores::TopZ { rows: top_rows, totals }) = scores.as_ref() {
+            match sampling::try_accept_top_p(&[], top_rows, totals, VOCABULARY, sampling, generated, rng) {
+                Some((_, picked)) => picked,
+                None => {
+                    let full = self.verified_full_scores(&hidden)?;
+                    let Scores::Logits(full_logits) = full else {
+                        return Err("Straydog decode head returned no full logits".into());
+                    };
+                    constraint::pick(&full_logits, sampling, generated, rng, &mut None)?
+                }
+            }
+        } else if sampling.presence_penalty != 0.0 {
             if let Some(Scores::Top(top_rows)) = scores.as_ref() {
                 match self.try_penalty_top(&[], &[], top_rows, sampling, generated, rng, position + 1, false) {
                     Some((_, picked)) => picked,
@@ -1213,5 +1294,499 @@ impl Model {
         };
         self.final_hidden = Some(hidden);
         Ok((picked, assist_layers))
+    }
+
+    /// Prepare a resumable [`QwenTask`] bound to S1 slot `slot` (validates bounds, resumes from
+    /// the best held/checkpointed prefix on `slot`, and plans prefill checkpoints without running
+    /// any GPU pass yet).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_task_on_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        max_new: usize,
+        sampling: &Sampling,
+        seed: u64,
+        turn: bool,
+        checkpoint: bool,
+    ) -> Result<QwenTask> {
+        if let Some(failure) = &self.recovery_failure {
+            return Err(failure.clone());
+        }
+        if let Some(failure) = &self.layer_prefill_restore_failure {
+            return Err(failure.clone());
+        }
+        if let Some(failure) = &self.bank_failure {
+            return Err(failure.clone());
+        }
+        if tokens.is_empty() || max_new == 0 || max_new > self.context || tokens.len() + max_new > self.context {
+            return Err("Straydog prompt plus output exceeds the allocated context".into());
+        }
+        sampling.check()?;
+        self.weights.check_unchanged()?;
+        self.switch_slot(slot)?;
+        if let Some(meta) = self.slots.get_mut(slot) {
+            meta.status = SlotStatus::Active;
+            meta.last_used = Instant::now();
+        }
+        let started = Instant::now();
+        self.group.ensure_slots()?;
+        let parking = Instant::now();
+        // Include any imported `prefix` / `kept` state in `self.parked` (P1-2).
+        let agreed = [&self.history[..]]
+            .into_iter()
+            .chain(self.parked.iter().map(|p| &p.tokens[..]))
+            .chain(self.checkpoints.values().map(|c| &c.tokens[..]))
+            .map(|held| shared(held, &tokens[..tokens.len() - 1]))
+            .max()
+            .unwrap_or(0);
+        let parked_origin = self.park_or_restore(tokens)?;
+        let park_seconds = parking.elapsed().as_secs_f64();
+        let (reused, resumed) = self.resume(tokens)?;
+        let resumed = match parked_origin {
+            Some(origin @ ("prefix" | "kept")) => origin,
+            _ => resumed,
+        };
+        let recoverable = (
+            reused,
+            self.checkpoints
+                .values()
+                .filter(|c| c.tokens.len() <= reused && c.tokens[..] == tokens[..c.tokens.len()])
+                .map(|c| c.slot)
+                .collect(),
+        );
+        if let Some(meta) = self.slots.get_mut(slot) {
+            meta.planned_tokens = tokens.len();
+        }
+        let plan = self.checkpoint_plan(tokens, reused, agreed, turn, checkpoint);
+        let mut metrics = json!({
+            "cached_tokens": reused,
+            "resumed_from": resumed,
+            "agreed_tokens": agreed.max(reused),
+            "prefill_tokens": tokens.len() - reused,
+            "parked": parked_origin,
+            "park_seconds": park_seconds,
+            "park_copied_positions": 0,
+            "decode_forward_tokens": 0,
+            "decode_seconds": 0.0,
+            "decode_tokens_per_second": Value::Null,
+            "generated_tokens": 0,
+            "ttft_seconds": Value::Null,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        if sampling.presence_penalty != 0.0 && sampling.target_read_top().is_some() {
+            metrics.insert("penalty_top_passes".into(), json!(0));
+            metrics.insert("penalty_top_fallback_passes".into(), json!(0));
+        }
+        Ok(QwenTask {
+            slot,
+            started,
+            max_new,
+            sampling: sampling.clone(),
+            seed,
+            rng: Rng::new(seed),
+            checkpoint,
+            mark_at: usize::MAX,
+            recoverable,
+            metrics,
+            stage: QwenTaskStage::Prefill(QwenPrefillState {
+                tokens: tokens.to_vec(),
+                reused,
+                fed: reused,
+                plan,
+                prefill_seconds: 0.0,
+            }),
+        })
+    }
+}
+
+struct QwenPrefillState {
+    tokens: Vec<u32>,
+    reused: usize,
+    fed: usize,
+    plan: Vec<(usize, Vec<&'static str>)>,
+    prefill_seconds: f64,
+}
+
+struct QwenPlainDecodeState {
+    generated: Generated,
+    logits: Vec<f32>,
+    next_token: Option<u32>,
+    produced: usize,
+    pending_assist: Option<Option<f64>>,
+}
+
+enum QwenDecodeInner {
+    Speculative {
+        logits: Option<Vec<f32>>,
+        hand: Option<pipeline::Hand>,
+    },
+    Plain(QwenPlainDecodeState),
+}
+
+enum QwenTaskStage {
+    Prefill(QwenPrefillState),
+    Decode(QwenDecodeInner),
+    Done,
+}
+
+/// Resumable multi-slot generation task for `qwen4exp` (`Qwen3.8-Flash-Next` / `Qwen4-35B-A3B`).
+/// Yields cleanly at prefill slice boundaries and speculative/plain decode pass boundaries,
+/// isolating per-task metrics (`last_metrics`), RNG, and MTP `Hand` across S1 slot switches.
+pub struct QwenTask {
+    slot: usize,
+    started: Instant,
+    max_new: usize,
+    sampling: Sampling,
+    seed: u64,
+    rng: Rng,
+    checkpoint: bool,
+    mark_at: usize,
+    recoverable: (usize, Vec<usize>),
+    metrics: Map<String, Value>,
+    stage: QwenTaskStage,
+}
+
+impl QwenTask {
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// Number of cached/reused prompt tokens already held before prefill begins on this task.
+    pub fn prefill_cached(&self) -> usize {
+        match &self.stage {
+            QwenTaskStage::Prefill(prefill) => prefill.reused,
+            _ => self.metrics.get("cached_tokens").and_then(Value::as_u64).unwrap_or(0) as usize,
+        }
+    }
+
+    pub fn phase(&self) -> Option<StepPhase> {
+        match self.stage {
+            QwenTaskStage::Prefill(_) => Some(StepPhase::Prefill),
+            QwenTaskStage::Decode(_) => Some(StepPhase::Decode),
+            QwenTaskStage::Done => None,
+        }
+    }
+
+    pub fn take_metrics(&mut self) -> Map<String, Value> {
+        std::mem::take(&mut self.metrics)
+    }
+
+    /// Advance this task by at most `budget`, switching GPU state to `self.slot` first.
+    /// `has_waiters` is checked between prefill batches so a solo long prefill stays 100%
+    /// pipelined when no other request is waiting, yet yields at the very next batch boundary
+    /// as soon as another request arrives.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        model: &mut Model,
+        budget: StepBudget,
+        cancelled: &dyn Fn() -> bool,
+        has_waiters: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(usize, usize),
+        emit: &mut dyn FnMut(u32),
+        mut constraint: Option<&mut Constraint>,
+    ) -> Result<StepOutcome> {
+        if let Some(failure) = &model.recovery_failure {
+            return Err(failure.clone());
+        }
+        model.switch_slot(self.slot)?;
+        model.sample_seed = self.seed;
+        // Concurrent S1 timeslicing runs on the standard loop (pipeline stays exclusive to --parallel 1).
+        model.pipeline_live_for(false)?;
+
+        let prefill_pass_limit = match budget {
+            StepBudget::Passes(limit) => Some(limit.max(1)),
+            StepBudget::Slice { prefill_passes, .. } => Some(prefill_passes.max(1)),
+            _ => None,
+        };
+        let token_limit = match budget {
+            StepBudget::Tokens(limit) => Some(limit.max(1)),
+            StepBudget::Slice { decode_tokens, .. } => (decode_tokens > 0).then_some(decode_tokens),
+            _ => None,
+        };
+        let yield_before_decode = matches!(budget, StepBudget::Slice { decode_tokens: 0, .. });
+
+        std::mem::swap(&mut model.last_metrics, &mut self.metrics);
+        std::mem::swap(&mut model.mark_at, &mut self.mark_at);
+        std::mem::swap(&mut model.recoverable, &mut self.recoverable);
+        let result = self.step_inner(
+            model,
+            prefill_pass_limit,
+            token_limit,
+            yield_before_decode,
+            cancelled,
+            has_waiters,
+            progress,
+            emit,
+            constraint.as_deref_mut(),
+        );
+        std::mem::swap(&mut model.recoverable, &mut self.recoverable);
+        std::mem::swap(&mut model.mark_at, &mut self.mark_at);
+        std::mem::swap(&mut model.last_metrics, &mut self.metrics);
+        if result.as_ref().is_err_and(|error| error.ends_with(crate::gpu::HYBRID_WAIT_RECOVERED)) {
+            // Propagate recovery failure instead of swallowing it (P1-8).
+            std::mem::swap(&mut model.recoverable, &mut self.recoverable);
+            let rec = model.recover_hybrid_wait();
+            std::mem::swap(&mut model.recoverable, &mut self.recoverable);
+            rec?;
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_inner(
+        &mut self,
+        model: &mut Model,
+        prefill_pass_limit: Option<usize>,
+        token_limit: Option<usize>,
+        yield_before_decode: bool,
+        cancelled: &dyn Fn() -> bool,
+        has_waiters: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(usize, usize),
+        emit: &mut dyn FnMut(u32),
+        mut constraint: Option<&mut Constraint>,
+    ) -> Result<StepOutcome> {
+        loop {
+            match std::mem::replace(&mut self.stage, QwenTaskStage::Done) {
+                QwenTaskStage::Prefill(mut prefill) => {
+                    if cancelled() {
+                        self.stage = QwenTaskStage::Done;
+                        return Ok(StepOutcome::Done);
+                    }
+                    let remaining = prefill.tokens.len().saturating_sub(prefill.fed);
+                    let began = Instant::now();
+                    if prefill.fed < prefill.tokens.len() {
+                        model.prefetch_ple(
+                            &prefill.tokens[..prefill.fed],
+                            &prefill.tokens[prefill.fed..(prefill.fed + 2 * 4096).min(prefill.tokens.len())],
+                        )?;
+                    }
+                    let total_tokens = prefill.tokens.len();
+                    let mut scaled_progress = |done: usize, _slice_total: usize| {
+                        progress(done.min(total_tokens), total_tokens);
+                    };
+                    // Preempt between batches whenever another slot/waiter needs the GPU:
+                    // - When `prefill_pass_limit` is `Some` (concurrent mode), yield after 1 batch (~0.5s).
+                    // - When solo (`prefill_pass_limit` is `None`), keep 100% continuous pipelined
+                    //   prefill unless `has_waiters()` flips true mid-prefill.
+                    let preempt = || prefill_pass_limit.is_some() || has_waiters();
+                    let pipelined = model.pipelined_prefill(remaining)?;
+                    if pipelined {
+                        model.group.prefill_defer(true)?;
+                        model.deferred = true;
+                        model.mtp_kept = 0;
+                    }
+                    let prefilled = model.prefill_preemptible(
+                        &prefill.tokens,
+                        prefill.fed,
+                        &prefill.plan,
+                        cancelled,
+                        Some(&preempt),
+                        &mut scaled_progress,
+                    );
+                    if pipelined {
+                        let kept = if matches!(prefilled, Ok(None)) { model.kept_hidden() } else { Ok(None) };
+                        model.deferred = false;
+                        model.mtp_kept = 0;
+                        let settled = model.group.prefill_settle();
+                        if prefilled.is_ok() {
+                            settled?;
+                        }
+                        if let Some(row) = kept? {
+                            model.final_hidden = Some(row);
+                        }
+                    }
+                    let out = prefilled?;
+                    prefill.prefill_seconds += began.elapsed().as_secs_f64();
+                    prefill.fed = model.history.len();
+
+                    let Some(maybe_logits) = out else {
+                        if cancelled() || prefill.fed >= prefill.tokens.len() {
+                            self.stage = QwenTaskStage::Done;
+                            return Ok(StepOutcome::Done);
+                        }
+                        // Drop already-executed checkpoints before resuming on the next slice (P2-1).
+                        prefill.plan.retain(|(pos, _)| *pos > prefill.fed);
+                        self.stage = QwenTaskStage::Prefill(prefill);
+                        return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+                    };
+                    if let Some((root, _)) = prefill.plan.iter().rev().find(|(_, kinds)| kinds.contains(&"root")) {
+                        model.last_metrics.insert("root_checkpoint".into(), json!(root));
+                        model.last_metrics.insert("root_digest".into(), json!(crate::prefix::tokens_digest(&prefill.tokens[..*root])));
+                    }
+                    let elapsed = prefill.prefill_seconds.max(1e-9);
+                    model.last_metrics.insert("prefill_seconds".into(), json!(prefill.prefill_seconds));
+                    model.last_metrics.insert("prefill_tokens_per_second".into(), json!((prefill.tokens.len() - prefill.reused) as f64 / elapsed));
+                    if model.partial {
+                        let rebalance = Instant::now();
+                        if std::mem::take(&mut model.slots_refill_ahead) {
+                            model.group.refresh_ahead_refill(REFRESH_AHEAD_REFILL_EVICTIONS)?;
+                        } else if prefill.tokens.len() - prefill.reused <= REFRESH_AHEAD_PROMPT {
+                            model.group.refresh_ahead_refill(REFRESH_AHEAD_SHORT_SWAPS)?;
+                        } else {
+                            model.group.rebalance(0)?;
+                        }
+                        model.last_metrics.insert("rebalance_seconds".into(), json!(rebalance.elapsed().as_secs_f64()));
+                    }
+                    model.set_rope_delta(model.history.len())?;
+                    let Some(logits) = maybe_logits else {
+                        self.stage = QwenTaskStage::Done;
+                        return Ok(StepOutcome::Done);
+                    };
+                    model.assist_request();
+                    model.mark_at = if self.checkpoint && model.reply_marks {
+                        model.history.len() + MARK_EVERY
+                    } else {
+                        usize::MAX
+                    };
+                    self.stage = if model.speculative > 0 {
+                        QwenTaskStage::Decode(QwenDecodeInner::Speculative { logits: Some(logits), hand: None })
+                    } else {
+                        QwenTaskStage::Decode(QwenDecodeInner::Plain(QwenPlainDecodeState {
+                            generated: Generated::new(VOCABULARY),
+                            logits,
+                            next_token: None,
+                            produced: 0,
+                            pending_assist: None,
+                        }))
+                    };
+                    if yield_before_decode {
+                        return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+                    }
+                }
+                QwenTaskStage::Decode(inner) => {
+                    if yield_before_decode {
+                        self.stage = QwenTaskStage::Decode(inner);
+                        return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Decode });
+                    }
+                    match inner {
+                        QwenDecodeInner::Speculative { logits, hand } => {
+                            let produced_before = hand.as_ref().map_or(0, |h| h.produced);
+                            let stretch = token_limit.map(|lim| produced_before.saturating_add(lim));
+                            let empty_logits = Vec::new();
+                            let logits_ref = logits.as_deref().unwrap_or(&empty_logits);
+                            let mut emitted_now = 0usize;
+                            let next_hand = model.generate_speculative(
+                                logits_ref,
+                                self.max_new,
+                                &self.sampling,
+                                &mut self.rng,
+                                cancelled,
+                                self.started,
+                                &mut |tok| {
+                                    emitted_now += 1;
+                                    emit(tok);
+                                },
+                                constraint.as_deref_mut(),
+                                hand,
+                                stretch,
+                            )?;
+                            match next_hand {
+                                Some(hand) => {
+                                    self.stage = QwenTaskStage::Decode(QwenDecodeInner::Speculative {
+                                        logits: None,
+                                        hand: Some(hand),
+                                    });
+                                    return Ok(StepOutcome::Yield {
+                                        emitted_tokens: emitted_now,
+                                        phase: StepPhase::Decode,
+                                    });
+                                }
+                                None => {
+                                    self.stage = QwenTaskStage::Done;
+                                    return Ok(StepOutcome::Done);
+                                }
+                            }
+                        }
+                        QwenDecodeInner::Plain(mut st) => {
+                            let can_chain = model.group.chains_verification()
+                                && ((model.group.backends.len() == 1 && !model.group.parts())
+                                    || (!model.partial && model.group.parts()))
+                                && !model.dflash2_active()
+                                && !model.mtp_active()
+                                && model.images.is_empty()
+                                && model.capture_back == 0
+                                && constraint.is_none();
+                            let mut emitted_now = 0usize;
+                            while st.produced < self.max_new {
+                                if cancelled() {
+                                    self.stage = QwenTaskStage::Done;
+                                    return Ok(StepOutcome::Done);
+                                }
+                                let token = match st.next_token.take() {
+                                    Some(tok) => tok,
+                                    None => constraint::pick(&st.logits, &self.sampling, &st.generated, &mut self.rng, &mut constraint)?,
+                                };
+                                st.generated.insert(token);
+                                if END_TOKENS.contains(&token) {
+                                    self.stage = QwenTaskStage::Done;
+                                    return Ok(StepOutcome::Done);
+                                }
+                                if model.last_metrics["ttft_seconds"].is_null() {
+                                    model.last_metrics.insert("ttft_seconds".into(), json!(self.started.elapsed().as_secs_f64()));
+                                }
+                                model.metric_count("generated_tokens", 1);
+                                st.produced += 1;
+                                emitted_now += 1;
+                                emit(token);
+                                if cfg!(feature = "cuda") {
+                                    if let Some(layers) = st.pending_assist.take() {
+                                        let applying = Instant::now();
+                                        let applied = model.assist_complete(layers, 1);
+                                        let seconds = applying.elapsed().as_secs_f64();
+                                        model.metric_add("decode_seconds", seconds);
+                                        model.update_rate();
+                                        applied?;
+                                    }
+                                }
+                                if st.produced < self.max_new {
+                                    let decode_started = Instant::now();
+                                    let assist_layers = if can_chain {
+                                        let (picked, assist_layers) = model.decode_step_chained(token, &self.sampling, &mut st.generated, &mut self.rng)?;
+                                        st.next_token = Some(picked);
+                                        assist_layers
+                                    } else {
+                                        let (next, assist_layers) = model.forward(&[token], true)?;
+                                        let next = next.ok_or("Straydog decode step returned no logits")?;
+                                        model.logits_spare = std::mem::replace(&mut st.logits, next);
+                                        assist_layers
+                                    };
+                                    if cfg!(feature = "cuda") {
+                                        st.pending_assist = Some(assist_layers);
+                                    }
+                                    let seconds = decode_started.elapsed().as_secs_f64();
+                                    model.metric_add("decode_seconds", seconds);
+                                    model.pass_counts[0] += 1;
+                                    model.pass_seconds[0] = if model.pass_seconds[0] > 0.0 {
+                                        model.pass_seconds[0] + (seconds.min(3.0 * model.pass_seconds[0]) - model.pass_seconds[0]) / 16.0
+                                    } else {
+                                        seconds
+                                    };
+                                    model.metric_count("decode_forward_tokens", 1);
+                                    if !cfg!(feature = "cuda") {
+                                        model.assist_complete(None, 1)?;
+                                    }
+                                    model.update_rate();
+                                    model.mark_reply()?;
+                                    if token_limit.is_some_and(|lim| emitted_now >= lim) {
+                                        self.stage = QwenTaskStage::Decode(QwenDecodeInner::Plain(st));
+                                        return Ok(StepOutcome::Yield {
+                                            emitted_tokens: emitted_now,
+                                            phase: StepPhase::Decode,
+                                        });
+                                    }
+                                }
+                            }
+                            self.stage = QwenTaskStage::Done;
+                            return Ok(StepOutcome::Done);
+                        }
+                    }
+                }
+                QwenTaskStage::Done => return Ok(StepOutcome::Done),
+            }
+        }
     }
 }

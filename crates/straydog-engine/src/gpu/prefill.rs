@@ -39,6 +39,7 @@ impl Backend {
         if self.slot_stage == 0 || self.parts != 1 || self.long_prefill.is_some() || (keep_cache && self.prefill_capacity >= LONG_PREFILL_ROWS) {
             return Ok(self.prefill_capacity);
         }
+        self.release_vision_resident()?;
         // SAFETY: a live handle, between batches.
         check(unsafe { ffi::sd_expert_slots_release(self.handle) })?;
         self.long_prefill = Some(self.prefill_capacity);
@@ -66,6 +67,13 @@ impl Backend {
         let (used, budget) = self.budget_memory()?;
         if used.saturating_add(self.slot_margin).saturating_add(bytes) <= budget {
             return Ok(false);
+        }
+        // Drop any cached resident vision weights first before ever touching expert slots.
+        if self.release_vision_resident()? {
+            let (used, budget) = self.budget_memory()?;
+            if used.saturating_add(self.slot_margin).saturating_add(bytes) <= budget {
+                return Ok(false);
+            }
         }
         if self.slot_stage == 0 || self.parts != 1 || self.long_prefill.is_some() {
             return Err(format!("no room for {} MB more in this device's budget", bytes >> 20));
@@ -171,12 +179,21 @@ impl Backend {
         let Some(capacity) = self.layer_prefill_capacity(bank_bytes, free) else { return Ok(None) };
         let capacity = capacity.min(most);
         // (the rows' ring kept its room where the rows go to the host: layer_ring_capacity)
-        let widest = capacity;
         let capacity = self.layer_ring_capacity(bank_bytes, free, capacity, rows, ring, held);
-        let ring_bytes = if capacity < widest { let (slot, slots) = rows_ring_shape(rows, capacity); slot * slots * self.width() as u64 * 4 + 2 * ALLOCATION_TAIL } else { 0 };
+        // Never let a second bank half evict held hidden rows or starve the rows_overlap ring into synchronous transfers.
+        let rows_bytes = rows * self.width() as u64 * 4 + 2 * ALLOCATION_TAIL;
+        let rows_fit_with_one = held && self.layer_prefill_capacity(bank_bytes + rows_bytes, free).is_some_and(|c| c >= capacity);
+        let rows_reserve = if rows_fit_with_one {
+            rows_bytes
+        } else if ring {
+            let (slot, slots) = rows_ring_shape(rows, capacity);
+            slot * slots * self.width() as u64 * 4 + 2 * ALLOCATION_TAIL
+        } else {
+            0
+        };
         // (a pool of two banks where it leaves the rows as many: the next layer's bank loads while this one computes, where one bank had the
         // host wait for each layer's compute before the next layer's gather and copies, the GPU idle meanwhile: native load_prefill_bank)
-        let pool_bytes = if self.layer_prefill_capacity(2 * bank_bytes + ring_bytes, free).is_some_and(|two| two >= capacity) { 2 * bank_bytes } else { bank_bytes };
+        let pool_bytes = if self.layer_prefill_capacity(2 * bank_bytes + rows_reserve, free).is_some_and(|two| two >= capacity) { 2 * bank_bytes } else { bank_bytes };
         self.prefill_buffers(capacity)?;
         if self.prefill_capacity < 8 { return Ok(None); }
         let mut pool = std::ptr::null_mut();
@@ -517,6 +534,7 @@ impl Backend {
 
     /// The pool, at what fits, with the experts that use it most.
     pub(super) fn slots_back(&mut self) -> Result<()> {
+        self.release_vision_resident()?;
         let cache = self.slots_that_fit(self.slot_stage, self.slot_margin, self.slot_size)?;
         self.restore_slots(cache)?;
         self.rebalance(0)
@@ -561,6 +579,7 @@ impl Backend {
     /// state's `context` positions: decode attention reads the positions past a layer's mirror over the bus (at 60K some
     /// 4 to 8 ms a four-row pass where the sixteenth of the budget mirrors 37K to 43K of them).
     pub fn grow_kv_stage(&mut self, context: u64) -> Result<()> {
+        self.release_vision_resident()?;
         let Some(stage) = self.states.get("@kv:stage").copied() else { return Ok(()) };
         // (in the stage's rows of 1024 floats: a position takes a row of kv_row_floats() a plane, four planes for a whole layer, a part's two)
         let needed: u64 = self.states.keys().filter(|key| key.starts_with("@qsa:"))

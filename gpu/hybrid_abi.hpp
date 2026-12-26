@@ -56,6 +56,87 @@ void* sd_hybrid_moe_create(void* handle,void* const* pointers,const int* kinds,c
     try { return create_hybrid_moe(device(handle),pointers,kinds,routed_kinds,size_t(experts),host,workspace,size_t(capacity)); }
     catch (const std::exception& e) { last_error=e.what(); return nullptr; }
 }
+int sd_moe_router_bias(void* handle, void* plan, const void* bias, uint64_t experts) {
+    try {
+        auto& d = device(handle);
+        auto it = d.resident.find(plan);
+        if (it == d.resident.end()) throw std::runtime_error("unknown Straydog MoE plan");
+        ResidentMoe& p = *it->second;
+        const auto drop_old_dep = [&]() {
+            if (p.router_bias && p.router_bias != bias) {
+                auto dep = std::find(p.dependencies.begin(), p.dependencies.end(), const_cast<float*>(p.router_bias));
+                if (dep != p.dependencies.end()) p.dependencies.erase(dep);
+            }
+        };
+        if (!bias) {
+            drop_old_dep();
+            p.router_bias = nullptr;
+            soa_invalidate_graphs(d);
+            return 0;
+        }
+        if (size_t(experts) != p.experts) throw std::runtime_error("invalid Straydog MoE router bias length");
+        auto alloc = d.allocations.find(const_cast<void*>(bias));
+        if (alloc == d.allocations.end() || alloc->second < size_t(experts) * sizeof(float))
+            throw std::runtime_error("invalid Straydog MoE router bias allocation");
+        drop_old_dep();
+        p.router_bias = static_cast<const float*>(bias);
+        if (std::find(p.dependencies.begin(), p.dependencies.end(), const_cast<void*>(bias)) == p.dependencies.end())
+            p.dependencies.push_back(const_cast<void*>(bias));
+        soa_invalidate_graphs(d);
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+int sd_moe_active_mask(void* handle, void* plan, const void* mask_dev, const uint8_t* mask_host, uint64_t experts) {
+    try {
+        auto& d = device(handle);
+        if (d.bank_loader) d.bank_loader->wait();
+        auto it = d.resident.find(plan);
+        if (it == d.resident.end()) throw std::runtime_error("unknown Straydog MoE plan");
+        ResidentMoe& p = *it->second;
+        const auto drop_old_dep = [&]() {
+            if (p.active_mask_dev && p.active_mask_dev != mask_dev) {
+                auto dep = std::find(p.dependencies.begin(), p.dependencies.end(), const_cast<uint8_t*>(p.active_mask_dev));
+                if (dep != p.dependencies.end()) p.dependencies.erase(dep);
+            }
+        };
+        if (!mask_dev) {
+            drop_old_dep();
+            p.active_mask_dev = nullptr;
+            p.active_mask.clear();
+            p.active_slot.clear();
+            p.active_count = 0;
+            soa_invalidate_graphs(d);
+            return 0;
+        }
+        const size_t n = size_t(experts);
+        if (!mask_host || n != p.experts) throw std::runtime_error("invalid Straydog MoE active mask length");
+        auto alloc = d.allocations.find(const_cast<void*>(mask_dev));
+        if (alloc == d.allocations.end() || alloc->second < n)
+            throw std::runtime_error("invalid Straydog MoE active mask allocation");
+        const size_t min_active = with_qwen_model(d.qwen_model, [](auto m) { return size_t(decltype(m)::top_k); });
+        std::vector<uint8_t> host_copy(n);
+        std::vector<int32_t> compact_slot(n, -1);
+        size_t active = 0;
+        for (size_t e = 0; e < n; ++e) {
+            if (mask_host[e] != 0) {
+                host_copy[e] = 1;
+                compact_slot[e] = int32_t(active++);
+            } else {
+                host_copy[e] = 0;
+            }
+        }
+        if (active < min_active) throw std::runtime_error("Straydog MoE active mask keeps fewer experts than top_k");
+        drop_old_dep();
+        p.active_mask_dev = static_cast<const uint8_t*>(mask_dev);
+        p.active_mask = std::move(host_copy);
+        p.active_slot = std::move(compact_slot);
+        p.active_count = active;
+        if (std::find(p.dependencies.begin(), p.dependencies.end(), const_cast<void*>(mask_dev)) == p.dependencies.end())
+            p.dependencies.push_back(const_cast<void*>(mask_dev));
+        soa_invalidate_graphs(d);
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
 int sd_expert_slots(void* handle,uint64_t cache,uint64_t stage,uint64_t slot_bytes,int mirror) {
     try { create_expert_slots(device(handle),size_t(cache),size_t(stage),size_t(slot_bytes), mirror != 0); return 0; }
     catch (const std::exception& e) { last_error=e.what(); return -1; }
@@ -802,6 +883,21 @@ int sd_hybrid_routes(void* handle,void* plan,uint32_t* out,uint64_t room,int cle
         return int(moe.experts);
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
+// Where a partially resident layer's experts are now, for the dashboard: 1 for one in a slot, 2 for one on its way into one, 0 for one on the host
+// alone, into `out` (room for `room` values). The experts written; 0 for a plan of another kind. The host's table is read, never the GPU
+// (sd_expert_slots_residency waits for the device and reads every slot).
+int sd_hybrid_places(void* handle,void* plan,uint8_t* out,uint64_t room) {
+    try {
+        auto& d=device(handle);
+        const auto found=d.resident.find(plan);
+        if (found==d.resident.end()) throw std::runtime_error("invalid hybrid plan");
+        const ResidentMoe& moe=*found->second;
+        if (!moe.hybrid) return 0;
+        if (!out || room<moe.experts || moe.slot_of.size()<moe.experts) throw std::runtime_error("invalid hybrid places");
+        for (size_t expert=0;expert<moe.experts;++expert) out[expert]=moe.slot_of[expert]>=0 ? 1 : moe.slot_of[expert]==-2 ? 2 : 0;
+        return int(moe.experts);
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
 // The scores a partially resident layer's experts are ranked by (hybrid_rebalance), set from `rates`, the routes a token to each expert: what the moving
 // average of the routes (hybrid_observe_token) comes to when they keep that rate. A warm start sets them before the first request, so that the slots fill
 // with the experts an earlier run used most rather than with what the start-up's own passes left.
@@ -1306,8 +1402,8 @@ int sd_hybrid_wait_check(void* handle) {
 extern "C++" {
 template<class M>
 static void hybrid_route_check(Device& d, const void* router, int router_kind, const void* gate, int gate_kind, uint64_t experts, uint64_t rows,
-                               const float* input, uint32_t repeats, uint32_t assist, int* fused, float* scores, int32_t* selected,
-                               float* probabilities, float* exported) {
+                               const float* input, uint32_t repeats, uint32_t assist, const float* router_bias, const uint8_t* active_mask, int* fused,
+                               float* scores, int32_t* selected, float* probabilities, float* exported) {
     constexpr size_t W = M::hidden, K = M::top_k, routes = M::top_k + 1;
     // (4500 floats a route hold hybrid_scratch's layout a route: gate and up, product, output and probability)
     static_assert(3 * M::ffn + W + 2 <= 4500, "a route's router scratch outgrew its bound");
@@ -1329,6 +1425,19 @@ static void hybrid_route_check(Device& d, const void* router, int router_kind, c
     auto* device_input = static_cast<float*>(allocate(rows_in.size() * 4)); upload(d, device_input, rows_in.data(), rows_in.size() * 4);
     ResidentMoe plan;
     plan.experts = E; plan.hybrid = true;
+    if (router_bias) {
+        auto* device_bias = static_cast<float*>(allocate(E * sizeof(float)));
+        upload(d, device_bias, router_bias, E * sizeof(float));
+        plan.router_bias = device_bias;
+    }
+    if (active_mask) {
+        size_t active_n = 0;
+        for (size_t e = 0; e < E; ++e) active_n += (active_mask[e] != 0);
+        if (active_n < K) throw std::runtime_error("hybrid router check active mask keeps fewer experts than top_k");
+        auto* device_mask = static_cast<uint8_t*>(allocate(E));
+        upload(d, device_mask, active_mask, E);
+        plan.active_mask_dev = device_mask;
+    }
     if (assist) {   // (the banks the GPU reads in place: any address, a byte each)
         for (size_t role = 0; role < 3; ++role) { plan.mapped[role] = static_cast<const uint8_t*>(device_router); plan.host_bytes[role] = 1; }
         d.assist = assist;
@@ -1381,8 +1490,32 @@ int sd_hybrid_route_check(void* handle, const void* router, int router_kind, con
     try {
         auto& d = device(handle);
         with_qwen_model(d.qwen_model, [&](auto m) {
-            hybrid_route_check<decltype(m)>(d, router, router_kind, gate, gate_kind, experts, rows, input, repeats, assist, fused, scores, selected,
-                                            probabilities, exported);
+            hybrid_route_check<decltype(m)>(d, router, router_kind, gate, gate_kind, experts, rows, input, repeats, assist, nullptr, nullptr, fused,
+                                            scores, selected, probabilities, exported);
+        });
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
+int sd_hybrid_route_check_bias(void* handle, const void* router, int router_kind, const void* gate, int gate_kind, uint64_t experts, uint64_t rows,
+                               const float* input, uint32_t repeats, uint32_t assist, const float* router_bias, int* fused, float* scores,
+                               int32_t* selected, float* probabilities, float* exported) {
+    try {
+        auto& d = device(handle);
+        with_qwen_model(d.qwen_model, [&](auto m) {
+            hybrid_route_check<decltype(m)>(d, router, router_kind, gate, gate_kind, experts, rows, input, repeats, assist, router_bias, nullptr, fused,
+                                            scores, selected, probabilities, exported);
+        });
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
+int sd_hybrid_route_check_mask(void* handle, const void* router, int router_kind, const void* gate, int gate_kind, uint64_t experts, uint64_t rows,
+                               const float* input, uint32_t repeats, uint32_t assist, const float* router_bias, const uint8_t* active_mask,
+                               int* fused, float* scores, int32_t* selected, float* probabilities, float* exported) {
+    try {
+        auto& d = device(handle);
+        with_qwen_model(d.qwen_model, [&](auto m) {
+            hybrid_route_check<decltype(m)>(d, router, router_kind, gate, gate_kind, experts, rows, input, repeats, assist, router_bias, active_mask,
+                                            fused, scores, selected, probabilities, exported);
         });
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }

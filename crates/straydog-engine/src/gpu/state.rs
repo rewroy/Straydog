@@ -322,9 +322,28 @@ impl Backend {
         Ok(digests)
     }
 
-    /// Put parts [`save_positions`](Self::save_positions) copied out back where they were.
+    /// Put parts [`save_positions`](Self::save_positions) copied out back where they were,
+    /// relocating K/V plane pitches and indexer offsets against live state allocations in case
+    /// `kv_capacity` grew or migrated between save and restore (Phase 2/3 qwen4exp S1 slots).
     pub fn restore_positions(&mut self, parts: &mut [StatePart]) -> Result<()> {
-        parts.iter_mut().try_for_each(|part| self.state_copy(part, false))
+        for part in parts.iter_mut() {
+            if let Some(entry) = self.states.get(&part.key) {
+                if part.key.starts_with("@qsa:") {
+                    let planes = self.kv_planes(&part.key);
+                    part.pitch = (entry.rows / planes) * kv_row_floats();
+                } else if part.key.starts_with("@indexer:") {
+                    let floats = entry.rows * entry.cols;
+                    let pool = (floats - INDEX_HISTORY) / 128;
+                    if part.height == 1 {
+                        part.offset = 128 * pool;
+                    } else {
+                        part.pitch = pool;
+                    }
+                }
+            }
+            self.state_copy(part, false)?;
+        }
+        Ok(())
     }
 
     /// Free the VRAM of parts [`save_positions`](Self::save_positions) copied out (host parts

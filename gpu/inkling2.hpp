@@ -43,11 +43,11 @@ constexpr size_t ink_nvfp4_block = 36;   // 4 scale bytes, 32 bytes of codes
 // FP16 (the K/V rings, and the inputs of a batch's matrix-core kernels): HIP's _Float16, CUDA's __half
 #if defined(__HIPCC__)
 using ink_half = _Float16;
-__device__ __forceinline__ ink_half ink_to_half(float x) { return _Float16(x); }
+__device__ __forceinline__ ink_half ink_to_half(float x) { return float_to_f16_sat(x); }
 __device__ __forceinline__ float ink_from_half(ink_half x) { return float(x); }
 #else
 using ink_half = __half;
-__device__ __forceinline__ ink_half ink_to_half(float x) { return __float2half(x); }
+__device__ __forceinline__ ink_half ink_to_half(float x) { return float_to_half_sat(x); }
 __device__ __forceinline__ float ink_from_half(ink_half x) { return __half2float(x); }
 #endif
 // Eight FP16 values from 16 aligned bytes, as floats
@@ -1237,10 +1237,6 @@ __global__ void ink_gate(float* x, const float* g, size_t count, ink_half* out_h
         else x[i] = v;
     }
 }
-__global__ void ink_add(float* x, const float* y, size_t count) {
-    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < count) x[i] += y[i];
-}
 // taus[row] = 1 + alpha * log(max(1, (position + row + 1) / floor))
 __global__ void ink_taus(float* taus, size_t rows, size_t position, const uint64_t* at, double floor, float alpha) {
     if (at) position = size_t(*at);
@@ -1727,7 +1723,7 @@ __global__ void __launch_bounds__(128) ink_attention_wmma(const float* q, const 
 #if !defined(__HIPCC__)
 // ---- a batch's attention on the matrix cores (CUDA, sm_80+) ----
 __device__ __forceinline__ uint32_t ink_half2_bits(float lo, float hi) {
-    const __half2 h = __floats2half2_rn(lo, hi);
+    const __half2 h = floats_to_half2_rn_sat(lo, hi);
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 // c += a . b: mma.sync m16n8k16, FP16 operands, F32 sums (a: rows g and g + 8, columns 2t, 2t + 1 and 8 on; b and c: column g, 2t)
@@ -5378,28 +5374,7 @@ int sd_ink_forward_pair(void* handle_first, void* first, void* handle_second, vo
         Device& db = device(handle_second);
         Device& da = device(handle_first);
         if (!first || !second || !tokens || &da == &db) throw std::runtime_error("invalid Inkling pass on two devices");
-        static bool peers = false;
-        if (!peers) {
-            int can = 0;
-            check(hipDeviceCanAccessPeer(&can, da.ordinal, db.ordinal));
-            if (can) {
-                const hipError_t ab = hipDeviceEnablePeerAccess(db.ordinal, 0);
-                if (ab != hipSuccess && ab != hipErrorPeerAccessAlreadyEnabled) check(ab);
-                check(hipSetDevice(db.ordinal));
-                const hipError_t ba = hipDeviceEnablePeerAccess(da.ordinal, 0);
-                if (ba != hipSuccess && ba != hipErrorPeerAccessAlreadyEnabled) check(ba);
-                check(hipSetDevice(da.ordinal));
-                (void)hipGetLastError();
-            }
-            peers = true;
-        }
-        static bool direct = false;
-        if (!direct) {
-            int can_ab = 0, can_ba = 0;
-            check(hipDeviceCanAccessPeer(&can_ab, da.ordinal, db.ordinal));
-            check(hipDeviceCanAccessPeer(&can_ba, db.ordinal, da.ordinal));
-            direct = can_ab && can_ba;
-        }
+        const bool direct = ensure_peer_pair(da.ordinal, db.ordinal, false);
         static_cast<InkEngine*>(first)->peer_direct = direct;
         ink_forward_pair(da, *static_cast<InkEngine*>(first), db, *static_cast<InkEngine*>(second), tokens, size_t(rows), size_t(position),
                          logits);

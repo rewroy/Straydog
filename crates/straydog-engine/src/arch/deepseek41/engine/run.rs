@@ -104,6 +104,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
     /// [`Engine::verify`]'s pass of this engine's layers ([`Engine::pass`] otherwise).
     pub fn verify_pass(&mut self, tokens: &[u32]) -> Result<Option<Vec<f32>>> {
         let n = tokens.len();
+        // If `hold_prefill_arena` is active on tight VRAM, restore arena BEFORE `verify_rows()`
+        // checks `pass_limit()` so a verify pass is never spuriously rejected (Phase 3 P2-3).
+        if n > 0 {
+            self.restore_arena_if_needed(n.saturating_mul(self.hp.experts_used), 0)?;
+        }
         // (a pass of more than a sequence's first token has compressed rows, and the first token's
         // attention would run over a selection of none of them, its sums split otherwise than with
         // none: not bit for bit)
@@ -199,6 +204,41 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
                 region.reclaimed = need;
             }
+            if let Some(region) = shard.scratch_region {
+                let lendable = shard.scratch.bytes.saturating_sub(DECODE_SCRATCH);
+                let need = if n <= VERIFY_ROWS {
+                    0
+                } else if n <= OWN_ROWS {
+                    SHORT_PROMPT_SCRATCH.saturating_sub(DECODE_SCRATCH).min(lendable)
+                } else {
+                    lendable
+                };
+                if need > shard.scratch_reclaimed {
+                    shard.experts.reclaim_region(&mut shard.gpu, region, need)?;
+                } else if need < shard.scratch_reclaimed {
+                    let after = shard.gpu.mark(Stream::Compute)?;
+                    shard.experts.restore_region(region, after, need);
+                }
+                shard.scratch_reclaimed = need;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore any reclaimed prefill `arena` on shards where holding is disabled or would drop
+    /// `pass_limit` / `wave_limit` below the required thresholds for the upcoming pass (Phase 3 P2-3/P2-4).
+    pub(super) fn restore_arena_if_needed(&mut self, min_pass_limit: usize, min_wave_limit: usize) -> Result<()> {
+        for shard in &mut self.shards {
+            let can_hold = self.hold_prefill_arena
+                && shard.experts.pass_limit() >= min_pass_limit
+                && (min_wave_limit == 0 || shard.experts.wave_limit() >= min_wave_limit);
+            if !can_hold {
+                if let Some(region) = shard.arena_region.filter(|_| shard.reclaimed > 0) {
+                    let after = shard.gpu.mark(Stream::Compute)?;
+                    shard.experts.restore_region(region, after, 0);
+                    shard.reclaimed = 0;
+                }
+            }
         }
         Ok(())
     }
@@ -208,9 +248,17 @@ impl<'a, T: Tensors> Engine<'a, T> {
     /// laid out for `n`, the store giving back the lent slots as far as they reach.
     pub(super) fn select_work(&mut self, n: usize) -> Result<()> {
         let split = self.shards.len() > 1;
+        if n <= OWN_ROWS {
+            let min_wave = if n > VERIFY_ROWS { WAVE } else { 0 };
+            self.restore_arena_if_needed(VERIFY_ROWS * self.hp.experts_used, min_wave)?;
+            for shard in &mut self.shards {
+                shard.work = shard.own.clone();
+            }
+            return Ok(());
+        }
         for shard in &mut self.shards {
             match shard.arena {
-                Some(arena) if n > OWN_ROWS => {
+                Some(arena) => {
                     let work = shard.own.in_arena(arena, n, &shard.shape)?;
                     let reach = shard.shape.bytes(n);
                     if let Some(region) = shard.arena_region.filter(|_| reach > shard.reclaimed) {
@@ -227,12 +275,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     }
                     shard.work = work;
                 }
-                _ => {
-                    if let Some(region) = shard.arena_region.filter(|_| shard.reclaimed > 0) {
-                        let after = shard.gpu.mark(Stream::Compute)?;
-                        shard.experts.restore_region(region, after, 0);
-                        shard.reclaimed = 0;
-                    }
+                None => {
                     shard.work = shard.own.clone();
                 }
             }
@@ -263,15 +306,19 @@ impl<'a, T: Tensors> Engine<'a, T> {
         // alone held each device ~6 of a 10.7K-token prompt's 36 s (F32 GEMMs and their weights
         // expanded to F32, every 256 rows).
         let half = self.settings.half_gemm && n >= HALF_ROWS;
-        // A prompt pass takes the expansions' ring back from the store (its experts go to the host tier) and forgets what was
-        // expanded in it before; the first pass of a few rows after lends it again, once the prompt pass's products are done.
+        // Only multi-batch prompt passes reuse per-layer FP16 expansions across batches; short
+        // single-batch prompts (n <= batch) keep the 512 MiB expansion ring lent to the expert
+        // store (paused on the device) so turn-to-turn hot decode experts are not evicted.
+        let need_expansions = half && n > self.settings.batch;
         for shard in &mut self.shards {
             let (Some(region), Some(ring)) = (shard.expansion_region, shard.expansions) else { continue };
-            if half && !shard.expansions_back {
+            if need_expansions && !shard.expansions_back {
                 shard.experts.reclaim_region(&mut shard.gpu, region, ring.bytes)?;
+                shard.gpu.pause_expansions(false)?;
                 shard.gpu.forget_expansions()?;
                 shard.expansions_back = true;
-            } else if !half && shard.expansions_back {
+            } else if !need_expansions && shard.expansions_back {
+                shard.gpu.pause_expansions(true)?;
                 let after = shard.gpu.mark(Stream::Compute)?;
                 shard.experts.restore_region(region, after, 0);
                 shard.expansions_back = false;
@@ -408,6 +455,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         // A handed-over stream comes expanded, with the collapse coefficients of the layer before.
         let mut pre_previous = range.start.checked_sub(1).map(|layer| layer % 2);
         for layer in range.clone() {
+            if n >= 256 {
+                crate::progress::touch();
+            }
             self.stamp(layer, n, Stamp::LayerStart)?;
             self.layer(layer, tokens, n, pre_previous, layer > range.start)?;
             self.stamp(layer, n, Stamp::LayerEnd)?;
@@ -686,7 +736,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         // Decode repeats a layer's launches every token: a device queues each run of them that
         // takes no host data at once, from a graph recorded the first time (not while profiling).
         // (a pass of a few rows only once that width is common, and a layer a pass: a capture costs that pass more than a graph saves it)
-        let settled = n > 1 && n <= VERIFY_ROWS && self.width_passes[n] as usize > GRAPHS_AFTER + layer;
+        let settled = n > 1 && n <= VERIFY_ROWS && (self.force_graph_capture || self.width_passes[n] as usize > GRAPHS_AFTER + layer);
         let record = (n == 1 || settled) && (self.profile.is_none() || !self.profile_sync) && std::env::var_os("DS41_NO_GRAPHS").is_none();
         // a layer that compresses or indexes changes its launches from token to token
         let fixed = plan.compressed.is_none_or(|c| c.kv_source != layer && c.index_source != layer);
@@ -747,8 +797,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 self.mark("engram")?;
             }
             let attention = self.attention_plan(layer, first, end, kv_from, full_from, saves);
+            let slot_bits = (self.active_slot as u64) << 40;
             let key = |segment: u64| {
-                (layer as u64) << 8 | u64::from(link) << 5 | segment << 4 | u64::from(expand) << 1 | u64::from(attention.groups > 0)
+                slot_bits | (layer as u64) << 8 | u64::from(link) << 5 | segment << 4 | u64::from(expand) << 1 | u64::from(attention.groups > 0)
                     | (n as u64) << 20 | (attention.kv_from as u64) << 24 | (attention.full_from as u64) << 28 | u64::from(saves) << 32
             };
             // the rows of the batch that attend, from this row

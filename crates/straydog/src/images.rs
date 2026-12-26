@@ -64,6 +64,19 @@ pub enum Input {
     Nemo(straydog_engine::nemo_vision::Prepared),
 }
 
+impl Input {
+    /// Borrow this prepared image as the architecture-agnostic [`straydog_engine::arch::served::VisionInput`].
+    pub fn as_vision_input(&self) -> straydog_engine::arch::served::VisionInput<'_> {
+        use straydog_engine::arch::served::VisionInput;
+        match self {
+            Input::DeepSeek(p) => VisionInput::DeepSeek(p),
+            Input::Inkling(p) => VisionInput::Inkling(p),
+            Input::Muse(p) => VisionInput::Muse(p),
+            Input::Nemo(p) => VisionInput::Nemo(p),
+        }
+    }
+}
+
 impl Image {
     /// The ids of its span: from its digest, consecutive.
     fn ids(&self) -> impl Iterator<Item = u32> + '_ {
@@ -295,9 +308,8 @@ pub fn prepare_nemo(bytes: &[u8]) -> Result<Image, String> {
     })
 }
 
-/// NemoChonk's rendered prompt with `[IMG_END]` appended immediately after each image marker.
-pub fn nemo_prompt(prompt: &str) -> String {
-    use straydog_engine::nemo_vision::IMG_END_STR;
+/// Wrap every image marker in `prompt` with `prefix` before and `suffix` after.
+fn wrap_markers(prompt: &str, prefix: &str, suffix: &str) -> String {
     let mut out = String::with_capacity(prompt.len() + 64);
     let mut rest = prompt;
     while let Some(at) = rest.find(MARKER) {
@@ -308,34 +320,24 @@ pub fn nemo_prompt(prompt: &str) -> String {
             return out;
         };
         let marker_end = at + MARKER.len() + end + MARK.len_utf8();
+        out.push_str(prefix);
         out.push_str(&rest[at..marker_end]);
-        out.push_str(IMG_END_STR);
+        out.push_str(suffix);
         rest = &rest[marker_end..];
     }
     out.push_str(rest);
     out
 }
 
+/// NemoChonk's rendered prompt with `[IMG_END]` appended immediately after each image marker.
+pub fn nemo_prompt(prompt: &str) -> String {
+    wrap_markers(prompt, "", straydog_engine::nemo_vision::IMG_END_STR)
+}
+
 /// Muse-Glimmer's rendered prompt with each image marker wrapped in `<|image_start|>` and `<|image_end|>`.
 pub fn muse_prompt(prompt: &str) -> String {
     use straydog_engine::muse_vision::{IMAGE_END_STR, IMAGE_START_STR};
-    let mut out = String::with_capacity(prompt.len() + 64);
-    let mut rest = prompt;
-    while let Some(at) = rest.find(MARKER) {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + MARKER.len()..];
-        let Some(end) = after.find(MARK) else {
-            out.push_str(&rest[at..]);
-            return out;
-        };
-        let marker_end = at + MARKER.len() + end + MARK.len_utf8();
-        out.push_str(IMAGE_START_STR);
-        out.push_str(&rest[at..marker_end]);
-        out.push_str(IMAGE_END_STR);
-        rest = &rest[marker_end..];
-    }
-    out.push_str(rest);
-    out
+    wrap_markers(prompt, IMAGE_START_STR, IMAGE_END_STR)
 }
 
 /// Inkling-2-Mini's rendered prompt with each image's part opened as an image: its template writes the text part an image's marker

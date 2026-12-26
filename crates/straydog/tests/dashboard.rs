@@ -55,6 +55,7 @@ fn settings() -> Settings {
         prefix_cache: false,
         keep_conversation: false,
         stop_on_stdin: false,
+        parallel: straydog_engine::arch::served::ParallelMode::Single,
     }
 }
 
@@ -85,7 +86,14 @@ async fn the_page_is_public_and_the_data_needs_the_key() {
         assert!(headers["content-type"].to_str().unwrap().starts_with(kind), "{path}");
         assert!(headers["content-security-policy"].to_str().unwrap().contains("script-src 'self'"), "{path}");
     }
-    for path in ["/dashboard/status", "/dashboard/logs"] {
+    let (slash_status, slash_headers, _) = get(&router, "/dashboard/", None).await;
+    assert_eq!(slash_status, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(slash_headers["location"], "/dashboard");
+    assert!(slash_headers["content-security-policy"].to_str().unwrap().contains("script-src 'self'"));
+    let (slash_q_status, slash_q_headers, _) = get(&router, "/dashboard/?lang=ja", None).await;
+    assert_eq!(slash_q_status, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(slash_q_headers["location"], "/dashboard?lang=ja");
+    for path in ["/dashboard/status", "/dashboard/model", "/dashboard/logs"] {
         assert_eq!(get(&router, path, None).await.0, StatusCode::UNAUTHORIZED, "{path}");
         assert_eq!(get(&router, path, Some("sk-wrong")).await.0, StatusCode::UNAUTHORIZED, "{path}");
     }
@@ -99,8 +107,11 @@ async fn the_page_is_public_and_the_data_needs_the_key() {
     let status: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(status["server"]["api_key"], true);
     assert_eq!(status["server"]["quantization"], "IQ3_S");
+    assert_eq!(status["server"]["parallel"], "1");
     assert_eq!(status["engine"]["state"], "failed");
     assert_eq!(status["engine"]["activity"]["requests"], 0);
+    // (no worker said anything of its model yet: nothing to ask for)
+    assert_eq!((&status["engine"]["overview"], &status["engine"]["memory"]), (&Value::from(0), &Value::Null));
     assert!(status["host"]["memory_total"].as_u64().unwrap() > 0);
     assert!(status["host"].get("disk_read_bytes_per_second").is_some());
     assert!(status["host"].get("server_read_io_bytes_per_second").is_some());
@@ -120,6 +131,11 @@ async fn the_page_is_public_and_the_data_needs_the_key() {
     for sample in &newer {
         assert_eq!(sample["decode"], 0.0);
     }
+
+    let (status, headers, body) = get(&router, "/dashboard/model", Some("sk-dashboard")).await;
+    assert_eq!((status, &headers["cache-control"]), (StatusCode::OK, &axum::http::HeaderValue::from_static("no-store")));
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(),
+               serde_json::json!({"version": 0, "structure": null, "layers": null, "experts": null}));
 
     let (_, _, body) = get(&router, "/dashboard/logs?after=0", Some("sk-dashboard")).await;
     let logs: Value = serde_json::from_slice(&body).unwrap();
@@ -166,4 +182,5 @@ fn the_page_has_the_same_strings_in_both_languages() {
         let name = &attribute[..attribute.find('"').unwrap()];
         assert!(english.contains(name), "data-i18n {name} has no string");
     }
+    assert!(include_str!("../dashboard/index.html").contains("value=\"max\""), "effort select must include max");
 }

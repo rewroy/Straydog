@@ -308,8 +308,15 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 ## Dashboard
 
-Open `http://127.0.0.1:8080/dashboard` to view live GPU/CPU/memory telemetry (last two minutes),
-per-request prefill/decode speeds, engine state, environment/log tabs, and a built-in chat drawer.
+Open `http://127.0.0.1:8080/dashboard`:
+
+- **Overview:** decode and prefill speed, the running request, what VRAM and host memory hold, and
+  GPU/CPU/memory/drive telemetry (last two minutes).
+- **Model:** structure, weight formats, where each layer or expert is (VRAM, host memory, drive), how
+  often each expert is used, and what its decode steps wait for.
+- **Requests:** the latest 120 with their time by phase, cache reuse, and speed over context length.
+- **Environment**, **Log**, and a built-in chat drawer.
+
 Hardware sensors are polled only while a dashboard tab is open. When an API key is configured, the
 page prompts for it per tab. Supports English and Japanese (toggle in the top bar or open
 `/dashboard?lang=ja`).

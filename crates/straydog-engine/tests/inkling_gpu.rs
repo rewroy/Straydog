@@ -12,7 +12,7 @@ mod common;
 use std::path::PathBuf;
 
 use straydog_engine::arch::inkling2::place;
-use straydog_engine::arch::served::Settings;
+use straydog_engine::arch::served::{self, Settings};
 use straydog_engine::bundle::{Id, INKLING, UNSLOTH};
 use straydog_engine::group::SplitMode;
 use straydog_engine::sampling::Sampling;
@@ -22,7 +22,7 @@ fn settings(devices: usize) -> Settings {
     Settings {
         devices: (0..devices).collect(), split_mode: SplitMode::Experts, vram_bytes: vec![28 << 30; devices], context: 8192, batch: 2048,
         host_expert_bytes: None, host_memory_bytes: straydog_engine::host::host_memory_bytes(),
-        row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES, half_gemm: false, drafts: true, draft_max: 0, drafter: None, mmproj: None, lora: Vec::new(),
+        row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES, half_gemm: false, drafts: true, draft_max: 0, drafter: None, mmproj: None, lora: Vec::new(), parallel: straydog_engine::arch::served::ParallelMode::Single,
     }
 }
 
@@ -118,7 +118,7 @@ fn checkpoints_reuse_root_and_turn_and_roundtrip_export() {
         host_expert_bytes: None,
         host_memory_bytes: straydog_engine::host::host_memory_bytes(),
         row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES,
-        half_gemm: false, drafts: true, draft_max: 0, drafter: None, mmproj: None, lora: Vec::new(),
+        half_gemm: false, drafts: true, draft_max: 0, drafter: None, mmproj: None, lora: Vec::new(), parallel: straydog_engine::arch::served::ParallelMode::Single,
     };
     let id = Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q4_K_XL" };
     let mut session = place(&root, id, &root.join(".straydog"), &cfg, &|_, _, _| {}).unwrap();
@@ -287,7 +287,7 @@ fn set_images_replaces_embedding_rows_in_prefill() {
         host_expert_bytes: None,
         host_memory_bytes: straydog_engine::host::host_memory_bytes(),
         row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES,
-        half_gemm: false, drafts: true, draft_max: 0, drafter: None, mmproj: None, lora: Vec::new(),
+        half_gemm: false, drafts: true, draft_max: 0, drafter: None, mmproj: None, lora: Vec::new(), parallel: straydog_engine::arch::served::ParallelMode::Single,
     };
     let id = Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q4_K_XL" };
     let mut session = place(&root, id, &root.join(".straydog"), &cfg, &|_, _, _| {}).unwrap();
@@ -382,7 +382,7 @@ fn vision_encoder_runs_single_and_multi_max_images_within_budget() {
         host_expert_bytes: None,
         host_memory_bytes: straydog_engine::host::host_memory_bytes(),
         row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES,
-        half_gemm: false, drafts: true, draft_max: 0, drafter: None, mmproj: None, lora: Vec::new(),
+        half_gemm: false, drafts: true, draft_max: 0, drafter: None, mmproj: None, lora: Vec::new(), parallel: straydog_engine::arch::served::ParallelMode::Single,
     };
     let mut session = place(&root, id, &root.join(".straydog"), &cfg, &|_, _, _| {}).unwrap();
     assert!(session.engines.vision(), "vision encoder should be active when mmproj is present");
@@ -404,7 +404,7 @@ fn vision_encoder_runs_single_and_multi_max_images_within_budget() {
     let shot = prepare(make_rgb(1280, 800, 17)).unwrap();
     assert_eq!(shot.tokens(), 640);
     let t0 = std::time::Instant::now();
-    let encoded_shot = session.engines.encode_prepared(&[&shot]).unwrap();
+    let encoded_shot = session.engines.encode_vision(&[served::VisionInput::Inkling(&shot)]).unwrap();
     let shot_s = t0.elapsed().as_secs_f64();
     assert_eq!(encoded_shot.len(), 1);
     assert_eq!(encoded_shot[0].len(), 640 * ROW);
@@ -430,7 +430,10 @@ fn vision_encoder_runs_single_and_multi_max_images_within_budget() {
     let big_b = prepare(make_rgb(2560, 2560, 97)).unwrap();
     assert_eq!((big_a.tokens(), big_b.tokens()), (4096, 4096));
     let t1 = std::time::Instant::now();
-    let encoded_pair = session.engines.encode_prepared(&[&big_a, &big_b]).unwrap();
+    let encoded_pair = session
+        .engines
+        .encode_vision(&[served::VisionInput::Inkling(&big_a), served::VisionInput::Inkling(&big_b)])
+        .unwrap();
     let pair_s = t1.elapsed().as_secs_f64();
     assert_eq!(encoded_pair.len(), 2);
     assert_eq!(encoded_pair[0].len(), 4096 * ROW);

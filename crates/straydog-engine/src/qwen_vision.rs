@@ -284,9 +284,12 @@ pub struct Encoder {
     path: PathBuf,
     file: File,
     signature: Signature,
+    sha256: String,
     layout: Layout,
     /// The threads an image is encoded on.
     pub threads: usize,
+    /// Persistent thread pool reused across image encodes (rebuilt once if `threads` is overridden).
+    pool: std::sync::Mutex<(usize, rayon::ThreadPool)>,
 }
 
 impl Encoder {
@@ -311,7 +314,25 @@ impl Encoder {
             return Err(format!("the vision encoder {shown} is not the pinned {}: its SHA-256 is {digest}", pin.name));
         }
         let threads = std::thread::available_parallelism().map_or(8, |count| count.get());
-        Ok(Encoder { path: path.to_path_buf(), file, signature: before, layout, threads })
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(|exc| exc.to_string())?;
+        Ok(Encoder {
+            path: path.to_path_buf(),
+            file,
+            signature: before,
+            sha256: digest,
+            layout,
+            threads,
+            pool: std::sync::Mutex::new((threads, pool)),
+        })
+    }
+
+    fn run_in_pool<R: Send>(&self, work: impl FnOnce() -> R + Send) -> Result<R, String> {
+        let mut guard = self.pool.lock().map_err(|_| "vision thread pool lock poisoned".to_string())?;
+        if guard.0 != self.threads {
+            let rebuilt = rayon::ThreadPoolBuilder::new().num_threads(self.threads).build().map_err(|exc| exc.to_string())?;
+            *guard = (self.threads, rebuilt);
+        }
+        Ok(guard.1.install(work))
     }
 
     /// An image's rows, [`Encoder::row`] values each, in reading order; None when `cancelled` said so between blocks.
@@ -330,9 +351,8 @@ impl Encoder {
         }
         // SAFETY: mapped read-only; the file is pinned, checked unchanged above, and the mapping ends with this call.
         let map = unsafe { Mmap::map(&self.file) }.map_err(|exc| format!("{shown}: {exc}"))?;
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(self.threads).build().map_err(|exc| exc.to_string())?;
         let tower = Tower::new(&map, &self.layout)?;
-        let rows = pool.install(|| tower.encode(image, cancelled))?;
+        let rows = self.run_in_pool(|| tower.encode(image, cancelled))??;
         match &rows {
             Some(rows) if !rows.iter().all(|value| value.is_finite()) => Err("the vision encoder's rows are not finite".into()),
             _ => Ok(rows),
@@ -369,7 +389,6 @@ impl Encoder {
         }
         // SAFETY: mapped read-only; the file is pinned, checked unchanged above, and the mapping ends with this call.
         let map = unsafe { Mmap::map(&self.file) }.map_err(|exc| format!("{shown}: {exc}"))?;
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(self.threads).build().map_err(|exc| exc.to_string())?;
         let tower = Tower::new(&map, &self.layout)?;
         let counts: Vec<usize> = images.iter().map(|image| image.rows * image.columns).collect();
         let limit = self.device_bytes()?;
@@ -378,28 +397,66 @@ impl Encoder {
         let mut made = std::time::Duration::ZERO;
         let mut let_go_any = false;
         let mut all_rows = Vec::with_capacity(images.len());
-        for range in ranges {
+        let resident_key = (self.signature.0, self.signature.1, self.layout.row, self.sha256.clone());
+        if gpu.vision_resident.as_ref().is_some_and(|r| r.key != resident_key) {
+            gpu.release_vision_resident()?;
+        }
+        // Precompute streaming places so make_room always reserves enough room even if resident weights are evicted,
+        // and use the same slot_margin for preload admission to prevent preload-then-evict thrashing.
+        let streaming_by_batch: Vec<DevicePlaces> = ranges
+            .iter()
+            .map(|r| DevicePlaces::new(&counts[r.clone()], self.layout.row))
+            .collect::<Result<Vec<_>, _>>()?;
+        let max_streaming = streaming_by_batch.iter().map(|p| p.total).max().unwrap_or(0);
+        let mut resident_preloaded = gpu.vision_resident.is_some();
+        if !resident_preloaded {
+            let res_bytes = resident_weights_bytes(self.layout.row);
+            let (used, budget) = gpu.budget_memory()?;
+            let margin = gpu.slot_margin().max(256 << 20);
+            if used.saturating_add(res_bytes).saturating_add(max_streaming).saturating_add(margin) <= budget {
+                match upload_resident(gpu, &tower, resident_key, cancelled) {
+                    Ok(Some(res)) => {
+                        gpu.vision_resident = Some(res);
+                        resident_preloaded = true;
+                    }
+                    Ok(None) => return Ok(None),
+                    Err(err) => {
+                        eprintln!("WARN Straydog vision: resident weight cache skipped ({err}); streaming blocks");
+                    }
+                }
+            }
+        }
+        for (range, streaming_places) in ranges.into_iter().zip(streaming_by_batch) {
             let batch_counts = &counts[range.clone()];
             let batch_images = &images[range];
-            let places = DevicePlaces::new(batch_counts, self.layout.row)?;
-            let total = places.total;
             let room_start = std::time::Instant::now();
-            let let_go = gpu.make_room(total)?;
+            let let_go = gpu.make_room(streaming_places.total)?;
             made += room_start.elapsed();
             let_go_any |= let_go;
-            let ran = gpu.buffer_unset(total).and_then(|buffer| {
+            let use_resident = gpu.vision_resident.is_some();
+            resident_preloaded &= use_resident;
+            let places = if use_resident {
+                DevicePlaces::new_resident(batch_counts, self.layout.row)?
+            } else {
+                streaming_places
+            };
+            let ran = gpu.buffer_unset(places.total).and_then(|buffer| {
                 let ran = (|| {
                     // Each image's rows and angles on the device first; then each block's weights once, for all of them.
                     for (image, (count, at)) in batch_images.iter().zip(batch_counts.iter().zip(&places.images)) {
                         let order = merge_order(image.rows, image.columns);
                         let (cosines, sines) = rope_angles(&order);
                         let mut hidden = zeros(count * HIDDEN)?;
-                        pool.install(|| tower.embed(image, &order, &mut hidden));
+                        self.run_in_pool(|| tower.embed(image, &order, &mut hidden))?;
                         gpu.write_buffer(&buffer, at.rows, &hidden)?;
                         gpu.write_buffer(&buffer, at.cosines, &cosines)?;
                         gpu.write_buffer(&buffer, at.sines, &sines)?;
                     }
-                    run_on_device(gpu, &buffer, &places, &tower, cancelled)
+                    if use_resident {
+                        run_on_device_resident(gpu, &buffer, &places, self.layout.row, cancelled)
+                    } else {
+                        run_on_device(gpu, &buffer, &places, &tower, cancelled)
+                    }
                 })();
                 gpu.release_buffer(buffer).and(ran)
             });
@@ -415,7 +472,8 @@ impl Encoder {
                 None => return Ok(None),
             }
         }
-        eprintln!("Straydog vision: {} image(s) on the GPU in {:.2} s (room {:.2} s{})", images.len(), started.elapsed().as_secs_f64(), made.as_secs_f64(),
+        eprintln!("Straydog vision: {} image(s) on the GPU in {:.2} s (room {:.2} s{}{})", images.len(), started.elapsed().as_secs_f64(), made.as_secs_f64(),
+                  if resident_preloaded { ", resident" } else { "" },
                   if let_go_any { ", the expert pool let go" } else { "" });
         Ok(Some(all_rows))
     }
@@ -465,6 +523,14 @@ fn product_offsets(products: &[(usize, usize)]) -> (Vec<u64>, u64) {
 
 impl DevicePlaces {
     fn new(counts: &[usize], row: usize) -> Result<DevicePlaces, String> {
+        Self::build(counts, row, true)
+    }
+
+    fn new_resident(counts: &[usize], row: usize) -> Result<DevicePlaces, String> {
+        Self::build(counts, row, false)
+    }
+
+    fn build(counts: &[usize], row: usize, with_weights: bool) -> Result<DevicePlaces, String> {
         let mut at = 0u64;
         let mut images = Vec::with_capacity(counts.len());
         let mut scratch_bytes = 0u64;
@@ -480,8 +546,16 @@ impl DevicePlaces {
             images.push(ImagePlaces { count, rows, cosines, sines });
         }
         let most = counts.iter().copied().max().unwrap_or(0);
-        let weights_bytes = product_offsets(&BLOCK_PRODUCTS).1.max(product_offsets(&merger_products(row)).1);
-        let vectors_bytes = aligned(BLOCK_VECTORS * 4).max(aligned(merger_vectors(row) * 4));
+        let weights_bytes = if with_weights {
+            product_offsets(&BLOCK_PRODUCTS).1.max(product_offsets(&merger_products(row)).1)
+        } else {
+            0
+        };
+        let vectors_bytes = if with_weights {
+            aligned(BLOCK_VECTORS * 4).max(aligned(merger_vectors(row) * 4))
+        } else {
+            0
+        };
         let weights = at;
         let vectors = weights + weights_bytes;
         let out = vectors + vectors_bytes;
@@ -514,33 +588,175 @@ fn merger_vectors(row: usize) -> usize {
     2 * HIDDEN + MERGED + row
 }
 
-/// The products' BF16 values at their places, made FP16 there, and the vectors after them; the device addresses of each, in order.
-fn upload_part(gpu: &mut crate::gpu::Backend, buffer: &crate::ops::Buffer, places: &DevicePlaces, tower: &Tower<'_>, products: &[(Place, (usize, usize))],
-               vectors: &[Place]) -> Result<(Vec<*const std::ffi::c_void>, Vec<*const std::ffi::c_void>), String> {
+/// Total VRAM bytes needed to hold all 27 vision blocks + merger pre-converted to FP16.
+fn resident_weights_bytes(row: usize) -> u64 {
+    let block_w = product_offsets(&BLOCK_PRODUCTS).1;
+    let block_v = aligned(BLOCK_VECTORS * 4);
+    let merger_w = product_offsets(&merger_products(row)).1;
+    let merger_v = aligned(merger_vectors(row) * 4);
+    (DEPTH as u64) * (block_w + block_v) + merger_w + merger_v
+}
+
+/// Upload a block's or merger's BF16 products directly from the mmap (avoiding ~864 MB host copy)
+/// and convert each in-place to FP16, while coalescing the small F32 vector tensors into one transfer.
+fn upload_part_at(
+    gpu: &mut crate::gpu::Backend,
+    buffer: &crate::ops::Buffer,
+    weights_at: u64,
+    vectors_at: u64,
+    expected_vec_floats: usize,
+    tower: &Tower<'_>,
+    products: &[(Place, (usize, usize))],
+    vectors: &[Place],
+    packed_v: &mut Vec<f32>,
+) -> Result<(Vec<u64>, Vec<u64>), String> {
     let shapes: Vec<(usize, usize)> = products.iter().map(|(_, shape)| *shape).collect();
-    let (offsets, bytes) = product_offsets(&shapes);
+    let (offsets, _bytes) = product_offsets(&shapes);
     let base = buffer.base();
-    let mut matrices = Vec::with_capacity(products.len());
+    let mut mat_offsets = Vec::with_capacity(products.len());
     for ((place, (rows, columns)), offset) in products.iter().zip(&offsets) {
         let values = tower.halves(*place);
         if values.len() != rows * columns {
             return Err("a vision encoder product is not of its shape".into());
         }
-        gpu.write_buffer(buffer, places.weights + offset, values)?;
-        matrices.push(base.wrapping_byte_add((places.weights + offset) as usize).cast_const());
-    }
-    // SAFETY: the products' BF16 values lie in the buffer's weights place, `bytes` of it (the gaps between them are the buffer's own).
-    straydog_gpu::check(unsafe { straydog_gpu::ffi::sd_vision_half(gpu.handle(), base.wrapping_byte_add(places.weights as usize), bytes / 2) })
+        let at = weights_at + *offset;
+        gpu.write_buffer(buffer, at, values)?;
+        // SAFETY: the product's BF16 values lie in the buffer at `at`, `values.len()` halves of it.
+        straydog_gpu::check(unsafe {
+            straydog_gpu::ffi::sd_vision_half(gpu.handle(), base.wrapping_byte_add(at as usize), values.len() as u64)
+        })
         .map_err(|error| error.to_string())?;
-    let mut at = places.vectors;
-    let mut addresses = Vec::with_capacity(vectors.len());
+        mat_offsets.push(at);
+    }
+    packed_v.clear();
+    let mut vec_offsets = Vec::with_capacity(vectors.len());
     for place in vectors {
         let values = tower.floats(*place);
-        gpu.write_buffer(buffer, at, values)?;
-        addresses.push(base.wrapping_byte_add(at as usize).cast_const());
-        at += (values.len() * 4) as u64;
+        vec_offsets.push(vectors_at + (packed_v.len() * 4) as u64);
+        packed_v.extend_from_slice(values);
     }
-    Ok((matrices, addresses))
+    if packed_v.len() != expected_vec_floats {
+        return Err(format!(
+            "a vision encoder vector pack has {} floats, expected {expected_vec_floats}",
+            packed_v.len()
+        ));
+    }
+    gpu.write_buffer(buffer, vectors_at, packed_v)?;
+    Ok((mat_offsets, vec_offsets))
+}
+
+fn upload_part(gpu: &mut crate::gpu::Backend, buffer: &crate::ops::Buffer, places: &DevicePlaces, expected_vec_floats: usize, tower: &Tower<'_>,
+               products: &[(Place, (usize, usize))], vectors: &[Place], packed_v: &mut Vec<f32>) -> Result<(Vec<*const std::ffi::c_void>, Vec<*const std::ffi::c_void>), String> {
+    let (m_off, v_off) = upload_part_at(gpu, buffer, places.weights, places.vectors, expected_vec_floats, tower, products, vectors, packed_v)?;
+    let base = buffer.base();
+    Ok((
+        m_off.into_iter().map(|o| base.wrapping_byte_add(o as usize).cast_const()).collect(),
+        v_off.into_iter().map(|o| base.wrapping_byte_add(o as usize).cast_const()).collect(),
+    ))
+}
+
+fn upload_resident(
+    gpu: &mut crate::gpu::Backend,
+    tower: &Tower<'_>,
+    key: (u64, Option<SystemTime>, usize, String),
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<crate::gpu::VisionResident>, String> {
+    let row = tower.layout.row;
+    let total = resident_weights_bytes(row);
+    let buffer = gpu.buffer_unset(total)?;
+    let mut packed_v = Vec::new();
+    let block_w = product_offsets(&BLOCK_PRODUCTS).1;
+    let block_v = aligned(BLOCK_VECTORS * 4);
+    let mut cursor = 0u64;
+    let mut block_offsets = Vec::with_capacity(DEPTH);
+    let loaded = (|| -> Result<Option<(Vec<([u64; 4], [u64; 8])>, ([u64; 2], [u64; 4]))>, String> {
+        for block in &tower.layout.blocks {
+            if cancelled() {
+                return Ok(None);
+            }
+            let products = [(block.qkv.0, BLOCK_PRODUCTS[0]), (block.out.0, BLOCK_PRODUCTS[1]), (block.up.0, BLOCK_PRODUCTS[2]), (block.down.0, BLOCK_PRODUCTS[3])];
+            let vectors = [block.norm1.0, block.norm1.1, block.qkv.1, block.out.1, block.norm2.0, block.norm2.1, block.up.1, block.down.1];
+            let (m, v) = upload_part_at(gpu, &buffer, cursor, cursor + block_w, BLOCK_VECTORS, tower, &products, &vectors, &mut packed_v)?;
+            block_offsets.push(([m[0], m[1], m[2], m[3]], [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]));
+            cursor += block_w + block_v;
+        }
+        if cancelled() {
+            return Ok(None);
+        }
+        let merger = merger_products(row);
+        let merger_w = product_offsets(&merger).1;
+        let products = [(tower.layout.merge_up.0, merger[0]), (tower.layout.merge_down.0, merger[1])];
+        let vectors = [tower.layout.post_norm.0, tower.layout.post_norm.1, tower.layout.merge_up.1, tower.layout.merge_down.1];
+        let (m, v) = upload_part_at(gpu, &buffer, cursor, cursor + merger_w, merger_vectors(row), tower, &products, &vectors, &mut packed_v)?;
+        Ok(Some((block_offsets, ([m[0], m[1]], [v[0], v[1], v[2], v[3]]))))
+    })();
+    match loaded {
+        Ok(Some((block_offsets, merger_offsets))) => Ok(Some(crate::gpu::VisionResident {
+            key,
+            buffer,
+            block_offsets,
+            merger_offsets,
+        })),
+        Ok(None) => {
+            gpu.release_buffer(buffer)?;
+            Ok(None)
+        }
+        Err(err) => {
+            let _ = gpu.release_buffer(buffer);
+            Err(err)
+        }
+    }
+}
+
+fn run_on_device_resident(
+    gpu: &mut crate::gpu::Backend,
+    buffer: &crate::ops::Buffer,
+    places: &DevicePlaces,
+    row: usize,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Vec<Vec<f32>>>, String> {
+    let resident = gpu.vision_resident.as_ref().ok_or("missing resident vision buffer")?;
+    let wbase = resident.buffer.base();
+    let wptr = |offset: u64| wbase.wrapping_byte_add(offset as usize).cast_const();
+    let base = buffer.base();
+    let address = |offset: u64| base.wrapping_byte_add(offset as usize);
+    for (m, v) in &resident.block_offsets {
+        if cancelled() {
+            return Ok(None);
+        }
+        let layer = straydog_gpu::ffi::sd_qwen_vision_layer {
+            norm1: wptr(v[0]), norm1_bias: wptr(v[1]), qkv: wptr(m[0]), qkv_bias: wptr(v[2]),
+            out: wptr(m[1]), out_bias: wptr(v[3]), norm2: wptr(v[4]), norm2_bias: wptr(v[5]),
+            up: wptr(m[2]), up_bias: wptr(v[6]), down: wptr(m[3]), down_bias: wptr(v[7]),
+        };
+        for image in &places.images {
+            // SAFETY: resident weight pointers & activation buffer ranges validated on device.
+            straydog_gpu::check(unsafe {
+                straydog_gpu::ffi::sd_qwen_vision_block(gpu.handle(), &layer, address(image.rows).cast(), address(image.cosines).cast_const().cast(),
+                                                        address(image.sines).cast_const().cast(), image.count as u64, address(places.scratch),
+                                                        places.scratch_bytes)
+            }).map_err(|error| error.to_string())?;
+        }
+    }
+    if cancelled() {
+        return Ok(None);
+    }
+    let (m, v) = resident.merger_offsets;
+    let merger = straydog_gpu::ffi::sd_qwen_vision_merger {
+        norm: wptr(v[0]), norm_bias: wptr(v[1]), up: wptr(m[0]), up_bias: wptr(v[2]), down: wptr(m[1]), down_bias: wptr(v[3]),
+    };
+    let mut all = Vec::with_capacity(places.images.len());
+    for image in &places.images {
+        // SAFETY: as above.
+        straydog_gpu::check(unsafe {
+            straydog_gpu::ffi::sd_qwen_vision_merge(gpu.handle(), address(image.rows).cast_const().cast(), &merger, image.count as u64, address(places.scratch),
+                                                    places.scratch_bytes, address(places.out).cast())
+        }).map_err(|error| error.to_string())?;
+        let mut rows = zeros(image.count / (MERGE * MERGE) * row)?;
+        gpu.read_buffer(buffer, (places.out / 4) as usize, &mut rows)?;
+        all.push(rows);
+    }
+    Ok(Some(all))
 }
 
 /// The blocks over every image (each block's weights uploaded once), then the merger over each; each image's rows, in order.
@@ -548,13 +764,14 @@ fn run_on_device(gpu: &mut crate::gpu::Backend, buffer: &crate::ops::Buffer, pla
                  cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Option<Vec<Vec<f32>>>, String> {
     let base = buffer.base();
     let address = |offset: u64| base.wrapping_byte_add(offset as usize);
+    let mut packed_v = Vec::new();
     for block in &tower.layout.blocks {
         if cancelled() {
             return Ok(None);
         }
         let products = [(block.qkv.0, BLOCK_PRODUCTS[0]), (block.out.0, BLOCK_PRODUCTS[1]), (block.up.0, BLOCK_PRODUCTS[2]), (block.down.0, BLOCK_PRODUCTS[3])];
         let vectors = [block.norm1.0, block.norm1.1, block.qkv.1, block.out.1, block.norm2.0, block.norm2.1, block.up.1, block.down.1];
-        let (m, v) = upload_part(gpu, buffer, places, tower, &products, &vectors)?;
+        let (m, v) = upload_part(gpu, buffer, places, BLOCK_VECTORS, tower, &products, &vectors, &mut packed_v)?;
         let layer = straydog_gpu::ffi::sd_qwen_vision_layer {
             norm1: v[0], norm1_bias: v[1], qkv: m[0], qkv_bias: v[2], out: m[1], out_bias: v[3],
             norm2: v[4], norm2_bias: v[5], up: m[2], up_bias: v[6], down: m[3], down_bias: v[7],
@@ -576,7 +793,7 @@ fn run_on_device(gpu: &mut crate::gpu::Backend, buffer: &crate::ops::Buffer, pla
     let merger = merger_products(layout.row);
     let products = [(layout.merge_up.0, merger[0]), (layout.merge_down.0, merger[1])];
     let vectors = [layout.post_norm.0, layout.post_norm.1, layout.merge_up.1, layout.merge_down.1];
-    let (m, v) = upload_part(gpu, buffer, places, tower, &products, &vectors)?;
+    let (m, v) = upload_part(gpu, buffer, places, merger_vectors(layout.row), tower, &products, &vectors, &mut packed_v)?;
     let merger = straydog_gpu::ffi::sd_qwen_vision_merger { norm: v[0], norm_bias: v[1], up: m[0], up_bias: v[2], down: m[1], down_bias: v[3] };
     let mut all = Vec::with_capacity(places.images.len());
     for image in &places.images {

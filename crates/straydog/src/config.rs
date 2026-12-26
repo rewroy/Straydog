@@ -229,6 +229,23 @@ pub struct Options {
     #[arg(long)]
     #[serde(skip)]
     pub stop_on_stdin: bool,
+    /// Concurrent request slots: `auto` (dynamic hardware fit, never splits context), `1` (strict single-request serial), or explicit integer `N` (2..=16) [default: auto]
+    #[arg(long, env = "STRAYDOG_PARALLEL", value_name = "MODE")]
+    #[serde(default, deserialize_with = "deserialize_parallel")]
+    pub parallel: Option<String>,
+}
+
+fn deserialize_parallel<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Num(usize),
+        Text(String),
+    }
+    Ok(Option::<Raw>::deserialize(deserializer)?.map(|raw| match raw {
+        Raw::Num(n) => n.to_string(),
+        Raw::Text(s) => s,
+    }))
 }
 
 /// The settings in effect, every derived value filled in.
@@ -294,6 +311,8 @@ pub struct Settings {
     pub keep_conversation: bool,
     /// A line `stop` on standard input stops the server (`--stop-on-stdin`).
     pub stop_on_stdin: bool,
+    /// Concurrent execution mode (`1`, `auto`, or explicit `N`).
+    pub parallel: straydog_engine::arch::served::ParallelMode,
 }
 
 /// llama.cpp's multi-letter short options, as their long forms (clap's short options are one letter).
@@ -408,8 +427,15 @@ pub fn load(matches: &ArgMatches, config: Option<&Path>) -> Result<(Options, Sou
     let options = merge!(model, model_name, provider, quant, engram, expert_floor, expert_keep, model_draft, model_vision, lora, lora_scaled, draft_max, ctx_size, batch_size, gpu, split_mode, vram,
                          state_ram, row_cache, gemm, gemm_min_batch, host, port, api_key, api_key_file, alias, temp, top_k,
                          top_p, min_p, presence_penalty, seed, reasoning_effort, startup_timeout, log_file, verbose,
-                         data_dir, expert_ram, prefix_cache, no_prefix_cache, keep_conversation, stop_on_stdin);
+                         data_dir, expert_ram, prefix_cache, no_prefix_cache, keep_conversation, stop_on_stdin, parallel);
     Ok((options, sources))
+}
+
+fn nemochonk_default_draft_max(env_val: Option<&str>, max_drafts: u8) -> u8 {
+    env_val
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .filter(|&n| n >= 1 && n <= max_drafts)
+        .unwrap_or(straydog_engine::arch::nemochonk::mtp::DEFAULT_MTP_DRAFTS as u8)
 }
 
 fn deserialize_expert_keep<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -549,23 +575,31 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     };
     let expert_keep = match options.expert_keep.as_deref().filter(|value| !value.trim().is_empty()) {
         Some(raw) => {
-            let parsed = straydog_engine::arch::deepseek41::ranking_1214::parse_expert_keep(raw)?;
-            if parsed.is_some() {
-                if bundle::architecture_of(id)? != "deepseek41" {
-                    return Err(format!("--expert-keep is supported only on DeepSeek-V4.1-Flash-1214 (found {id})"));
-                }
-                if id.is_local() {
-                    let shards = bundle::shards(id)?;
-                    let first = shards.first().ok_or_else(|| format!("{id} has no shards"))?;
-                    let path = model.join(&first.name);
-                    if !straydog_engine::arch::deepseek41::ranking_1214::is_1214_file(&path)? {
-                        return Err(format!("--expert-keep is supported only on DeepSeek-V4.1-Flash-1214 ({})", path.display()));
+            if bundle::architecture_of(id)? == "deepseek41" {
+                let parsed = straydog_engine::arch::deepseek41::ranking_1214::parse_expert_keep(raw)?;
+                if parsed.is_some() {
+                    if id.is_local() {
+                        let shards = bundle::shards(id)?;
+                        let first = shards.first().ok_or_else(|| format!("{id} has no shards"))?;
+                        let path = model.join(&first.name);
+                        if !straydog_engine::arch::deepseek41::ranking_1214::is_1214_file(&path)? {
+                            return Err(format!("--expert-keep is supported only on DeepSeek-V4.1-Flash-1214 and Qwen3.8-Flash-Next ({})", path.display()));
+                        }
+                    } else if !id.model.contains("1214") {
+                        return Err(format!("--expert-keep is supported only on DeepSeek-V4.1-Flash-1214 and Qwen3.8-Flash-Next (found {id})"));
                     }
-                } else if !id.model.contains("1214") {
-                    return Err(format!("--expert-keep is supported only on DeepSeek-V4.1-Flash-1214 (found {id})"));
+                }
+                parsed
+            } else if id.model == bundle::MODEL {
+                straydog_engine::model::ranking_qwen38::parse_expert_keep(raw)?
+            } else {
+                // Reject non-trivial values on unsupported models (allow explicit "all").
+                if raw.trim().eq_ignore_ascii_case("all") {
+                    None
+                } else {
+                    return Err(format!("--expert-keep is supported only on DeepSeek-V4.1-Flash-1214 and Qwen3.8-Flash-Next (found {id})"));
                 }
             }
-            parsed
         }
         None => None,
     };
@@ -577,7 +611,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     let deepseek = arch == "deepseek41";
     let nemochonk = arch == "nemochonk";
     let muse = arch == "muse-glimmer";
-    if on_demand && !muse && options.model_draft.is_some() {
+    if on_demand && !muse && !nemochonk && options.model_draft.is_some() {
         return Err(format!("the {id} bundle has no MTP drafter"));
     }
     if options.expert_ram.is_some_and(|gib| !(0.0..=4096.0).contains(&gib)) {
@@ -586,7 +620,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     let model_draft = match options.model_draft {
         Some(path) => {
             let path = path.canonicalize().map_err(|exc| format!("drafter {}: {exc}", path.display()))?;
-            if muse {
+            if muse || nemochonk {
                 Some(path)
             } else {
                 Some(if path.is_file() { drafter_directory(&path)? } else { path })
@@ -605,6 +639,8 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     });
     let max_drafts = if muse {
         (straydog_engine::arch::muse_glimmer::engine::MAX_VERIFY_ROWS - 1) as u8
+    } else if nemochonk {
+        (straydog_engine::arch::nemochonk::engine::DECODE_ROWS - 1) as u8
     } else if is_dflash2 {
         straydog_engine::dflash2::MAX_DRAFTS as u8
     } else {
@@ -612,6 +648,8 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     };
     let draft_max = options.draft_max.unwrap_or(if muse {
         straydog_engine::arch::muse_glimmer::dflash::DEFAULT_MUSE_DRAFTS as u8
+    } else if nemochonk {
+        nemochonk_default_draft_max(std::env::var("STRAYDOG_NEMO_MTP_DRAFTS").ok().as_deref(), max_drafts)
     } else if model_draft.is_some() {
         max_drafts
     } else {
@@ -620,7 +658,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     if draft_max > max_drafts {
         return Err(format!(
             "--draft-max must be at most {max_drafts}{}",
-            if is_dflash2 { "" } else { " (up to 7 with a DFlash2 drafter)" }
+            if is_dflash2 || nemochonk { "" } else { " (up to 7 with a DFlash2 drafter)" }
         ));
     }
     if on_demand && !muse && !nemochonk && options.model_vision.is_some() {
@@ -656,8 +694,8 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         .collect::<Result<Vec<_>, String>>()?;
     let model_vision = match options.model_vision {
         Some(path) => Some(path.canonicalize().map_err(|exc| format!("vision encoder {}: {exc}", path.display()))?),
-        None if muse => straydog_engine::muse_vision::find_mmproj(&model),
-        None if nemochonk => straydog_engine::nemo_vision::find_mmproj(&model),
+        None if muse && id.is_local() => straydog_engine::muse_vision::find_mmproj(&model),
+        None if nemochonk && id.is_local() => straydog_engine::nemo_vision::find_mmproj(&model),
         None if on_demand => None,
         None => bundle::qwen_vision_in(&model, id.model),
     };
@@ -792,6 +830,10 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         prefix_cache: !options.no_prefix_cache && options.prefix_cache.unwrap_or(true),
         keep_conversation: options.keep_conversation,
         stop_on_stdin: options.stop_on_stdin,
+        parallel: match options.parallel.as_deref() {
+            Some(text) => straydog_engine::arch::served::ParallelMode::parse(text)?,
+            None => straydog_engine::arch::served::ParallelMode::Auto,
+        },
     })
 }
 
@@ -808,7 +850,19 @@ pub fn describe(settings: &Settings, sources: &Sources) -> Vec<String> {
         ("quant", settings.bundle.quant.to_string()),
         ("engram", settings.engram.clone().unwrap_or_else(|| "(the bundle's own)".into())),
         ("expert_floor", settings.expert_floor.map_or_else(|| "0 (every route)".into(), |floor| floor.to_string())),
-        ("expert_keep", settings.expert_keep.map_or_else(|| "all (384)".into(), |keep| format!("{keep} (1214 ranking {})", straydog_engine::arch::deepseek41::ranking_1214::RANKING_1214_ID))),
+        ("expert_keep", if settings.bundle.model == bundle::MODEL {
+            settings.expert_keep.map_or_else(
+                || format!("all ({})", straydog_engine::model::ranking_qwen38::EXPERTS),
+                |keep| format!("{keep} (qwen38 ranking {})", straydog_engine::model::ranking_qwen38::RANKING_QWEN38_ID),
+            )
+        } else if bundle::architecture_of(settings.bundle).as_deref() == Ok("deepseek41") {
+            settings.expert_keep.map_or_else(
+                || format!("all ({})", straydog_engine::arch::deepseek41::ranking_1214::EXPERTS),
+                |keep| format!("{keep} (1214 ranking {})", straydog_engine::arch::deepseek41::ranking_1214::RANKING_1214_ID),
+            )
+        } else {
+            "n/a".into()
+        }),
         ("model_draft", path(&settings.model_draft)),
         ("model_vision", path(&settings.model_vision)),
         ("lora", settings.lora.iter().map(|(path, strength)| format!("{} x{strength}", path.display())).collect::<Vec<_>>().join(", ")),
@@ -842,6 +896,7 @@ pub fn describe(settings: &Settings, sources: &Sources) -> Vec<String> {
         ("prefix_cache", settings.prefix_cache.to_string()),
         ("keep_conversation", settings.keep_conversation.to_string()),
         ("stop_on_stdin", settings.stop_on_stdin.to_string()),
+        ("parallel", settings.parallel.as_arg()),
     ];
     values
         .into_iter()
@@ -1445,9 +1500,18 @@ stop_on_stdin = true
         assert!(parse(&ds1214, &["--expert-keep", "0"]).is_err());
         assert!(parse(&ds1214, &["--expert-keep", "255"]).is_err());
         assert!(parse(&ds1214, &["--expert-keep", "385"]).is_err());
-        // Early rejection on 1017 and Qwen models
+        // Early rejection on 1017 and Qwen4 (while explicit `all` is accepted as no-op); Qwen3.8-Flash-Next accepts 256..=512 / all
         assert!(parse(&ds1017, &["--expert-keep", "320"]).is_err());
-        assert!(parse(&qwen38, &["--expert-keep", "320"]).is_err());
+        let qwen4 = bundle_directory(id("Qwen4-35B-A3B", "UD-Q4_K_XL"));
+        assert!(parse(&qwen4, &["--expert-keep", "320"]).is_err());
+        assert_eq!(parse(&qwen4, &["--expert-keep", "all"]).unwrap().expert_keep, None);
+        assert_eq!(parse(&qwen38, &[]).unwrap().expert_keep, None);
+        assert_eq!(parse(&qwen38, &["--expert-keep", "320"]).unwrap().expert_keep, Some(320));
+        assert_eq!(parse(&qwen38, &["--expert-keep", "256"]).unwrap().expert_keep, Some(256));
+        assert_eq!(parse(&qwen38, &["--expert-keep", "512"]).unwrap().expert_keep, None);
+        assert_eq!(parse(&qwen38, &["--expert-keep", "all"]).unwrap().expert_keep, None);
+        assert!(parse(&qwen38, &["--expert-keep", "255"]).is_err());
+        assert!(parse(&qwen38, &["--expert-keep", "513"]).is_err());
         // TOML integer and string both parse cleanly
         let int_file: Options = toml::from_str("expert_keep = 320\n").unwrap();
         assert_eq!(int_file.expert_keep.as_deref(), Some("320"));
@@ -1463,5 +1527,60 @@ stop_on_stdin = true
         let (options, sources) = load(&matches, None).unwrap();
         assert_eq!(options.lora_scaled.as_deref(), Some(&["adapter.gguf".to_string(), "-0.5".to_string()][..]));
         assert!(sources.iter().any(|(key, src)| *key == "lora_scaled" && src == "option --lora-scaled"));
+    }
+
+    #[test]
+    fn nemochonk_default_draft_max_respects_env_within_bounds() {
+        let max_d = (straydog_engine::arch::nemochonk::engine::DECODE_ROWS - 1) as u8;
+        assert_eq!(nemochonk_default_draft_max(None, max_d), 3);
+        assert_eq!(nemochonk_default_draft_max(Some("1"), max_d), 1);
+        assert_eq!(nemochonk_default_draft_max(Some(" 5 "), max_d), 5);
+        assert_eq!(nemochonk_default_draft_max(Some("0"), max_d), 3);
+        assert_eq!(nemochonk_default_draft_max(Some("6"), max_d), 3);
+        assert_eq!(nemochonk_default_draft_max(Some("bad"), max_d), 3);
+    }
+
+    #[test]
+    fn parallel_option_survives_load_resolve_and_worker_args() {
+        use straydog_engine::arch::served::ParallelMode;
+        let model = bundle_directory(qwen("IQ3_XXS"));
+        let load_and_resolve = |args: &[&str], toml_body: Option<&str>| {
+            let mut all = vec!["-m", model.to_str().unwrap()];
+            all.extend_from_slice(args);
+            let matches = command().try_get_matches_from(all).unwrap();
+            let cfg_path = toml_body.map(|body| {
+                let p = model.join("parallel_test.toml");
+                std::fs::write(&p, body).unwrap();
+                p
+            });
+            let (options, sources) = load(&matches, cfg_path.as_deref()).unwrap();
+            let settings = resolve(options).unwrap();
+            let wargs = crate::runtime::worker_args(&settings);
+            (settings.parallel, sources, wargs)
+        };
+        let (p_default, _, w_default) = load_and_resolve(&[], None);
+        assert_eq!(p_default, ParallelMode::Auto);
+        let idx = w_default.iter().position(|a| a == "--parallel").expect("worker_args must pass --parallel");
+        assert_eq!(w_default.get(idx + 1).and_then(|s| s.to_str()), Some("auto"));
+
+        let (p_single, src_single, w_single) = load_and_resolve(&["--parallel", "1"], None);
+        assert_eq!(p_single, ParallelMode::Single);
+        assert!(src_single.iter().any(|(k, s)| *k == "parallel" && s == "option --parallel"));
+        let idx = w_single.iter().position(|a| a == "--parallel").expect("worker_args must pass --parallel");
+        assert_eq!(w_single.get(idx + 1).and_then(|s| s.to_str()), Some("1"));
+
+        let (p_auto, src_auto, w_auto) = load_and_resolve(&["--parallel", "auto"], None);
+        assert_eq!(p_auto, ParallelMode::Auto);
+        assert!(src_auto.iter().any(|(k, s)| *k == "parallel" && s == "option --parallel"));
+        let idx = w_auto.iter().position(|a| a == "--parallel").expect("worker_args must pass --parallel");
+        assert_eq!(w_auto.get(idx + 1).and_then(|s| s.to_str()), Some("auto"));
+
+        let (p_fixed, _, w_fixed) = load_and_resolve(&["--parallel", "2"], None);
+        assert_eq!(p_fixed, ParallelMode::Fixed(2));
+        let idx = w_fixed.iter().position(|a| a == "--parallel").expect("worker_args must pass --parallel");
+        assert_eq!(w_fixed.get(idx + 1).and_then(|s| s.to_str()), Some("2"));
+
+        let (p_toml, _, _) = load_and_resolve(&[], Some("parallel = 1\n"));
+        assert_eq!(p_toml, ParallelMode::Single);
     }
 }

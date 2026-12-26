@@ -5,7 +5,16 @@
 #include "peer_common.hpp"
 // Exact top-10 of the router's scores (resident_route): the order of two candidates, and a wave's best.
 struct RouteCandidate { float value; int index; };
-__device__ __forceinline__ bool route_better(float a, int ia, float b, int ib) { return a > b || (a == b && ia < ib); }
+// Strict total order on candidates: allowed/valid (index != 0x7fffffff) > !isnan > higher score > lower expert ID.
+__device__ __forceinline__ bool route_better(float a, int ia, float b, int ib) {
+    const bool a_valid = ia != 0x7fffffff, b_valid = ib != 0x7fffffff;
+    if (a_valid != b_valid) return a_valid;
+    if (!a_valid) return false;
+    const bool a_nan = isnan(a), b_nan = isnan(b);
+    if (a_nan != b_nan) return !a_nan;
+    if (a_nan) return ia < ib;
+    return a > b || (a == b && ia < ib);
+}
 __device__ __forceinline__ void route_best(float& value, int& index) {
     for (unsigned offset = 16; offset; offset /= 2) {
         const float other = __shfl_xor(value, offset, 32);
@@ -185,7 +194,8 @@ template<class M> void resident_moe(Device& d,void* handle,size_t steps,const fl
 template<class M> void resident_moe_parts(Device& d,void* handle,size_t layer,size_t steps,const float* input,float* output);
 // (a layer's kernels are in moe.cu: their launches, for a Qwen model (Device::qwen_model), and the addresses a benchmark asks the occupancy of)
 void launch_resident_route(int model, unsigned blocks, hipStream_t stream, const float* scores, const float* mix, size_t experts, int32_t* selected,
-                           float* probabilities, size_t row_stride, size_t mix_stride);
+                           float* probabilities, size_t row_stride, size_t mix_stride, const float* router_bias = nullptr,
+                           const uint8_t* active_mask = nullptr);
 const void* resident_expert_gemv_function(int model);
 const void* resident_expert_gemv_kind_22_function(int model);
 
