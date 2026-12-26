@@ -82,10 +82,13 @@ fn facts<'a>(settings: &Settings, ready: &'a Value, build: &'a str) -> Option<Fa
         // (these change the numbers a state holds, not its layout; expert-keep appended only where the worker left experts out,
         // with the table it reports, the penalty included: states made under one table and penalty never mix with another's)
         numerics: match (placement["expert_keep"]["keep"].as_u64(), placement["expert_keep"]["table"].as_str()) {
-            (Some(keep), Some(table)) => format!(
-                "gemm {:?} min-batch {} expert-floor {:?} engram {:?} expert-keep {keep}@{table}",
-                settings.gemm, settings.gemm_min_batch, settings.expert_floor, settings.engram,
-            ),
+            (Some(keep), Some(table)) => {
+                let compact = if placement["expert_keep"]["compact"] == true { "+compact" } else { "" };
+                format!(
+                    "gemm {:?} min-batch {} expert-floor {:?} engram {:?} expert-keep {keep}@{table}{compact}",
+                    settings.gemm, settings.gemm_min_batch, settings.expert_floor, settings.engram,
+                )
+            }
             _ => format!("gemm {:?} min-batch {} expert-floor {:?} engram {:?}", settings.gemm, settings.gemm_min_batch, settings.expert_floor, settings.engram),
         } + &lora_facts(placement),
     })
@@ -515,6 +518,14 @@ mod tests {
         assert_ne!(qwen_hard_320, qwen_hard_256);
         assert_ne!(qwen_hard_320, qwen_soft_320);
         assert_ne!(qwen_hard_320, kept320);
+        // Physically compacted resident expert_keep must separate prefix keys from bias-masked expert_keep.
+        let mut ready_compact = ready.clone();
+        ready_compact["placement"]["expert_keep"] = json!({"keep": 320, "table": straydog_engine::model::ranking_qwen38::RANKING_QWEN38_ID, "compact": true});
+        let qwen_compact_320 = lasting_description(&settings, &ready_compact).unwrap();
+        assert!(qwen_compact_320.contains("+compact"), "{qwen_compact_320}");
+        assert_ne!(qwen_compact_320, qwen_hard_320);
+        ready_compact["placement"]["expert_keep"]["compact"] = json!(false);
+        assert_eq!(lasting_description(&settings, &ready_compact).unwrap(), qwen_hard_320);
         // (a start with LoRA adapters keys its states apart, by each adapter's file and strength; one without keeps its keys as before)
         let adapted = |adapters: Value| {
             let mut ready = ready.clone();

@@ -486,17 +486,38 @@ impl Group {
         Ok(self.pin_lack_model(requirements, reserved)? == 0)
     }
 
+    pub fn can_pin_model_for(&self, requirements: &[(String, u64)], reserved: Option<&[u64]>, active_experts: Option<u64>) -> Result<bool> {
+        Ok(self.pin_lack_model_for(requirements, reserved, active_experts)? == 0)
+    }
+
     /// The VRAM the device shortest of it lacks for [`can_pin_model`](Self::can_pin_model) (zero: the model fits).
     pub fn pin_lack_model(&self, requirements: &[(String, u64)], reserved: Option<&[u64]>) -> Result<u64> {
+        self.pin_lack_model_for(requirements, reserved, None)
+    }
+
+    /// Like [`pin_lack_model`](Self::pin_lack_model), accounting for compacted routed expert counts (`active_experts`) on
+    /// decoder layers `0..shape.layers` so odd counts (e.g. `321` -> `160` + `161`) size each GPU's half accurately.
+    pub fn pin_lack_model_for(&self, requirements: &[(String, u64)], reserved: Option<&[u64]>, active_experts: Option<u64>) -> Result<u64> {
         let mut groups = vec![0u64; self.backends.len()];
         let parallel = self.expert_parallel()?;
         for (key, size) in requirements {
             let layer = layer_of(key);
             if parallel && (layer < self.shape.layers || self.parted(key)) && key.ends_with("_exps.weight") {
-                let experts = self.shape.experts as u64;
+                let experts = if layer < self.shape.layers {
+                    active_experts.unwrap_or(self.shape.experts as u64)
+                } else {
+                    self.shape.experts as u64
+                };
                 for (index, group) in groups.iter_mut().enumerate() {
                     // (experts on both devices: every one on each)
-                    *group += if self.experts_both && self.parted(key) { *size } else { size * Self::expert_half(index, experts).1 / experts };
+                    let (_, count) = Self::expert_half(index, experts);
+                    *group += if self.experts_both && self.parted(key) {
+                        *size
+                    } else if experts > 0 && size % experts == 0 {
+                        size / experts * count
+                    } else {
+                        size.saturating_mul(count).div_ceil(experts.max(1))
+                    };
                 }
                 continue;
             }
@@ -524,11 +545,82 @@ impl Group {
         Ok(lack)
     }
 
+    /// Build a dense `Data::Gather` operand for the sorted subset `ids` of a full routed expert bank (`total_experts`),
+    /// merging only strictly adjacent expert IDs (zero skipped holes) so pruned experts are never read or allocated.
+    fn gather_kept_bank<'a>(bank: &Operand<'a>, total_experts: u64, ids: &[usize], suffix: &str) -> Result<Operand<'a>> {
+        let crate::gpu::Data::Bytes(bytes) = bank.data else {
+            return Err(format!("Straydog resident expert bank {} is not raw bytes", bank.key));
+        };
+        if total_experts == 0 || bytes.len() as u64 % total_experts != 0 || bank.rows % total_experts != 0 {
+            return Err(format!("Straydog resident expert bank {} does not divide by {total_experts}", bank.key));
+        }
+        let per_expert = bytes.len() as u64 / total_experts;
+        let rows_per_expert = bank.rows / total_experts;
+        let mut pieces = Vec::new();
+        let mut at = 0u64;
+        let mut i = 0usize;
+        while i < ids.len() {
+            let start = ids[i];
+            if start as u64 >= total_experts {
+                return Err(format!("Straydog kept expert {start} out of range 0..{total_experts}"));
+            }
+            let mut run = 1usize;
+            while i + run < ids.len() {
+                if ids[i + run] <= ids[i + run - 1] {
+                    return Err("Straydog kept expert IDs must be strictly ascending".into());
+                }
+                if ids[i + run] != start + run {
+                    break;
+                }
+                if (start + run) as u64 >= total_experts {
+                    return Err(format!("Straydog kept expert {} out of range 0..{total_experts}", start + run));
+                }
+                run += 1;
+            }
+            let src_start = (start as u64 * per_expert) as usize;
+            let src_len = (run as u64 * per_expert) as usize;
+            pieces.push(crate::gpu::Piece {
+                source: &bytes[src_start..src_start + src_len],
+                at,
+                columns: None,
+            });
+            at += src_len as u64;
+            i += run;
+        }
+        Ok(Operand {
+            key: format!("{}:{suffix}", bank.key),
+            data: crate::gpu::Data::Gather(pieces),
+            kind: bank.kind,
+            rows: rows_per_expert * ids.len() as u64,
+            cols: bank.cols,
+        })
+    }
+
     /// Pin each layer's expert banks on its owner, or half of them on each GPU. The MTP
     /// layer keeps its experts whole unless it is in parts.
     pub fn register_resident_moe(&mut self, prefix: &str, operands: &[Operand], experts: u64) -> Result<()> {
+        self.register_resident_moe_kept(prefix, operands, experts, None)
+    }
+
+    /// Like [`register_resident_moe`](Self::register_resident_moe), optionally compacting each routed expert bank to
+    /// the strictly ascending `kept_ids` subset (with `kept_ids.len() == experts as usize`, skipping pruned experts).
+    pub fn register_resident_moe_kept(&mut self, prefix: &str, operands: &[Operand], experts: u64, kept_ids: Option<&[usize]>) -> Result<()> {
+        if let Some(ids) = kept_ids {
+            if ids.len() as u64 != experts {
+                return Err(format!("Straydog kept_ids length {} does not match experts {experts}", ids.len()));
+            }
+        }
+        let total_experts = self.shape.experts as u64;
         let owner = self.index(prefix);
         if !self.expert_parallel()? || (layer_of(prefix) >= self.shape.layers && !self.parted(prefix)) {
+            if let Some(ids) = kept_ids {
+                let mut compact: Vec<Operand> = operands[..3]
+                    .iter()
+                    .map(|bank| Self::gather_kept_bank(bank, total_experts, ids, &format!("keep{experts}")))
+                    .collect::<Result<_>>()?;
+                compact.extend(operands[3..].iter().cloned());
+                return self.backends[owner].register_resident_moe(prefix, &compact, experts, 0, experts, true, false);
+            }
             return self.backends[owner].register_resident_moe(prefix, operands, experts, 0, experts, true, false);
         }
         if !self.linked {
@@ -539,7 +631,14 @@ impl Group {
             if self.experts_both && self.parted(prefix) {
                 // (every routed expert's banks on each device, its half the part's plan; half the shared expert's width as below; and the
                 // layer's rows plan over the same banks with the whole shared expert)
-                let mut every: Vec<Operand> = operands[..3].iter().map(|bank| Operand { key: format!("{}:0+{experts}", bank.key), ..bank.clone() }).collect();
+                let mut every: Vec<Operand> = if let Some(ids) = kept_ids {
+                    operands[..3]
+                        .iter()
+                        .map(|bank| Self::gather_kept_bank(bank, total_experts, ids, &format!("keep{experts}:0+{experts}")))
+                        .collect::<Result<_>>()?
+                } else {
+                    operands[..3].iter().map(|bank| Operand { key: format!("{}:0+{experts}", bank.key), ..bank.clone() }).collect()
+                };
                 every.extend(operands[3..].iter().cloned());
                 self.backends[index].register_resident_moe_both(prefix, &every, experts, (first, count))?;
                 self.backends[index].attach_shared_half(prefix, &Self::shared_half(&operands[3..6], index as u64, self.shape.expert_width as u64)?)?;
@@ -548,22 +647,30 @@ impl Group {
             }
             // (parts: each device half the shared expert's width, below; no helper)
             let (shared, helper) = if self.parts { (false, false) } else { (index == owner, index != owner) };
-            let mut parts: Vec<Operand> = operands[..3]
-                .iter()
-                .map(|bank| {
-                    let per_expert = match &bank.data {
-                        crate::gpu::Data::Bytes(bytes) => bytes.len() as u64 / experts,
-                        _ => 0,
-                    };
-                    let data = match &bank.data {
-                        crate::gpu::Data::Bytes(bytes) => crate::gpu::Data::Bytes(
-                            &bytes[(first * per_expert) as usize..((first + count) * per_expert) as usize]),
-                        other => other.clone(),
-                    };
-                    Operand { key: format!("{}:{first}+{count}", bank.key), data, kind: bank.kind,
-                              rows: bank.rows * count / experts, cols: bank.cols }
-                })
-                .collect();
+            let mut parts: Vec<Operand> = if let Some(ids) = kept_ids {
+                let slice = &ids[first as usize..(first + count) as usize];
+                operands[..3]
+                    .iter()
+                    .map(|bank| Self::gather_kept_bank(bank, total_experts, slice, &format!("keep{experts}:{first}+{count}")))
+                    .collect::<Result<_>>()?
+            } else {
+                operands[..3]
+                    .iter()
+                    .map(|bank| {
+                        let per_expert = match &bank.data {
+                            crate::gpu::Data::Bytes(bytes) => bytes.len() as u64 / experts,
+                            _ => 0,
+                        };
+                        let data = match &bank.data {
+                            crate::gpu::Data::Bytes(bytes) => crate::gpu::Data::Bytes(
+                                &bytes[(first * per_expert) as usize..((first + count) * per_expert) as usize]),
+                            other => other.clone(),
+                        };
+                        Operand { key: format!("{}:{first}+{count}", bank.key), data, kind: bank.kind,
+                                  rows: bank.rows * count / experts, cols: bank.cols }
+                    })
+                    .collect()
+            };
             parts.extend(operands[3..].iter().cloned());
             self.backends[index].register_resident_moe(prefix, &parts, experts, first, count, shared, helper)?;
             if self.parts {
@@ -2296,5 +2403,43 @@ mod wide_batch_link_tests {
         // (4096 rows' sums were 84 MB on each device, now 21 MB; 8192 rows' are 42)
         assert_eq!(sums_capacity(262144, 4096) * 8 >> 20, 20);
         assert_eq!(sums_capacity(262144, 8192) * 8 >> 20, 40);
+    }
+
+    #[test]
+    fn gather_kept_bank_packs_adjacent_runs_densely_and_handles_odd_keep() {
+        let total_experts = 512u64;
+        let per_expert = 64usize;
+        let mut raw = vec![0u8; total_experts as usize * per_expert];
+        for e in 0..total_experts as usize {
+            raw[e * per_expert..(e + 1) * per_expert].fill((e & 0xff) as u8);
+        }
+        let bank = Operand::bytes("blk.0.ffn_gate_exps.weight:bank", &raw, 8, total_experts * 2, 32);
+
+        // Adjacent runs [2,3,4], [10,11], [20] -> exactly 3 dense pieces with zero holes.
+        let gathered = Group::gather_kept_bank(&bank, total_experts, &[2, 3, 4, 10, 11, 20], "keep6").unwrap();
+        assert_eq!(gathered.rows, 6 * 2);
+        let crate::gpu::Data::Gather(pieces) = gathered.data else { panic!("expected Data::Gather") };
+        assert_eq!(pieces.len(), 3);
+        assert_eq!((pieces[0].at, pieces[0].source.len()), (0, 3 * per_expert));
+        assert_eq!((pieces[1].at, pieces[1].source.len()), (3 * per_expert as u64, 2 * per_expert));
+        assert_eq!((pieces[2].at, pieces[2].source.len()), (5 * per_expert as u64, per_expert));
+        assert!(pieces[0].source[..per_expert].iter().all(|&b| b == 2));
+        assert!(pieces[1].source[..per_expert].iter().all(|&b| b == 10));
+        assert!(pieces[2].source.iter().all(|&b| b == 20));
+
+        // Non-ascending / duplicate / out-of-range IDs must be rejected.
+        assert!(Group::gather_kept_bank(&bank, total_experts, &[5, 5], "dup").is_err());
+        assert!(Group::gather_kept_bank(&bank, total_experts, &[10, 9], "desc").is_err());
+        assert!(Group::gather_kept_bank(&bank, total_experts, &[512], "oob").is_err());
+
+        // Odd keep=321 TP=2 split: rank 0 gets 160, rank 1 gets 161, covering all 321 IDs cleanly.
+        let keep321 = crate::model::ranking_qwen38::ExpertKeep::new(321).unwrap();
+        let ids = keep321.kept_ids(0).unwrap();
+        let (f0, c0) = Group::expert_half(0, 321);
+        let (f1, c1) = Group::expert_half(1, 321);
+        assert_eq!((f0, c0, f1, c1), (0, 160, 160, 161));
+        let p0 = Group::gather_kept_bank(&bank, total_experts, &ids[f0 as usize..(f0 + c0) as usize], "r0").unwrap();
+        let p1 = Group::gather_kept_bank(&bank, total_experts, &ids[f1 as usize..(f1 + c1) as usize], "r1").unwrap();
+        assert_eq!(p0.rows + p1.rows, 321 * 2);
     }
 }

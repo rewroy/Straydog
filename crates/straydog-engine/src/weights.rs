@@ -229,6 +229,8 @@ pub struct Weights {
     bank_files: Mutex<HashMap<usize, Arc<crate::banks::BankFile>>>,
     /// The F32 routers whose every value is a BF16 value, which go up as BF16 ([`Weights::narrowed`]).
     narrow: std::sync::OnceLock<HashSet<String>>,
+    /// Pre-verified compacted routers (hard `--expert-keep` resident physical pruning): layer -> (bytes, kind).
+    compact_routers: HashMap<usize, (Vec<u8>, u32)>,
     embeddings: Mutex<EmbeddingCache>,
 }
 
@@ -474,6 +476,7 @@ impl Weights {
             vectors: Mutex::new(HashMap::new()),
             bank_files: Mutex::new(HashMap::new()),
             narrow: std::sync::OnceLock::new(),
+            compact_routers: HashMap::new(),
             embeddings: Mutex::new((HashMap::new(), VecDeque::new())),
         };
         for (index, (((file, pieces), header), asset)) in opened.into_iter().zip(headers).zip(assets).enumerate() {
@@ -811,6 +814,88 @@ impl Weights {
     /// Keep a host copy of a tensor's verified bytes.
     pub(crate) fn keep(&mut self, name: String, bytes: Vec<u8>) {
         self.kept.insert(name, bytes);
+    }
+
+    /// Store a pre-verified compacted router buffer for resident hard `--expert-keep` pruning.
+    pub(crate) fn set_compact_router(&mut self, layer: usize, bytes: Vec<u8>, kind: u32) {
+        self.compact_routers.insert(layer, (bytes, kind));
+    }
+
+    /// Retrieve a pre-verified compacted router buffer for `layer`, if prepared.
+    pub(crate) fn compact_router(&self, layer: usize) -> Option<(&[u8], u32)> {
+        self.compact_routers.get(&layer).map(|(bytes, kind)| (bytes.as_slice(), *kind))
+    }
+
+    /// Release pre-verified compacted router host buffers once placement has uploaded (or skipped) them.
+    pub(crate) fn clear_compact_routers(&mut self) {
+        self.compact_routers.clear();
+        self.compact_routers.shrink_to_fit();
+    }
+
+    /// Read and authenticate a batch of tensors BEFORE deferred model placement/state allocation.
+    /// Uses each file's Verity tree when open; otherwise reads each overlapping pinned SHA-256 chunk
+    /// once across the whole batch (avoiding repeated 256 MiB reads when multiple tensors share a chunk),
+    /// and falls back to reading the file directly only for unpinned local assets.
+    pub(crate) fn read_verified_tensors(&self, names: &[String]) -> Result<Vec<(Vec<u8>, u32)>, String> {
+        let mut results: Vec<Option<(Vec<u8>, u32)>> = vec![None; names.len()];
+        // Group tensors needing chunk-level SHA-256 verification by (file, chunk) so each 256 MiB chunk is read/hashed once.
+        let mut by_chunk: BTreeMap<(usize, usize), Vec<(usize, u64, u64)>> = BTreeMap::new();
+        for (idx, name) in names.iter().enumerate() {
+            let tensor = self.tensor(name)?;
+            if let Some(kept) = self.kept.get(name) {
+                results[idx] = Some((kept.clone(), tensor.kind));
+                continue;
+            }
+            let file = tensor.file;
+            let offset = tensor.offset;
+            let length = tensor.bytes;
+            if let Some(verifier) = self.verifier_of(file) {
+                let bytes = verity::read_verified(&self.maps[file], verifier, offset, length)
+                    .map_err(|err| format!("Straydog model bytes do not verify ({name}): {err}"))?;
+                results[idx] = Some((bytes, tensor.kind));
+                continue;
+            }
+            let file_len = self.maps[file].len() as u64;
+            if offset.checked_add(length).is_none_or(|end| end > file_len) {
+                return Err(format!("Straydog tensor {name} lies beyond its file"));
+            }
+            let digests = &self.chunk_digests[file];
+            if !digests.is_empty() && length > 0 {
+                let first_chunk = (offset / CHUNK_BYTES) as usize;
+                let last_chunk = ((offset + length - 1) / CHUNK_BYTES) as usize;
+                results[idx] = Some((vec![0u8; length as usize], tensor.kind));
+                for chunk in first_chunk..=last_chunk {
+                    by_chunk.entry((file, chunk)).or_default().push((idx, offset, length));
+                }
+            } else {
+                let mut out = vec![0u8; length as usize];
+                crate::storage::read_at(&self.files[file], offset, &mut out).map_err(|e| e.to_string())?;
+                results[idx] = Some((out, tensor.kind));
+            }
+        }
+        for ((file, chunk), slices) in by_chunk {
+            let file_len = self.maps[file].len() as u64;
+            let chunk_start = chunk as u64 * CHUNK_BYTES;
+            let chunk_len = CHUNK_BYTES.min(file_len - chunk_start) as usize;
+            let mut buf = vec![0u8; chunk_len];
+            crate::storage::read_at(&self.files[file], chunk_start, &mut buf).map_err(|e| e.to_string())?;
+            let actual = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&buf));
+            let expected = self.chunk_digests[file].get(chunk)
+                .ok_or_else(|| format!("Straydog missing chunk digest for {}", self.assets[file]))?;
+            if actual != *expected {
+                return Err(format!("{}{} chunk {chunk}", crate::load::DIGEST_MISMATCH, self.assets[file]));
+            }
+            for (idx, offset, length) in slices {
+                let take_start = offset.saturating_sub(chunk_start) as usize;
+                let take_end = (offset + length - chunk_start).min(chunk_len as u64) as usize;
+                let dst_start = chunk_start.saturating_sub(offset) as usize;
+                let dst_len = take_end - take_start;
+                if let Some((out, _)) = &mut results[idx] {
+                    out[dst_start..dst_start + dst_len].copy_from_slice(&buf[take_start..take_end]);
+                }
+            }
+        }
+        Ok(results.into_iter().map(Option::unwrap).collect())
     }
 
     pub(crate) fn set_authenticated(&mut self) {
@@ -1180,19 +1265,45 @@ impl Weights {
         if self.narrowed(name) { tensor.elements() * 2 } else { tensor.device_bytes(name, self.shape) }
     }
 
+    /// GPU bytes of a tensor when pinned, accounting for hard `--expert-keep` physical pruning on layers `0..layers`
+    /// (MTP layer `shape.layers` is never pruned).
+    fn device_bytes_for(&self, name: &str, tensor: &Tensor, hard_keep: Option<usize>) -> u64 {
+        let layer = layer_of(name);
+        if hard_keep.is_some() && layer < self.shape.layers && name.ends_with("ffn_gate_inp.weight") {
+            if let Some((bytes, _)) = self.compact_router(layer) {
+                return bytes.len() as u64;
+            }
+        }
+        let base = self.device_bytes(name, tensor);
+        let Some(keep) = hard_keep else { return base };
+        if layer < self.shape.layers && (name.ends_with("_exps.weight") || name.ends_with("ffn_gate_inp.weight")) {
+            let experts = self.shape.experts as u64;
+            if experts > 0 && base % experts == 0 {
+                return base / experts * keep as u64;
+            }
+            return base.saturating_mul(keep as u64).div_ceil(experts.max(1));
+        }
+        base
+    }
+
     /// GPU bytes of each decoder layer and of the rest placed with the last layer (head,
     /// MTP). Under expert parallelism the routed experts are split wherever the layer
     /// boundary falls, so only the rest is balanced.
     pub fn placement_bytes(&self, expert_parallel: bool) -> (Vec<u64>, u64) {
+        self.placement_bytes_for(expert_parallel, None)
+    }
+
+    pub fn placement_bytes_for(&self, expert_parallel: bool, hard_keep: Option<usize>) -> (Vec<u64>, u64) {
         let (mut layers, mut tail) = (vec![0u64; self.shape.layers], 0u64);
         for (name, tensor) in self.device_tensors() {
             let layer = layer_of(name);
             if expert_parallel && layer < self.shape.layers && name.ends_with("_exps.weight") {
                 continue;
             }
+            let bytes = self.device_bytes_for(name, tensor, hard_keep);
             match layers.get_mut(layer) {
-                Some(slot) => *slot += self.device_bytes(name, tensor),
-                None => tail += self.device_bytes(name, tensor),
+                Some(slot) => *slot += bytes,
+                None => tail += bytes,
             }
         }
         (layers, tail)
@@ -1200,9 +1311,13 @@ impl Weights {
 
     /// GPU bytes of every weight full residency pins, with or without the drafter's.
     pub fn resident_requirements(&self, drafter: bool) -> Vec<(String, u64)> {
+        self.resident_requirements_for(drafter, None)
+    }
+
+    pub fn resident_requirements_for(&self, drafter: bool, hard_keep: Option<usize>) -> Vec<(String, u64)> {
         self.device_tensors()
             .filter(|(name, _)| drafter || !self.drafter_names.contains(*name))
-            .map(|(name, tensor)| (name.clone(), self.device_bytes(name, tensor)))
+            .map(|(name, tensor)| (name.clone(), self.device_bytes_for(name, tensor, hard_keep)))
             .collect()
     }
 

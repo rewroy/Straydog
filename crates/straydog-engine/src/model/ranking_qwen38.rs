@@ -1374,6 +1374,14 @@ impl ExpertKeep {
         layer < LAYERS && expert < EXPERTS && self.allowed[layer][expert]
     }
 
+    /// Original expert IDs kept for `layer` in strictly ascending order (preserves lower-ID tie-breaking).
+    pub fn kept_ids(&self, layer: usize) -> Result<Vec<usize>, String> {
+        if layer >= LAYERS {
+            return Err(format!("expert_keep: layer {layer} out of range 0..{LAYERS}"));
+        }
+        Ok((0..EXPERTS).filter(|&e| self.allowed[layer][e]).collect())
+    }
+
     /// Build the 512-float selection-only router bias vector for `layer`:
     /// `0.0` for kept experts, `MASK_BIAS` (`-1e30`) or `-delta` for left-out experts.
     pub fn router_bias(&self, layer: usize) -> Result<Vec<f32>, String> {
@@ -1459,5 +1467,21 @@ mod tests {
         let zeros = vec![0u8; 2560 * EXPERTS * 4];
         let err = verify_qwen38_routers((0..LAYERS).map(|_| zeros.as_slice())).unwrap_err();
         assert!(err.contains("does not match Qwen3.8-Flash-Next"), "{err}");
+    }
+
+    #[test]
+    fn kept_ids_are_strictly_ascending_and_match_allows() {
+        for keep_n in [256usize, 321, 480] {
+            let keep = ExpertKeep::new(keep_n).unwrap();
+            for layer in [0usize, 17, LAYERS - 1] {
+                let ids = keep.kept_ids(layer).unwrap();
+                assert_eq!(ids.len(), keep_n);
+                assert!(ids.windows(2).all(|w| w[0] < w[1]), "layer {layer} kept_ids must be strictly ascending");
+                for &id in &ids {
+                    assert!(keep.allows(layer, id));
+                }
+            }
+            assert!(keep.kept_ids(LAYERS).is_err());
+        }
     }
 }
