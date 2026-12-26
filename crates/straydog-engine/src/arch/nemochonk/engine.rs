@@ -1732,7 +1732,6 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.active_slot = 0;
         self.combined_single = false;
         self.slots = (0..total_slots).map(|_| SlotState::new_empty()).collect();
-        self.save_active_slot();
         Ok(())
     }
 
@@ -1740,8 +1739,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if let Some(st) = self.slots.get_mut(self.active_slot) {
             st.lineage = self.lineage;
             st.position = self.position;
-            st.history = self.history.clone();
-            st.images = self.images.clone();
+            std::mem::swap(&mut st.history, &mut self.history);
+            std::mem::swap(&mut st.images, &mut self.images);
             st.graph_dense_warm = self.graph_dense_warm;
             st.graph_sparse_warm = self.graph_sparse_warm;
             st.graph_sparse_bucket = self.graph_sparse_bucket;
@@ -1752,11 +1751,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     fn load_active_slot(&mut self) {
-        if let Some(st) = self.slots.get(self.active_slot) {
+        if let Some(st) = self.slots.get_mut(self.active_slot) {
             self.lineage = st.lineage;
             self.position = st.position;
-            self.history = st.history.clone();
-            self.images = st.images.clone();
+            std::mem::swap(&mut self.history, &mut st.history);
+            std::mem::swap(&mut self.images, &mut st.images);
             self.graph_dense_warm = st.graph_dense_warm;
             self.graph_sparse_warm = st.graph_sparse_warm;
             self.graph_sparse_bucket = st.graph_sparse_bucket;
@@ -1806,10 +1805,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 &pend_embds,
                 self.settings.half_gemm,
             );
-            if fres.is_err() && self.part_linked && self.shards.len() >= 2 {
-                self.part_dirty = true;
+            if let Err(err) = fres {
+                if self.part_linked && self.shards.len() >= 2 {
+                    self.part_dirty = true;
+                }
+                return Err(format!("Straydog engine lost: NemoChonk flush_pending_ingest before slot switch failed: {err}"));
             }
-            fres?;
         }
         self.last_verify_base = None;
         self.last_verify_tokens.clear();
@@ -1833,7 +1834,6 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         if slot == self.active_slot {
             self.reset();
-            self.save_active_slot();
             return;
         }
         if let Some(st) = self.slots.get_mut(slot) {
@@ -1888,7 +1888,6 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         self.combined_single = combined;
         self.lineage = NEXT_LINEAGE.fetch_add(1, Ordering::Relaxed);
-        self.save_active_slot();
         if let Some(mtp) = self.mtp.as_mut() {
             mtp.set_combined_single(&mut self.shards, combined);
         }
@@ -1941,6 +1940,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.lineage = NEXT_LINEAGE.fetch_add(1, Ordering::Relaxed);
         self.position = 0;
         self.history.clear();
+        self.images.clear();
         self.last_verify_base = None;
         self.last_verify_tokens.clear();
         for shard in &mut self.shards {

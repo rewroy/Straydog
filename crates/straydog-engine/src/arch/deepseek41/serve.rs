@@ -73,6 +73,8 @@ fn host_floor() -> u64 {
 /// Per-engine static geometry used by position-based VRAM admission control (Design §3.4).
 #[derive(Clone, Copy, Debug)]
 struct EngineAdmissionMeta {
+    /// VRAM expert slots BEFORE `lend_spare` (used for conservative post-pin `residency_ratio` check, Design §3.2).
+    vram_slots_before_spare: usize,
     /// Stable VRAM expert slot capacity excluding temporary arena/scratch/row_regions reclaims
     /// (initialized at placement and incremented once by `lend_spare` slots).
     stable_vram_slots: usize,
@@ -237,9 +239,8 @@ pub struct Engines {
     verify_rows: usize,
     /// Per checkpoint slot: each engine's snapshot, eviction order, kept root slot, and budget ([`checkpoint_budget`]).
     checkpoints: CheckpointSlots<Vec<Snapshot>>,
-    /// The marks of the reply being written ([`served::Engines::mark`]), oldest first, each every engine's: beside the budget,
-    /// which they are far below (the window's rows and the tails).
-    marked: Vec<Vec<Snapshot>>,
+    /// Per-S1-slot marks of the reply being written ([`served::Engines::mark`]), oldest first per slot (Design §4.2, P1-3).
+    marked: Vec<Vec<Vec<Snapshot>>>,
     /// Floats a step between requests copies of their pending rows ([`CHECKPOINT_STEP`]).
     step: usize,
     /// The model's files (the drafter reads the token embeddings from them).
@@ -262,6 +263,8 @@ pub struct Engines {
     effective_parallel: usize,
     /// Independent wall-clock timestamp since VRAM headroom has remained continuously healthy (for 10 s recovery).
     healthy_since: Option<Instant>,
+    /// Minimum cooldown between successive `vram_experts` parallel shrink steps (prevents instant N -> 1 drop).
+    last_shrink: Option<Instant>,
     /// Per-engine static geometry for position-based VRAM admission control.
     admission: Vec<EngineAdmissionMeta>,
 }
@@ -349,6 +352,10 @@ impl served::Engines for Engines {
     }
 
     fn reset(&mut self) {
+        let slot = self.engines.first().map_or(0, Engine::active_slot);
+        if let Some(m) = self.marked.get_mut(slot) {
+            m.clear();
+        }
         // The checkpoints' copies still to be made are not waited for: the new sequence's passes make those of the rows they
         // write over first (Engines::finish_checkpoints_below), the rows past them stay out of the expert stores, and the
         // rest is copied in steps between requests. After a 21K-token conversation a new one waited 0.05 to 2.1 s for them.
@@ -740,28 +747,37 @@ impl served::Engines for Engines {
 
     /// A mark of every engine's state ([`Engine::mark_into`]) in the place of the oldest of [`served::MARKS`], or every
     /// engine back to the mark taken at `back_to` tokens where the held sequence still extends it. Marks it has left are dropped.
+    /// Scoped per active S1 slot (Design §4.2, P1-3).
     fn mark(&mut self, back_to: Option<usize>) -> Result<bool, String> {
+        let slot = self.engines.first().map_or(0, Engine::active_slot);
         let engines = &self.engines;
         let held = |marks: &Vec<Snapshot>| engines.iter().zip(marks).all(|(engine, mark)| engine.extends(mark));
         let Some(position) = back_to else {
-            self.marked.retain(held);
+            let slot_marks = &mut self.marked[slot];
+            slot_marks.retain(held);
             // (the oldest's buffers are taken again)
-            let mut marks = if self.marked.len() >= served::MARKS { self.marked.remove(0) } else { Vec::new() };
+            let mut marks = if slot_marks.len() >= served::MARKS { slot_marks.remove(0) } else { Vec::new() };
             marks.resize_with(self.engines.len(), Snapshot::default);
             for (engine, mark) in self.engines.iter_mut().zip(&mut marks) {
                 engine.mark_into(mark)?;
             }
-            self.marked.push(marks);
+            self.marked[slot].push(marks);
             return Ok(true);
         };
-        let Some(index) = self.marked.iter().position(|marks| marks.first().is_some_and(|mark| mark.position() == position) && held(marks)) else {
+        let Some(index) = self.marked[slot]
+            .iter()
+            .position(|marks| marks.first().is_some_and(|mark| mark.position() == position) && held(marks))
+        else {
             return Ok(false);
         };
         // (as a checkpoint the held sequence extends: the copies of the checkpoints above it are made first)
         self.finish_checkpoints_above(position)?;
-        self.engines.iter_mut().zip(&self.marked[index]).try_for_each(|(engine, mark)| engine.rewind_to(mark))?;
+        self.engines
+            .iter_mut()
+            .zip(&self.marked[slot][index])
+            .try_for_each(|(engine, mark)| engine.rewind_to(mark))?;
         // (those taken after it are of what the sequence has left)
-        self.marked.truncate(index + 1);
+        self.marked[slot].truncate(index + 1);
         // (the drafter's history refills as the sequence goes on)
         if let Some(drafting) = self.drafting.as_mut() {
             drafting.forget();
@@ -806,20 +822,36 @@ impl served::Engines for Engines {
             }
             (drafting.deciding, drafting.drafted, drafting.pending_inject) = (false, false, 0);
         }
+        let mut switched = 0usize;
         for engine in &mut self.engines {
-            engine.select_slot(slot)?;
+            if let Err(err) = engine.select_slot(slot) {
+                for prev_eng in &mut self.engines[..switched] {
+                    let _ = prev_eng.select_slot(current);
+                }
+                return Err(format!("Straydog engine lost: DS41 select_slot({slot}) failed: {err}"));
+            }
+            switched += 1;
         }
         if let Some(drafting) = self.drafting.as_mut() {
-            if slot < drafting.slot_policies.len() {
-                drafting.policy.load_session(&drafting.slot_policies[slot]);
-            }
             if drafting.on {
                 if let Some(Some(rings)) = drafting.slot_rings.get(slot) {
-                    let mut devices = self.engines[drafting.engine].beside()?;
-                    drafting.drafter.restore_rings(&mut devices, rings)?;
+                    let restore_res = (|| -> Result<(), String> {
+                        let mut devices = self.engines[drafting.engine].beside()?;
+                        drafting.drafter.restore_rings(&mut devices, rings)
+                    })();
+                    if let Err(err) = restore_res {
+                        for eng in &mut self.engines {
+                            let _ = eng.select_slot(current);
+                        }
+                        drafting.drafter.forget_from(0);
+                        return Err(format!("Straydog engine lost: DS41 drafter restore_rings({slot}) failed: {err}"));
+                    }
                 } else {
                     drafting.drafter.forget_from(0);
                 }
+            }
+            if slot < drafting.slot_policies.len() {
+                drafting.policy.load_session(&drafting.slot_policies[slot]);
             }
             drafting.active_slot = slot;
         }
@@ -829,6 +861,9 @@ impl served::Engines for Engines {
     fn reset_slot(&mut self, slot: usize) {
         if slot >= self.state_slots {
             return;
+        }
+        if let Some(m) = self.marked.get_mut(slot) {
+            m.clear();
         }
         for engine in &mut self.engines {
             engine.reset_slot(slot);
@@ -854,6 +889,9 @@ impl served::Engines for Engines {
         // Complete any pending checkpoint copies reading from `slot` BEFORE restoring its KV
         // regions back to the expert store (Design §3.3 (A)).
         self.finish_checkpoints_for_slot(slot)?;
+        if let Some(m) = self.marked.get_mut(slot) {
+            m.clear();
+        }
         for engine in &mut self.engines {
             engine.release_slot(slot)?;
         }
@@ -882,22 +920,48 @@ impl served::Engines for Engines {
         if self.state_slots <= 1 || prompt.is_empty() {
             return Ok(());
         }
-        let max_verify = self.verify_rows.min(4);
-        let probe: Vec<u32> = (0..max_verify).map(|i| prompt[i % prompt.len()]).collect();
-        for slot in 0..self.state_slots {
-            self.select_slot(slot)?;
-            let _ = forward_split(&mut self.engines, prompt)?;
-            // Trigger 1-row decode graph capture for this slot before `lend_spare` claims free VRAM.
-            let _ = forward_split(&mut self.engines, &probe[..1])?;
-            for width in 2..=max_verify {
-                let _ = verify_split(&mut self.engines, &probe[..width])?;
-                for engine in &mut self.engines {
-                    engine.rewind(1)?;
+        // Force graph capture across every slot and every supported verify width (2..=verify_rows)
+        // BEFORE `lend_spare` claims free VRAM so later verify passes never OOM on graph instantiation (P1-4).
+        let max_verify = self.verify_rows;
+        let probe: Vec<u32> = (0..max_verify.max(1)).map(|i| prompt[i % prompt.len()]).collect();
+        for engine in &mut self.engines {
+            engine.set_force_graph_capture(true);
+        }
+        let warm_res: Result<(), String> = (|| {
+            for slot in 0..self.state_slots {
+                self.select_slot(slot)?;
+                let _ = forward_split(&mut self.engines, prompt)?;
+                let _ = forward_split(&mut self.engines, &probe[..1])?;
+                for width in 2..=max_verify {
+                    let _ = verify_split(&mut self.engines, &probe[..width])?;
+                    for engine in &mut self.engines {
+                        engine.rewind(1)?;
+                    }
                 }
+                self.release_slot(slot)?;
             }
-            self.release_slot(slot)?;
+            self.select_slot(0)?;
+            Ok(())
+        })();
+        for engine in &mut self.engines {
+            engine.set_force_graph_capture(false);
+        }
+        warm_res
+    }
+
+    fn downgrade_to_single(&mut self) -> Result<(), String> {
+        if self.state_slots <= 1 {
+            return Ok(());
+        }
+        for slot in (1..self.state_slots).rev() {
+            let _ = self.release_slot(slot);
         }
         self.select_slot(0)?;
+        self.state_slots = 1;
+        self.slot_layout = SlotLayout::Single;
+        self.max_parallel_after_pin = 1;
+        self.effective_parallel = 1;
+        self.marked.truncate(1);
         Ok(())
     }
 
@@ -916,13 +980,14 @@ impl served::Engines for Engines {
             };
         }
         // Step 1: Definitive post-pin `residency_ratio` check once background host pinning finishes (Design §3.2).
+        // Uses pre-`lend_spare` `vram_slots_before_spare` for conservative planning parity.
         if !self.pin_evaluated && self.engines.iter().all(Engine::host_pinning_done) {
             self.pin_evaluated = true;
             let mut min_ratio = f64::INFINITY;
             for (engine, meta) in self.engines.iter().zip(&self.admission) {
                 let actual_host = engine.actual_host_slots();
                 let denom = meta.routed_layers.saturating_mul(meta.active_experts_per_layer).max(1) as f64;
-                let ratio = (meta.stable_vram_slots.saturating_add(actual_host) as f64) / denom;
+                let ratio = (meta.vram_slots_before_spare.saturating_add(actual_host) as f64) / denom;
                 min_ratio = min_ratio.min(ratio);
             }
             if self.auto_mode && min_ratio < 0.95 {
@@ -937,6 +1002,7 @@ impl served::Engines for Engines {
         let mut evict_kept_slot: Option<usize> = None;
         // Step 2: Under `--parallel auto`, cap total KV footprint of unprotected Kept slots (excluding
         // `protected_kept`, which mirrors `--parallel 1`'s live conversation) at 2% of N=1 slots.
+        // `kept_slots` is pre-sorted oldest-first (LRU) by `Session::enforce_admission`.
         if self.auto_mode {
             let unprotected: Vec<usize> = kept_slots
                 .iter()
@@ -953,9 +1019,7 @@ impl served::Engines for Engines {
                     used > cap
                 });
                 if over_cap {
-                    evict_kept_slot = unprotected.into_iter().max_by_key(|&s| {
-                        self.engines.iter().map(|e| e.slot_position(s)).max().unwrap_or(0)
-                    });
+                    evict_kept_slot = unprotected.first().copied();
                 }
             }
         }
@@ -995,8 +1059,10 @@ impl served::Engines for Engines {
 
         if vram_pressured {
             self.healthy_since = None;
-            if self.effective_parallel > 1 {
+            let cooldown_ok = self.last_shrink.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+            if self.effective_parallel > 1 && cooldown_ok {
                 self.effective_parallel = (self.effective_parallel / 2).max(1);
+                self.last_shrink = Some(Instant::now());
             }
             if evict_kept_slot.is_none() {
                 evict_kept_slot = kept_slots
@@ -1863,8 +1929,10 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
         .map(|(i, engine)| {
             let input = plan_inputs[i];
             let (_, _, _, kv_per_tok) = group_state_parts[i];
+            let base_vram_slots = engine.expert_capacity().0;
             EngineAdmissionMeta {
-                stable_vram_slots: engine.expert_capacity().0,
+                vram_slots_before_spare: base_vram_slots,
+                stable_vram_slots: base_vram_slots,
                 n1_baseline_slots: parallel_plan.n1_baseline_slots[i],
                 slot_bytes_per_dev: input.slot_bytes_per_dev,
                 kv_bytes_per_token_per_dev: kv_per_tok,
@@ -1881,7 +1949,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
             devices_per_expert: groups[0].0.len(),
             verify_rows,
             checkpoints: CheckpointSlots::new(checkpoint_slots(), checkpoints),
-            marked: Vec::new(),
+            marked: (0..state_slots).map(|_| Vec::new()).collect(),
             step: CHECKPOINT_STEP,
             files,
             drafting,
@@ -1893,6 +1961,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
             pin_evaluated: false,
             effective_parallel: state_slots,
             healthy_since: None,
+            last_shrink: None,
             admission,
         },
         files, vocabulary: hp.vocabulary, layers, experts: hp.experts, context: settings.context, batch,

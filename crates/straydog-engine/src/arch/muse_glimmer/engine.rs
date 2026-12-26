@@ -1355,7 +1355,6 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.active_slot = 0;
         self.combined_single = false;
         self.slots = (0..total_slots).map(|_| SlotState::new_empty()).collect();
-        self.save_active_slot();
         Ok(())
     }
 
@@ -1364,8 +1363,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
             st.lineage = self.lineage;
             st.swa_valid_from = self.swa_valid_from;
             st.position = self.position;
-            st.history = self.history.clone();
-            st.images = self.images.clone();
+            std::mem::swap(&mut st.history, &mut self.history);
+            std::mem::swap(&mut st.images, &mut self.images);
             st.graph_warm = self.graph_warm;
             st.verify_graph_warm = self.verify_graph_warm;
             st.verify_tree_graph_warm = self.verify_tree_graph_warm;
@@ -1373,12 +1372,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     fn load_active_slot(&mut self) {
-        if let Some(st) = self.slots.get(self.active_slot) {
+        if let Some(st) = self.slots.get_mut(self.active_slot) {
             self.lineage = st.lineage;
             self.swa_valid_from = st.swa_valid_from;
             self.position = st.position;
-            self.history = st.history.clone();
-            self.images = st.images.clone();
+            std::mem::swap(&mut self.history, &mut st.history);
+            std::mem::swap(&mut self.images, &mut st.images);
             self.graph_warm = st.graph_warm;
             self.verify_graph_warm = st.verify_graph_warm;
             self.verify_tree_graph_warm = st.verify_tree_graph_warm;
@@ -1407,7 +1406,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         // Flush any deferred DFlash2 tap into the outgoing slot's KV ring before switching.
         if let Some(df) = self.dflash.as_mut() {
-            df.flush_pending(&mut self.shards, self.linked, self.part_linked, self.settings.half_gemm)?;
+            if let Err(err) = df.flush_pending(&mut self.shards, self.linked, self.part_linked, self.settings.half_gemm) {
+                if self.shards.len() > 1 {
+                    self.part_dirty = true;
+                    self.link_dirty = true;
+                }
+                return Err(format!("Straydog engine lost: Muse-Glimmer flush_pending before slot switch failed: {err}"));
+            }
         }
         self.last_verify_base = None;
         self.last_verify_len = 0;
@@ -1432,7 +1437,6 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         if slot == self.active_slot {
             self.reset();
-            self.save_active_slot();
             return;
         }
         if let Some(st) = self.slots.get_mut(slot) {
@@ -1484,7 +1488,6 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         self.combined_single = combined;
         self.lineage = next_lineage_id();
-        self.save_active_slot();
         if let Some(df) = self.dflash.as_mut() {
             df.set_combined_single(combined);
         }
@@ -1912,6 +1915,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.swa_valid_from = 0;
         self.position = 0;
         self.history.clear();
+        self.images.clear();
         self.last_verify_base = None;
         self.last_verify_len = 0;
         self.last_verify_tree = None;

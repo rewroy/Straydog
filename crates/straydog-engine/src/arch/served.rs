@@ -548,6 +548,10 @@ pub trait Engines {
     fn warm_all_slots(&mut self, _prompt: &[u32]) -> Result<(), String> {
         Ok(())
     }
+    /// Downgrade multi-slot S1 placement back to `Single` if startup slot warmup fails (P1-5).
+    fn downgrade_to_single(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     /// Evaluate dynamic admission control (`vram_experts` pressure, post-pin `residency_ratio`
     /// clamping, 10 s wall-clock recovery, and `auto` 2% `Kept` cap excluding `protected_kept`).
     fn admission_check(
@@ -1760,10 +1764,46 @@ impl<E: Engines> Session<E> {
         self.engines.slot_layout()
     }
 
-    /// Maximum usable context length for one S1 slot (`self.context` unless `FixedSplit`).
+    /// Maximum usable context length for one S1 slot (`self.context` unless `FixedSplit` and not combined).
     pub fn slot_context(&self) -> usize {
         let sc = self.engines.slot_context();
         if sc > 0 && !self.combined_single { sc.min(self.context) } else { self.context }
+    }
+
+    /// Split-mode per-slot context limit independent of whether `combined_single` is currently active (P1-2).
+    pub fn split_slot_context(&self) -> usize {
+        if self.engines.slot_layout() == SlotLayout::FixedSplit {
+            let sc = self.engines.slot_context();
+            if sc > 0 { sc.min(self.context) } else { self.context }
+        } else {
+            self.context
+        }
+    }
+
+    /// Permanently downgrade a multi-slot session back to `Single` (e.g. if startup warmup OOMs, P1-5).
+    pub fn downgrade_to_single(&mut self) -> Result<(), String> {
+        self.engines.downgrade_to_single()?;
+        self.slots.truncate(1);
+        if self.slots.is_empty() {
+            self.slots.push(SlotMeta {
+                history: Vec::new(),
+                marks: Vec::new(),
+                status: SlotStatus::Free,
+                last_used: Instant::now(),
+            });
+        }
+        self.slots[0].status = SlotStatus::Free;
+        self.slots[0].history.clear();
+        self.slots[0].marks.clear();
+        self.active_slot = 0;
+        self.combined_single = false;
+        self.last_kept_slot = None;
+        self.history.clear();
+        self.marks.clear();
+        self.placement["total_slots"] = serde_json::json!(1);
+        self.placement["slot_layout"] = serde_json::json!(SlotLayout::Single.as_str());
+        self.placement["slot_context"] = serde_json::json!(self.context);
+        Ok(())
     }
 
     pub fn active_slot(&self) -> usize {
@@ -1854,35 +1894,21 @@ impl<E: Engines> Session<E> {
     }
 
     /// Non-destructively pick the best available S1 slot for a prompt of `prompt` tokens (Phase B):
-    /// 1. `Kept` slot with longest matching prefix (> 0),
+    /// 1. `Kept` slot that genuinely continues the same conversation (full held match, or >=64 tokens
+    ///    and >=50% of held prefix) — so a 1-token BOS / shared system prompt does not clobber another
+    ///    conversation when a `Free` slot is available (Design §3.4, P1-1),
     /// 2. First `Free` slot,
-    /// 3. Least-recently-used `Kept` slot (preferring non-`last_kept_slot`),
-    /// 4. Fallback `None` when all slots are currently `Active`.
+    /// 3. Longest-prefix-matching `Kept` slot (> 0),
+    /// 4. Least-recently-used `Kept` slot (preferring non-`last_kept_slot`),
+    /// 5. `None` when all slots are currently `Active`.
     pub fn peek_slot_for_prompt(&self, prompt: &[u32]) -> Option<usize> {
-        let mut best_kept: Option<(usize, usize)> = None;
-        for (idx, meta) in self.slots.iter().enumerate() {
-            if meta.status != SlotStatus::Kept {
-                continue;
-            }
-            let held = self.held_slot(idx);
-            let common = held.iter().zip(prompt).take_while(|(a, b)| a == b).count();
-            if common > 0 && best_kept.is_none_or(|(_, best)| common > best) {
-                best_kept = Some((idx, common));
-            }
-        }
-        if let Some((idx, _)) = best_kept {
-            return Some(idx);
-        }
-        if let Some(free) = self.slots.iter().position(|m| m.status == SlotStatus::Free) {
-            return Some(free);
-        }
-        // Evict oldest Kept slot (preferring unprotected slots over last_kept_slot).
-        self.slots
+        let views: Vec<(SlotStatus, &[u32], Instant)> = self
+            .slots
             .iter()
             .enumerate()
-            .filter(|(_, m)| m.status == SlotStatus::Kept)
-            .min_by_key(|(idx, m)| (self.last_kept_slot == Some(*idx), m.last_used))
-            .map(|(idx, _)| idx)
+            .map(|(idx, meta)| (meta.status, self.held_slot(idx), meta.last_used))
+            .collect();
+        pick_slot_candidate(&views, self.last_kept_slot, prompt)
     }
 
     /// Acquire an S1 slot for execution (`Free` / `Kept` -> `Active`), returning `Ok(None)` if
@@ -1891,6 +1917,9 @@ impl<E: Engines> Session<E> {
         let Some(slot) = self.peek_slot_for_prompt(prompt) else {
             return Ok(None);
         };
+        if self.slots[slot].status == SlotStatus::Active {
+            return Ok(None);
+        }
         if self.slots[slot].status == SlotStatus::Kept {
             let held = self.held_slot(slot);
             let common = held.iter().zip(prompt).take_while(|(a, b)| a == b).count();
@@ -1957,13 +1986,16 @@ impl<E: Engines> Session<E> {
             .filter(|(_, m)| m.status == SlotStatus::Active)
             .map(|(i, _)| i)
             .collect();
-        let kept: Vec<usize> = self
+        // Sort Kept slots in LRU order (oldest first) so admission eviction follows Design §3.4.
+        let mut kept_pairs: Vec<(usize, Instant)> = self
             .slots
             .iter()
             .enumerate()
             .filter(|(_, m)| m.status == SlotStatus::Kept)
-            .map(|(i, _)| i)
+            .map(|(i, m)| (i, m.last_used))
             .collect();
+        kept_pairs.sort_by_key(|&(_, ts)| ts);
+        let kept: Vec<usize> = kept_pairs.into_iter().map(|(i, _)| i).collect();
         let protected = self
             .last_kept_slot
             .filter(|&s| self.slots.get(s).is_some_and(|m| m.status == SlotStatus::Kept));
@@ -2459,6 +2491,10 @@ impl<E: Engines> Session<E> {
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<SessionTask, String> {
         self.switch_slot(slot)?;
+        if let Some(meta) = self.slots.get_mut(slot) {
+            meta.status = SlotStatus::Active;
+            meta.last_used = Instant::now();
+        }
         let started = Instant::now();
         self.last_metrics = Map::new();
         let limit = self.slot_context();
@@ -2939,6 +2975,47 @@ impl<E: Engines> Session<E> {
         }
         Ok(())
     }
+}
+
+/// Pure S1 slot selection policy used by [`Session::peek_slot_for_prompt`] (Design §3.4, P1-1).
+fn pick_slot_candidate(
+    slots: &[(SlotStatus, &[u32], Instant)],
+    last_kept_slot: Option<usize>,
+    prompt: &[u32],
+) -> Option<usize> {
+    let mut best_continuation: Option<(usize, usize)> = None;
+    let mut best_partial: Option<(usize, usize)> = None;
+    for (idx, &(status, held, _)) in slots.iter().enumerate() {
+        if status != SlotStatus::Kept || held.is_empty() {
+            continue;
+        }
+        let common = held.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        if common == 0 {
+            continue;
+        }
+        let is_continuation = common == held.len() || (common >= 64 && common.saturating_mul(2) >= held.len());
+        if is_continuation && best_continuation.is_none_or(|(_, best)| common > best) {
+            best_continuation = Some((idx, common));
+        }
+        if best_partial.is_none_or(|(_, best)| common > best) {
+            best_partial = Some((idx, common));
+        }
+    }
+    if let Some((idx, _)) = best_continuation {
+        return Some(idx);
+    }
+    if let Some(free) = slots.iter().position(|&(status, _, _)| status == SlotStatus::Free) {
+        return Some(free);
+    }
+    if let Some((idx, _)) = best_partial {
+        return Some(idx);
+    }
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(_, &(status, _, _))| status == SlotStatus::Kept)
+        .min_by_key(|(idx, &(_, _, last_used))| (last_kept_slot == Some(*idx), last_used))
+        .map(|(idx, _)| idx)
 }
 
 #[cfg(test)]
@@ -3970,5 +4047,85 @@ mod tests {
         eng.reset_slot(1);
         assert_eq!(eng.slots[0].held, held_a_before, "slot 0 must remain untouched when slot 1 fails");
         assert!(eng.slots[1].held.is_empty(), "failing slot 1 must be reset");
+    }
+
+    #[test]
+    fn slot_selection_prefers_free_over_weak_prefix_and_never_reallocates_active() {
+        let t0 = Instant::now();
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        let kept_conv = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        // Slot 0 is Kept, slot 1 is Free: a 1-token BOS match must pick Free slot 1 (P1-1).
+        let slots = [(SlotStatus::Kept, &kept_conv[..], t0), (SlotStatus::Free, &[][..], t1)];
+        assert_eq!(pick_slot_candidate(&slots, Some(0), &[1, 99, 100]), Some(1));
+        // True continuation of slot 0 reuses slot 0.
+        assert_eq!(pick_slot_candidate(&slots, Some(0), &[1, 2, 3, 4, 5, 6, 7, 8, 9]), Some(0));
+        // Active slots are never returned even if their prefix matches (P0-2).
+        let all_active = [(SlotStatus::Active, &kept_conv[..], t0), (SlotStatus::Active, &[][..], t1)];
+        assert_eq!(pick_slot_candidate(&all_active, None, &[1, 2, 3, 4, 5, 6, 7, 8, 9]), None);
+        // When no Free slot exists, evict unprotected LRU Kept slot rather than protected `last_kept_slot`.
+        let kept_b = [20u32, 21, 22];
+        let full_kept = [(SlotStatus::Kept, &kept_conv[..], t0), (SlotStatus::Kept, &kept_b[..], t1)];
+        assert_eq!(pick_slot_candidate(&full_kept, Some(0), &[77, 78]), Some(1));
+        assert_eq!(pick_slot_candidate(&full_kept, Some(1), &[77, 78]), Some(0));
+    }
+
+    #[test]
+    fn image_and_text_tasks_do_not_leak_images_across_slots_in_either_order() {
+        use std::sync::Arc;
+        struct ImageSlotToy {
+            active: usize,
+            images: Vec<(usize, Arc<Vec<f32>>)>,
+            saved: Vec<Vec<(usize, Arc<Vec<f32>>)>>,
+            seen_per_slot: Vec<Vec<usize>>,
+        }
+        impl ImageSlotToy {
+            fn new() -> Self {
+                Self {
+                    active: 0,
+                    images: Vec::new(),
+                    saved: vec![Vec::new(), Vec::new()],
+                    seen_per_slot: vec![Vec::new(), Vec::new()],
+                }
+            }
+            fn select_slot(&mut self, slot: usize) {
+                if slot == self.active {
+                    return;
+                }
+                std::mem::swap(&mut self.saved[self.active], &mut self.images);
+                self.active = slot;
+                std::mem::swap(&mut self.saved[self.active], &mut self.images);
+            }
+            fn set_images(&mut self, spans: Vec<(usize, Arc<Vec<f32>>)>) {
+                self.images = spans;
+            }
+            fn reset(&mut self) {
+                self.images.clear();
+            }
+            fn forward_record(&mut self) {
+                self.seen_per_slot[self.active].push(self.images.len());
+            }
+        }
+
+        let img_span = vec![(0usize, Arc::new(vec![1.0f32; 4]))];
+        // Both arrival orders: (image first, text second) and (text first, image second) (P0-1).
+        for image_first in [true, false] {
+            let mut eng = ImageSlotToy::new();
+            let (img_slot, txt_slot) = if image_first { (0, 1) } else { (1, 0) };
+            for _ in 0..3 {
+                // Switch slot FIRST, then set_images (the P0-1 fix order).
+                eng.select_slot(img_slot);
+                eng.set_images(img_span.clone());
+                eng.forward_record();
+
+                eng.select_slot(txt_slot);
+                eng.set_images(Vec::new());
+                eng.forward_record();
+            }
+            assert_eq!(eng.seen_per_slot[img_slot], vec![1, 1, 1]);
+            assert_eq!(eng.seen_per_slot[txt_slot], vec![0, 0, 0]);
+            eng.select_slot(img_slot);
+            eng.reset();
+            assert!(eng.images.is_empty(), "reset must clear active slot images");
+        }
     }
 }

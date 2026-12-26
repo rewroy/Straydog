@@ -710,7 +710,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         // Decode repeats a layer's launches every token: a device queues each run of them that
         // takes no host data at once, from a graph recorded the first time (not while profiling).
         // (a pass of a few rows only once that width is common, and a layer a pass: a capture costs that pass more than a graph saves it)
-        let settled = n > 1 && n <= VERIFY_ROWS && self.width_passes[n] as usize > GRAPHS_AFTER + layer;
+        let settled = n > 1 && n <= VERIFY_ROWS && (self.force_graph_capture || self.width_passes[n] as usize > GRAPHS_AFTER + layer);
         let record = (n == 1 || settled) && (self.profile.is_none() || !self.profile_sync) && std::env::var_os("DS41_NO_GRAPHS").is_none();
         // a layer that compresses or indexes changes its launches from token to token
         let fixed = plan.compressed.is_none_or(|c| c.kv_source != layer && c.index_source != layer);

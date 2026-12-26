@@ -623,6 +623,9 @@ pub struct Engine<'a, T: Tensors> {
     sums_dirty: bool,
     /// Passes run so far by their rows, to [`VERIFY_ROWS`].
     width_passes: [u32; VERIFY_ROWS + 1],
+    /// When true (during startup `warm_all_slots` before `lend_spare`), capture verify graphs
+    /// immediately on the first pass instead of waiting for `GRAPHS_AFTER + layer` (P1-4).
+    force_graph_capture: bool,
     /// The devices' GEMM policy as last set: FP16 operands (see [`Settings::half_gemm`]).
     half_policy: Option<bool>,
     /// With DS41_PROFILE set: seconds per phase, the GPUs synchronized at each phase's end
@@ -917,6 +920,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             link_dirty: false,
             sums_dirty: false,
             width_passes: [0; VERIFY_ROWS + 1],
+            force_graph_capture: false,
             half_policy: None,
             profile: std::env::var_os("DS41_PROFILE").map(|_| (std::time::Instant::now(), BTreeMap::new())),
             profile_sync: std::env::var("DS41_PROFILE").is_ok_and(|value| !value.starts_with("host")),
@@ -1259,6 +1263,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     pub fn active_slot(&self) -> usize {
         self.active_slot
+    }
+
+    pub(crate) fn set_force_graph_capture(&mut self, on: bool) {
+        self.force_graph_capture = on;
     }
 
     pub fn state_slots(&self) -> usize {
