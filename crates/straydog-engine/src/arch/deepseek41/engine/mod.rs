@@ -626,6 +626,9 @@ pub struct Engine<'a, T: Tensors> {
     /// When true (during startup `warm_all_slots` before `lend_spare`), capture verify graphs
     /// immediately on the first pass instead of waiting for `GRAPHS_AFTER + layer` (P1-4).
     force_graph_capture: bool,
+    /// When true (Phase 3 Policy A: concurrent multi-pass prefill + decode), keep the prefill
+    /// `arena` reclaimed across interleaved decode passes to avoid 10 GiB/GPU reclaim/restore churn.
+    hold_prefill_arena: bool,
     /// The devices' GEMM policy as last set: FP16 operands (see [`Settings::half_gemm`]).
     half_policy: Option<bool>,
     /// With DS41_PROFILE set: seconds per phase, the GPUs synchronized at each phase's end
@@ -921,6 +924,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             sums_dirty: false,
             width_passes: [0; VERIFY_ROWS + 1],
             force_graph_capture: false,
+            hold_prefill_arena: false,
             half_policy: None,
             profile: std::env::var_os("DS41_PROFILE").map(|_| (std::time::Instant::now(), BTreeMap::new())),
             profile_sync: std::env::var("DS41_PROFILE").is_ok_and(|value| !value.starts_with("host")),
@@ -1267,6 +1271,26 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     pub(crate) fn set_force_graph_capture(&mut self, on: bool) {
         self.force_graph_capture = on;
+    }
+
+    /// Control whether the prefill `arena` stays reclaimed across interleaved decode passes
+    /// (Design §7.2 Policy A). Disabling immediately restores any reclaimed arena back to the
+    /// expert store so idle / `N=1` execution recovers full VRAM expert slots.
+    pub(crate) fn set_hold_prefill_arena(&mut self, hold: bool) -> Result<()> {
+        if self.hold_prefill_arena == hold {
+            return Ok(());
+        }
+        self.hold_prefill_arena = hold;
+        if !hold {
+            for shard in &mut self.shards {
+                if let Some(region) = shard.arena_region.filter(|_| shard.reclaimed > 0) {
+                    let after = shard.gpu.mark(Stream::Compute)?;
+                    shard.experts.restore_region(region, after, 0);
+                    shard.reclaimed = 0;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn state_slots(&self) -> usize {

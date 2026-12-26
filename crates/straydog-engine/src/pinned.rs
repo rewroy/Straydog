@@ -75,6 +75,34 @@ pub struct Pinned {
 }
 
 impl Pinned {
+    #[cfg(test)]
+    pub(crate) fn empty_for_tests() -> Pinned {
+        Pinned {
+            header: ModelHeader {
+                architecture: String::new(),
+                declared_context: None,
+                alignment: 32,
+                data_offset: 0,
+                file_bytes: 0,
+                shard_index: 0,
+                shard_count: 1,
+                tensors: Vec::new(),
+                integer_arrays: std::collections::BTreeMap::new(),
+                metadata: std::collections::BTreeMap::new(),
+            },
+            quantization: String::new(),
+            files: Vec::new(),
+            maps: Vec::new(),
+            signatures: Vec::new(),
+            verifiers: Vec::new(),
+            tensors: HashMap::new(),
+            rows: HashMap::new(),
+            checked: Mutex::new(HashSet::new()),
+            verified: AtomicU64::new(0),
+            eager: false,
+        }
+    }
+
     /// Open the pinned shards in `root` with their trees from `data_dir`: sizes checked, each tree's
     /// upper levels checked against the pinned digest, and every header verified, then parsed. The
     /// bundle's sidecars (GGUFs beside the shards, such as a separate Engram's tables) open the same

@@ -923,6 +923,13 @@ impl served::Engines for Engines {
         }
     }
 
+    fn set_hold_prefill_arena(&mut self, hold: bool) -> Result<(), String> {
+        for engine in &mut self.engines {
+            engine.set_hold_prefill_arena(hold)?;
+        }
+        Ok(())
+    }
+
     fn warm_all_slots(&mut self, prompt: &[u32]) -> Result<(), String> {
         if self.state_slots <= 1 || prompt.is_empty() {
             return Ok(());

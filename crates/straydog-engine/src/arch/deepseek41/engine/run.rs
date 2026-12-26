@@ -245,10 +245,17 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     shard.work = work;
                 }
                 _ => {
-                    if let Some(region) = shard.arena_region.filter(|_| shard.reclaimed > 0) {
-                        let after = shard.gpu.mark(Stream::Compute)?;
-                        shard.experts.restore_region(region, after, 0);
-                        shard.reclaimed = 0;
+                    // Under Phase 3 Policy A (`hold_prefill_arena`), keep the reclaimed prefill
+                    // arena held across interleaved decode quantums as long as `DeviceExperts`
+                    // still has ample VRAM slots for a full verify wave; otherwise restore it.
+                    let can_hold = self.hold_prefill_arena
+                        && shard.experts.pass_limit() >= VERIFY_ROWS * self.hp.experts_used;
+                    if !can_hold {
+                        if let Some(region) = shard.arena_region.filter(|_| shard.reclaimed > 0) {
+                            let after = shard.gpu.mark(Stream::Compute)?;
+                            shard.experts.restore_region(region, after, 0);
+                            shard.reclaimed = 0;
+                        }
                     }
                     shard.work = shard.own.clone();
                 }

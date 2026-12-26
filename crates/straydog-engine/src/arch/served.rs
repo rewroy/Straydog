@@ -567,6 +567,12 @@ pub trait Engines {
             evict_kept_slot: None,
         }
     }
+    /// Hint to streaming-expert engines (DS41) whether a concurrent multi-pass prefill is active
+    /// alongside other tasks so the large prefill arena can be held across interleaved decode
+    /// quantums instead of thrashing `restore_region`/`reclaim_region` every pass (Design §7.2).
+    fn set_hold_prefill_arena(&mut self, _hold: bool) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Per GPU: VRAM kept beside what a placement counts (dense weights, sequence state, a pass's rows,
@@ -1028,6 +1034,10 @@ pub enum StepBudget {
     Passes(usize),
     /// Yield after emitting at least `tokens` decode tokens (always at a safe pass boundary).
     Tokens(usize),
+    /// Mixed phase budget (Phase 3): execute at most `prefill_passes` prefill passes before
+    /// yielding at a pass boundary; once prefill finishes, emit up to `decode_tokens` tokens
+    /// (or yield immediately before decode when `decode_tokens == 0`).
+    Slice { prefill_passes: usize, decode_tokens: usize },
 }
 
 /// Outcome of one [`SessionTask::step`] invocation.
@@ -1056,6 +1066,15 @@ struct PrefillSegment {
     track_tail: bool,
 }
 
+#[derive(Default)]
+struct TailAccum {
+    tokens: usize,
+    seconds: f64,
+    vram: u64,
+    host: u64,
+    drive: u64,
+}
+
 /// Resumable pass-by-pass prefill state machine. Each [`PrefillState::step_pass`] executes at most
 /// one `forward` pass (arming `capture_at` immediately before the final pass only) so callers can
 /// yield cleanly at every pass boundary.
@@ -1070,16 +1089,24 @@ struct PrefillState {
     resume_seconds: f64,
     checkpoint_seconds: f64,
     made_root: Option<usize>,
-    hits0: u64,
-    host0: u64,
-    drive0: u64,
-    drive_bytes0: u64,
-    store0: Option<crate::experts::Counts>,
-    tail_started: Option<(usize, Instant, (u64, u64, u64))>,
+    /// Per-pass accumulated prefill telemetry (isolated from interleaved tasks, Phase 3).
+    prefill_seconds: f64,
+    vram_hits: u64,
+    host_hits: u64,
+    drive_reads: u64,
+    drive_bytes: u64,
+    profile: std::collections::BTreeMap<String, f64>,
+    store: Option<crate::experts::Counts>,
+    tail: Option<TailAccum>,
     last_logits: Option<Vec<f32>>,
 }
 
 impl PrefillState {
+    fn current_is_tail(&self) -> Option<usize> {
+        let seg = self.segments.get(self.seg_index)?;
+        seg.track_tail.then_some(seg.end - seg.start)
+    }
+
     fn step_pass<E: Engines>(
         &mut self,
         session: &mut Session<E>,
@@ -1108,7 +1135,7 @@ impl PrefillState {
                 return Ok(Some(None));
             }
             if self.seg_offset == 0 && seg.track_tail {
-                self.tail_started = Some((seg_len, Instant::now(), session.engines.counts()));
+                self.tail = Some(TailAccum { tokens: seg_len, ..TailAccum::default() });
             }
             let slice = &self.tokens[seg.start..seg.end];
             let piece_len = (seg_len - self.seg_offset).min(session.batch);
@@ -1814,6 +1841,11 @@ impl<E: Engines> Session<E> {
         self.combined_single
     }
 
+    /// Hint whether the engine should hold its prefill arena across interleaved decode quantums (Design §7.2).
+    pub fn set_hold_prefill_arena(&mut self, hold: bool) -> Result<(), String> {
+        self.engines.set_hold_prefill_arena(hold)
+    }
+
     /// Tokens held by S1 slot `slot` without switching engines.
     pub fn held_slot(&self, slot: usize) -> &[u32] {
         if slot == self.active_slot {
@@ -2249,24 +2281,70 @@ impl SessionTask {
         session.switch_slot(self.slot)?;
         let mut passes_used = 0usize;
         let mut tokens_emitted = 0usize;
-        let pass_limit = match budget {
+        let prefill_pass_limit = match budget {
+            StepBudget::Passes(limit) => Some(limit.max(1)),
+            StepBudget::Slice { prefill_passes, .. } => Some(prefill_passes.max(1)),
+            _ => None,
+        };
+        let decode_pass_limit = match budget {
             StepBudget::Passes(limit) => Some(limit.max(1)),
             _ => None,
         };
         let token_limit = match budget {
             StepBudget::Tokens(limit) => Some(limit.max(1)),
+            StepBudget::Slice { decode_tokens, .. } => (decode_tokens > 0).then_some(decode_tokens),
             _ => None,
         };
+        let yield_before_decode = matches!(budget, StepBudget::Slice { decode_tokens: 0, .. });
 
         loop {
             match std::mem::replace(&mut self.stage, TaskStage::Done) {
                 TaskStage::Prefill(mut prefill) => {
+                    let pass_began = Instant::now();
+                    let (hits_before, host_before, drive_before) = session.engines.counts();
+                    let drive_bytes_before = session.engines.drive_bytes();
+                    let store_before = session.engines.store_counts();
+                    drop(session.engines.take_profile());
+                    let is_tail_before = prefill.current_is_tail().is_some();
                     let step = prefill.step_pass(session, cancelled, progress)?;
+                    let pass_secs = pass_began.elapsed().as_secs_f64();
+                    let (hits_after, host_after, drive_after) = session.engines.counts();
+                    let d_vram = hits_after.saturating_sub(hits_before);
+                    let d_host = host_after.saturating_sub(host_before);
+                    let d_drive = drive_after.saturating_sub(drive_before);
+                    let d_drive_bytes = session.engines.drive_bytes().saturating_sub(drive_bytes_before);
+                    prefill.prefill_seconds += pass_secs;
+                    prefill.vram_hits += d_vram;
+                    prefill.host_hits += d_host;
+                    prefill.drive_reads += d_drive;
+                    prefill.drive_bytes += d_drive_bytes;
+                    for (phase, secs) in session.engines.take_profile() {
+                        *prefill.profile.entry(phase.to_string()).or_insert(0.0) += secs;
+                    }
+                    if let (Some(before), Some(after)) = (store_before, session.engines.store_counts()) {
+                        let acc = prefill.store.get_or_insert_with(Default::default);
+                        acc.writebacks += after.writebacks.saturating_sub(before.writebacks);
+                        acc.host_drops += after.host_drops.saturating_sub(before.host_drops);
+                        acc.host_drops_short += after.host_drops_short.saturating_sub(before.host_drops_short);
+                        acc.prefetched += after.prefetched.saturating_sub(before.prefetched);
+                        acc.prefetch_unused += after.prefetch_unused.saturating_sub(before.prefetch_unused);
+                        acc.wait_seconds += (after.wait_seconds - before.wait_seconds).max(0.0);
+                        acc.slot_wait_seconds += (after.slot_wait_seconds - before.slot_wait_seconds).max(0.0);
+                        acc.pin_seconds += (after.pin_seconds - before.pin_seconds).max(0.0);
+                    }
+                    if is_tail_before {
+                        if let Some(tail) = prefill.tail.as_mut() {
+                            tail.seconds += pass_secs;
+                            tail.vram += d_vram;
+                            tail.host += d_host;
+                            tail.drive += d_drive;
+                        }
+                    }
                     passes_used += 1;
                     match step {
                         None => {
                             self.stage = TaskStage::Prefill(prefill);
-                            if pass_limit.is_some_and(|limit| passes_used >= limit) {
+                            if prefill_pass_limit.is_some_and(|limit| passes_used >= limit) {
                                 return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
                             }
                         }
@@ -2278,31 +2356,28 @@ impl SessionTask {
                             if let Some(kept) = session.prompt_logits.as_mut() {
                                 kept.clone_from(&logits);
                             }
-                            let prefill_seconds = self.started.elapsed().as_secs_f64();
-                            let (hits, host, drive) = session.engines.counts();
-                            let prefill_tail = match prefill.tail_started {
-                                Some((rows, began, (hits1, host1, drive1))) => json!({
-                                    "tokens": rows, "seconds": began.elapsed().as_secs_f64(),
-                                    "vram": hits - hits1, "host": host - host1, "drive": drive - drive1,
+                            let prefill_tail = match prefill.tail {
+                                Some(tail) => json!({
+                                    "tokens": tail.tokens, "seconds": tail.seconds,
+                                    "vram": tail.vram, "host": tail.host, "drive": tail.drive,
                                 }),
                                 None => Value::Null,
                             };
-                            let prefill_drive_bytes = session.engines.drive_bytes() - prefill.drive_bytes0;
-                            let prefill_store = match (prefill.store0, session.engines.store_counts()) {
-                                (Some(before), Some(after)) => json!({
-                                    "writebacks": after.writebacks - before.writebacks,
-                                    "host_drops": after.host_drops - before.host_drops,
-                                    "host_drops_short": after.host_drops_short - before.host_drops_short,
-                                    "prefetched": after.prefetched - before.prefetched,
-                                    "prefetch_unused": after.prefetch_unused - before.prefetch_unused,
-                                    "wait_seconds": after.wait_seconds - before.wait_seconds,
-                                    "slot_wait_seconds": after.slot_wait_seconds - before.slot_wait_seconds,
-                                    "pin_seconds": after.pin_seconds - before.pin_seconds,
+                            let prefill_store = match prefill.store {
+                                Some(acc) => json!({
+                                    "writebacks": acc.writebacks,
+                                    "host_drops": acc.host_drops,
+                                    "host_drops_short": acc.host_drops_short,
+                                    "prefetched": acc.prefetched,
+                                    "prefetch_unused": acc.prefetch_unused,
+                                    "wait_seconds": acc.wait_seconds,
+                                    "slot_wait_seconds": acc.slot_wait_seconds,
+                                    "pin_seconds": acc.pin_seconds,
                                 }),
-                                _ => Value::Null,
+                                None => Value::Null,
                             };
-                            let prefill_profile: Map<String, Value> = session.engines.take_profile().into_iter()
-                                .map(|(phase, seconds)| (phase.to_string(), json!(seconds))).collect();
+                            let prefill_profile: Map<String, Value> = prefill.profile.into_iter()
+                                .map(|(phase, seconds)| (phase, json!(seconds))).collect();
                             drop(session.engines.take_draft_stats());
                             let root_digest = prefill.made_root.map(|root| crate::prefix::tokens_digest(&prefill.tokens[..root]));
                             self.prefill = Some(PrefillSummary {
@@ -2314,17 +2389,17 @@ impl SessionTask {
                                 checkpoint_seconds: prefill.checkpoint_seconds,
                                 made_root: prefill.made_root,
                                 root_digest,
-                                prefill_seconds,
-                                prefill_vram: hits - prefill.hits0,
-                                prefill_host: host - prefill.host0,
-                                prefill_drive: drive - prefill.drive0,
-                                prefill_drive_bytes,
+                                prefill_seconds: prefill.prefill_seconds,
+                                prefill_vram: prefill.vram_hits,
+                                prefill_host: prefill.host_hits,
+                                prefill_drive: prefill.drive_reads,
+                                prefill_drive_bytes: prefill.drive_bytes,
                                 prefill_tail,
                                 prefill_profile,
                                 prefill_store,
                             });
                             self.stage = TaskStage::DecodeInit(logits);
-                            if pass_limit.is_some_and(|limit| passes_used >= limit) {
+                            if yield_before_decode || decode_pass_limit.is_some_and(|limit| passes_used >= limit) {
                                 return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
                             }
                         }
@@ -2373,7 +2448,7 @@ impl SessionTask {
                             Ok(true) => {
                                 tokens_emitted += state.done.emitted - emitted_before;
                                 passes_used += state.done.passes - passes_before;
-                                if pass_limit.is_some_and(|limit| passes_used >= limit)
+                                if decode_pass_limit.is_some_and(|limit| passes_used >= limit)
                                     || token_limit.is_some_and(|limit| tokens_emitted >= limit)
                                 {
                                     break;
@@ -2518,12 +2593,6 @@ impl<E: Engines> Session<E> {
         if total - reused > PROGRESS_AT_ONCE {
             progress(reused, total);
         }
-        // (where the prefill's experts came from: the wait before the first token, broken down)
-        let (hits0, host0, drive0) = self.engines.counts();
-        // (a profile counts from here: the time since the last request is not this prefill's)
-        drop(self.engines.take_profile());
-        let drive_bytes0 = self.engines.drive_bytes();
-        let store0 = self.engines.store_counts();
         let mut fed = reused;
         let mut made_root = None;
         let mut segments = Vec::new();
@@ -2596,12 +2665,14 @@ impl<E: Engines> Session<E> {
                 resume_seconds,
                 checkpoint_seconds: 0.0,
                 made_root,
-                hits0,
-                host0,
-                drive0,
-                drive_bytes0,
-                store0,
-                tail_started: None,
+                prefill_seconds: resume_seconds,
+                vram_hits: 0,
+                host_hits: 0,
+                drive_reads: 0,
+                drive_bytes: 0,
+                profile: std::collections::BTreeMap::new(),
+                store: None,
+                tail: None,
                 last_logits: None,
             }),
         })
@@ -4127,5 +4198,131 @@ mod tests {
             eng.reset();
             assert!(eng.images.is_empty(), "reset must clear active slot images");
         }
+    }
+
+    #[test]
+    fn prefill_pass_boundary_preemption_interleaves_with_decode_and_isolates_metrics() {
+        struct CountingMultiToy {
+            active: usize,
+            slots: Vec<Toy>,
+            vram_hits: u64,
+            switches: usize,
+        }
+        impl CountingMultiToy {
+            fn new(n: usize) -> Self {
+                Self {
+                    active: 0,
+                    slots: (0..n).map(|_| Toy { vocabulary: 8, rows: 1, ..Toy::default() }).collect(),
+                    vram_hits: 0,
+                    switches: 0,
+                }
+            }
+        }
+        impl Engines for CountingMultiToy {
+            fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+                self.vram_hits += (tokens.len() as u64) * 10;
+                self.slots[self.active].forward(tokens)
+            }
+            fn reset(&mut self) { self.slots[self.active].reset(); }
+            fn counts(&self) -> (u64, u64, u64) { (self.vram_hits, 0, 0) }
+            fn contents(&self) -> Contents { (Vec::new(), Vec::new()) }
+            fn warm(&mut self, _: &[(usize, usize)], _: &[(usize, usize)]) -> Result<(usize, usize, usize), String> { Ok((0, 0, 0)) }
+            fn poll(&mut self) -> Result<usize, String> { Ok(0) }
+            fn devices_per_expert(&self) -> usize { 1 }
+            fn gpus(&self) -> Vec<&Backend> { Vec::new() }
+            fn settle(&mut self) -> Result<(), String> { Ok(()) }
+            fn total_slots(&self) -> usize { self.slots.len() }
+            fn slot_layout(&self) -> SlotLayout {
+                if self.slots.len() > 1 { SlotLayout::PerSlotLent } else { SlotLayout::Single }
+            }
+            fn select_slot(&mut self, slot: usize) -> Result<(), String> {
+                self.active = slot;
+                Ok(())
+            }
+            fn reset_slot(&mut self, slot: usize) { self.slots[slot].reset(); }
+            fn note_slot_switch(&mut self) { self.switches += 1; }
+        }
+
+        // Long 16-token prompt split across 4 prefill passes (batch = 4) interleaved with a 10-token decode task.
+        let long_prompt: Vec<u32> = (0..16).map(|i| (i % 7) as u32 + 1).collect();
+        let short_prompt: Vec<u32> = vec![5, 6, 7];
+
+        // Baseline solo runs via SessionTask::step(Unlimited).
+        let files: &'static Pinned = Box::leak(Box::new(Pinned::empty_for_tests()));
+        let make_session = |slots: usize| {
+            Session::new(Placed {
+                engines: CountingMultiToy::new(slots),
+                files,
+                vocabulary: 8,
+                layers: 1,
+                experts: 1,
+                context: 64,
+                batch: 4,
+                end: Vec::new(),
+                turn_start: None,
+                root_end: Vec::new(),
+                card: Sampling::GREEDY,
+                placement: Value::Null,
+                state_bytes: 0,
+                load_seconds: Vec::new(),
+            })
+        };
+        let mut solo_long = make_session(1);
+        let mut expected_long = Vec::new();
+        solo_long.generate(&long_prompt, 8, &Sampling::GREEDY, 1, &|| false, &mut |_, _| {}, &mut |t| expected_long.push(t)).unwrap();
+        let mut solo_short = make_session(1);
+        let mut expected_short = Vec::new();
+        solo_short.generate(&short_prompt, 10, &Sampling::GREEDY, 2, &|| false, &mut |_, _| {}, &mut |t| expected_short.push(t)).unwrap();
+
+        // Interleaved run on 2 S1 slots using StepBudget::Slice { prefill_passes: 1, decode_tokens: 1 }.
+        let mut sess = make_session(2);
+        let slot_a = sess.acquire_slot(&long_prompt).unwrap().unwrap();
+        let mut task_a = sess.start_task_on_slot(slot_a, &long_prompt, 8, &Sampling::GREEDY, 1, &mut |_, _| {}).unwrap();
+        let slot_b = sess.acquire_slot(&short_prompt).unwrap().unwrap();
+        let mut task_b = sess.start_task_on_slot(slot_b, &short_prompt, 10, &Sampling::GREEDY, 2, &mut |_, _| {}).unwrap();
+
+        let (mut out_a, mut out_b) = (Vec::new(), Vec::new());
+        let (mut done_a, mut done_b) = (false, false);
+        let mut prefill_yields_a = 0usize;
+        let mut b_tokens_during_a_prefill = 0usize;
+        while !done_a || !done_b {
+            if !done_a {
+                let budget = if task_a.phase() == Some(StepPhase::Prefill) {
+                    StepBudget::Slice { prefill_passes: 1, decode_tokens: 1 }
+                } else {
+                    StepBudget::Tokens(3)
+                };
+                match task_a.step(&mut sess, budget, &|| false, &mut |_, _| {}, &mut |t| out_a.push(t), None).unwrap() {
+                    StepOutcome::Yield { phase: StepPhase::Prefill, .. } => prefill_yields_a += 1,
+                    StepOutcome::Yield { .. } => {}
+                    StepOutcome::Done => done_a = true,
+                }
+            }
+            if !done_b {
+                let before = out_b.len();
+                let budget = if task_b.phase() == Some(StepPhase::Prefill) {
+                    StepBudget::Slice { prefill_passes: 1, decode_tokens: 1 }
+                } else {
+                    StepBudget::Tokens(3)
+                };
+                match task_b.step(&mut sess, budget, &|| false, &mut |_, _| {}, &mut |t| out_b.push(t), None).unwrap() {
+                    StepOutcome::Yield { .. } => {}
+                    StepOutcome::Done => done_b = true,
+                }
+                if !done_a && task_a.phase() == Some(StepPhase::Prefill) {
+                    b_tokens_during_a_prefill += out_b.len() - before;
+                }
+            }
+        }
+        assert_eq!(prefill_yields_a, 3, "16-token prompt at batch=4 must yield after passes 1, 2, and 3");
+        assert!(b_tokens_during_a_prefill >= 4, "short task B must decode tokens between long task A's prefill passes");
+        assert_eq!(out_a, expected_long, "preempted multi-pass prefill must produce bit-identical output");
+        assert_eq!(out_b, expected_short, "interleaved decode task must produce bit-identical output");
+
+        // Verify per-pass prefill_experts metric attribution is completely isolated (no leakage from task B).
+        let metrics_a = task_a.take_metrics();
+        let metrics_b = task_b.take_metrics();
+        assert_eq!(metrics_a["prefill_experts"]["vram"].as_u64(), Some(160), "task A prefill read 16 tokens * 10 = 160");
+        assert_eq!(metrics_b["prefill_experts"]["vram"].as_u64(), Some(30), "task B prefill read 3 tokens * 10 = 30");
     }
 }

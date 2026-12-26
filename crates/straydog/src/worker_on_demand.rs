@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use straydog_engine::arch::served::{
-    Engines, ParallelMode, Session, SessionTask, Settings, SlotLayout, StepBudget, StepOutcome,
+    Engines, ParallelMode, Session, SessionTask, Settings, SlotLayout, StepBudget, StepOutcome, StepPhase,
     VisionInput, Warmed, DEFAULT_DECODE_QUANTUM, PART_LINK_VOID_SUFFIX,
 };
 use straydog_engine::arch::deepseek41;
@@ -345,6 +345,88 @@ fn decode_quantum() -> usize {
         .map_or(DEFAULT_DECODE_QUANTUM, |n| n.clamp(1, 1024))
 }
 
+/// Phase 3 DS41 prefill arena & preemption policy (Design §7.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArenaPolicy {
+    /// Policy A: yield after every 1 prefill pass and hold the reclaimed prefill arena across
+    /// interleaved decode quantums while concurrent prefill + decode are both active.
+    Hold,
+    /// Policy B: execute up to `passes` consecutive prefill passes before yielding to decode,
+    /// restoring the prefill arena on switch so decode uses full VRAM expert slots.
+    Hysteresis(usize),
+    /// Control baseline: yield after every 1 prefill pass and restore the arena on switch.
+    Release,
+}
+
+impl ArenaPolicy {
+    fn prefill_passes(self) -> usize {
+        match self {
+            Self::Hysteresis(k) => k.max(1),
+            Self::Hold | Self::Release => 1,
+        }
+    }
+
+    fn holds_arena(self) -> bool {
+        matches!(self, Self::Hold)
+    }
+
+    fn as_str(self) -> String {
+        match self {
+            Self::Hold => "hold".into(),
+            Self::Hysteresis(k) => format!("hysteresis:{k}"),
+            Self::Release => "release".into(),
+        }
+    }
+}
+
+fn parse_arena_policy(raw: Option<&str>) -> ArenaPolicy {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ArenaPolicy::Hold;
+    };
+    let lower = val.to_ascii_lowercase();
+    if lower == "hold" {
+        ArenaPolicy::Hold
+    } else if lower == "release" {
+        ArenaPolicy::Release
+    } else if lower == "hysteresis" {
+        ArenaPolicy::Hysteresis(2)
+    } else if let Some(rest) = lower.strip_prefix("hysteresis:") {
+        let k = rest.trim().parse::<usize>().ok().map_or(2, |n| n.clamp(1, 8));
+        ArenaPolicy::Hysteresis(k)
+    } else {
+        eprintln!("WARN Straydog: ignoring unknown STRAYDOG_DS41_ARENA_POLICY={val:?} (expected hold, hysteresis[:K], or release)");
+        ArenaPolicy::Hold
+    }
+}
+
+fn arena_policy() -> ArenaPolicy {
+    parse_arena_policy(std::env::var("STRAYDOG_DS41_ARENA_POLICY").ok().as_deref())
+}
+
+fn sync_arena_hold<E: Engines>(model: &mut Session<E>, held: &mut bool, want: bool) {
+    if *held == want {
+        return;
+    }
+    match model.set_hold_prefill_arena(want) {
+        Ok(()) => *held = want,
+        Err(err) => eprintln!("WARN Straydog: set_hold_prefill_arena({want}) failed: {err}"),
+    }
+}
+
+fn task_step_budget(phase: Option<StepPhase>, active_len: usize, quantum: usize, policy: ArenaPolicy) -> StepBudget {
+    if phase == Some(StepPhase::Prefill) {
+        // Solo task: yield after each prefill pass so a newly arriving 2nd request is admitted at
+        // the very next pass boundary (zero slot switch if none arrives), then run full `quantum`.
+        // Concurrent tasks: honor `policy.prefill_passes()` and yield after emitting token 1 so
+        // waiting tasks get low-latency turns instead of waiting for a full 48-token burst.
+        let prefill_passes = if active_len > 1 { policy.prefill_passes() } else { 1 };
+        let decode_tokens = if active_len > 1 { 1 } else { quantum };
+        StepBudget::Slice { prefill_passes, decode_tokens }
+    } else {
+        StepBudget::Tokens(quantum)
+    }
+}
+
 /// Request parked in `WaitingState` while the runtime reads and streams a kept conversation file,
 /// freeing the model thread to serve other requests in the meantime.
 struct WaitingKept {
@@ -586,7 +668,12 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
             let mut queued_runs: VecDeque<QueuedRun> = VecDeque::new();
             let mut rr_cursor: usize = 0;
             let quantum = decode_quantum();
+            let policy = arena_policy();
+            let mut arena_held = false;
             let multi_slot = served.model.total_slots() > 1;
+            if multi_slot && arch == OnDemandArch::DeepSeek {
+                eprintln!("Straydog DeepSeek prefill arena policy: {} (quantum={quantum})", policy.as_str());
+            }
             model_tracker.set_effective_parallel(served.model.total_slots());
             let mut last_tend_memory = Instant::now();
             let mut last_warm_step = Instant::now();
@@ -784,6 +871,56 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                         }
                     }
                 }
+                // Multi-slot SessionPool: drain immediately available incoming commands BEFORE
+                // admission so a request arriving during a long prefill pass is admitted and
+                // scheduled at the very next pass boundary without waiting an extra pass (Phase 3).
+                if multi_slot && (!active_tasks.is_empty() || !queued_runs.is_empty()) {
+                    while let Ok(pending) = queue.try_recv() {
+                        deferred_jobs.push_back(pending);
+                    }
+                    while matches!(deferred_jobs.front(), Some(Job::Run { .. })) {
+                        if let Some(Job::Run { id, body, cancel, started }) = deferred_jobs.pop_front() {
+                            if cancel.load(Ordering::SeqCst) {
+                                let done = cancelled_done(&id, 0, started.elapsed().as_secs_f64());
+                                model_tracker.finish(&id);
+                                model_output.send(&done);
+                            } else {
+                                match served.prepare_run(&text, &body, started, None) {
+                                    Ok(prepared) => {
+                                        if let Some((slot, wanted)) = check_kept_needed(&served.model, &prepared.ids) {
+                                            let now = Instant::now();
+                                            model_output.send(&json!({"id": id, "event": "conversation_wanted", "tokens": wanted, "slot": slot}));
+                                            waiting_kept.push(WaitingKept {
+                                                id,
+                                                body,
+                                                prepared,
+                                                cancel,
+                                                started,
+                                                slot,
+                                                requested_at: now,
+                                                first_chunk_seen: false,
+                                                last_chunk_at: now,
+                                            });
+                                        } else {
+                                            queued_runs.push_back(QueuedRun {
+                                                id,
+                                                body,
+                                                prepared,
+                                                cancel,
+                                                started,
+                                                kept_seconds: None,
+                                            });
+                                        }
+                                    }
+                                    Err(failure) => {
+                                        model_tracker.finish(&id);
+                                        model_output.send(&failure_event(&id, failure));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 // Multi-slot SessionPool: sweep any cancelled runs across the entire queue (P2-3),
                 // then admit queued runs into free/kept S1 slots using per-request KV admission (P1-6)
                 // and honoring `FixedSplit` exclusive combined-single mode (P1-2).
@@ -845,81 +982,44 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                         }
                     }
                 }
-                // Multi-slot SessionPool: drain any immediately available incoming commands
-                // (so a newly-arriving 2nd request joins within 1 Quantum without blocking), then
-                // execute one decode timeslice quantum on the next active task in round-robin order.
+                // Multi-slot SessionPool: execute one prefill pass slice or decode timeslice quantum
+                // on the next active task in round-robin order (yielding immediately if a non-Run
+                // control job is waiting at front of `deferred_jobs`).
                 if multi_slot && !active_tasks.is_empty() {
-                    while let Ok(pending) = queue.try_recv() {
-                        deferred_jobs.push_back(pending);
-                    }
-                    if let Some(job) = deferred_jobs.pop_front() {
-                        // Fall through to handle the incoming job immediately (fast admission/control).
-                        match job {
-                            Job::Run { id, body, cancel, started } => {
-                                if cancel.load(Ordering::SeqCst) {
-                                    let done = cancelled_done(&id, 0, started.elapsed().as_secs_f64());
-                                    model_tracker.finish(&id);
-                                    model_output.send(&done);
-                                } else {
-                                    match served.prepare_run(&text, &body, started, None) {
-                                        Ok(prepared) => {
-                                            if let Some((slot, wanted)) = check_kept_needed(&served.model, &prepared.ids) {
-                                                let now = Instant::now();
-                                                model_output.send(&json!({"id": id, "event": "conversation_wanted", "tokens": wanted, "slot": slot}));
-                                                waiting_kept.push(WaitingKept {
-                                                    id,
-                                                    body,
-                                                    prepared,
-                                                    cancel,
-                                                    started,
-                                                    slot,
-                                                    requested_at: now,
-                                                    first_chunk_seen: false,
-                                                    last_chunk_at: now,
-                                                });
-                                            } else {
-                                                queued_runs.push_back(QueuedRun {
-                                                    id,
-                                                    body,
-                                                    prepared,
-                                                    cancel,
-                                                    started,
-                                                    kept_seconds: None,
-                                                });
-                                            }
-                                        }
-                                        Err(failure) => {
-                                            model_tracker.finish(&id);
-                                            model_output.send(&failure_event(&id, failure));
-                                        }
-                                    }
-                                }
-                            }
-                            other => deferred_jobs.push_front(other),
-                        }
-                    }
-                    // If a non-Run control job is at front of deferred_jobs, handle it at this safe boundary
-                    // (avoiding stalling WarmState/PrefixState/ConversationState behind long concurrent runs).
                     if deferred_jobs.front().is_some_and(|j| !matches!(j, Job::Run { .. })) {
-                        // Let the normal match below process it right now.
+                        // Let the normal match below process the control job at this safe boundary.
                     } else {
+                        let has_prefill = active_tasks
+                            .iter()
+                            .any(|t| t.session_task.phase() == Some(StepPhase::Prefill));
+                        let want_hold = policy.holds_arena() && has_prefill && active_tasks.len() > 1;
+                        sync_arena_hold(&mut served.model, &mut arena_held, want_hold);
+
                         let running = Instant::now();
                         let _running_guard = straydog_engine::banks::RequestRunning::begin();
                         rr_cursor %= active_tasks.len();
                         let idx = rr_cursor;
+                        let budget = task_step_budget(
+                            active_tasks[idx].session_task.phase(),
+                            active_tasks.len(),
+                            quantum,
+                            policy,
+                        );
                         let outcome = step_active_task(
                             &mut served,
                             &text,
                             &model_output,
                             &mut active_tasks[idx],
-                            StepBudget::Tokens(quantum),
+                            budget,
                         );
                         if warming.is_some() {
                             paused += running.elapsed();
                         }
                         match outcome {
                             Ok(true) => {
-                                rr_cursor = (idx + 1) % active_tasks.len();
+                                // Advance without premature `% len` so if len was 1 and a 2nd task
+                                // arrives before the next iteration, `1 % 2 == 1` steps it next.
+                                rr_cursor = idx + 1;
                             }
                             Ok(false) => {
                                 let finished = active_tasks.remove(idx);
@@ -930,6 +1030,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                                 let mut done = build_active_done(&served, finished);
                                 if was_combined {
                                     if let Err(err) = served.model.exit_combined_single() {
+                                        sync_arena_hold(&mut served.model, &mut arena_held, false);
                                         let failure = engine_failed(err, "exit_combined_single");
                                         model_tracker.finish(&id);
                                         model_output.send(&failure_event(&id, failure));
@@ -938,6 +1039,14 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                                 } else {
                                     let _ = served.model.finish_slot(slot, keep);
                                 }
+                                let still_prefill = active_tasks
+                                    .iter()
+                                    .any(|t| t.session_task.phase() == Some(StepPhase::Prefill));
+                                sync_arena_hold(
+                                    &mut served.model,
+                                    &mut arena_held,
+                                    policy.holds_arena() && still_prefill && active_tasks.len() > 1,
+                                );
                                 let adm = served.model.enforce_admission(0);
                                 model_tracker.set_pressure_str(adm.pressure);
                                 model_tracker.set_effective_parallel(adm.effective_parallel);
@@ -947,6 +1056,8 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                                 model_output.send(&done);
                                 if !active_tasks.is_empty() {
                                     rr_cursor = idx % active_tasks.len();
+                                } else {
+                                    rr_cursor = 0;
                                 }
                                 rooming = true;
                             }
@@ -965,6 +1076,14 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                                     // Always release an acquired active slot even if a late Rejected error occurred (P2-2).
                                     let _ = served.model.finish_slot(slot, false);
                                 }
+                                let still_prefill = active_tasks
+                                    .iter()
+                                    .any(|t| t.session_task.phase() == Some(StepPhase::Prefill));
+                                sync_arena_hold(
+                                    &mut served.model,
+                                    &mut arena_held,
+                                    !fatal_exit && policy.holds_arena() && still_prefill && active_tasks.len() > 1,
+                                );
                                 let adm = served.model.enforce_admission(0);
                                 model_tracker.set_pressure_str(adm.pressure);
                                 model_tracker.set_effective_parallel(adm.effective_parallel);
@@ -976,11 +1095,14 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                                 }
                                 if !active_tasks.is_empty() {
                                     rr_cursor = idx % active_tasks.len();
+                                } else {
+                                    rr_cursor = 0;
                                 }
                                 rooming = true;
                             }
                         }
                         if active_tasks.is_empty() {
+                            sync_arena_hold(&mut served.model, &mut arena_held, false);
                             if let Err(error) = served.model.tend_memory() {
                                 eprintln!("Straydog could not give host memory back: {error}");
                             }
@@ -3345,6 +3467,36 @@ mod tests {
                                        |token| all.push(token)).unwrap();
         assert!(!outcome.closed_again);
         assert_eq!(all, vec![2, 1, 3, 1, 4]);
+    }
+
+    #[test]
+    fn arena_policy_parses_hold_hysteresis_and_release_and_chooses_budgets() {
+        use super::{parse_arena_policy, task_step_budget, ArenaPolicy, StepBudget, StepPhase};
+        assert_eq!(parse_arena_policy(None), ArenaPolicy::Hold);
+        assert_eq!(parse_arena_policy(Some("hold")), ArenaPolicy::Hold);
+        assert_eq!(parse_arena_policy(Some("HOLD")), ArenaPolicy::Hold);
+        assert_eq!(parse_arena_policy(Some("release")), ArenaPolicy::Release);
+        assert_eq!(parse_arena_policy(Some("hysteresis")), ArenaPolicy::Hysteresis(2));
+        assert_eq!(parse_arena_policy(Some("hysteresis:3")), ArenaPolicy::Hysteresis(3));
+        assert_eq!(parse_arena_policy(Some("hysteresis:99")), ArenaPolicy::Hysteresis(8));
+        assert_eq!(parse_arena_policy(Some("unknown")), ArenaPolicy::Hold);
+
+        assert_eq!(
+            task_step_budget(Some(StepPhase::Prefill), 1, 48, ArenaPolicy::Hysteresis(2)),
+            StepBudget::Slice { prefill_passes: 1, decode_tokens: 48 }
+        );
+        assert_eq!(
+            task_step_budget(Some(StepPhase::Prefill), 2, 48, ArenaPolicy::Hysteresis(2)),
+            StepBudget::Slice { prefill_passes: 2, decode_tokens: 1 }
+        );
+        assert_eq!(
+            task_step_budget(Some(StepPhase::Prefill), 2, 48, ArenaPolicy::Hold),
+            StepBudget::Slice { prefill_passes: 1, decode_tokens: 1 }
+        );
+        assert_eq!(
+            task_step_budget(Some(StepPhase::Decode), 2, 48, ArenaPolicy::Hold),
+            StepBudget::Tokens(48)
+        );
     }
 }
 
