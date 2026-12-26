@@ -185,7 +185,7 @@ template<class M> void resident_moe(Device& d,void* handle,size_t steps,const fl
 template<class M> void resident_moe_parts(Device& d,void* handle,size_t layer,size_t steps,const float* input,float* output);
 // (a layer's kernels are in moe.cu: their launches, for a Qwen model (Device::qwen_model), and the addresses a benchmark asks the occupancy of)
 void launch_resident_route(int model, unsigned blocks, hipStream_t stream, const float* scores, const float* mix, size_t experts, int32_t* selected,
-                           float* probabilities, size_t row_stride, size_t mix_stride);
+                           float* probabilities, size_t row_stride, size_t mix_stride, const float* router_bias = nullptr);
 const void* resident_expert_gemv_function(int model);
 const void* resident_expert_gemv_kind_22_function(int model);
 

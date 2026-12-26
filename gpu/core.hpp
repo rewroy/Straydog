@@ -280,6 +280,7 @@ struct ResidentMoe {
     std::vector<void*> dependencies;
     void* table=nullptr;
     float* workspace=nullptr;
+    const float* router_bias=nullptr;
     size_t experts=0, capacity=0;
     // Original routed bank geometry, before the verified load fills its allocation.
     Matrix routed_banks[2]{};

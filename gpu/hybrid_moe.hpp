@@ -555,7 +555,7 @@ ExpertGemv hybrid_assist(const Device& d, const ResidentMoe& plan, bool exportin
 // and counts itself in, and the last block (which resets the count: a graph replays the launch) forms the top-k and the softmax and
 // exports them. The scores land in d.output as the separate kernels leave them, and every value is the one those compute
 // (hybrid_route_export_separate: gemv(), resident_route and hybrid_export), as tests/router_gpu.rs checks bit for bit.
-struct HybridRouter { Matrix scores, gate; unsigned scores_lanes, gate_lanes, scores_waves; };
+struct HybridRouter { Matrix scores, gate; unsigned scores_lanes, gate_lanes, scores_waves; const float* router_bias; };
 // gemv_rows<kind, 1> with a lane's units loaded all at once (ten at a time) and then summed in the order gemv_rows sums them: the loads of a
 // row are independent, so the row costs a memory latency or two in place of one for every two units; every dot and every addition is the same.
 template<int kind>
@@ -627,8 +627,8 @@ __global__ void __launch_bounds__(256) hybrid_router(HybridRouter router, const 
     const unsigned lane = threadIdx.x % 32, own = threadIdx.x / 32;
     // a wave's 64 scores, two a lane (the scores another block stored: read at L2)
     const int index0 = int(own * 64 + lane), index1 = index0 + 32;
-    const float value0 = size_t(index0) < experts ? __ldcg(scores + row * stride + index0) : -INFINITY;
-    const float value1 = size_t(index1) < experts ? __ldcg(scores + row * stride + index1) : -INFINITY;
+    const float value0 = size_t(index0) < experts ? (__ldcg(scores + row * stride + index0) + (router.router_bias ? router.router_bias[index0] : 0.0f)) : -INFINITY;
+    const float value1 = size_t(index1) < experts ? (__ldcg(scores + row * stride + index1) + (router.router_bias ? router.router_bias[index1] : 0.0f)) : -INFINITY;
     int rank0 = 0, rank1 = 0;
     #pragma unroll 8
     for (unsigned s = 0; s < 32; ++s) {
@@ -654,15 +654,28 @@ __global__ void __launch_bounds__(256) hybrid_router(HybridRouter router, const 
         if (rank < K) { top_value[rank] = candidate_value[threadIdx.x]; top_index[rank] = candidate_index[threadIdx.x]; }
     }
     __syncthreads();
-    // the softmax over the K
-    if (threadIdx.x < unsigned(K)) weight[threadIdx.x] = expf(top_value[threadIdx.x] - top_value[0]);
+    // the softmax over the K (selection-only bias: compute gating probabilities from raw unpenalized scores)
+    if (router.router_bias) {
+        if (threadIdx.x < unsigned(K)) {
+            const int expert = top_index[threadIdx.x];
+            top_value[threadIdx.x] = unsigned(expert) < unsigned(experts) ? __ldcg(scores + row * stride + size_t(expert)) : -INFINITY;
+        }
+        __syncthreads();
+        if (threadIdx.x < unsigned(K)) {
+            float peak = top_value[0];
+            for (size_t k = 1; k < size_t(K); ++k) peak = fmaxf(peak, top_value[k]);
+            weight[threadIdx.x] = expf(top_value[threadIdx.x] - peak);
+        }
+    } else {
+        if (threadIdx.x < unsigned(K)) weight[threadIdx.x] = expf(top_value[threadIdx.x] - top_value[0]);
+    }
     __syncthreads();
     selected += row * K; probabilities += row * (K + 1);
     const size_t i = threadIdx.x;
     if (i < size_t(K)) {
         float sum = 0;
         for (size_t k = 0; k < size_t(K); ++k) sum += weight[k];
-        const int expert = top_index[i] < int(experts) ? top_index[i] : int(i);
+        const int expert = unsigned(top_index[i]) < unsigned(experts) ? top_index[i] : int(i);
         const float probability = weight[i] / sum;
         selected[i] = expert; probabilities[i] = probability;
         target[i] = float(expert); target[16 + i] = probability;
@@ -1013,7 +1026,7 @@ template<class M>
 bool hybrid_router_launch(Device& d, ResidentMoe& plan, const HybridScratch& s, const float* input, size_t rows, size_t input_stride, size_t slot = 0,
                           bool defer_activation = false) {
     const size_t experts = plan.experts;
-    HybridRouter router{plan.weights[(experts + 1) * 3], plan.weights[(experts + 1) * 3 + 1], 0, 0, 0};
+    HybridRouter router{plan.weights[(experts + 1) * 3], plan.weights[(experts + 1) * 3 + 1], 0, 0, 0, plan.router_bias};
     router.gate.output_offset = experts;
     const Matrix& scores = router.scores;
     const Matrix& gate = router.gate;
@@ -1024,7 +1037,7 @@ bool hybrid_router_launch(Device& d, ResidentMoe& plan, const HybridScratch& s, 
     router.scores_lanes = gemv_q8_lanes(d, scores, gemv_lanes(scores, input));
     router.gate_lanes = gemv_q8_lanes(d, gate, gemv_lanes(gate, input));
     if (!router.scores_lanes || !router.gate_lanes) return false;
-    if (experts == 256 && (scores.kind == 30 || scores.kind == 0) && gate.kind == 0 && router.scores_lanes == 32 && router.gate_lanes == 32 &&
+    if (experts == 256 && !plan.router_bias && (scores.kind == 30 || scores.kind == 0) && gate.kind == 0 && router.scores_lanes == 32 && router.gate_lanes == 32 &&
         scores.row_bytes == M::hidden * (scores.kind == 30 ? 2u : 4u) && gate.row_bytes == M::hidden * 4u) {
         if (scores.kind == 30)
             hybrid_router_256<M, 30><<<dim3(16u, unsigned(rows)), 512, 0, d.stream>>>(
@@ -1056,7 +1069,7 @@ void hybrid_route_export_separate(Device& d, ResidentMoe& plan, const float* inp
     Matrix projections[2] = {plan.weights[(experts + 1) * 3], plan.weights[(experts + 1) * 3 + 1]};
     projections[1].output_offset = experts;
     gemv(d, projections, 2, input, d.output, rows, input_stride, experts + 1);
-    launch_resident_route(M::id, unsigned(rows), d.stream, d.output, d.output + experts, experts, s.selected, s.probabilities, experts + 1, experts + 1);
+    launch_resident_route(M::id, unsigned(rows), d.stream, d.output, d.output + experts, experts, s.selected, s.probabilities, experts + 1, experts + 1, plan.router_bias);
     hybrid_export<M><<<dim3(unsigned((M::hidden + 255) / 256), unsigned(rows)), 256, 0, d.stream>>>(s.selected, s.probabilities, input, input_stride,
                                                                  static_cast<const MoeGroup*>(plan.table), hybrid_assist(d, plan, true),
                                                                  d.exchange_device + slot * hybrid_slot_floats);
@@ -1310,7 +1323,7 @@ bool hybrid_router_publish_launch(Device& d, ResidentMoe& plan, const HybridScra
     const size_t experts = plan.experts;
     const Matrix& scores = plan.weights[(experts + 1) * 3];
     const Matrix& gate = plan.weights[(experts + 1) * 3 + 1];
-    if (experts != 256 || (scores.kind != 30 && scores.kind != 0) || gate.kind != 0 || scores.rows != 256 || gate.rows != 1 ||
+    if (experts != 256 || plan.router_bias || (scores.kind != 30 && scores.kind != 0) || gate.kind != 0 || scores.rows != 256 || gate.rows != 1 ||
         scores.cols != M::hidden || gate.cols != M::hidden || scores.input_offset || gate.input_offset || scores.output_offset ||
         scores.row_bytes != M::hidden * (scores.kind == 30 ? 2u : 4u) || gate.row_bytes != M::hidden * 4u ||
         !rows || rows > hybrid_rows || input_stride % 4)

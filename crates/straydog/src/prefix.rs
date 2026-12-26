@@ -501,6 +501,20 @@ mod tests {
         assert_ne!(base, kept320);
         assert_ne!(kept320, left_out(256, straydog_engine::arch::deepseek41::ranking_1214::RANKING_1214_ID));
         assert_ne!(kept320, left_out(320, "0badc0de"), "another table, other states");
+        // Qwen3.8-Flash-Next hard vs soft penalty vs keep count must all produce distinct prefix keys.
+        let qwen_hard_320 = left_out(320, straydog_engine::model::ranking_qwen38::RANKING_QWEN38_ID);
+        let qwen_hard_256 = left_out(256, straydog_engine::model::ranking_qwen38::RANKING_QWEN38_ID);
+        let soft_table = straydog_engine::model::ranking_qwen38::ExpertKeep::new(320)
+            .unwrap()
+            .with_penalty(Some(1.5))
+            .unwrap()
+            .table_id()
+            .to_string();
+        let qwen_soft_320 = left_out(320, &soft_table);
+        assert_ne!(base, qwen_hard_320);
+        assert_ne!(qwen_hard_320, qwen_hard_256);
+        assert_ne!(qwen_hard_320, qwen_soft_320);
+        assert_ne!(qwen_hard_320, kept320);
         // (a start with LoRA adapters keys its states apart, by each adapter's file and strength; one without keeps its keys as before)
         let adapted = |adapters: Value| {
             let mut ready = ready.clone();

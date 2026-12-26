@@ -575,23 +575,31 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     };
     let expert_keep = match options.expert_keep.as_deref().filter(|value| !value.trim().is_empty()) {
         Some(raw) => {
-            let parsed = straydog_engine::arch::deepseek41::ranking_1214::parse_expert_keep(raw)?;
-            if parsed.is_some() {
-                if bundle::architecture_of(id)? != "deepseek41" {
-                    return Err(format!("--expert-keep is supported only on DeepSeek-V4.1-Flash-1214 (found {id})"));
-                }
-                if id.is_local() {
-                    let shards = bundle::shards(id)?;
-                    let first = shards.first().ok_or_else(|| format!("{id} has no shards"))?;
-                    let path = model.join(&first.name);
-                    if !straydog_engine::arch::deepseek41::ranking_1214::is_1214_file(&path)? {
-                        return Err(format!("--expert-keep is supported only on DeepSeek-V4.1-Flash-1214 ({})", path.display()));
+            if bundle::architecture_of(id)? == "deepseek41" {
+                let parsed = straydog_engine::arch::deepseek41::ranking_1214::parse_expert_keep(raw)?;
+                if parsed.is_some() {
+                    if id.is_local() {
+                        let shards = bundle::shards(id)?;
+                        let first = shards.first().ok_or_else(|| format!("{id} has no shards"))?;
+                        let path = model.join(&first.name);
+                        if !straydog_engine::arch::deepseek41::ranking_1214::is_1214_file(&path)? {
+                            return Err(format!("--expert-keep is supported only on DeepSeek-V4.1-Flash-1214 and Qwen3.8-Flash-Next ({})", path.display()));
+                        }
+                    } else if !id.model.contains("1214") {
+                        return Err(format!("--expert-keep is supported only on DeepSeek-V4.1-Flash-1214 and Qwen3.8-Flash-Next (found {id})"));
                     }
-                } else if !id.model.contains("1214") {
-                    return Err(format!("--expert-keep is supported only on DeepSeek-V4.1-Flash-1214 (found {id})"));
+                }
+                parsed
+            } else if id.model == bundle::MODEL {
+                straydog_engine::model::ranking_qwen38::parse_expert_keep(raw)?
+            } else {
+                // Reject non-trivial values on unsupported models (allow explicit "all").
+                if raw.trim().eq_ignore_ascii_case("all") {
+                    None
+                } else {
+                    return Err(format!("--expert-keep is supported only on DeepSeek-V4.1-Flash-1214 and Qwen3.8-Flash-Next (found {id})"));
                 }
             }
-            parsed
         }
         None => None,
     };
@@ -842,7 +850,19 @@ pub fn describe(settings: &Settings, sources: &Sources) -> Vec<String> {
         ("quant", settings.bundle.quant.to_string()),
         ("engram", settings.engram.clone().unwrap_or_else(|| "(the bundle's own)".into())),
         ("expert_floor", settings.expert_floor.map_or_else(|| "0 (every route)".into(), |floor| floor.to_string())),
-        ("expert_keep", settings.expert_keep.map_or_else(|| "all (384)".into(), |keep| format!("{keep} (1214 ranking {})", straydog_engine::arch::deepseek41::ranking_1214::RANKING_1214_ID))),
+        ("expert_keep", if settings.bundle.model == bundle::MODEL {
+            settings.expert_keep.map_or_else(
+                || format!("all ({})", straydog_engine::model::ranking_qwen38::EXPERTS),
+                |keep| format!("{keep} (qwen38 ranking {})", straydog_engine::model::ranking_qwen38::RANKING_QWEN38_ID),
+            )
+        } else if bundle::architecture_of(settings.bundle).as_deref() == Ok("deepseek41") {
+            settings.expert_keep.map_or_else(
+                || format!("all ({})", straydog_engine::arch::deepseek41::ranking_1214::EXPERTS),
+                |keep| format!("{keep} (1214 ranking {})", straydog_engine::arch::deepseek41::ranking_1214::RANKING_1214_ID),
+            )
+        } else {
+            "n/a".into()
+        }),
         ("model_draft", path(&settings.model_draft)),
         ("model_vision", path(&settings.model_vision)),
         ("lora", settings.lora.iter().map(|(path, strength)| format!("{} x{strength}", path.display())).collect::<Vec<_>>().join(", ")),
@@ -1480,9 +1500,18 @@ stop_on_stdin = true
         assert!(parse(&ds1214, &["--expert-keep", "0"]).is_err());
         assert!(parse(&ds1214, &["--expert-keep", "255"]).is_err());
         assert!(parse(&ds1214, &["--expert-keep", "385"]).is_err());
-        // Early rejection on 1017 and Qwen models
+        // Early rejection on 1017 and Qwen4 (while explicit `all` is accepted as no-op); Qwen3.8-Flash-Next accepts 256..=512 / all
         assert!(parse(&ds1017, &["--expert-keep", "320"]).is_err());
-        assert!(parse(&qwen38, &["--expert-keep", "320"]).is_err());
+        let qwen4 = bundle_directory(id("Qwen4-35B-A3B", "UD-Q4_K_XL"));
+        assert!(parse(&qwen4, &["--expert-keep", "320"]).is_err());
+        assert_eq!(parse(&qwen4, &["--expert-keep", "all"]).unwrap().expert_keep, None);
+        assert_eq!(parse(&qwen38, &[]).unwrap().expert_keep, None);
+        assert_eq!(parse(&qwen38, &["--expert-keep", "320"]).unwrap().expert_keep, Some(320));
+        assert_eq!(parse(&qwen38, &["--expert-keep", "256"]).unwrap().expert_keep, Some(256));
+        assert_eq!(parse(&qwen38, &["--expert-keep", "512"]).unwrap().expert_keep, None);
+        assert_eq!(parse(&qwen38, &["--expert-keep", "all"]).unwrap().expert_keep, None);
+        assert!(parse(&qwen38, &["--expert-keep", "255"]).is_err());
+        assert!(parse(&qwen38, &["--expert-keep", "513"]).is_err());
         // TOML integer and string both parse cleanly
         let int_file: Options = toml::from_str("expert_keep = 320\n").unwrap();
         assert_eq!(int_file.expert_keep.as_deref(), Some("320"));
