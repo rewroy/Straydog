@@ -259,7 +259,7 @@ fn a_pair_of_routes_sums_as_each_route_alone() {
     let mut random = Random(23);
     let avx512 = std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw")
         && std::is_x86_feature_detected!("avx512vbmi");
-    for (kind, cols) in [(12u32, 2048usize), (13, 2048), (14, 512), (16, 2560), (22, 2560), (42, 640)] {
+    for (kind, cols) in [(12u32, 2048usize), (13, 2048), (14, 512), (16, 2560), (17, 2560), (18, 2560), (20, 512), (22, 2560), (42, 640)] {
         let (values, _) = formats::block(kind).unwrap();
         for rows in [1usize, 2, 5, 32] {
             let data: Vec<u8> = (0..rows * cols / values).flat_map(|_| generated_block(kind, &mut random)).collect();
@@ -288,7 +288,7 @@ fn cpu_integer_rows_equal_their_scalar_kernels_and_err_by_the_rounding_of_x_alon
     let mut random = Random(9);
     let avx512 = std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw")
         && std::is_x86_feature_detected!("avx512vbmi");
-    for (kind, cols, block) in [(12u32, 2048usize, 256usize), (13, 2048, 256), (14, 512, 256), (16, 2560, 256), (22, 2560, 256), (42, 640, 64)] {
+    for (kind, cols, block) in [(12u32, 2048usize, 256usize), (13, 2048, 256), (14, 512, 256), (16, 2560, 256), (17, 2560, 256), (18, 2560, 256), (20, 512, 256), (22, 2560, 256), (42, 640, 64)] {
         let (values, _) = formats::block(kind).unwrap();
         let rows = 7;
         let data: Vec<u8> = (0..rows * cols / values).flat_map(|_| generated_block(kind, &mut random)).collect();
@@ -755,19 +755,20 @@ fn cpu_experts_on_the_model_equal_the_reference() {
 fn cpu_expert_rows_in_one_call_equal_each_row_alone() {
     load_tables();
     let mut random = Random(23);
-    let (hidden, inter) = (2560usize, 640usize);
+    let hidden = 2560usize;
     // SAFETY: a plain value; null on failure.
     let engine = unsafe { ffi::sd_cpu_experts_create(3, 0) };
     assert!(!engine.is_null());
-    for gate_kind in [16u32, 17] {
-        let kinds = [gate_kind as i32, gate_kind as i32, 42];
+    for (gate_kind, down_kind, inter) in [(16u32, 42u32, 640usize), (17, 42, 640), (22, 20, 512), (18, 20, 512)] {
+        let kinds = [gate_kind as i32, gate_kind as i32, down_kind as i32];
         let bank = |kind: u32, rows: usize, cols: usize, random: &mut Random| -> Vec<u8> {
             let (values, _) = formats::block(kind).unwrap();
             (0..rows * cols / values).flat_map(|_| generated_block(kind, random)).collect()
         };
         let experts: Vec<[Vec<u8>; 3]> = (0..5).map(|_| [bank(gate_kind, inter, hidden, &mut random), bank(gate_kind, inter, hidden, &mut random),
-                                                        bank(42, hidden, inter, &mut random)]).collect();
-        let routes: [&[usize]; 4] = [&[0, 1, 2], &[1, 3], &[0, 1, 3, 2, 4], &[4]];
+                                                        bank(down_kind, hidden, inter, &mut random)]).collect();
+        // Expert 0 appears in 4 routes (exercises quad), expert 1 in 3 routes (exercises triple), expert 2 & 4 in 2 (pair).
+        let routes: [&[usize]; 4] = [&[0, 1, 2], &[0, 1, 3], &[0, 1, 3, 2, 4], &[0, 4]];
         let xs: Vec<Vec<f32>> = (0..routes.len()).map(|_| (0..hidden).map(|_| random.activation()).collect()).collect();
         let weights: Vec<Vec<f32>> = routes.iter().map(|row| row.iter().map(|_| (random.next() % 1000) as f32 / 1000.0 + 0.01).collect()).collect();
         let pointers = |role: usize, row: &[usize]| -> Vec<*const u8> { row.iter().map(|&e| experts[e][role].as_ptr()).collect() };
@@ -798,9 +799,40 @@ fn cpu_expert_rows_in_one_call_equal_each_row_alone() {
         assert_eq!(status, 0);
         for r in 0..routes.len() {
             assert_eq!(together[r].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), alone[r].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                       "kind {gate_kind} row {r}");
+                       "gate_kind {gate_kind} down_kind {down_kind} row {r}");
         }
     }
     // SAFETY: created above, destroyed once.
     unsafe { ffi::sd_cpu_experts_destroy(engine) };
+}
+
+#[test]
+fn iq4_nl_extremes_do_not_saturate_and_match_scalar() {
+    load_tables();
+    // Every nibble = 0 (weight = -127) against uniform/alternating +/-max activations (q = +/-127):
+    // 2 * 127 * 127 = 32,258 < 32,767 so maddubs_epi16 must match scalar bit-for-bit without saturating.
+    let cols = 512usize;
+    let rows = 5usize;
+    let mut data = Vec::with_capacity(rows * (cols / 32) * 18);
+    for r in 0..rows {
+        for _ in 0..(cols / 32) {
+            data.extend_from_slice(&0x3C00u16.to_le_bytes()); // fp16 1.0
+            let byte = if r % 2 == 0 { 0x00u8 } else { 0x0Fu8 }; // (-127,-127) or (+113,-127)
+            data.extend_from_slice(&[byte; 16]);
+        }
+    }
+    let x_pos = vec![127.0f32; cols];
+    let x_neg = vec![-127.0f32; cols];
+    let x_alt: Vec<f32> = (0..cols).map(|i| if i % 2 == 0 { 127.0 } else { -127.0 }).collect();
+    let avx512 = std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vbmi");
+    for x in [&x_pos, &x_neg, &x_alt] {
+        let scalar = cpu_rows_int8(20, 0, &data, rows, x).unwrap();
+        for level in [(1, std::is_x86_feature_detected!("avx2")), (2, avx512), (3, avx512)].into_iter().filter(|(_, ok)| *ok).map(|(l, _)| l) {
+            let wide = cpu_rows_int8(20, level, &data, rows, x).unwrap();
+            assert_eq!(wide.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                       scalar.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                       "IQ4_NL extreme level {level}");
+        }
+    }
 }
