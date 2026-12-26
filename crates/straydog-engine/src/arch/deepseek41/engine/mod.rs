@@ -1274,20 +1274,33 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     /// Control whether the prefill `arena` stays reclaimed across interleaved decode passes
-    /// (Design §7.2 Policy A). Disabling immediately restores any reclaimed arena back to the
-    /// expert store so idle / `N=1` execution recovers full VRAM expert slots.
+    /// (Design §7.2 Policy A). Disabling unconditionally restores any reclaimed arena across all
+    /// shards back to the expert store (even if `hold` was already false, e.g. after a cancelled
+    /// solo prefill — Phase 3 P1-2) so idle / `N=1` execution recovers full VRAM expert slots.
     pub(crate) fn set_hold_prefill_arena(&mut self, hold: bool) -> Result<()> {
-        if self.hold_prefill_arena == hold {
+        if hold && self.hold_prefill_arena {
             return Ok(());
         }
         self.hold_prefill_arena = hold;
         if !hold {
+            let mut first_err: Option<String> = None;
             for shard in &mut self.shards {
                 if let Some(region) = shard.arena_region.filter(|_| shard.reclaimed > 0) {
-                    let after = shard.gpu.mark(Stream::Compute)?;
-                    shard.experts.restore_region(region, after, 0);
-                    shard.reclaimed = 0;
+                    match shard.gpu.mark(Stream::Compute) {
+                        Ok(after) => {
+                            shard.experts.restore_region(region, after, 0);
+                            shard.reclaimed = 0;
+                        }
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
                 }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
             }
         }
         Ok(())

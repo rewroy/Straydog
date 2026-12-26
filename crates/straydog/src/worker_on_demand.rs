@@ -668,7 +668,13 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
             let mut queued_runs: VecDeque<QueuedRun> = VecDeque::new();
             let mut rr_cursor: usize = 0;
             let quantum = decode_quantum();
-            let policy = arena_policy();
+            // STRAYDOG_DS41_ARENA_POLICY applies strictly to DeepSeek-V4.1; other architectures
+            // always yield after 1 prefill pass without arena holding (Phase 3 P2-7).
+            let policy = if arch == OnDemandArch::DeepSeek {
+                arena_policy()
+            } else {
+                ArenaPolicy::Release
+            };
             let mut arena_held = false;
             let multi_slot = served.model.total_slots() > 1;
             if multi_slot && arch == OnDemandArch::DeepSeek {
@@ -1102,7 +1108,12 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                             }
                         }
                         if active_tasks.is_empty() {
-                            sync_arena_hold(&mut served.model, &mut arena_held, false);
+                            // Unconditionally release any reclaimed prefill arena (even if `arena_held`
+                            // was false, e.g. after a cancelled/errored solo multi-pass prefill — P1-2).
+                            if let Err(err) = served.model.set_hold_prefill_arena(false) {
+                                eprintln!("WARN Straydog: release prefill arena on idle failed: {err}");
+                            }
+                            arena_held = false;
                             if let Err(error) = served.model.tend_memory() {
                                 eprintln!("Straydog could not give host memory back: {error}");
                             }

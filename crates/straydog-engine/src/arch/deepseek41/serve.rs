@@ -924,10 +924,20 @@ impl served::Engines for Engines {
     }
 
     fn set_hold_prefill_arena(&mut self, hold: bool) -> Result<(), String> {
+        // Attempt every engine so a failure on an earlier engine never leaves later engines'
+        // prefill arenas unreclaimed when `hold == false` (Phase 3 P1-2).
+        let mut first_err: Option<String> = None;
         for engine in &mut self.engines {
-            engine.set_hold_prefill_arena(hold)?;
+            if let Err(err) = engine.set_hold_prefill_arena(hold) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn warm_all_slots(&mut self, prompt: &[u32]) -> Result<(), String> {

@@ -104,6 +104,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
     /// [`Engine::verify`]'s pass of this engine's layers ([`Engine::pass`] otherwise).
     pub fn verify_pass(&mut self, tokens: &[u32]) -> Result<Option<Vec<f32>>> {
         let n = tokens.len();
+        // If `hold_prefill_arena` is active on tight VRAM, restore arena BEFORE `verify_rows()`
+        // checks `pass_limit()` so a verify pass is never spuriously rejected (Phase 3 P2-3).
+        if n > 0 {
+            self.restore_arena_if_needed(n.saturating_mul(self.hp.experts_used), 0)?;
+        }
         // (a pass of more than a sequence's first token has compressed rows, and the first token's
         // attention would run over a selection of none of them, its sums split otherwise than with
         // none: not bit for bit)
@@ -220,14 +225,40 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok(())
     }
 
+    /// Restore any reclaimed prefill `arena` on shards where holding is disabled or would drop
+    /// `pass_limit` / `wave_limit` below the required thresholds for the upcoming pass (Phase 3 P2-3/P2-4).
+    pub(super) fn restore_arena_if_needed(&mut self, min_pass_limit: usize, min_wave_limit: usize) -> Result<()> {
+        for shard in &mut self.shards {
+            let can_hold = self.hold_prefill_arena
+                && shard.experts.pass_limit() >= min_pass_limit
+                && (min_wave_limit == 0 || shard.experts.wave_limit() >= min_wave_limit);
+            if !can_hold {
+                if let Some(region) = shard.arena_region.filter(|_| shard.reclaimed > 0) {
+                    let after = shard.gpu.mark(Stream::Compute)?;
+                    shard.experts.restore_region(region, after, 0);
+                    shard.reclaimed = 0;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Each device's buffers for a pass of `n`: its own for at most [`OWN_ROWS`] (the arena given
     /// back to its expert store, whose fills into it wait for the passes before), else the arena's,
     /// laid out for `n`, the store giving back the lent slots as far as they reach.
     pub(super) fn select_work(&mut self, n: usize) -> Result<()> {
         let split = self.shards.len() > 1;
+        if n <= OWN_ROWS {
+            let min_wave = if n > VERIFY_ROWS { WAVE } else { 0 };
+            self.restore_arena_if_needed(VERIFY_ROWS * self.hp.experts_used, min_wave)?;
+            for shard in &mut self.shards {
+                shard.work = shard.own.clone();
+            }
+            return Ok(());
+        }
         for shard in &mut self.shards {
             match shard.arena {
-                Some(arena) if n > OWN_ROWS => {
+                Some(arena) => {
                     let work = shard.own.in_arena(arena, n, &shard.shape)?;
                     let reach = shard.shape.bytes(n);
                     if let Some(region) = shard.arena_region.filter(|_| reach > shard.reclaimed) {
@@ -244,19 +275,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     }
                     shard.work = work;
                 }
-                _ => {
-                    // Under Phase 3 Policy A (`hold_prefill_arena`), keep the reclaimed prefill
-                    // arena held across interleaved decode quantums as long as `DeviceExperts`
-                    // still has ample VRAM slots for a full verify wave; otherwise restore it.
-                    let can_hold = self.hold_prefill_arena
-                        && shard.experts.pass_limit() >= VERIFY_ROWS * self.hp.experts_used;
-                    if !can_hold {
-                        if let Some(region) = shard.arena_region.filter(|_| shard.reclaimed > 0) {
-                            let after = shard.gpu.mark(Stream::Compute)?;
-                            shard.experts.restore_region(region, after, 0);
-                            shard.reclaimed = 0;
-                        }
-                    }
+                None => {
                     shard.work = shard.own.clone();
                 }
             }

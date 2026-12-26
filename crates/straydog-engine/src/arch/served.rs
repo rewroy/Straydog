@@ -821,6 +821,9 @@ struct SlotMeta {
     marks: Vec<usize>,
     status: SlotStatus,
     last_used: Instant,
+    /// Total prompt tokens committed to an in-flight prefill on this slot (so `enforce_admission`
+    /// accounts for remaining un-fed prefill KV across pass-boundary yields, Phase 3 P1-1).
+    planned_tokens: usize,
 }
 
 /// A placed model serving one or more concurrent requests across S1 VRAM slots.
@@ -1098,21 +1101,20 @@ struct PrefillState {
     profile: std::collections::BTreeMap<String, f64>,
     store: Option<crate::experts::Counts>,
     tail: Option<TailAccum>,
+    /// Whether the most recently executed `forward` pass inside `step_pass` belonged to a
+    /// `track_tail` segment (handles zero-length leading segments accurately, Phase 3 P2-1).
+    last_pass_was_tail: bool,
     last_logits: Option<Vec<f32>>,
 }
 
 impl PrefillState {
-    fn current_is_tail(&self) -> Option<usize> {
-        let seg = self.segments.get(self.seg_index)?;
-        seg.track_tail.then_some(seg.end - seg.start)
-    }
-
     fn step_pass<E: Engines>(
         &mut self,
         session: &mut Session<E>,
         cancelled: &dyn Fn() -> bool,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<Option<Option<Vec<f32>>>, String> {
+        self.last_pass_was_tail = false;
         let total = self.tokens.len();
         crate::progress::touch();
         while self.seg_index < self.segments.len() {
@@ -1137,6 +1139,7 @@ impl PrefillState {
             if self.seg_offset == 0 && seg.track_tail {
                 self.tail = Some(TailAccum { tokens: seg_len, ..TailAccum::default() });
             }
+            self.last_pass_was_tail = seg.track_tail;
             let slice = &self.tokens[seg.start..seg.end];
             let piece_len = (seg_len - self.seg_offset).min(session.batch);
             let piece = &slice[self.seg_offset..self.seg_offset + piece_len];
@@ -1768,6 +1771,7 @@ impl<E: Engines> Session<E> {
                 marks: Vec::new(),
                 status: SlotStatus::Free,
                 last_used: now,
+                planned_tokens: 0,
             })
             .collect();
         Session {
@@ -1817,11 +1821,13 @@ impl<E: Engines> Session<E> {
                 marks: Vec::new(),
                 status: SlotStatus::Free,
                 last_used: Instant::now(),
+                planned_tokens: 0,
             });
         }
         self.slots[0].status = SlotStatus::Free;
         self.slots[0].history.clear();
         self.slots[0].marks.clear();
+        self.slots[0].planned_tokens = 0;
         self.active_slot = 0;
         self.combined_single = false;
         self.last_kept_slot = None;
@@ -1884,6 +1890,9 @@ impl<E: Engines> Session<E> {
     pub fn reset_active_slot(&mut self) {
         self.history.clear();
         self.marks.clear();
+        if let Some(meta) = self.slots.get_mut(self.active_slot) {
+            meta.planned_tokens = 0;
+        }
         self.engines.reset_slot(self.active_slot);
     }
 
@@ -1900,6 +1909,7 @@ impl<E: Engines> Session<E> {
             self.slots[slot].marks.clear();
         }
         self.slots[slot].status = SlotStatus::Free;
+        self.slots[slot].planned_tokens = 0;
         if self.last_kept_slot == Some(slot) {
             self.last_kept_slot = None;
         }
@@ -1919,6 +1929,7 @@ impl<E: Engines> Session<E> {
             self.slots[slot].marks.clear();
         }
         self.slots[slot].status = SlotStatus::Free;
+        self.slots[slot].planned_tokens = 0;
         if self.last_kept_slot == Some(slot) {
             self.last_kept_slot = None;
         }
@@ -1970,6 +1981,7 @@ impl<E: Engines> Session<E> {
         if slot >= self.slots.len() {
             return Ok(());
         }
+        self.slots[slot].planned_tokens = 0;
         if keep {
             self.slots[slot].status = SlotStatus::Kept;
             self.slots[slot].last_used = Instant::now();
@@ -2031,9 +2043,18 @@ impl<E: Engines> Session<E> {
         let protected = self
             .last_kept_slot
             .filter(|&s| self.slots.get(s).is_some_and(|m| m.status == SlotStatus::Kept));
-        let mut state = self
-            .engines
-            .admission_check(&active, &kept, protected, expected_new_tokens);
+        // Include remaining un-fed prefill tokens of all Active slots so admission never
+        // undercounts a long prefill paused at a pass boundary (Phase 3 P1-1).
+        let pending_prefill: usize = active
+            .iter()
+            .map(|&s| self.slots[s].planned_tokens.saturating_sub(self.held_slot(s).len()))
+            .sum();
+        let mut state = self.engines.admission_check(
+            &active,
+            &kept,
+            protected,
+            expected_new_tokens.saturating_add(pending_prefill),
+        );
         if let Some(evict) = state.evict_kept_slot {
             if self.slots.get(evict).is_some_and(|m| m.status == SlotStatus::Kept) {
                 let _ = self.release_slot(evict);
@@ -2305,8 +2326,15 @@ impl SessionTask {
                     let drive_bytes_before = session.engines.drive_bytes();
                     let store_before = session.engines.store_counts();
                     drop(session.engines.take_profile());
-                    let is_tail_before = prefill.current_is_tail().is_some();
-                    let step = prefill.step_pass(session, cancelled, progress)?;
+                    let step = match prefill.step_pass(session, cancelled, progress) {
+                        Ok(step) => step,
+                        Err(err) => {
+                            // Drain destructive engine counters so failed prefill telemetry cannot leak into the next task (P2-6).
+                            drop(session.engines.take_profile());
+                            drop(session.engines.take_draft_stats());
+                            return Err(err);
+                        }
+                    };
                     let pass_secs = pass_began.elapsed().as_secs_f64();
                     let (hits_after, host_after, drive_after) = session.engines.counts();
                     let d_vram = hits_after.saturating_sub(hits_before);
@@ -2332,7 +2360,7 @@ impl SessionTask {
                         acc.slot_wait_seconds += (after.slot_wait_seconds - before.slot_wait_seconds).max(0.0);
                         acc.pin_seconds += (after.pin_seconds - before.pin_seconds).max(0.0);
                     }
-                    if is_tail_before {
+                    if prefill.last_pass_was_tail {
                         if let Some(tail) = prefill.tail.as_mut() {
                             tail.seconds += pass_secs;
                             tail.vram += d_vram;
@@ -2406,6 +2434,10 @@ impl SessionTask {
                     }
                 }
                 TaskStage::DecodeInit(logits) => {
+                    if yield_before_decode {
+                        self.stage = TaskStage::DecodeInit(logits);
+                        return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Decode });
+                    }
                     let state = DecodeState::new(
                         &session.engines,
                         &session.history,
@@ -2420,6 +2452,8 @@ impl SessionTask {
                     match state {
                         Ok(state) => self.stage = TaskStage::Decode(state),
                         Err(error) => {
+                            drop(session.engines.take_profile());
+                            drop(session.engines.take_draft_stats());
                             session.reset_active_slot();
                             self.stage = TaskStage::Done;
                             return Err(error);
@@ -2427,6 +2461,10 @@ impl SessionTask {
                     }
                 }
                 TaskStage::Decode(mut state) => {
+                    if yield_before_decode {
+                        self.stage = TaskStage::Decode(state);
+                        return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Decode });
+                    }
                     let (hits_before, host_before, drive_before) = session.engines.counts();
                     let cpu_before = session.engines.cpu_routes();
                     let decoding = Instant::now();
@@ -2459,6 +2497,8 @@ impl SessionTask {
                                 break;
                             }
                             Err(error) => {
+                                drop(session.engines.take_profile());
+                                drop(session.engines.take_draft_stats());
                                 session.reset_active_slot();
                                 self.stage = TaskStage::Done;
                                 return Err(error);
@@ -2585,6 +2625,11 @@ impl<E: Engines> Session<E> {
         self.files.check_unchanged()?;
         self.agreed = 0;
         let (reused, resumed_from) = self.resume(tokens)?;
+        // Set `planned_tokens` AFTER `resume()` because `resume()` calls `reset_active_slot()` on
+        // cold prompts, which clears any previous slot's planned token count (Phase 3 P1-1).
+        if let Some(meta) = self.slots.get_mut(slot) {
+            meta.planned_tokens = tokens.len();
+        }
         let agreed = self.agreed.max(reused);
         let resume_seconds = started.elapsed().as_secs_f64();
         let total = tokens.len();
@@ -2673,6 +2718,7 @@ impl<E: Engines> Session<E> {
                 profile: std::collections::BTreeMap::new(),
                 store: None,
                 tail: None,
+                last_pass_was_tail: false,
                 last_logits: None,
             }),
         })
@@ -4324,5 +4370,83 @@ mod tests {
         let metrics_b = task_b.take_metrics();
         assert_eq!(metrics_a["prefill_experts"]["vram"].as_u64(), Some(160), "task A prefill read 16 tokens * 10 = 160");
         assert_eq!(metrics_b["prefill_experts"]["vram"].as_u64(), Some(30), "task B prefill read 3 tokens * 10 = 30");
+
+        // P2-2: Slice { decode_tokens: 0 } must yield immediately when already in Decode stage instead of running unbounded.
+        let mut sess_z = make_session(1);
+        let mut task_z = sess_z.start_task_on_slot(0, &short_prompt, 10, &Sampling::GREEDY, 3, &mut |_, _| {}).unwrap();
+        let mut out_z = Vec::new();
+        let y1 = task_z.step(&mut sess_z, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |t| out_z.push(t), None).unwrap();
+        assert_eq!(y1, StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+        let y2 = task_z.step(&mut sess_z, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |t| out_z.push(t), None).unwrap();
+        assert_eq!(y2, StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Decode });
+        assert!(out_z.is_empty());
+    }
+
+    #[test]
+    fn admission_counts_remaining_prefill_tokens_across_pass_boundary_yields() {
+        struct AdmissionSpyToy {
+            slots: Vec<Toy>,
+            active: usize,
+            last_expected_new: usize,
+        }
+        impl Engines for AdmissionSpyToy {
+            fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> { self.slots[self.active].forward(tokens) }
+            fn reset(&mut self) { self.slots[self.active].reset(); }
+            fn counts(&self) -> (u64, u64, u64) { (0, 0, 0) }
+            fn contents(&self) -> Contents { (Vec::new(), Vec::new()) }
+            fn warm(&mut self, _: &[(usize, usize)], _: &[(usize, usize)]) -> Result<(usize, usize, usize), String> { Ok((0, 0, 0)) }
+            fn poll(&mut self) -> Result<usize, String> { Ok(0) }
+            fn devices_per_expert(&self) -> usize { 1 }
+            fn gpus(&self) -> Vec<&Backend> { Vec::new() }
+            fn settle(&mut self) -> Result<(), String> { Ok(()) }
+            fn total_slots(&self) -> usize { self.slots.len() }
+            fn slot_layout(&self) -> SlotLayout { SlotLayout::PerSlotLent }
+            fn select_slot(&mut self, slot: usize) -> Result<(), String> { self.active = slot; Ok(()) }
+            fn reset_slot(&mut self, slot: usize) { self.slots[slot].reset(); }
+            fn admission_check(&mut self, _active: &[usize], _kept: &[usize], _protected: Option<usize>, expected_new: usize) -> AdmissionState {
+                self.last_expected_new = expected_new;
+                AdmissionState {
+                    effective_parallel: if expected_new > 20 { 1 } else { 2 },
+                    pressure: if expected_new > 20 { "vram_experts" } else { "none" },
+                    evict_kept_slot: None,
+                }
+            }
+        }
+        let files: &'static Pinned = Box::leak(Box::new(Pinned::empty_for_tests()));
+        let mut sess = Session::new(Placed {
+            engines: AdmissionSpyToy {
+                slots: vec![Toy { vocabulary: 8, rows: 1, ..Toy::default() }, Toy { vocabulary: 8, rows: 1, ..Toy::default() }],
+                active: 0,
+                last_expected_new: 0,
+            },
+            files,
+            vocabulary: 8,
+            layers: 1,
+            experts: 1,
+            context: 64,
+            batch: 4,
+            end: Vec::new(),
+            turn_start: None,
+            root_end: Vec::new(),
+            card: Sampling::GREEDY,
+            placement: Value::Null,
+            state_bytes: 0,
+            load_seconds: Vec::new(),
+        });
+        let prompt: Vec<u32> = (0..16).map(|i| (i % 7) as u32 + 1).collect();
+        let slot = sess.acquire_slot(&prompt).unwrap().unwrap();
+        let mut task = sess.start_task_on_slot(slot, &prompt, 4, &Sampling::GREEDY, 1, &mut |_, _| {}).unwrap();
+        // After 1 pass (4 of 16 tokens fed), 12 prefill tokens are still pending on slot 0 (P1-1).
+        let y = task.step(&mut sess, StepBudget::Slice { prefill_passes: 1, decode_tokens: 1 }, &|| false, &mut |_, _| {}, &mut |_| {}, None).unwrap();
+        assert_eq!(y, StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+        let adm = sess.enforce_admission(10);
+        assert_eq!(sess.engines.last_expected_new, 22, "10 incoming + 12 remaining prefill = 22");
+        assert_eq!(adm.effective_parallel, 1);
+        assert_eq!(adm.pressure, "vram_experts");
+        // After releasing the slot, planned_tokens clears back to 0.
+        sess.finish_slot(slot, false).unwrap();
+        let adm_idle = sess.enforce_admission(10);
+        assert_eq!(sess.engines.last_expected_new, 10);
+        assert_eq!(adm_idle.effective_parallel, 2);
     }
 }
