@@ -1034,6 +1034,197 @@ __global__ void __launch_bounds__(256) dflash2_sliding_attention_kernel(
     }
 }
 
+constexpr size_t dflash2_attn_splits = 4;
+static_assert(dflash2_attn_splits * dflash2_block_max * dflash2_q_heads * (dflash2_head_dim + 2) <=
+                  dflash2_block_max * 3 * dflash2_inter,
+              "DFlash2 Split-K=4 attention partials must fit inside idle gate_up + mlp_prod scratch");
+
+// Split-K=4 Pass 1: divides the 2048-position sliding KV ring across 4 Z-blocks (32 warps total per query quad),
+// giving 128 blocks on TP=2 (256 on TP=1) to saturate every CU/SM. Split 0 also processes the <= 8 ephemeral
+// noise-block K/V rows. Writes unnormalized (O_part, m_part, l_part) into idle gate_up+mlp_prod scratch.
+__global__ void __launch_bounds__(256) dflash2_sliding_attention_splitk_kernel(
+    const float* qkv, size_t qkv_stride, const __half* k_ring, const __half* v_ring,
+    const uint64_t* params, size_t steps,
+    float* sp_o, float* sp_m, float* sp_l,
+    size_t q_heads = dflash2_q_heads, size_t kv_heads = dflash2_kv_heads, bool causal = false) { SD_KERNEL_ACQUIRE;
+    const size_t q_dim = q_heads * dflash2_head_dim;
+    const size_t kv_dim = kv_heads * dflash2_head_dim;
+    const size_t start_pos = size_t(params[0]);
+    const size_t ring_begin = size_t(params[1]);
+    const size_t ring_end = size_t(params[2]);
+    const size_t q_per_kv = q_heads / kv_heads;
+    const size_t pairs = q_per_kv / 2;
+    const size_t kv_head = blockIdx.x / pairs;
+    const size_t q_pair = blockIdx.x % pairs;
+    const size_t q_head0 = kv_head * q_per_kv + q_pair * 2;
+    const size_t row0 = size_t(blockIdx.y) * 2;
+    const size_t row1 = row0 + 1 < steps ? row0 + 1 : steps - 1;
+    const size_t q_pos0 = start_pos + row0;
+    const size_t q_pos1 = start_pos + row1;
+    const unsigned split = blockIdx.z;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned d0 = lane * 4;
+    const float* q_base0 = qkv + row0 * qkv_stride + q_head0 * dflash2_head_dim + d0;
+    const float* q_base1 = qkv + row1 * qkv_stride + q_head0 * dflash2_head_dim + d0;
+    float4 qv[4];
+    qv[0] = *reinterpret_cast<const float4*>(q_base0);
+    qv[1] = *reinterpret_cast<const float4*>(q_base0 + dflash2_head_dim);
+    qv[2] = *reinterpret_cast<const float4*>(q_base1);
+    qv[3] = *reinterpret_cast<const float4*>(q_base1 + dflash2_head_dim);
+    const float scale = 0.08838834764831845f; // 1 / sqrt(128)
+    const size_t min_k0 = q_pos0 >= dflash2_window ? q_pos0 - dflash2_window + 1 : 0;
+    const size_t min_k1 = q_pos1 >= dflash2_window ? q_pos1 - dflash2_window + 1 : 0;
+    const size_t max_k0 = causal ? q_pos0 + 1 : q_pos0 + dflash2_window;
+    const size_t max_k1 = causal ? q_pos1 + 1 : q_pos1 + dflash2_window;
+    const size_t valid_begin = ring_begin > min_k0 ? ring_begin : min_k0;
+    const size_t valid_end = ring_end < max_k1 ? ring_end : max_k1;
+    const size_t ctx_count = valid_end > valid_begin ? valid_end - valid_begin : 0;
+
+    float m[4], l[4], o0[4], o1[4], o2[4], o3[4];
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        m[q] = -INFINITY; l[q] = 0.0f;
+        o0[q] = 0.0f; o1[q] = 0.0f; o2[q] = 0.0f; o3[q] = 0.0f;
+    }
+
+    const size_t head_off = kv_head * dflash2_head_dim + d0;
+    for (size_t idx = size_t(split) * 8 + warp; idx < ctx_count; idx += dflash2_attn_splits * 8) {
+        const size_t k_pos = valid_begin + idx;
+        const size_t slot = k_pos & (dflash2_window - 1);
+        const size_t off = slot * kv_dim + head_off;
+        const uint2 kh = *reinterpret_cast<const uint2*>(k_ring + off);
+        const uint2 vh = *reinterpret_cast<const uint2*>(v_ring + off);
+        __half2 kh0, kh1, vh0, vh1;
+        memcpy(&kh0, &kh.x, 4); memcpy(&kh1, &kh.y, 4);
+        memcpy(&vh0, &vh.x, 4); memcpy(&vh1, &vh.y, 4);
+        const float k0 = __low2float(kh0), k1 = __high2float(kh0), k2 = __low2float(kh1), k3 = __high2float(kh1);
+        const float v0 = __low2float(vh0), v1 = __high2float(vh0), v2 = __low2float(vh1), v3 = __high2float(vh1);
+        float d_acc[4];
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            d_acc[q] = fmaf(qv[q].x, k0, fmaf(qv[q].y, k1, fmaf(qv[q].z, k2, qv[q].w * k3)));
+        }
+        #pragma unroll
+        for (unsigned offset = 16; offset; offset /= 2) {
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) d_acc[q] += __shfl_xor(d_acc[q], offset, 32);
+        }
+        if (k_pos >= min_k0 && k_pos < max_k0) {
+            dflash2_attn_accum(d_acc[0] * scale, v0, v1, v2, v3, m[0], l[0], o0[0], o1[0], o2[0], o3[0]);
+            dflash2_attn_accum(d_acc[1] * scale, v0, v1, v2, v3, m[1], l[1], o0[1], o1[1], o2[1], o3[1]);
+        }
+        if (k_pos >= min_k1 && k_pos < max_k1) {
+            dflash2_attn_accum(d_acc[2] * scale, v0, v1, v2, v3, m[2], l[2], o0[2], o1[2], o2[2], o3[2]);
+            dflash2_attn_accum(d_acc[3] * scale, v0, v1, v2, v3, m[3], l[3], o0[3], o1[3], o2[3], o3[3]);
+        }
+    }
+
+    if (split == 0) {
+        const size_t noise_end = causal ? row1 + 1 : steps;
+        for (size_t n_row = warp; n_row < noise_end; n_row += 8) {
+            const float* base = qkv + n_row * qkv_stride + q_dim + head_off;
+            const float4 kv = *reinterpret_cast<const float4*>(base);
+            const float4 vv = *reinterpret_cast<const float4*>(base + kv_dim);
+            float d_acc[4];
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                d_acc[q] = fmaf(qv[q].x, kv.x, fmaf(qv[q].y, kv.y, fmaf(qv[q].z, kv.z, qv[q].w * kv.w)));
+            }
+            #pragma unroll
+            for (unsigned offset = 16; offset; offset /= 2) {
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) d_acc[q] += __shfl_xor(d_acc[q], offset, 32);
+            }
+            if (!causal || n_row <= row0) {
+                dflash2_attn_accum(d_acc[0] * scale, vv.x, vv.y, vv.z, vv.w, m[0], l[0], o0[0], o1[0], o2[0], o3[0]);
+                dflash2_attn_accum(d_acc[1] * scale, vv.x, vv.y, vv.z, vv.w, m[1], l[1], o0[1], o1[1], o2[1], o3[1]);
+            }
+            if (!causal || n_row <= row1) {
+                dflash2_attn_accum(d_acc[2] * scale, vv.x, vv.y, vv.z, vv.w, m[2], l[2], o0[2], o1[2], o2[2], o3[2]);
+                dflash2_attn_accum(d_acc[3] * scale, vv.x, vv.y, vv.z, vv.w, m[3], l[3], o0[3], o1[3], o2[3], o3[3]);
+            }
+        }
+    }
+
+    __shared__ float sm[8];
+    __shared__ float sl[8];
+    __shared__ float so[8][128];
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const size_t q_row = (q < 2) ? row0 : (row0 + 1);
+        const size_t q_head = q_head0 + size_t(q & 1);
+        if (q_row < steps) {
+            if (lane == 0) { sm[warp] = m[q]; sl[warp] = l[q]; }
+            so[warp][d0 + 0] = o0[q];
+            so[warp][d0 + 1] = o1[q];
+            so[warp][d0 + 2] = o2[q];
+            so[warp][d0 + 3] = o3[q];
+            __syncthreads();
+            if (threadIdx.x < 128) {
+                const unsigned dim = threadIdx.x;
+                float m_all = -INFINITY;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) m_all = fmaxf(m_all, sm[w]);
+                float l_all = 0.0f, acc = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    if (sm[w] != -INFINITY) {
+                        const float sw = __expf(sm[w] - m_all);
+                        l_all = fmaf(sl[w], sw, l_all);
+                        acc = fmaf(so[w][dim], sw, acc);
+                    }
+                }
+                const size_t dst = (size_t(split) * steps + q_row) * q_heads + q_head;
+                sp_o[dst * dflash2_head_dim + dim] = acc;
+                if (dim == 0) {
+                    sp_m[dst] = m_all;
+                    sp_l[dst] = l_all;
+                }
+            }
+            if (q < 3) __syncthreads();
+        }
+    }
+}
+
+// Split-K=4 Pass 2: merges the 4 split partials per (q_row, q_head) and optionally quantizes directly into Q8_0 staging.
+// Grid: dim3(q_heads, steps), Block: 128 (4 warps of 32 lanes = 1 thread per head dim).
+__global__ void __launch_bounds__(128) dflash2_sliding_attention_reduce_kernel(
+    const float* sp_o, const float* sp_m, const float* sp_l,
+    size_t steps, size_t q_heads, float* out,
+    uint32_t* q8_xq = nullptr, float* q8_xd = nullptr) { SD_KERNEL_ACQUIRE;
+    const size_t q_head = blockIdx.x;
+    const size_t q_row = blockIdx.y;
+    const unsigned dim = threadIdx.x;
+    const size_t q_dim = q_heads * dflash2_head_dim;
+    const size_t stride = steps * q_heads;
+    const size_t base = q_row * q_heads + q_head;
+    float mk[dflash2_attn_splits], lk[dflash2_attn_splits];
+    float m_all = -INFINITY;
+    #pragma unroll
+    for (size_t s = 0; s < dflash2_attn_splits; ++s) {
+        const size_t slot = s * stride + base;
+        mk[s] = sp_m[slot];
+        lk[s] = sp_l[slot];
+        m_all = fmaxf(m_all, mk[s]);
+    }
+    float l_all = 0.0f, acc = 0.0f;
+    #pragma unroll
+    for (size_t s = 0; s < dflash2_attn_splits; ++s) {
+        if (mk[s] != -INFINITY) {
+            const float sw = __expf(mk[s] - m_all);
+            l_all = fmaf(lk[s], sw, l_all);
+            acc = fmaf(sp_o[(s * stride + base) * dflash2_head_dim + dim], sw, acc);
+        }
+    }
+    const float out_val = l_all > 0.0f ? acc / l_all : 0.0f;
+    if (out) out[base * dflash2_head_dim + dim] = out_val;
+    if (q8_xq) {
+        dflash2_warp_store_q8(out_val, dim & 31u, q_row, q_head * 4 + (dim >> 5),
+                              steps, q_dim / 32, q8_xq, q8_xd);
+    }
+}
+
 __global__ void __launch_bounds__(256) dflash2_swiglu_kernel(
     const float* gate_up, size_t steps, float* out,
     uint32_t* q8_xq = nullptr, float* q8_xd = nullptr,
@@ -1366,10 +1557,24 @@ void dflash2_draft(Device& d, size_t start_pos, size_t block_size, const float* 
 
             const bool q8_o = d.q8_wide && ly.o_proj.kind == 8;
             const size_t layer_off = l * dflash2_window * kv_dim;
-            dflash2_sliding_attention_kernel<<<dim3(unsigned(q_heads / 2), unsigned((block_size + 1) / 2)), 256, 0, d.stream>>>(
-                qkv, qkv_stride, s.k_ring + layer_off, s.v_ring + layer_off,
-                params, block_size, q8_o ? nullptr : attn_out,
-                q8_o ? q8_xq : nullptr, q8_o ? q8_xd : nullptr, q_heads, kv_heads, sh.causal);
+            const size_t sp_stride = dflash2_attn_splits * block_size * q_heads;
+            const size_t sp_floats = sp_stride * (dflash2_head_dim + 2);
+            if (sp_floats <= dflash2_block_max * 3 * dflash2_inter) {
+                float* sp_o = gate_up;
+                float* sp_m = sp_o + sp_stride * dflash2_head_dim;
+                float* sp_l = sp_m + sp_stride;
+                dflash2_sliding_attention_splitk_kernel<<<dim3(unsigned(q_heads / 2), unsigned((block_size + 1) / 2), unsigned(dflash2_attn_splits)), 256, 0, d.stream>>>(
+                    qkv, qkv_stride, s.k_ring + layer_off, s.v_ring + layer_off,
+                    params, block_size, sp_o, sp_m, sp_l, q_heads, kv_heads, sh.causal);
+                dflash2_sliding_attention_reduce_kernel<<<dim3(unsigned(q_heads), unsigned(block_size)), 128, 0, d.stream>>>(
+                    sp_o, sp_m, sp_l, block_size, q_heads,
+                    q8_o ? nullptr : attn_out, q8_o ? q8_xq : nullptr, q8_o ? q8_xd : nullptr);
+            } else {
+                dflash2_sliding_attention_kernel<<<dim3(unsigned(q_heads / 2), unsigned((block_size + 1) / 2)), 256, 0, d.stream>>>(
+                    qkv, qkv_stride, s.k_ring + layer_off, s.v_ring + layer_off,
+                    params, block_size, q8_o ? nullptr : attn_out,
+                    q8_o ? q8_xq : nullptr, q8_o ? q8_xd : nullptr, q_heads, kv_heads, sh.causal);
+            }
 
             dflash2_project(d, &ly.o_proj, 1, attn_out, branch_out, block_size, q_dim, width, q8_xq, q8_xd, q8_o);
 #if defined(__HIPCC__)
@@ -1512,6 +1717,7 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
         throw std::runtime_error("DFlash2 split head exceeds scratch capacity");
 
     const bool tp2_local = d.dflash2->parts == 2 && peer->dflash2 && peer->dflash2->parts == 2;
+    const bool sums = tp2_local && d.sums.peer == peer && peer->sums.peer == &d;
     if (!tp2_local) peer_send(d, hidden, rows, width, width, 0);
     flush_launches(d);
     float* received = peer_partials(d.link);
@@ -1534,7 +1740,7 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
         gemv(h, &low, 1, mixed_rows, h.output, rows, width, low_rows);
         row_top(h, h.output, rows, low_rows, low_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked);
         peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, ranked, 1, rows * 2 * top_count, 0);
-        peer_signal_peer(h);
+        peer_signal_peer(h, sums);
         check(hipGetLastError());
         flush_launches(h);
     });
@@ -1546,7 +1752,7 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
     float* ranked = d.input;
     float* merged = ranked + head_top_floats;
     row_top(d, d.output, rows, own_rows, own_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked);
-    peer_receive(d);
+    peer_receive(d, sums);
     head_top_merge<<<unsigned(rows), 32, 0, d.stream>>>(
         ranked, received + 64, uint32_t(rows_of.first), uint32_t(high_rows), rows_of.extra_tokens, top_count, merged);
     check(hipGetLastError());
@@ -1570,8 +1776,16 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
         std::memcpy(counters[1], peer_counters, 32);
     });
     peer->io_used = 0;
-    peer_counters_check(d, counters);
-    if (tp2_local) qwen_sums_settle(d);
+    const bool check_sums = (sums && (counters[0][peer_partial_counters + 3] || counters[1][peer_partial_counters + 3])) ||
+                            (tp2_local && !sums);
+    if (check_sums) {
+        std::exception_ptr sums_err;
+        try { qwen_sums_settle(d); } catch (...) { sums_err = std::current_exception(); }
+        peer_counters_check(d, counters);
+        if (sums_err) std::rethrow_exception(sums_err);
+    } else {
+        peer_counters_check(d, counters);
+    }
 }
 
 void dflash2_copy_tap(Device& dst, Device& src, int prefill, size_t dst_row, size_t src_row, size_t rows, uint32_t slot_mask) {

@@ -41,8 +41,7 @@ __global__ void peer_wait(uint32_t* counters, uint32_t* flag, uint64_t timeout) 
     }
     __threadfence_system();
 }
-#if defined(__HIPCC__)
-// peer_signal and peer_wait of a head whose devices also add part sums (qwen_parts.hpp, two RDNA4 GPUs): the device's sums' state
+// peer_signal and peer_wait of a head whose devices also add part sums (qwen_parts.hpp): the device's sums' state
 // (SumLink) is given, and its failed wait (word 2) goes into the channel's spare counter (word 3) for the host to read with the
 // counters, in the launch the head makes anyway.
 __global__ void peer_signal_sums(uint32_t* counters, uint32_t* peer_flag, const uint32_t* sums) {
@@ -61,11 +60,14 @@ __global__ void peer_wait_sums(uint32_t* counters, uint32_t* flag, uint64_t time
     const uint64_t start = peer_clock();
     while (int32_t(peer_load(flag) - expected) < 0) {
         if (peer_clock() - start > timeout) { counters[2] = expected; break; }
+#if defined(__HIPCC__)
         __builtin_amdgcn_s_sleep(1);
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+        __nanosleep(64);
+#endif
     }
     __threadfence_system();
 }
-#endif
 
 
 
@@ -118,28 +120,20 @@ void peer_send_rows(Device& d, const float* rows, size_t count, size_t width, si
 // The helper's partial sums are in the owner's inbox (second channel).
 // `sums` (a device that also adds part sums): their failed wait rides in the channel's spare counter (peer_signal_sums).
 void peer_signal_peer(Device& d, bool sums) {
-#if defined(__HIPCC__)
-    if (sums) {
+    if (sums && d.sums.state) {
         peer_signal_sums<<<1, 32, 0, d.stream>>>(d.link.counters + peer_partial_counters, d.link.peer_flag + peer_partial_flag, d.sums.state);
         return;
     }
-#else
-    (void)sums;
-#endif
     peer_signal<<<1, 32, 0, d.stream>>>(d.link.counters + peer_partial_counters, d.link.peer_flag + peer_partial_flag);
 }
 // The helper waits for the owner's rows; the owner for the helper's partial sums.
 void peer_receive_rows(Device& d) { peer_wait<<<1, 32, 0, d.stream>>>(d.link.counters, d.link.flag, d.await_timeout); }
 void peer_receive(Device& d, bool sums) {
-#if defined(__HIPCC__)
-    if (sums) {
+    if (sums && d.sums.state) {
         peer_wait_sums<<<1, 32, 0, d.stream>>>(d.link.counters + peer_partial_counters, d.link.flag + peer_partial_flag, d.await_timeout,
                                                d.sums.state);
         return;
     }
-#else
-    (void)sums;
-#endif
     peer_wait<<<1, 32, 0, d.stream>>>(d.link.counters + peer_partial_counters, d.link.flag + peer_partial_flag,
                                       d.await_timeout);
 }
