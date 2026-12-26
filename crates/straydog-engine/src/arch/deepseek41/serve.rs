@@ -15,7 +15,7 @@ use serde_json::json;
 use super::drafter::{self, Drafter, Policy, Rings, SessionPolicy, MAX_SLOTS};
 use super::dspark::Dspark;
 use super::engine::{divided, forward_split, full_snapshot_bytes, pass_row_bytes, score_bytes, verify_split, work_fixed_bytes, Engine, Settings as EngineSettings, Snapshot,
-                    ATTENTION_ROWS, EXPANSIONS, OWN_ROWS, TAP_LAYERS, TAP_ROWS, VERIFY_ROWS};
+                    ATTENTION_ROWS, DECODE_SCRATCH, EXPANSIONS, HALF_ROWS, OWN_ROWS, ROWS_LEAST, TAP_LAYERS, TAP_ROWS, VERIFY_ROWS};
 use super::Hparams;
 use crate::arch::checkpoints::{checkpoint_gib_env, CheckpointSlots};
 pub use crate::arch::checkpoints::{checkpoint_slots, CHECKPOINTS, CHECKPOINT_BYTES};
@@ -110,6 +110,9 @@ pub(crate) struct Ds41GroupPlanInput {
     pub vram: u64,
     pub parts: usize,
     pub fixed_without_state: u64,
+    /// Non-KV prefill buffers (`arena`, `expansions`, `scratch` tail, `row_regions`) that `Shard::new`
+    /// lends to `DeviceExperts` during decode (included in `eff`, excluded from conservative `own`).
+    pub static_lent_bytes: u64,
     pub staging_bytes: u64,
     pub ring_per_slot: u64,
     pub lent_per_slot: u64,
@@ -144,11 +147,15 @@ pub(crate) fn plan_ds41_parallel(mode: ParallelMode, groups: &[Ds41GroupPlanInpu
             let free = g.vram.checked_sub(fixed)?;
             let max_total = g.routed_layers.saturating_mul(g.active_experts);
             let own = ((free / g.slot_bytes_per_dev.max(1)) as usize).min(max_total) / g.parts.max(1) * g.parts.max(1);
-            // Lent slots come from the unloaded tail of all N slots' full-length KV buffers.
+            // Lent slots during decode come from static prefill buffers (arena/expansions/scratch tail/row_regions)
+            // plus the unloaded tail of all N slots' full-length KV buffers.
+            let static_lent = ((g.static_lent_bytes / g.slot_bytes_per_dev.max(1)) as usize)
+                / g.parts.max(1)
+                * g.parts.max(1);
             let lent = (((n as u64).saturating_mul(g.lent_per_slot) / g.slot_bytes_per_dev.max(1)) as usize)
                 / g.parts.max(1)
                 * g.parts.max(1);
-            let eff = own.saturating_add(lent).min(max_total);
+            let eff = own.saturating_add(static_lent).saturating_add(lent).min(max_total);
             let ratio = if max_total > 0 {
                 (eff.saturating_add(g.planned_host_slots) as f64) / (max_total as f64)
             } else {
@@ -1704,6 +1711,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
     let budget = |devices: &[usize]| devices.iter()
         .map(|device| settings.vram_bytes[settings.devices.iter().position(|other| other == device).unwrap()]).min().unwrap_or(0);
     let mut group_fixed_no_state = Vec::with_capacity(groups.len());
+    let mut group_static_lent = Vec::with_capacity(groups.len());
     let mut group_state_parts = Vec::with_capacity(groups.len());
     for (index, group) in groups.iter().enumerate() {
         let (devices, range) = group;
@@ -1713,10 +1721,29 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
         let resident: u64 = range.clone().map(|layer| whole[layer] + parted[layer].div_ceil(parts)).sum::<u64>() + head;
         let has_vision = index == 0 && files.tensor_shape("vision.patch_embed.proj.weight").is_ok();
         let arena_min = if has_vision { super::engine::VISION_ARENA_MIN } else { 0 };
-        let rows = ((batch + OWN_ROWS.min(batch)) as u64 * pass_row_bytes(&hp, devices.len(), range.clone())).max(arena_min);
+        let own_rows = OWN_ROWS.min(batch);
+        let per_row = pass_row_bytes(&hp, devices.len(), range.clone());
+        let rows = ((batch + own_rows) as u64 * per_row).max(arena_min);
+        let arena_lent = (if batch > own_rows { batch as u64 * per_row } else { 0 }).max(arena_min);
         let expansions = if settings.half_gemm { EXPANSIONS } else { 0 };
-        let scores = score_bytes(batch.min(ATTENTION_ROWS), settings.context);
-        let work_fixed = work_fixed_bytes(&hp, batch.min(ATTENTION_ROWS), devices.len(), range.end == layers);
+        let expansions_lent = if settings.half_gemm && batch >= HALF_ROWS { EXPANSIONS } else { 0 };
+        let scratch_lent = SCRATCH.saturating_sub(DECODE_SCRATCH);
+        let attn_b = batch.min(ATTENTION_ROWS);
+        let scores = score_bytes(attn_b, settings.context);
+        let row_buffers = [
+            scores,
+            (attn_b * hp.heads * hp.head_dim * 4) as u64,
+            (attn_b * hp.heads * hp.head_dim * 4) as u64,
+            (attn_b * (hp.hc + 1) * hp.width * 4) as u64,
+            (attn_b * hp.out_groups * hp.out_rank * 4) as u64,
+            (attn_b * hp.index_heads * hp.index_dim * 4) as u64,
+        ];
+        let row_lent: u64 = row_buffers.into_iter().filter(|&b| b >= ROWS_LEAST).sum();
+        let static_lent = arena_lent
+            .saturating_add(expansions_lent)
+            .saturating_add(scratch_lent)
+            .saturating_add(row_lent);
+        let work_fixed = work_fixed_bytes(&hp, attn_b, devices.len(), range.end == layers);
         let (ring_per_slot, lent_per_slot, staging, kv_per_tok) = state_parts(range);
         let state_n1 = ring_per_slot + lent_per_slot + staging;
         let fixed_base_no_state = resident + rows + work_fixed + scores + SCRATCH + expansions + RESERVE;
@@ -1748,6 +1775,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
             return Err(format!("DeepSeek-V4.1 layers {range:?} need more than {:.1} GiB of VRAM on GPU {devices:?}", vram as f64 / (1u64 << 30) as f64));
         }
         group_fixed_no_state.push(fixed_base_no_state + dspark_cost);
+        group_static_lent.push(static_lent);
         group_state_parts.push((ring_per_slot, lent_per_slot, staging, kv_per_tok));
     }
     // Estimate N=1 in-VRAM experts and host tier so `plan_ds41_parallel` has exact planned host slots.
@@ -1783,6 +1811,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
                 vram: budget(devices),
                 parts: devices.len(),
                 fixed_without_state: group_fixed_no_state[i],
+                static_lent_bytes: group_static_lent[i],
                 staging_bytes: staging,
                 ring_per_slot: ring_s,
                 lent_per_slot: lent_s,
@@ -2100,32 +2129,35 @@ mod tests {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
         // Representative 2x R9700 (30 GiB/GPU) + 125 GiB RAM with Keep320 (40 routed layers * 320 = 12,800 experts):
-        // ~17 GiB fixed_without_state, 32 MiB ring/slot, 850 MiB lent KV/slot, 4.5 MiB slot_bytes_per_dev.
+        // ~23.5 GiB fixed_without_state (of which ~12.3 GiB is arena/expansions/scratch/row buffers lent during decode),
+        // 346 MiB ring/slot, 850 MiB lent KV/slot, ~4.87 MiB slot_bytes_per_dev -> ~4,640 N=1 decode slots.
         let r9700_125g = Ds41GroupPlanInput {
             vram: 30 * GIB,
             parts: 2,
-            fixed_without_state: 17 * GIB,
-            staging_bytes: 2 * MIB,
-            ring_per_slot: 32 * MIB,
+            fixed_without_state: 23 * GIB + 512 * MIB,
+            static_lent_bytes: 12 * GIB + 300 * MIB,
+            staging_bytes: 10 * MIB,
+            ring_per_slot: 346 * MIB,
             lent_per_slot: 850 * MIB,
-            slot_bytes_per_dev: (9 * MIB) / 2,
+            slot_bytes_per_dev: 5_100_000,
             routed_layers: 40,
             active_experts: 320,
             min_own_slots: VERIFY_ROWS * 8,
-            planned_host_slots: 10_000, // ~90 GiB host tier -> residency_ratio >= 0.99
+            planned_host_slots: 10_000, // ~100 GiB host tier -> residency_ratio >= 0.99
         };
         // Single mode stays strictly N=1 / Single.
         let s = plan_ds41_parallel(ParallelMode::Single, &[r9700_125g]).unwrap();
         assert_eq!((s.state_slots, s.layout), (1, SlotLayout::Single));
 
-        // Auto on ample 2xR9700 + 125 GiB selects N=2 PerSlotLent with <= 2% slot delta.
+        // Auto on ample 2xR9700 + 125 GiB selects N=2 PerSlotLent (346 MiB ring is ~1.5% <= 2% of ~4,600 decode slots),
+        // and does not over-allocate N=3 (2 * 346 MiB > 2%).
         let a = plan_ds41_parallel(ParallelMode::Auto, &[r9700_125g]).unwrap();
         assert_eq!((a.state_slots, a.layout), (2, SlotLayout::PerSlotLent));
         assert!(a.warning.is_none());
 
-        // Low host RAM (--expert-ram 40 -> ~4,400 host slots -> residency_ratio ~0.58 < 0.95):
+        // Low host RAM (--expert-ram 40 -> ~4,200 host slots -> residency_ratio ~0.68 < 0.95):
         // Auto must automatically fall back to Single (N=1) without degrading single-request performance!
-        let low_ram = Ds41GroupPlanInput { planned_host_slots: 4_400, ..r9700_125g };
+        let low_ram = Ds41GroupPlanInput { planned_host_slots: 4_200, ..r9700_125g };
         let a_low = plan_ds41_parallel(ParallelMode::Auto, &[low_ram]).unwrap();
         assert_eq!((a_low.state_slots, a_low.layout), (1, SlotLayout::Single));
 
@@ -2135,7 +2167,7 @@ mod tests {
         assert!(f_low.warning.is_some());
 
         // Tight VRAM where 2nd slot would drop own_slots below min_own_slots clamps to Single.
-        let tight_vram = Ds41GroupPlanInput { vram: 18 * GIB + 300 * MIB, ..r9700_125g };
+        let tight_vram = Ds41GroupPlanInput { vram: 25 * GIB, ..r9700_125g };
         let a_tight = plan_ds41_parallel(ParallelMode::Auto, &[tight_vram]).unwrap();
         assert_eq!((a_tight.state_slots, a_tight.layout), (1, SlotLayout::Single));
     }

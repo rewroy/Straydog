@@ -427,7 +427,7 @@ pub fn load(matches: &ArgMatches, config: Option<&Path>) -> Result<(Options, Sou
     let options = merge!(model, model_name, provider, quant, engram, expert_floor, expert_keep, model_draft, model_vision, lora, lora_scaled, draft_max, ctx_size, batch_size, gpu, split_mode, vram,
                          state_ram, row_cache, gemm, gemm_min_batch, host, port, api_key, api_key_file, alias, temp, top_k,
                          top_p, min_p, presence_penalty, seed, reasoning_effort, startup_timeout, log_file, verbose,
-                         data_dir, expert_ram, prefix_cache, no_prefix_cache, keep_conversation, stop_on_stdin);
+                         data_dir, expert_ram, prefix_cache, no_prefix_cache, keep_conversation, stop_on_stdin, parallel);
     Ok((options, sources))
 }
 
@@ -1509,5 +1509,43 @@ stop_on_stdin = true
         assert_eq!(nemochonk_default_draft_max(Some("0"), max_d), 3);
         assert_eq!(nemochonk_default_draft_max(Some("6"), max_d), 3);
         assert_eq!(nemochonk_default_draft_max(Some("bad"), max_d), 3);
+    }
+
+    #[test]
+    fn parallel_option_survives_load_resolve_and_worker_args() {
+        use straydog_engine::arch::served::ParallelMode;
+        let model = bundle_directory(qwen("IQ3_XXS"));
+        let load_and_resolve = |args: &[&str], toml_body: Option<&str>| {
+            let mut all = vec!["-m", model.to_str().unwrap()];
+            all.extend_from_slice(args);
+            let matches = command().try_get_matches_from(all).unwrap();
+            let cfg_path = toml_body.map(|body| {
+                let p = model.join("parallel_test.toml");
+                std::fs::write(&p, body).unwrap();
+                p
+            });
+            let (options, sources) = load(&matches, cfg_path.as_deref()).unwrap();
+            let settings = resolve(options).unwrap();
+            let wargs = crate::runtime::worker_args(&settings);
+            (settings.parallel, sources, wargs)
+        };
+        let (p_default, _, w_default) = load_and_resolve(&[], None);
+        assert_eq!(p_default, ParallelMode::Single);
+        let idx = w_default.iter().position(|a| a == "--parallel").expect("worker_args must pass --parallel");
+        assert_eq!(w_default.get(idx + 1).and_then(|s| s.to_str()), Some("1"));
+
+        let (p_auto, src_auto, w_auto) = load_and_resolve(&["--parallel", "auto"], None);
+        assert_eq!(p_auto, ParallelMode::Auto);
+        assert!(src_auto.iter().any(|(k, s)| *k == "parallel" && s == "option --parallel"));
+        let idx = w_auto.iter().position(|a| a == "--parallel").expect("worker_args must pass --parallel");
+        assert_eq!(w_auto.get(idx + 1).and_then(|s| s.to_str()), Some("auto"));
+
+        let (p_fixed, _, w_fixed) = load_and_resolve(&["--parallel", "2"], None);
+        assert_eq!(p_fixed, ParallelMode::Fixed(2));
+        let idx = w_fixed.iter().position(|a| a == "--parallel").expect("worker_args must pass --parallel");
+        assert_eq!(w_fixed.get(idx + 1).and_then(|s| s.to_str()), Some("2"));
+
+        let (p_toml, _, _) = load_and_resolve(&[], Some("parallel = \"auto\"\n"));
+        assert_eq!(p_toml, ParallelMode::Auto);
     }
 }

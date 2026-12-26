@@ -274,7 +274,7 @@ impl RowRegion {
 const STATE_AHEAD: usize = 4096;
 const STATE_KEEP: usize = 16384;
 /// The least batch buffer worth lending to the expert store (about a slot).
-const ROWS_LEAST: u64 = 4 << 20;
+pub(super) const ROWS_LEAST: u64 = 4 << 20;
 
 /// A BF16 state buffer as the kernels take it: its address with bit 0 set (gpu/ops.hpp state_tag).
 fn state_tagged(buffer: &Buffer) -> M {
@@ -483,7 +483,7 @@ struct Shard {
 /// layer); the next layer starts over the ring.
 pub const EXPANSIONS: u64 = 512 << 20;
 /// Permanent decode/verify scratch kept unreclaimed (sparse attention for <= 6 rows needs < 8 MiB).
-pub(super) const DECODE_SCRATCH: u64 = 16 << 20;
+pub(crate) const DECODE_SCRATCH: u64 = 16 << 20;
 /// Scratch ceiling for short prompts (7..=OWN_ROWS), leaving the rest of the 512 MiB scratch lent.
 pub(super) const SHORT_PROMPT_SCRATCH: u64 = 80 << 20;
 /// Passes of a width before its layers' graphs start to be recorded, one layer a pass.
@@ -519,7 +519,7 @@ const GEMM_MIN_BATCH: u64 = 8;
 /// added 36 to 88 (two R9700, UD-IQ1_M, `--vram 30`): 12 tokens 358-403 ms, 20 tokens 534-562, 28 tokens 651-682, 32 tokens 728,
 /// against 233-324 ms for 36 to 88. At 8 the same requests take 144-155, 189-200, 201-237 and 252 ms, and a new conversation of 36
 /// tokens 328 ms where it took 401.
-const HALF_ROWS: usize = 8;
+pub(crate) const HALF_ROWS: usize = 8;
 /// A wave's group and tile lists for the grouped WMMA kernels (32 experts' groups and their 64-row
 /// tiles of up to a pass's routes take ~11 KB).
 const SLOT_TABLE_BYTES: u64 = 64 << 10;
