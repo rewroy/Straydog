@@ -1013,12 +1013,13 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                             && decode_ready_count >= 2
                             && active_tasks[idx].session_task.phase() == Some(StepPhase::Decode)
                         {
-                            let fatal_exit = step_batch_decode_tasks(
+                            let (fatal_exit, non_batched_count) = step_batch_decode_tasks(
                                 &mut served,
                                 &text,
                                 &model_output,
                                 &model_tracker,
                                 &mut active_tasks,
+                                idx,
                                 quantum,
                                 &queue,
                                 &mut deferred_jobs,
@@ -1030,11 +1031,16 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                             if fatal_exit {
                                 break;
                             }
-                            if !active_tasks.is_empty() {
-                                rr_cursor = (idx + 1) % active_tasks.len();
+                            // Non-batched tasks (e.g. Prefill) are placed at `active_tasks[0..non_batched_count]`
+                            // in cyclic round-robin order after `idx`, so resetting `rr_cursor = 0` gives exact
+                            // 1:1 prefill fairness regardless of how many decode slots ran in the wave (P1-5).
+                            rr_cursor = if !active_tasks.is_empty() && non_batched_count > 0 {
+                                0
+                            } else if !active_tasks.is_empty() {
+                                (idx + 1) % active_tasks.len()
                             } else {
-                                rr_cursor = 0;
-                            }
+                                0
+                            };
                             if active_tasks.is_empty() {
                                 if let Err(err) = served.model.set_hold_prefill_arena(false) {
                                     eprintln!("WARN Straydog: release prefill arena on idle failed: {err}");
@@ -2422,21 +2428,33 @@ fn step_batch_decode_tasks<E: Engines>(
     output: &Output,
     tracker: &JobTracker,
     active_tasks: &mut Vec<ActiveTask>,
+    start_idx: usize,
     quantum: usize,
     queue: &mpsc::Receiver<Job>,
     deferred_jobs: &mut VecDeque<Job>,
     rooming: &mut bool,
-) -> bool {
+) -> (bool, usize) {
+    let max_batch_slots = served.model.batch_max_total_rows();
     let mut batch_tasks: Vec<ActiveTask> = Vec::with_capacity(active_tasks.len());
     let mut other_tasks: Vec<ActiveTask> = Vec::new();
+    // Drain in cyclic order starting right after `start_idx` so non-batched tasks (e.g. Prefill)
+    // keep exact round-robin fairness when placed at the front of `active_tasks` after the wave (P1-5).
+    if !active_tasks.is_empty() {
+        let rot = (start_idx + 1) % active_tasks.len();
+        active_tasks.rotate_left(rot);
+    }
     for task in active_tasks.drain(..) {
-        if task.session_task.phase() == Some(StepPhase::Decode) && !task.combined_single {
+        if task.session_task.phase() == Some(StepPhase::Decode)
+            && !task.combined_single
+            && batch_tasks.len() < max_batch_slots
+        {
             batch_tasks.push(task);
         } else {
             other_tasks.push(task);
         }
     }
-    let start_counts: Vec<usize> = batch_tasks.iter().map(|t| t.generated).collect();
+    // Count tokens including any held in loop-guard `waiting` buffer so quantum cannot stall (P2-4).
+    let start_counts: Vec<usize> = batch_tasks.iter().map(|t| t.guarded.reply.len()).collect();
     let mut fatal_exit = false;
 
     while batch_tasks.len() >= 2 {
@@ -2744,17 +2762,33 @@ fn step_batch_decode_tasks<E: Engines>(
                             task.slot, task.guarded.sent
                         );
                         if task.guarded.reply.len() >= task.guarded.max_new {
-                            if let Ok(_) = finish_active_stream(&mut task, output) {
-                                let slot = task.slot;
-                                let id = task.id.clone();
-                                let mut done = build_active_done(served, task);
-                                let _ = served.model.finish_slot(slot, true);
-                                let adm = served.model.enforce_admission(0);
-                                done["pressure"] = adm.pressure.into();
-                                done["effective_parallel"] = adm.effective_parallel.into();
-                                tracker.finish(&id);
-                                output.send(&done);
-                                *rooming = true;
+                            match finish_active_stream(&mut task, output) {
+                                Ok(_) => {
+                                    let slot = task.slot;
+                                    let id = task.id.clone();
+                                    let mut done = build_active_done(served, task);
+                                    let _ = served.model.finish_slot(slot, true);
+                                    let adm = served.model.enforce_admission(0);
+                                    tracker.set_pressure_str(adm.pressure);
+                                    tracker.set_effective_parallel(adm.effective_parallel);
+                                    done["pressure"] = adm.pressure.into();
+                                    done["effective_parallel"] = adm.effective_parallel.into();
+                                    tracker.finish(&id);
+                                    output.send(&done);
+                                    *rooming = true;
+                                }
+                                Err(failure) => {
+                                    let slot = task.slot;
+                                    let id = task.id;
+                                    let is_fatal = failure.class == ErrorClass::EngineLost;
+                                    let _ = served.model.finish_slot(slot, false);
+                                    tracker.finish(&id);
+                                    output.send(&failure_event(&id, failure));
+                                    if is_fatal {
+                                        fatal_exit = true;
+                                    }
+                                    *rooming = true;
+                                }
                             }
                             continue;
                         }
@@ -2823,11 +2857,11 @@ fn step_batch_decode_tasks<E: Engines>(
             break;
         }
         // Run up to `quantum` tokens per batch wave so decode gets full E1-equivalent share even
-        // when another slot is in long prefill (P1-1).
+        // when another slot is in long prefill (P1-1, P2-4).
         let max_emitted_delta = batch_tasks
             .iter()
             .zip(&start_counts)
-            .map(|(t, &s0)| t.generated.saturating_sub(s0))
+            .map(|(t, &s0)| t.guarded.reply.len().saturating_sub(s0))
             .max()
             .unwrap_or(0);
         if max_emitted_delta >= quantum {
@@ -2835,9 +2869,10 @@ fn step_batch_decode_tasks<E: Engines>(
         }
     }
 
+    let other_count = other_tasks.len();
     active_tasks.extend(other_tasks);
     active_tasks.extend(batch_tasks);
-    fatal_exit
+    (fatal_exit, other_count)
 }
 
 fn accumulate_task_metrics(task: &mut ActiveTask, metrics: serde_json::Map<String, Value>) {

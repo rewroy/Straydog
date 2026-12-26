@@ -595,8 +595,10 @@ pub struct Engine<'a, T: Tensors> {
     combined_graph_warm: bool,
     combined_verify_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
     combined_verify_tree_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
-    /// Bounded E2 batched-forward graph warm table keyed with bit 63 set (P1-9).
-    e2_graphs: std::collections::HashMap<u64, bool>,
+    /// Bounded E2 batched-forward graph hit/capture table keyed with bit 63 set (P1-3, P1-9).
+    /// Values: `1..=2` = eager hit count, `u32::MAX` = captured on GPU.
+    e2_graphs: std::collections::HashMap<u64, u32>,
+    e2_graphs_captured: usize,
 }
 
 fn align256(n: u64) -> u64 {
@@ -1054,6 +1056,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             combined_verify_graph_warm: [false; MAX_VERIFY_ROWS + 1],
             combined_verify_tree_graph_warm: [false; MAX_VERIFY_ROWS + 1],
             e2_graphs: std::collections::HashMap::new(),
+            e2_graphs_captured: 0,
         })
     }
 
@@ -1964,7 +1967,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
         }
         if let Some(df) = self.dflash.as_mut() {
-            df.reset(0);
+            df.reset_slot(self.active_slot, 0);
         }
     }
 
@@ -2054,9 +2057,14 @@ impl<'a, T: Tensors> Engine<'a, T> {
             && self.settings.host_ffn_layers == 0
     }
 
-    /// Maximum total rows across all slots in one E2 batched pass (respects non-Q8-wide parity cap, P1-4).
+    /// Maximum total rows across all slots in one E2 batched pass (decoupled from `verify_rows()` so
+    /// plain / LoRA / small-draft configs still batch cleanly, and Q8-wide uses full 16 rows, P0-2 / P1-4).
     pub fn e2_max_total_rows(&self) -> usize {
-        self.verify_rows().min(MAX_VERIFY_ROWS)
+        if self.all_q8_wide_projections() {
+            MAX_VERIFY_ROWS
+        } else {
+            6usize.max(self.total_slots).min(MAX_VERIFY_ROWS)
+        }
     }
 
     /// Sequence position of explicit S1 `slot` without switching GPU state.
@@ -2178,24 +2186,21 @@ impl<'a, T: Tensors> Engine<'a, T> {
             total_rows
         };
 
-        let all_topk = inputs.iter().all(|i| i.top_k.is_some());
-        let topk_slices: Vec<crate::arch::common::BatchTopkSlice> = if all_topk {
-            inputs
-                .iter()
-                .zip(&specs)
-                .map(|(inp, &(_, row_off, r, _, _))| {
-                    let (k, temp) = inp.top_k.unwrap();
-                    crate::arch::common::BatchTopkSlice {
-                        row_off,
-                        rows: r,
-                        top_k: k,
-                        temperature: temp,
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // Collect Top-K slices ONLY for slots that requested Top-K; slots requesting full logits
+        // (e.g. constrained decoding) read only their own slice without disabling Top-K for peers (P1-7).
+        let mut topk_slices: Vec<crate::arch::common::BatchTopkSlice> = Vec::with_capacity(inputs.len());
+        let mut topk_slot_indices: Vec<usize> = Vec::with_capacity(inputs.len());
+        for (idx, (inp, &(_, row_off, r, _, _))) in inputs.iter().zip(&specs).enumerate() {
+            if let Some((k, temp)) = inp.top_k {
+                topk_slices.push(crate::arch::common::BatchTopkSlice {
+                    row_off,
+                    rows: r,
+                    top_k: k,
+                    temperature: temp,
+                });
+                topk_slot_indices.push(idx);
+            }
+        }
 
         // Run shared forward + readback with 1x inline PartLink void retry before committing any slot (P1-5).
         for attempt in 0..2 {
@@ -2210,60 +2215,65 @@ impl<'a, T: Tensors> Engine<'a, T> {
             self.last_used_part = use_part;
             self.last_used_link = multi && !use_part && self.linked && total_rows * self.hp.width <= link_cap;
 
-            // Bounded Graph capture keyed with bit 63 + per-slot geometry (max 4 shapes, P1-9).
-            const MAX_E2_GRAPHS: usize = 4;
+            // Bounded Graph capture keyed with bit 63 + per-slot geometry:
+            // 11 bits per slot (`slot: 5 bits [0..31]`, `rows: 5 bits [1..16]`, `is_tree: 1 bit`) * 4 = 44 bits,
+            // plus `specs.len(): 3 bits` at bit 44 (fits cleanly below bit 63; P2-2).
+            // Captures only steady-state shapes seen >= 2 times up to MAX_E2_GRAPHS = 8 (P1-3, P1-9).
+            const MAX_E2_GRAPHS: usize = 8;
             let graph_key = if specs.len() <= 4 && (self.shards.len() == 1 || self.linked || self.part_linked) {
                 let mut k = 1u64 << 63;
                 for (idx, &(slot, _, r, _, is_tree)) in specs.iter().enumerate() {
-                    let entry = ((slot as u64 & 0xF) << 5) | ((r as u64 & 0xF) << 1) | u64::from(is_tree);
-                    k |= entry << (idx * 10);
+                    let entry = ((slot as u64 & 0x1F) << 6) | ((r as u64 & 0x1F) << 1) | u64::from(is_tree);
+                    k |= entry << (idx * 11);
                 }
                 k |= (specs.len() as u64) << 44;
-                if self.e2_graphs.contains_key(&k) || self.e2_graphs.len() < MAX_E2_GRAPHS {
-                    Some(k)
-                } else {
-                    None
-                }
+                Some(k)
             } else {
                 None
             };
 
             if let Some(key) = graph_key {
-                let warm = self.e2_graphs.get(&key).copied().unwrap_or(false);
-                if !warm {
-                    self.run_body_batched(&specs, total_rows)?;
-                    self.e2_graphs.insert(key, true);
-                } else {
+                let state = self.e2_graphs.get(&key).copied().unwrap_or(0);
+                if state == u32::MAX {
                     let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
                     let replayed = Backend::graph_run_all(&mut gpus, key)?;
                     if !replayed {
-                        let mut begun = 0usize;
-                        let mut begin_err = None;
-                        for shard in &mut self.shards {
-                            match shard.gpu.graph_begin() {
-                                Ok(()) => begun += 1,
-                                Err(err) => {
-                                    begin_err = Some(err);
-                                    break;
-                                }
+                        self.run_body_batched(&specs, total_rows)?;
+                    }
+                } else if state >= 2 && self.e2_graphs_captured < MAX_E2_GRAPHS {
+                    let mut begun = 0usize;
+                    let mut begin_err = None;
+                    for shard in &mut self.shards {
+                        match shard.gpu.graph_begin() {
+                            Ok(()) => begun += 1,
+                            Err(err) => {
+                                begin_err = Some(err);
+                                break;
                             }
                         }
-                        if let Some(err) = begin_err {
-                            for shard in &mut self.shards[..begun] {
-                                let _ = shard.gpu.graph_end(key, false);
-                            }
-                            return Err(err);
+                    }
+                    if let Some(err) = begin_err {
+                        for shard in &mut self.shards[..begun] {
+                            let _ = shard.gpu.graph_end(key, false);
                         }
-                        let recorded = self.run_body_batched(&specs, total_rows);
-                        let keep = recorded.is_ok();
-                        for shard in &mut self.shards {
-                            shard.gpu.graph_end(key, keep)?;
-                        }
-                        recorded?;
-                        let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
-                        if !Backend::graph_run_all(&mut gpus, key)? {
-                            return Err("recorded Muse-Glimmer E2 graph went missing".into());
-                        }
+                        return Err(err);
+                    }
+                    let recorded = self.run_body_batched(&specs, total_rows);
+                    let keep = recorded.is_ok();
+                    for shard in &mut self.shards {
+                        shard.gpu.graph_end(key, keep)?;
+                    }
+                    recorded?;
+                    self.e2_graphs.insert(key, u32::MAX);
+                    self.e2_graphs_captured += 1;
+                    let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
+                    if !Backend::graph_run_all(&mut gpus, key)? {
+                        return Err("recorded Muse-Glimmer E2 graph went missing".into());
+                    }
+                } else {
+                    self.run_body_batched(&specs, total_rows)?;
+                    if self.e2_graphs.len() < 128 || self.e2_graphs.contains_key(&key) {
+                        self.e2_graphs.insert(key, state.saturating_add(1));
                     }
                 }
             } else {
@@ -2273,11 +2283,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
             self.logits_need_softcap = (self.hp.logit_scale - 1.0).abs() > 1e-7 || self.hp.final_logit_softcap > 0.0;
             self.logits_softcap_rows = total_rows;
 
-            if all_topk {
+            let check_part = self.shards.len() >= 2 && self.last_used_part;
+            let mut topk_results: Vec<Option<crate::arch::common::BatchTopkResult>> = (0..inputs.len()).map(|_| None).collect();
+            if !topk_slices.is_empty() {
                 if self.logits_need_softcap && self.hp.logit_scale <= 0.0 {
                     self.ensure_logits_softcapped()?;
                 }
-                let check_part = self.shards.len() >= 2 && self.last_used_part;
                 let softcap = self.logits_need_softcap.then_some(crate::arch::common::LogitSoftcap {
                     scale: self.hp.logit_scale,
                     softcap: self.hp.final_logit_softcap,
@@ -2310,26 +2321,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     }
                     return Err(err);
                 }
-                let outputs = specs
-                    .iter()
-                    .zip(batch_res)
-                    .map(|(&(slot, row_off, rows, pos0, _), res)| BatchSlotOutput {
-                        slot,
-                        row_off,
-                        rows,
-                        pos0,
-                        read: BatchSlotRead::TopK {
-                            rows: res.rows,
-                            totals: res.totals,
-                        },
-                    })
-                    .collect();
-                return Ok(outputs);
+                for (slot_idx, res) in topk_slot_indices.iter().copied().zip(batch_res) {
+                    topk_results[slot_idx] = Some(res);
+                }
             } else {
-                // Full-logit readback for all N rows: apply softcap to ALL N rows (P0-4) and check
-                // PartLink status via `topk_out` (never clobbering `work.logits`).
-                self.ensure_logits_softcapped()?;
-                if self.shards.len() >= 2 && self.last_used_part {
+                // No slot requested Top-K: verify PartLink/Link status before reading full logits.
+                if check_part {
                     let mut part_failed = false;
                     for shard in &mut self.shards {
                         if shard.gpu.part_failed()? {
@@ -2350,30 +2347,27 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     }
                     return Err(err);
                 }
-                let mut full_all = Vec::new();
-                let saved_part = self.last_used_part;
-                let saved_link = self.last_used_link;
-                self.last_used_part = false;
-                self.last_used_link = false;
-                let read_res = self.read_logits_into(total_rows, &mut full_all);
-                self.last_used_part = saved_part;
-                self.last_used_link = saved_link;
-                read_res?;
-                let vocab = self.hp.vocabulary;
-                let outputs = specs
-                    .iter()
-                    .map(|&(slot, row_off, rows, pos0, _)| BatchSlotOutput {
-                        slot,
-                        row_off,
-                        rows,
-                        pos0,
-                        read: BatchSlotRead::FullLogits(
-                            full_all[row_off * vocab..(row_off + rows) * vocab].to_vec(),
-                        ),
-                    })
-                    .collect();
-                return Ok(outputs);
             }
+
+            let mut outputs = Vec::with_capacity(specs.len());
+            for (idx, &(slot, row_off, rows, pos0, _)) in specs.iter().enumerate() {
+                let read = if let Some(res) = topk_results[idx].take() {
+                    BatchSlotRead::TopK {
+                        rows: res.rows,
+                        totals: res.totals,
+                    }
+                } else {
+                    BatchSlotRead::FullLogits(self.read_batch_logits_slice(row_off, rows)?)
+                };
+                outputs.push(BatchSlotOutput {
+                    slot,
+                    row_off,
+                    rows,
+                    pos0,
+                    read,
+                });
+            }
+            return Ok(outputs);
         }
         Err("Muse-Glimmer forward_batch retry exhausted".into())
     }

@@ -3844,7 +3844,8 @@ pub(crate) fn engine_failed(message: impl Into<String>, site: &str) -> Failure {
         && !message.ends_with(straydog_engine::gpu::HYBRID_WAIT_RECOVERED)
         && !message.ends_with(straydog_engine::rows::ROW_READ_REFUSED)
         && !message.ends_with(straydog_engine::model::IMAGE_REFUSED)
-        && !message.ends_with("exceeds the allocated context");
+        && !message.ends_with("exceeds the allocated context")
+        && !message.ends_with("constraint left no token to choose");
     let class = if fatal { ErrorClass::EngineLost } else { ErrorClass::SessionLost };
     Failure { message: format!("{site}: {message}"), class, fatal, kind: None }
 }

@@ -174,8 +174,10 @@ pub(super) struct DFlashDrafter {
     combined_single: bool,
     combined_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
     combined_ingest_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
-    /// Bounded E2 ingest graph warm table keyed by `(slot_tag, tap_off, keep)` when `tap_off > 0` (P0-2).
-    e2_ingest_graphs: std::collections::HashMap<u64, bool>,
+    /// Bounded E2 ingest graph hit/capture table keyed by `(slot_tag, tap_off, keep)` when `tap_off > 0` (P0-2, P1-3).
+    /// Values: `1..=2` = eager hit count, `u32::MAX` = captured on GPU.
+    e2_ingest_graphs: std::collections::HashMap<u64, u32>,
+    e2_ingest_captured: usize,
 }
 
 fn promote_dense_f16(gpu: &mut Backend, m: Dense) -> Result<Dense> {
@@ -344,6 +346,7 @@ impl DFlashDrafter {
             combined_graph_warm: [false; MAX_VERIFY_ROWS + 1],
             combined_ingest_graph_warm: [false; MAX_VERIFY_ROWS + 1],
             e2_ingest_graphs: std::collections::HashMap::new(),
+            e2_ingest_captured: 0,
         })
     }
 
@@ -396,6 +399,7 @@ impl DFlashDrafter {
             combined_graph_warm: [false; MAX_VERIFY_ROWS + 1],
             combined_ingest_graph_warm: [false; MAX_VERIFY_ROWS + 1],
             e2_ingest_graphs: std::collections::HashMap::new(),
+            e2_ingest_captured: 0,
         })
     }
 
@@ -919,44 +923,50 @@ impl DFlashDrafter {
             | (self.graph_slot_tag() << 40)
             | ((tap_off as u64) << 16)
             | (300u64 + keep as u64);
-        let can_graph = (!self.fc_split || shards.len() == 1 || linked || part_linked)
-            && (self.e2_ingest_graphs.contains_key(&key) || self.e2_ingest_graphs.len() < MAX_E2_INGEST_GRAPHS);
-        if can_graph {
-            let warm = self.e2_ingest_graphs.get(&key).copied().unwrap_or(false);
-            if !warm {
-                self.run_ingest_body(shards, linked, part_linked, tap_off, keep, half)?;
-                self.e2_ingest_graphs.insert(key, true);
-            } else {
+        let graph_eligible = !self.fc_split || shards.len() == 1 || linked || part_linked;
+        if graph_eligible {
+            let state = self.e2_ingest_graphs.get(&key).copied().unwrap_or(0);
+            if state == u32::MAX {
                 let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
                 let replayed = Backend::graph_run_all(&mut gpus, key)?;
                 if !replayed {
-                    let mut begun = 0usize;
-                    let mut begin_err = None;
-                    for shard in shards.iter_mut() {
-                        match shard.gpu.graph_begin() {
-                            Ok(()) => begun += 1,
-                            Err(err) => {
-                                begin_err = Some(err);
-                                break;
-                            }
+                    self.run_ingest_body(shards, linked, part_linked, tap_off, keep, half)?;
+                }
+            } else if state >= 2 && self.e2_ingest_captured < MAX_E2_INGEST_GRAPHS {
+                // Capture only shapes seen at least twice so one-off tail lengths never consume graph slots (P1-3).
+                let mut begun = 0usize;
+                let mut begin_err = None;
+                for shard in shards.iter_mut() {
+                    match shard.gpu.graph_begin() {
+                        Ok(()) => begun += 1,
+                        Err(err) => {
+                            begin_err = Some(err);
+                            break;
                         }
                     }
-                    if let Some(err) = begin_err {
-                        for shard in shards[..begun].iter_mut() {
-                            let _ = shard.gpu.graph_end(key, false);
-                        }
-                        return Err(err);
+                }
+                if let Some(err) = begin_err {
+                    for shard in shards[..begun].iter_mut() {
+                        let _ = shard.gpu.graph_end(key, false);
                     }
-                    let recorded = self.run_ingest_body(shards, linked, part_linked, tap_off, keep, half);
-                    let keep_graph = recorded.is_ok();
-                    for shard in shards.iter_mut() {
-                        shard.gpu.graph_end(key, keep_graph)?;
-                    }
-                    recorded?;
-                    let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
-                    if !Backend::graph_run_all(&mut gpus, key)? {
-                        return Err("recorded Muse-Glimmer E2 DFlash2 ingest graph went missing".into());
-                    }
+                    return Err(err);
+                }
+                let recorded = self.run_ingest_body(shards, linked, part_linked, tap_off, keep, half);
+                let keep_graph = recorded.is_ok();
+                for shard in shards.iter_mut() {
+                    shard.gpu.graph_end(key, keep_graph)?;
+                }
+                recorded?;
+                self.e2_ingest_graphs.insert(key, u32::MAX);
+                self.e2_ingest_captured += 1;
+                let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
+                if !Backend::graph_run_all(&mut gpus, key)? {
+                    return Err("recorded Muse-Glimmer E2 DFlash2 ingest graph went missing".into());
+                }
+            } else {
+                self.run_ingest_body(shards, linked, part_linked, tap_off, keep, half)?;
+                if self.e2_ingest_graphs.len() < 128 || self.e2_ingest_graphs.contains_key(&key) {
+                    self.e2_ingest_graphs.insert(key, state.saturating_add(1));
                 }
             }
         } else {
