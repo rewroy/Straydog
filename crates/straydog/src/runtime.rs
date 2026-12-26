@@ -721,7 +721,10 @@ pub fn ready_summary(ready: &Value) -> String {
         })
         .unwrap_or_default();
     let expert_keep = match (placement["expert_keep"]["keep"].as_u64(), placement["expert_keep"]["table"].as_str()) {
-        (Some(keep), Some(table)) => format!(", expert keep {keep} ({table})"),
+        (Some(keep), Some(table)) => {
+            let mode = if placement["expert_keep"]["compact"] == true { ", compact" } else { "" };
+            format!(", expert keep {keep} ({table}{mode})")
+        }
         _ => String::new(),
     };
     format!(

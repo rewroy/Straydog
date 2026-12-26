@@ -134,6 +134,8 @@ pub enum Data<'a> {
     Gather(Vec<Piece<'a>>),
     /// Gather's part of a matrix of a GGML kind, uploaded quantized to Q8_0 (the operand's kind 8; the drafter's projections).
     QuantizeGather(Vec<Piece<'a>>, u32),
+    /// Pre-verified, already-formatted host bytes uploaded immediately even while file-backed uploads are deferred.
+    Inline(&'a [u8]),
     Described,
 }
 
@@ -937,7 +939,7 @@ impl Backend {
         }
         let (decoded, quantized, narrowed);
         let (data, decode): (&[u8], Option<u32>) = match &operand.data {
-            Data::Bytes(bytes) => (bytes, None),
+            Data::Bytes(bytes) | Data::Inline(bytes) => (bytes, None),
             Data::Gather(_) | Data::QuantizeGather(..) => unreachable!(),
             Data::Decode(bytes, kind) | Data::Quantize(bytes, kind) if self.deferred.is_some() => (bytes, Some(*kind)),
             Data::Narrow(bytes) if self.deferred.is_some() => (bytes, Some(0)),

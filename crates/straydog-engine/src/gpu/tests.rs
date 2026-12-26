@@ -623,4 +623,113 @@ mod wave4_gpu_tests {
         assert_eq!(gpu.set_moe_active_mask("blk.0.", &mask256).unwrap(), 1);
         assert_eq!(gpu.set_moe_active_mask("blk.99.", &mask256).unwrap(), 0);
     }
+
+    #[test]
+    fn resident_moe_compact_odd_keep_registers_and_matches_masked_routing() {
+        let Ok(mut gpu) = Backend::new(0, 1024 << 20) else { return };
+        let shape = crate::shape::QWEN38;
+        gpu.set_shape(shape).unwrap();
+        gpu.configure_gemm(2, true).unwrap();
+        gpu.prefill_capacity = 16;
+        gpu.state("@moe:workspace", 16 * super::MOE_ROW + 65536, 1, false).unwrap();
+        let (h, w, full_e) = (shape.hidden, shape.expert_width, shape.experts);
+        let keep_n = 321usize; // Odd keep count verifies dynamic non-even experts and TP=2 half geometry.
+        let keep = crate::model::ranking_qwen38::ExpertKeep::new(keep_n).unwrap();
+        let kept_ids = keep.kept_ids(0).unwrap();
+
+        // Build deterministic F32 router weights (exact BF16 values) with intentional ties among kept experts.
+        let mut router_f32 = vec![0.0f32; full_e * h];
+        for e in 0..full_e {
+            let v = if e % 17 == 0 { 0.5f32 } else { ((e as i32 * 37 % 61) - 30) as f32 * 0.03125 };
+            for c in 0..h {
+                router_f32[e * h + c] = if c % 8 == 0 { v } else { 0.0 };
+            }
+        }
+        let mut compact_router_f32 = Vec::with_capacity(keep_n * h * 4);
+        for &id in &kept_ids {
+            compact_router_f32.extend_from_slice(bytemuck_bytes(&router_f32[id * h..(id + 1) * h]));
+        }
+        let compact_router_bf16 = super::narrow_bf16(&compact_router_f32, "test.compact_router").unwrap();
+
+        // 1) Verify resident MoE registration with compacted 321-expert banks via multi-piece Data::Gather + Data::Inline router
+        //    (both full single-GPU and TP=2 odd rank-1 slice count=161). Use Q2_0 (kind 42: 18 B / 64 vals) to stay compact.
+        let q2_row_h = (h / 64) * 18;
+        let q2_row_w = (w / 64) * 18;
+        let per_gu = w * q2_row_h;
+        let per_dn = h * q2_row_w;
+        let bank_gu: Vec<u8> = (0..keep_n * per_gu).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+        let bank_dn: Vec<u8> = (0..keep_n * per_dn).map(|i| ((i * 11 + 5) & 0xff) as u8).collect();
+        let sh_gu = vec![0u8; per_gu];
+        let sh_dn = vec![0u8; per_dn];
+        let mix = vec![0u8; h * 4];
+        fn gather_split<'a>(key: &str, buf: &'a [u8], rows: u64, cols: u64, split: usize) -> Operand<'a> {
+            Operand {
+                key: key.into(),
+                data: super::Data::Gather(vec![
+                    super::Piece { source: &buf[..split], at: 0, columns: None },
+                    super::Piece { source: &buf[split..], at: split as u64, columns: None },
+                ]),
+                kind: 42,
+                rows,
+                cols,
+            }
+        }
+        let ops_full = [
+            gather_split("c321.gate", &bank_gu, (keep_n * w) as u64, h as u64, 160 * per_gu),
+            gather_split("c321.up", &bank_gu, (keep_n * w) as u64, h as u64, 160 * per_gu),
+            gather_split("c321.down", &bank_dn, (keep_n * h) as u64, w as u64, 160 * per_dn),
+            Operand::bytes("c321.sh_gate", &sh_gu, 42, w as u64, h as u64),
+            Operand::bytes("c321.sh_up", &sh_gu, 42, w as u64, h as u64),
+            Operand::bytes("c321.sh_down", &sh_dn, 42, h as u64, w as u64),
+            Operand { key: "c321.router".into(), data: super::Data::Inline(&compact_router_bf16), kind: 30, rows: keep_n as u64, cols: h as u64 },
+            Operand::bytes("c321.mix", &mix, 0, 1, h as u64),
+        ];
+        gpu.register_resident_moe("blk.0.", &ops_full, keep_n as u64, 0, keep_n as u64, true, false).unwrap();
+
+        // Also validate odd TP=2 second half (first=160, count=161, experts=321) via Data::Gather + Data::Inline.
+        let count1 = 161usize;
+        let ops_part = [
+            gather_split("c321p.gate", &bank_gu[..count1 * per_gu], (count1 * w) as u64, h as u64, 80 * per_gu),
+            gather_split("c321p.up", &bank_gu[..count1 * per_gu], (count1 * w) as u64, h as u64, 80 * per_gu),
+            gather_split("c321p.down", &bank_dn[..count1 * per_dn], (count1 * h) as u64, w as u64, 80 * per_dn),
+            Operand::bytes("c321p.sh_gate", &sh_gu, 42, w as u64, h as u64),
+            Operand::bytes("c321p.sh_up", &sh_gu, 42, w as u64, h as u64),
+            Operand::bytes("c321p.sh_down", &sh_dn, 42, h as u64, w as u64),
+            Operand { key: "c321p.router".into(), data: super::Data::Inline(&compact_router_bf16), kind: 30, rows: keep_n as u64, cols: h as u64 },
+            Operand::bytes("c321p.mix", &mix, 0, 1, h as u64),
+        ];
+        gpu.register_resident_moe("blk.1.", &ops_part, keep_n as u64, 160, count1 as u64, true, false).unwrap();
+
+        // 2) Verify routing parity: masked 512-expert router vs compacted 321-expert router (sorted original IDs)
+        //    must select the exact same original expert IDs in identical order (including tie-breaking) and matching probs.
+        let full_router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "test.full_router").unwrap();
+        let x: Vec<f32> = (0..h).map(|c| ((c * 13 % 17) as f32 - 8.0) * 0.125).collect();
+        let mask: Vec<u8> = (0..full_e).map(|e| u8::from(keep.allows(0, e))).collect();
+        let bias = keep.router_bias(0).unwrap();
+        let masked_res = gpu.route_check_with_mask(
+            (&full_router_bf16, 30),
+            (&mix, 0),
+            full_e as u64,
+            &x,
+            Some(&bias),
+            Some(&mask),
+            1,
+            0,
+        ).unwrap();
+        let compact_res = gpu.route_check_with_mask(
+            (&compact_router_bf16, 30),
+            (&mix, 0),
+            keep_n as u64,
+            &x,
+            None,
+            None,
+            1,
+            0,
+        ).unwrap();
+        let mapped_compact_ids: Vec<i32> = compact_res.selected.iter().map(|&cid| kept_ids[cid as usize] as i32).collect();
+        assert_eq!(mapped_compact_ids, masked_res.selected, "compacted routing must preserve exact selected expert IDs & tie-breaking");
+        for (a, b) in compact_res.probabilities.iter().zip(&masked_res.probabilities) {
+            assert!((a - b).abs() < 1e-6, "probability mismatch: compact={a} vs masked={b}");
+        }
+    }
 }
