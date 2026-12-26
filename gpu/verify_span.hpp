@@ -1871,11 +1871,21 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
         StagingCopier::instance().copy_items(items, steps);
     }
     peer->io_used = 0;   // (its stream is idle: download's, and its read-backs are copied out)
-    if (sums && (counters[0][peer_partial_counters + 3] || counters[1][peer_partial_counters + 3])) qwen_sums_settle(d);
-    peer_counters_check(d, counters);
-    // (sd_parts_settle's blocking copies had also waited for every stream of both devices, and a pass still does: without that wait a
-    // process's first request ran about 15 ms longer on two R9700 -- on which stream, or for what release, was not found)
-    if (sums) for (Device* side : {&d, peer}) head_on_device(side->ordinal, [&]() { check(hipDeviceSynchronize()); });
+    if (sums && (counters[0][peer_partial_counters + 3] || counters[1][peer_partial_counters + 3])) {
+        std::exception_ptr sums_err;
+        try { qwen_sums_settle(d); } catch (...) { sums_err = std::current_exception(); }
+        peer_counters_check(d, counters);
+        if (sums_err) std::rethrow_exception(sums_err);
+    } else {
+        peer_counters_check(d, counters);
+    }
+    // One-shot device sync on the first TP=2 pass only (warmed streams are already synchronized above via
+    // download_pieces + hipStreamSynchronize on both main and helper streams).
+    if (sums && (!d.sums_primed || !peer->sums_primed)) {
+        for (Device* side : {&d, peer}) head_on_device(side->ordinal, [&]() { check(hipDeviceSynchronize()); });
+        d.sums_primed = true;
+        peer->sums_primed = true;
+    }
     if (timed) {
         const double local = local_time.milliseconds(), remote = peer_time.milliseconds(), total = total_time.milliseconds();
         local_time.close(); peer_time.close(); total_time.close();

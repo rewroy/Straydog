@@ -493,7 +493,7 @@ void qwen_sums_settle(Device& d) {
     }
     if (!failed[0] && !failed[1]) return;
     for (Device* side : {&d, peer})
-        on_device(side->ordinal, [&]() { check(hipMemset(side->sums.state, 0, 256)); check(hipDeviceSynchronize()); });
+        on_device(side->ordinal, [&]() { side->sums_primed = false; check(hipMemset(side->sums.state, 0, 256)); check(hipDeviceSynchronize()); });
     throw std::runtime_error("a Straydog GPU waited too long for its peer's part");
 }
 

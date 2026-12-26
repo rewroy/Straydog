@@ -890,6 +890,7 @@ struct Device {
     hipStream_t helper_stream = nullptr;
     PeerLink link;
     SumLink sums;
+    bool sums_primed = false;
     Device* part_peer = nullptr;
     PartLink part_links[3];
     std::unordered_map<size_t, void*> helper_moe;   // layer -> this device's expert part, when it helps the owner
@@ -1377,6 +1378,7 @@ struct Device {
             sums.peer->sums.peer = nullptr;
             sums.peer->sums.peer_inbox = nullptr;
             sums.peer->sums.peer_flag = nullptr;
+            sums.peer->sums_primed = false;
         }
         if (part_peer) {
             part_peer->part_peer = nullptr;

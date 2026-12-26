@@ -184,6 +184,7 @@ int sd_link_sums(void* first, void* second, uint64_t capacity) {
             });
         }
         a.sums.peer = &b; b.sums.peer = &a;
+        a.sums_primed = false; b.sums_primed = false;
         a.sums.peer_inbox = b.sums.inbox; b.sums.peer_inbox = a.sums.inbox;
         a.sums.peer_flag = b.sums.state + 1; b.sums.peer_flag = a.sums.state + 1;
         return 0;
