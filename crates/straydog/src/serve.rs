@@ -109,7 +109,14 @@ pub fn main(matches: &ArgMatches, config_file: Option<&Path>, print_config: bool
             settings.ctx_size,
             settings.batch_size.map_or_else(|| "auto".into(), |batch| batch.to_string()),
             drafter_clause(&settings),
-            settings.expert_keep.map_or_else(String::new, |keep| format!(", expert keep {keep}/384")),
+            settings.expert_keep.map_or_else(String::new, |keep| {
+                let total = if settings.bundle.model == straydog_engine::bundle::MODEL {
+                    straydog_engine::model::ranking_qwen38::EXPERTS
+                } else {
+                    straydog_engine::arch::deepseek41::ranking_1214::EXPERTS
+                };
+                format!(", expert keep {keep}/{total}")
+            }),
         );
         // The port before the worker: a server that cannot listen must not load a model beside the one that does.
         // (an IPv6 host as given, `::1` or `[::1]`, binds as itself and shows in brackets: `::1:8080` named no address)

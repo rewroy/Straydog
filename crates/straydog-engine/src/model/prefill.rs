@@ -1013,7 +1013,20 @@ impl Model {
         // (a layer with a host tier: its experts the tier does not hold, whose pages a prompt's experts and the CPU's routes still read; the
         // tier's pages in the mapping are read by nothing)
         let experts = self.weights.shape.experts;
-        let held: std::collections::HashMap<usize, Vec<bool>> = self.tiers.iter().map(|tier| (tier.layer(), tier.held(experts))).collect();
+        let hard_keep = self.expert_keep.as_ref().filter(|k| k.is_hard());
+        let mut held: std::collections::HashMap<usize, Vec<bool>> = self.tiers.iter().map(|tier| (tier.layer(), tier.held(experts))).collect();
+        if let Some(keep) = hard_keep {
+            for &layer in &layers {
+                if layer < ranking_qwen38::LAYERS {
+                    let entry = held.entry(layer).or_insert_with(|| vec![false; experts]);
+                    for (expert, skip) in entry.iter_mut().enumerate() {
+                        if !keep.allows(layer, expert) {
+                            *skip = true;
+                        }
+                    }
+                }
+            }
+        }
         for layer in layers {
             let Ok(three) = Self::host_banks(&self.weights, layer) else { continue };
             let ranges: Vec<(usize, usize)> = match held.get(&layer) {

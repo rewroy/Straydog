@@ -573,6 +573,36 @@ pub fn expert_floor() -> Result<Option<f32>> {
     }
 }
 
+/// Parse `STRAYDOG_EXPERT_KEEP` (+ optional `STRAYDOG_EXPERT_KEEP_PENALTY`) before weight loading.
+/// Unset, empty, or `all` is a no-op on every model shape; non-trivial values fail fast on unsupported models.
+fn parse_expert_keep_env(shape: Shape) -> Result<Option<ranking_qwen38::ExpertKeep>> {
+    let raw = match std::env::var("STRAYDOG_EXPERT_KEEP") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => return Err("STRAYDOG_EXPERT_KEEP is not valid UTF-8".into()),
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+        return Ok(None);
+    }
+    if shape != crate::shape::QWEN38 {
+        return Err(format!("--expert-keep is not supported for {} in this engine", shape.model));
+    }
+    let Some(keep_count) = ranking_qwen38::parse_expert_keep(trimmed)? else {
+        return Ok(None);
+    };
+    let mut keep = ranking_qwen38::ExpertKeep::new(keep_count)?;
+    match std::env::var("STRAYDOG_EXPERT_KEEP_PENALTY") {
+        Ok(raw_penalty) if !raw_penalty.trim().is_empty() => {
+            let penalty = ranking_qwen38::parse_expert_keep_penalty(&raw_penalty)?;
+            keep = keep.with_penalty(penalty)?;
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => return Err("STRAYDOG_EXPERT_KEEP_PENALTY is not valid UTF-8".into()),
+    }
+    Ok(Some(keep))
+}
+
 /// The share of the routed experts the slots hold at load from which a partially resident model on HIP starts with two drafts a pass, not one
 /// ([`width::Chooser`] takes it from there, by what its passes cost: the starting width is where today's rule was measured right). Routing is
 /// uneven: IQ3_S on an R9700, the slots of `--vram 24` (30% at load, 39% once the K/V has settled) serve 87% of the routes, and the second draft
@@ -1813,6 +1843,8 @@ pub struct Model {
     /// The most bank bytes page-locked at once on Windows, for the GPUs' view of host memory ([`crate::banks::visible_lock_cap`]), as the start
     /// planned it; u64::MAX elsewhere. Every later lock keeps within it.
     visible_cap: u64,
+    /// Optional opt-in routed expert pruning mask (`--expert-keep` / `STRAYDOG_EXPERT_KEEP`, Qwen3.8-Flash-Next).
+    expert_keep: Option<ranking_qwen38::ExpertKeep>,
     /// Counts the layer-order passes and the read backs of the banks begun: a read back ([`Model::read_back_banks`]) stops when either begins.
     read_back_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The group's counters when the request began (a request's partial residency counts).
@@ -1928,6 +1960,7 @@ impl Model {
         if group.shape() != weights.shape {
             return Err(format!("Straydog GPUs were made for {}, not the {} weights", group.shape().model, weights.shape.model));
         }
+        let requested_expert_keep = parse_expert_keep_env(weights.shape)?;
         crate::host::commit_note("start");
         let (layer_bytes, tail) = weights.placement_bytes(group.expert_parallel()?);
         group.balance_layers(&layer_bytes, tail)?;
@@ -2168,6 +2201,7 @@ impl Model {
             profile: std::env::var_os("DS41_PROFILE").map(|_| Profile::new(true)),
             pass_seconds: [0.0; PARTIAL_ROWS],
             passes_with_draft: 0,
+            expert_keep: None,
             drafts: 0,
             width: None,
             copy_width: None,
@@ -2289,6 +2323,35 @@ impl Model {
         model.group.experts_finalize()?;
         load_seconds.push(("expert layout", lap(&mut clock)));
         crate::host::commit_note("read");
+        // Apply opt-in Qwen3.8 routed expert pruning (`--expert-keep` / `STRAYDOG_EXPERT_KEEP`) after verified load.
+        if let Some(keep) = requested_expert_keep {
+            let mut router_slices = Vec::with_capacity(ranking_qwen38::LAYERS);
+            for layer in 0..ranking_qwen38::LAYERS {
+                let (bytes, kind) = model.weights.raw(&format!("blk.{layer}.ffn_gate_inp.weight"), 0, None)?;
+                if kind != 0 {
+                    return Err(format!(
+                        "expert_keep: layer {layer} ffn_gate_inp.weight has kind {kind}, expected F32 (0)"
+                    ));
+                }
+                router_slices.push(bytes);
+            }
+            ranking_qwen38::verify_qwen38_routers(router_slices)?;
+            for layer in 0..ranking_qwen38::LAYERS {
+                let bias = keep.router_bias(layer)?;
+                model.group.set_moe_router_bias(&format!("blk.{layer}."), &bias)?;
+            }
+            eprintln!(
+                "Straydog expert-keep: Qwen3.8-Flash-Next keeping {}/{} experts per layer (table {}, mode {})",
+                keep.keep(),
+                ranking_qwen38::EXPERTS,
+                keep.table_id(),
+                match keep.penalty() {
+                    Some(delta) => format!("soft -{delta}"),
+                    None => "hard -1e30".into(),
+                },
+            );
+            model.expert_keep = Some(keep);
+        }
         // Host K/V page-locked on a thread of its own meanwhile (see `Backend::prefetch_host_states`).
         model.group.finish_model_state()?;
         load_seconds.push(("host_state", lap(&mut clock)));
@@ -2475,6 +2538,11 @@ impl Model {
     /// of the drafts and the cut of drawn drafts then read the script's costs, with the acceptance as it was.
     pub fn script_pass_seconds(&mut self, seconds: Option<Box<dyn Fn(usize) -> f64 + Send + Sync>>) {
         self.pass_clock = seconds;
+    }
+
+    /// Active expert-keep summary `(keep, table_id)` when `--expert-keep` is enabled on Qwen3.8.
+    pub fn expert_keep_info(&self) -> Option<(usize, String)> {
+        self.expert_keep.as_ref().map(|k| (k.keep(), k.table_id().to_string()))
     }
 
     pub fn info(&self) -> Result<Value> {
@@ -3131,6 +3199,7 @@ mod checkpoint;
 mod dflash2;
 mod generate;
 mod prefill;
+pub mod ranking_qwen38;
 
 pub use generate::QwenTask;
 

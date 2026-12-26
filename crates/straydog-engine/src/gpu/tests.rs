@@ -575,4 +575,41 @@ mod wave4_gpu_tests {
         bad.data.pop();
         assert!(gpu.dflash2_restore_ring(&bad).is_err());
     }
+
+    #[test]
+    fn moe_router_bias_validates_bounds_and_attaches_to_plan() {
+        let Ok(mut gpu) = Backend::new(0, 512 << 20) else { return };
+        let shape = crate::shape::QWEN38;
+        gpu.set_shape(shape).unwrap();
+        gpu.configure_gemm(2, true).unwrap();
+        gpu.state("@moe:workspace", 16 * super::MOE_ROW + 65536, 1, false).unwrap();
+        let (h, w, e) = (shape.hidden, shape.expert_width, shape.experts);
+        let sh_gate = vec![0u8; w * h * 4];
+        let sh_down = vec![0u8; h * w * 4];
+        let router = vec![0u8; e * h * 4];
+        let mix = vec![0u8; h * 4];
+        let ops = [
+            Operand::bytes("rb.sh_gate", &sh_gate, 0, w as u64, h as u64),
+            Operand::bytes("rb.sh_up", &sh_gate, 0, w as u64, h as u64),
+            Operand::bytes("rb.sh_down", &sh_down, 0, h as u64, w as u64),
+            Operand::bytes("rb.router", &router, 0, e as u64, h as u64),
+            Operand::bytes("rb.mix", &mix, 0, 1, h as u64),
+        ];
+        // Dummy host banks (valid length for 512 experts of IQ4_NL = 18 bytes / 32 vals).
+        let bank_gu = vec![0u8; e * w * (h / 32) * 18];
+        let bank_dn = vec![0u8; e * h * (w / 32) * 18];
+        gpu.register_hybrid_moe("blk.0.", &ops, [&bank_gu, &bank_gu, &bank_dn], e as u64, [20, 20, 20]).unwrap();
+
+        let keep = crate::model::ranking_qwen38::ExpertKeep::new(320).unwrap();
+        let bias = keep.router_bias(0).unwrap();
+        assert_eq!(gpu.set_moe_router_bias("blk.0.", &bias).unwrap(), 1);
+        // Mismatched length must fail cleanly before mutating cache.
+        assert!(gpu.set_moe_router_bias("blk.0.", &bias[..e - 1]).is_err());
+        // Overwriting an already-attached bias with updated values succeeds cleanly.
+        let keep256 = crate::model::ranking_qwen38::ExpertKeep::new(256).unwrap();
+        let bias256 = keep256.router_bias(0).unwrap();
+        assert_eq!(gpu.set_moe_router_bias("blk.0.", &bias256).unwrap(), 1);
+        // Unknown prefix returns 0 attached plans.
+        assert_eq!(gpu.set_moe_router_bias("blk.99.", &bias).unwrap(), 0);
+    }
 }

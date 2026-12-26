@@ -720,8 +720,12 @@ pub fn ready_summary(ready: &Value) -> String {
             adapters.iter().map(|adapter| format!(", LoRA {} x{}", adapter["file"].as_str().unwrap_or("-"), adapter["strength"])).collect()
         })
         .unwrap_or_default();
+    let expert_keep = match (placement["expert_keep"]["keep"].as_u64(), placement["expert_keep"]["table"].as_str()) {
+        (Some(keep), Some(table)) => format!(", expert keep {keep} ({table})"),
+        _ => String::new(),
+    };
     format!(
-        "Straydog ready: {}{engram}, context {}, {residency}, {}{lora}, K/V in {}, prefill batch {}{wide}{note}; {devices} using {:.1} of {:.1} GiB",
+        "Straydog ready: {}{engram}, context {}, {residency}, {}{lora}{expert_keep}, K/V in {}, prefill batch {}{wide}{note}; {devices} using {:.1} of {:.1} GiB",
         ready["quantization"].as_str().unwrap_or("-"),
         ready["context"],
         spec_label,

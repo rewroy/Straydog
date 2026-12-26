@@ -1876,6 +1876,7 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
                       "prefill_wide_rows": model.wide_batch_size, "prefill_wide_from": straydog_engine::model::wide_read_tokens(),
                       "prefill_wide_note": model.wide_note,
                       "split_mode": if split == SplitMode::Layer { "layer" } else { "experts" },
+                      "expert_keep": model.expert_keep_info().map(|(keep, table)| json!({"keep": keep, "table": table})),
                       "note": model.placement_note},
         "load_seconds": seconds,
         "gpu": model.info()?,
