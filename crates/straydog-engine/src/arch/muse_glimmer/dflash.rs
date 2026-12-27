@@ -229,6 +229,14 @@ pub fn find_dflash_gguf(root: &Path, target: &Hparams) -> Option<PathBuf> {
     find_dflash_gguf_in(root, Some(target.width))
 }
 
+/// Default cap for target-layer tap buffering (matches Muse-Glimmer DFlash2's 2048 sliding window).
+pub const DEFAULT_DFLASH_TAP_CAP: usize = 2048;
+
+/// Compute the target-layer tap capacity for a given prefill batch size.
+pub fn tap_cap_for_batch(batch: usize) -> usize {
+    batch.min(DEFAULT_DFLASH_TAP_CAP).max(MAX_VERIFY_ROWS)
+}
+
 /// Estimate per-GPU VRAM bytes required to host the companion DFlash2 drafter from an already-parsed header.
 pub fn estimate_dflash_vram_bytes_from_header(header: &ModelHeader, parts: usize, tap_cap: usize) -> Result<u64> {
     let df = DFlashHparams::from_header(header)?;
@@ -255,10 +263,25 @@ pub fn estimate_dflash_vram_bytes_from_header(header: &ModelHeader, parts: usize
         weights += if divided { t.bytes.div_ceil(p) } else { t.bytes };
     }
     let kv_share = (df.kv_heads / parts.max(1)) as u64;
+    let q_share = (df.heads / parts.max(1)) as u64;
+    let ffn_share = (df.ffn / parts.max(1)) as u64;
     let rings = df.layers as u64 * 2 * df.sliding_window as u64 * kv_share * df.head_dim as u64 * 2;
-    let tap = tap_cap as u64 * max_tap_share as u64 * df.width as u64 * 4;
-    let work = (64 << 20) as u64;
-    Ok(weights + rings + tap + work)
+    let eff_tap_cap = tap_cap.min(df.sliding_window.max(MAX_VERIFY_ROWS)).max(MAX_VERIFY_ROWS) as u64;
+    let ingest_cap = eff_tap_cap.max(df.block_size as u64);
+    let tap = eff_tap_cap * max_tap_share as u64 * df.width as u64 * 4;
+    let ctx = ingest_cap * df.width as u64 * 4;
+    let ctx_part = if fc_split { 256 * df.width as u64 * 4 } else { 0 };
+    let ctx_kv = 2 * ingest_cap * kv_share * df.head_dim as u64 * 4;
+    let ingest_pos = ingest_cap * 4;
+    let bs = df.block_size as u64;
+    let top_k = df.selector_top_k.max(1) as u64;
+    let pack_words = bs * (2 * top_k + df.selector_rank as u64);
+    let block_work = (bs * (6 * df.width as u64 + df.conv_proj_dim() as u64 + 2 * q_share * df.head_dim as u64
+        + 2 * kv_share * df.head_dim as u64 + 3 * ffn_share)
+        + pack_words) * 4
+        + bs * 32 * top_k * 8
+        + (32 << 20);
+    Ok(weights + rings + tap + ctx + ctx_part + ctx_kv + ingest_pos + block_work)
 }
 
 /// Estimate per-GPU VRAM bytes required to host the companion DFlash2 drafter on `parts` GPUs.
@@ -311,7 +334,7 @@ impl DFlashDrafter {
         let succ_range = (succ_info.offset as usize, succ_end);
         let pred_kind = pred_info.quant_type;
         let succ_kind = succ_info.quant_type;
-        let (hp, fc_split, df_shards) = Self::load_weights(
+        let (hp, fc_split, eff_tap_cap, df_shards) = Self::load_weights(
             &header,
             target,
             shards,
@@ -335,7 +358,7 @@ impl DFlashDrafter {
             fc_split,
             ring_begin: 0,
             ring_end: 0,
-            tap_cap,
+            tap_cap: eff_tap_cap,
             pending_tap: None,
             draft_meta_host,
             graph_warm: [false; MAX_VERIFY_ROWS + 1],
@@ -364,7 +387,7 @@ impl DFlashDrafter {
         let (succ_kind, _) = pinned.tensor_shape("selector_successor.weight")?;
         let pred = pinned.tensor_copy("selector_predecessor.weight")?;
         let succ = pinned.tensor_copy("selector_successor.weight")?;
-        let (hp, fc_split, df_shards) = Self::load_weights(
+        let (hp, fc_split, eff_tap_cap, df_shards) = Self::load_weights(
             &pinned.header,
             target,
             shards,
@@ -388,7 +411,7 @@ impl DFlashDrafter {
             fc_split,
             ring_begin: 0,
             ring_end: 0,
-            tap_cap,
+            tap_cap: eff_tap_cap,
             pending_tap: None,
             draft_meta_host,
             graph_warm: [false; MAX_VERIFY_ROWS + 1],
@@ -415,8 +438,9 @@ impl DFlashDrafter {
         succ_kind: u32,
         get: impl Fn(&str) -> Result<Tensor<'a>>,
         decode_token: impl Fn(u32) -> Result<Vec<f32>>,
-    ) -> Result<(DFlashHparams, bool, Vec<DFlashShard>)> {
+    ) -> Result<(DFlashHparams, bool, usize, Vec<DFlashShard>)> {
         let hp = DFlashHparams::from_header(header)?;
+        let tap_cap = tap_cap.min(hp.sliding_window.max(MAX_VERIFY_ROWS)).max(MAX_VERIFY_ROWS);
         if hp.width != target.width {
             return Err(format!("DFlash width {} != target width {}", hp.width, target.width));
         }
@@ -635,7 +659,7 @@ impl DFlashDrafter {
             return Err(err);
         }
 
-        Ok((hp, fc_split, df_shards))
+        Ok((hp, fc_split, tap_cap, df_shards))
     }
 
     /// Per-GPU VRAM bytes needed by one additional S1 slot's DFlash2 KV rings.
@@ -765,6 +789,26 @@ impl DFlashDrafter {
         self.ring_begin = floor_pos;
         self.ring_end = floor_pos;
         self.pending_tap = None;
+    }
+
+    /// Restore the DFlash2 KV ring valid range `[ring_begin, ring_end)` after a checkpoint H2D restore.
+    pub fn restore_cursors(&mut self, ring_begin: usize, ring_end: usize) {
+        let end = ring_end;
+        let begin = ring_begin.min(end).max(end.saturating_sub(self.hp.sliding_window));
+        self.ring_begin = begin;
+        self.ring_end = end;
+        self.pending_tap = None;
+    }
+
+    /// Access one shard/layer's GPU KV ring buffers `(k_ring, v_ring)` for checkpoint D2H/H2D transfers.
+    pub(super) fn layer_ring_buffers(&self, shard: usize, layer: usize) -> (&Buffer, &Buffer) {
+        let ly = &self.shards[shard].layers[layer];
+        (&ly.k_ring, &ly.v_ring)
+    }
+
+    /// Snapshot geometry `(layers, sliding_window, kv_heads, head_dim)` of the attached DFlash2 drafter.
+    pub fn snapshot_shape(&self) -> (usize, usize, usize, usize) {
+        (self.hp.layers, self.hp.sliding_window, self.hp.kv_heads, self.hp.head_dim)
     }
 
     /// Rewind the DFlash2 KV ring to `new_pos` after a same-lineage target rewind,

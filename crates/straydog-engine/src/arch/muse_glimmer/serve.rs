@@ -12,7 +12,7 @@ use super::dflash::{
 use super::lora;
 use super::engine::{
     estimate_vram_bytes, kv_int8_enabled, tree_enabled, Engine, Settings as EngineSettings, Snapshot,
-    DEFAULT_SCRATCH_BYTES, KV_Q8_HEAD_BYTES, MAX_VERIFY_ROWS,
+    DEFAULT_SCRATCH_BYTES, KV_Q8_HEAD_BYTES,
 };
 use super::{Hparams, EOS, EOT, START};
 use crate::arch::checkpoints::{checkpoint_gib_env, checkpoint_slots, CheckpointSlots};
@@ -30,19 +30,36 @@ use crate::pinned::Pinned;
 /// Served Muse-Glimmer session.
 pub type Model = Session<Engines>;
 
-fn snapshot_bytes_at(hp: &Hparams, _batch: usize, pos: usize, kv_q8: bool) -> u64 {
+fn snapshot_bytes_at(
+    hp: &Hparams,
+    _batch: usize,
+    pos: usize,
+    kv_q8: bool,
+    dflash_shape: Option<(usize, usize, usize, usize)>,
+) -> u64 {
     let swa_active = pos.min(hp.sliding_window) as u64;
     let swa = hp.swa_layers() as u64 * 2 * swa_active * hp.kv_heads as u64 * hp.head_dim as u64 * 2;
     let full_head_bytes = if kv_q8 { KV_Q8_HEAD_BYTES as u64 } else { hp.head_dim as u64 * 2 };
     let full = hp.full_layers() as u64 * 2 * pos as u64 * hp.kv_heads as u64 * full_head_bytes;
-    swa + full
+    let dflash = dflash_shape.map_or(0u64, |(layers, win, kv_heads, head_dim)| {
+        let active = pos.min(win) as u64;
+        layers as u64 * 2 * active * kv_heads as u64 * head_dim as u64 * 2
+    });
+    swa + full + dflash
 }
 
-fn checkpoint_budget(hp: &Hparams, batch: usize, context: usize, host_memory_bytes: u64, kv_q8: bool) -> u64 {
+fn checkpoint_budget(
+    hp: &Hparams,
+    batch: usize,
+    context: usize,
+    host_memory_bytes: u64,
+    kv_q8: bool,
+    dflash_shape: Option<(usize, usize, usize, usize)>,
+) -> u64 {
     if let Some(bytes) = checkpoint_gib_env() {
         return bytes;
     }
-    let full = snapshot_bytes_at(hp, batch, context, kv_q8);
+    let full = snapshot_bytes_at(hp, batch, context, kv_q8, dflash_shape);
     let cap = if host_memory_bytes > 0 {
         (host_memory_bytes / 4).max(512 << 20)
     } else {
@@ -72,7 +89,7 @@ impl Engines {
         // Take the existing slot snapshot (instead of dropping immediately) so an in-place
         // conversation extension can incrementally reuse its Arc pages & SWA window rows.
         let prev_slot = self.checkpoints.take(slot);
-        let required = snapshot_bytes_at(&self.hp, self.batch, pos, self.kv_q8);
+        let required = snapshot_bytes_at(&self.hp, self.batch, pos, self.kv_q8, self.engine.dflash_snapshot_shape());
         let Some(given_up) = self.checkpoints.plan_evictions(slot, required, Snapshot::bytes) else {
             return Ok(());
         };
@@ -406,9 +423,10 @@ impl served::Engines for Engines {
                     .join(",")
             })
             .unwrap_or_default();
+        let dflash_key = placement["dflash2"]["id"].as_str().unwrap_or("");
         format!(
-            "muse-glimmer checkpoint 2 mode {} devices {} kv_q8 {} lora [{}]",
-            placement["mode"], placement["devices"], placement["kv_q8"], lora_key
+            "muse-glimmer checkpoint 3 mode {} devices {} kv_q8 {} dflash [{}] lora [{}]",
+            placement["mode"], placement["devices"], placement["kv_q8"], dflash_key, lora_key
         )
     }
 
@@ -449,7 +467,7 @@ impl served::Engines for Engines {
     }
 
     fn state_bytes(&self, tokens: usize) -> u64 {
-        snapshot_bytes_at(&self.hp, self.batch, tokens, self.kv_q8)
+        snapshot_bytes_at(&self.hp, self.batch, tokens, self.kv_q8, self.engine.dflash_snapshot_shape())
     }
 
     fn checkpoint_bytes(&self, slot: usize) -> u64 {
@@ -621,7 +639,7 @@ pub fn place(
     let mut batch = requested_batch;
     let parts = settings.devices.len();
     enum DflashOpened {
-        Pinned { pinned: Pinned, name: String },
+        Pinned { pinned: Pinned, name: String, sha256: String },
         Local(std::path::PathBuf),
     }
     let dflash_opened = if !settings.drafts {
@@ -637,7 +655,7 @@ pub fn place(
                 let dir = path.parent().ok_or("Muse-Glimmer DFlash2 drafter has no directory")?;
                 let pinned = Pinned::open(dir, data_dir, &source.pins())
                     .map_err(|e| format!("Muse-Glimmer DFlash2 drafter: {e}"))?;
-                Some(DflashOpened::Pinned { pinned, name: source.asset.name })
+                Some(DflashOpened::Pinned { pinned, name: source.asset.name, sha256: source.asset.sha256 })
             }
             None => None,
         }
@@ -652,7 +670,7 @@ pub fn place(
         .collect::<Result<Vec<_>, String>>()?;
     let lora_vram: u64 = adapters.iter().map(|adapter| lora::device_bytes(adapter, parts)).sum();
     let usable_for = |b: usize| -> u64 {
-        let tap_cap = b.min(1024).max(MAX_VERIFY_ROWS);
+        let tap_cap = super::dflash::tap_cap_for_batch(b);
         let dflash_vram = match &dflash_opened {
             Some(DflashOpened::Pinned { pinned, .. }) => {
                 estimate_dflash_vram_bytes_from_header(&pinned.header, parts, tap_cap).unwrap_or(0)
@@ -767,15 +785,25 @@ pub fn place(
     engine.charge(ledger::WEIGHTS);
     let emit_override = (settings.draft_max > 0).then_some(settings.draft_max);
     let dflash_info = if let Some(opened) = &dflash_opened {
-        let (label, attach_res) = match opened {
-            DflashOpened::Pinned { pinned, name } => (
+        let (label, id_prefix, attach_res) = match opened {
+            DflashOpened::Pinned { pinned, name, sha256 } => (
                 name.as_str(),
+                if sha256.is_empty() {
+                    format!("{name}:{}", pinned.header.file_bytes)
+                } else {
+                    format!("{name}:{sha256}")
+                },
                 engine.attach_dflash_pinned_with(pinned, emit_override),
             ),
-            DflashOpened::Local(path) => (
-                path.file_name().and_then(|n| n.to_str()).unwrap_or("dflash.gguf"),
-                engine.attach_dflash_with(path, emit_override),
-            ),
+            DflashOpened::Local(path) => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("dflash.gguf");
+                let fp = local_file_fingerprint(path);
+                (
+                    name,
+                    format!("{name}:{fp}"),
+                    engine.attach_dflash_with(path, emit_override),
+                )
+            }
         };
         match attach_res {
             Ok((bs, max_drafts)) => {
@@ -783,7 +811,11 @@ pub fn place(
                     "Straydog Muse-Glimmer: DFlash2 drafter attached from {} (block {}, max {} draft tokens)",
                     label, bs, max_drafts
                 );
-                Some((bs, max_drafts))
+                let shape_tag = engine
+                    .dflash_snapshot_shape()
+                    .map(|(l, w, kv, hd)| format!("{l}L-{kv}kv-{hd}d-{w}w"))
+                    .unwrap_or_default();
+                Some((bs, max_drafts, format!("{id_prefix}:{shape_tag}")))
             }
             Err(e) => {
                 if settings.drafter.is_some() || matches!(opened, DflashOpened::Pinned { .. }) {
@@ -933,8 +965,9 @@ pub fn place(
     };
 
     let slots = checkpoint_slots();
-    let ckpt_budget = checkpoint_budget(&hp, batch, settings.context, settings.host_memory_bytes, kv_q8);
-    let state_bytes = snapshot_bytes_at(&hp, batch, settings.context, kv_q8);
+    let dflash_shape = engine.dflash_snapshot_shape();
+    let ckpt_budget = checkpoint_budget(&hp, batch, settings.context, settings.host_memory_bytes, kv_q8, dflash_shape);
+    let state_bytes = snapshot_bytes_at(&hp, batch, settings.context, kv_q8, dflash_shape);
     let card = served::card(&files.header)?;
 
     let mut placement = json!({
@@ -956,8 +989,8 @@ pub fn place(
         "slot_layout": engine.slot_layout().as_str(),
         "slot_context": engine.slot_context(),
     });
-    if let Some((bs, max_drafts)) = dflash_info {
-        placement["dflash2"] = json!({"block_size": bs, "max_drafts": max_drafts});
+    if let Some((bs, max_drafts, df_id)) = dflash_info {
+        placement["dflash2"] = json!({"block_size": bs, "max_drafts": max_drafts, "id": df_id});
     }
     if vision.is_some() {
         placement["vision"] = json!(true);
@@ -998,6 +1031,31 @@ pub fn place(
         ],
     };
     Ok(Session::new(placed))
+}
+
+/// Fast content fingerprint for local (unpinned) DFlash2 GGUFs: hashes file length plus up to
+/// three 64 KiB windows (head, middle, tail) with SHA-256 so retrained weights of equal size
+/// produce distinct checkpoint layout keys without adding startup I/O latency.
+fn local_file_fingerprint(path: &Path) -> String {
+    use sha2::Digest;
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return "0".to_string();
+    };
+    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(size.to_le_bytes());
+    let mut buf = vec![0u8; 64 << 10];
+    let offsets = [0u64, size / 2, size.saturating_sub(buf.len() as u64)];
+    for off in offsets {
+        if f.seek(SeekFrom::Start(off)).is_ok() {
+            if let Ok(n) = f.read(&mut buf) {
+                hasher.update(&buf[..n]);
+            }
+        }
+    }
+    let hex: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("{size}:{}", &hex[..16])
 }
 
 /// Token sequence that opens the first user message in Muse-Glimmer's chat template
@@ -1139,5 +1197,38 @@ mod tests {
             plan_muse_parallel(ParallelMode::Fixed(2), 32_768, true, false, 1 << 30, one_slot, split_extra),
             (1, SlotLayout::Single, 32_768)
         );
+    }
+
+    #[test]
+    fn tap_cap_and_snapshot_bytes_account_for_dflash_window() {
+        assert_eq!(super::super::dflash::tap_cap_for_batch(4096), 2048);
+        assert_eq!(super::super::dflash::tap_cap_for_batch(1024), 1024);
+        assert_eq!(super::super::dflash::tap_cap_for_batch(8), super::super::engine::MAX_VERIFY_ROWS);
+
+        let hp = Hparams {
+            layers: 4,
+            width: 6656,
+            ffn: 19968,
+            heads: 32,
+            kv_heads: 2,
+            head_dim: 128,
+            vocabulary: 202048,
+            context_length: 262144,
+            sliding_window: 2048,
+            swa: vec![true, true, true, false],
+            rope_base: 500000.0,
+            rms_eps: 1e-5,
+            post_norm_eps: 1e-8,
+            logit_scale: 0.196,
+            final_logit_softcap: 20.0,
+        };
+        let without_df = snapshot_bytes_at(&hp, 4096, 4096, true, None);
+        let with_df = snapshot_bytes_at(&hp, 4096, 4096, true, Some((5, 2048, 8, 128)));
+        // 5 layers * 2 (K,V) * 2048 rows * 8 kv_heads * 128 head_dim * 2 bytes = 41,943,040 B (40 MiB).
+        assert_eq!(with_df - without_df, 5 * 2 * 2048 * 8 * 128 * 2);
+        // Below window: scales linearly with pos.
+        let with_df_short = snapshot_bytes_at(&hp, 4096, 512, true, Some((5, 2048, 8, 128)));
+        let without_df_short = snapshot_bytes_at(&hp, 4096, 512, true, None);
+        assert_eq!(with_df_short - without_df_short, 5 * 2 * 512 * 8 * 128 * 2);
     }
 }
