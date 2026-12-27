@@ -44,7 +44,12 @@ fn nemo_devices() -> (Vec<usize>, Vec<u64>) {
         Err(_) => vec![0, 1],
     };
     let devs = if devs.is_empty() { vec![0, 1] } else { devs };
-    let vram = vec![30 << 30; devs.len()];
+    let vram_gib = std::env::var("STRAYDOG_NEMO_VRAM_GIB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&g| g >= 8)
+        .unwrap_or(30);
+    let vram = vec![vram_gib << 30; devs.len()];
     (devs, vram)
 }
 
@@ -70,6 +75,7 @@ fn e2_batch_parity_mtp_deferred_non_anchor_and_mixed_readback() {
     let root = PathBuf::from(root);
     let (id, data) = nemo_bundle_and_data(&root);
     let (devices, vram_bytes) = nemo_devices();
+    let is_tp = devices.len() >= 2;
     let settings = Settings {
         devices,
         split_mode: SplitMode::Experts,
@@ -102,9 +108,26 @@ fn e2_batch_parity_mtp_deferred_non_anchor_and_mixed_readback() {
     // Warm E2 slots and verify slot alignment & clean reset.
     model.engines.warm_all_slots(&p0).unwrap();
 
-    // Baseline Solo E1 greedy tokens (14 steps each).
+    // Baseline Solo E1 greedy tokens (14 steps each) + E1 reference MTP draft after verify/rewind(2) on p1.
     let solo0 = solo_greedy(&mut model, &p0, 14);
     let solo1 = solo_greedy(&mut model, &p1, 14);
+    let expected_prop1 = {
+        model.engines.select_slot(0).unwrap();
+        model.engines.reset_slot(0);
+        let t0 = argmax(&model.engines.forward(&p1).unwrap());
+        assert_eq!(t0, solo1[0]);
+        let _ = model.engines.draft(t0, 2, None).unwrap();
+        let _ = model.engines.verify(&[solo1[0], solo1[1]]).unwrap();
+        model.engines.rewind(2).unwrap();
+        let p = model
+            .engines
+            .draft(solo1[2], 2, None)
+            .unwrap()
+            .expect("E1 MTP must propose tokens")
+            .tokens;
+        model.engines.reset_slot(0);
+        p
+    };
 
     // Prefill slot 0 and slot 1.
     model.engines.select_slot(0).unwrap();
@@ -174,11 +197,15 @@ fn e2_batch_parity_mtp_deferred_non_anchor_and_mixed_readback() {
         .unwrap();
     model.engines.sync_batch_slot();
 
-    // Verify MTP draft correctness on slot 1 right after E2 commit (exercises `row_off > 0` in `ingest_verified_from`
-    // plus deferred `slot_pending_h_buf` fusion on slot 1!).
+    // Verify exact MTP draft parity on slot 1 right after E2 commit (exercises `row_off > 0` in
+    // `ingest_verified_from` plus deferred `slot_pending_h_buf` fusion on slot 1!).
     model.engines.select_slot(1).unwrap();
     let prop1 = model.engines.draft(solo1[2], 2, None).unwrap().expect("MTP must be active on slot 1");
     assert!(!prop1.tokens.is_empty(), "slot 1 MTP draft after E2 commit must propose >= 1 token");
+    assert_eq!(
+        prop1.tokens, expected_prop1,
+        "slot 1 MTP draft after E2 commit (row_off > 0) must match E1 verify+rewind+draft token-for-token"
+    );
 
     // Round 2 (P0 regression tests):
     // 1. DO NOT call `draft()` on slot 0! Feed a non-anchor batch (simulating n-gram LONG_MATCH after a
@@ -224,10 +251,10 @@ fn e2_batch_parity_mtp_deferred_non_anchor_and_mixed_readback() {
     // - At step 5: inject 1x NEMO_VOID_PASS (must restore pre-pass GDP and retry inline with exact parity!).
     // - At step 7: inject 1x cached graph replay miss (must mutate GDP, restore pre-pass GDP, run eagerly with exact parity!).
     for step in 4..12 {
-        if step == 5 {
+        if is_tp && step == 5 {
             model.engines.void_next_passes(1);
         }
-        if step == 7 {
+        if is_tp && step == 7 {
             model.engines.inject_e2_graph_miss_once();
         }
         let f0 = [cur0];
@@ -301,19 +328,21 @@ fn e2_batch_parity_mtp_deferred_non_anchor_and_mixed_readback() {
         assert_eq!(argmax(&model.engines.forward(&[solo1[12]]).unwrap()), solo1[13]);
     }
 
-    // Exhausted 2x NEMO_VOID_PASS test (re-prefill slot 0 so both slots are valid for E2):
-    model.engines.select_slot(0).unwrap();
-    let _ = model.engines.forward(&p0).unwrap();
-    model.engines.void_next_passes(2);
-    let err = model
-        .engines
-        .forward_batch(&[
-            BatchForwardSlot { slot: 0, tokens: &[solo0[0]], tree: None, top_k: Some((1, None)) },
-            BatchForwardSlot { slot: 1, tokens: &[solo1[13]], tree: None, top_k: Some((1, None)) },
-        ])
-        .err()
-        .expect("2x consecutive VOID passes must exhaust retry and return Err");
-    assert!(err.ends_with(straydog_engine::arch::served::PART_LINK_VOID_SUFFIX), "unexpected error: {err}");
+    // Exhausted 2x NEMO_VOID_PASS test on TP PartLink (re-prefill slot 0 so both slots are valid for E2):
+    if is_tp {
+        model.engines.select_slot(0).unwrap();
+        let _ = model.engines.forward(&p0).unwrap();
+        model.engines.void_next_passes(2);
+        let err = model
+            .engines
+            .forward_batch(&[
+                BatchForwardSlot { slot: 0, tokens: &[solo0[0]], tree: None, top_k: Some((1, None)) },
+                BatchForwardSlot { slot: 1, tokens: &[solo1[13]], tree: None, top_k: Some((1, None)) },
+            ])
+            .err()
+            .expect("2x consecutive VOID passes must exhaust retry and return Err");
+        assert!(err.ends_with(straydog_engine::arch::served::PART_LINK_VOID_SUFFIX), "unexpected error: {err}");
+    }
     eprintln!("NemoChonk E2 GPU parity PASS (MTP on: partial rewind, deferred->non-anchor P0, row_off>0 FullLogits, 1x/2x VOID, graph miss recovery, active-slot failure isolation)");
 }
 
@@ -325,6 +354,7 @@ fn e2_batch_no_mtp_tp2_pre_backup_and_parity() {
     let root = PathBuf::from(root);
     let (id, data) = nemo_bundle_and_data(&root);
     let (devices, vram_bytes) = nemo_devices();
+    let is_tp = devices.len() >= 2;
     let settings = Settings {
         devices,
         split_mode: SplitMode::Experts,
@@ -365,11 +395,11 @@ fn e2_batch_no_mtp_tp2_pre_backup_and_parity() {
     assert_eq!(cur1, solo1[0]);
 
     for step in 1..8 {
-        if step == 3 {
+        if is_tp && step == 3 {
             // Exercise MTP-absent dedicated pre-pass GDP backup + 1x NEMO_VOID_PASS inline retry!
             model.engines.void_next_passes(1);
         }
-        if step == 5 {
+        if is_tp && step == 5 {
             // Exercise MTP-absent cached graph replay miss recovery!
             model.engines.inject_e2_graph_miss_once();
         }
