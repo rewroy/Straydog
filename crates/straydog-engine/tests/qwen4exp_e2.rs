@@ -407,8 +407,12 @@ fn e2_speculative_parity_abort_ple_failure_and_rope_sync() {
     )
     .unwrap()
     .unwrap();
-    // Advance with a mismatched token so zero alternatives remain -> `accept_rows` returns non-fatal error.
-    dead_constraint.advance(bad_out[0]);
+    // Ban every token matching the prefix so `allows(tok)` is false for the entire vocabulary ->
+    // `accept_rows` deterministically returns non-fatal `"Straydog's constraint left no token to choose"`.
+    let allowed: Vec<u32> = (0..248_320u32).filter(|&t| dead_constraint.allows(t)).collect();
+    for tok in allowed {
+        dead_constraint.ban(tok, 100);
+    }
     {
         let mut entries = [
             QwenBatchEntry {
