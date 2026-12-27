@@ -24,6 +24,17 @@ fn argmax(logits: &[f32]) -> u32 {
         .unwrap()
 }
 
+fn nemo_bundle_and_data(root: &PathBuf) -> (bundle::Id, PathBuf) {
+    let quant = std::env::var("STRAYDOG_NEMO_QUANT").unwrap_or_else(|_| "UD-Q4_K_XL".into());
+    let id = bundle::Id::find(Some(bundle::NEMOCHONK), None, &quant)
+        .or_else(|_| bundle::register_local(root))
+        .expect("resolve NemoChonk bundle");
+    let data = std::env::var_os("STRAYDOG_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join(".straydog"));
+    (id, data)
+}
+
 fn nemo_devices() -> (Vec<usize>, Vec<u64>) {
     let devs = match std::env::var("STRAYDOG_NEMO_DEVICES") {
         Ok(s) => s
@@ -57,7 +68,7 @@ fn e2_batch_parity_mtp_deferred_non_anchor_and_mixed_readback() {
         return;
     };
     let root = PathBuf::from(root);
-    let id = bundle::register_local(&root).expect("register local NemoChonk bundle");
+    let (id, data) = nemo_bundle_and_data(&root);
     let (devices, vram_bytes) = nemo_devices();
     let settings = Settings {
         devices,
@@ -76,7 +87,7 @@ fn e2_batch_parity_mtp_deferred_non_anchor_and_mixed_readback() {
         lora: Vec::new(),
         parallel: ParallelMode::Fixed(2),
     };
-    let mut model = place(&root, id, &root.join(".straydog"), &settings, &|_, _, _| {}).unwrap();
+    let mut model = place(&root, id, &data, &settings, &|_, _, _| {}).unwrap();
     assert!(
         model.engines.supports_batch_decode(),
         "NemoChonk TP resident with Fixed(2) must enable E2 batch decode"
@@ -141,11 +152,15 @@ fn e2_batch_parity_mtp_deferred_non_anchor_and_mixed_readback() {
         }
         _ => panic!("expected TopK for slot 1"),
     }
-    // Also verify read_batch_logits_slice on slot 0 matches solo0[1] & solo0[2].
+    // Also verify read_batch_logits_slice on BOTH slot 0 (row_off=0) and slot 1 (row_off=3 > 0, P0 regression!).
     let vocab = model.vocabulary();
     let slice0 = model.engines.read_batch_logits_slice(outs[0].row_off, outs[0].rows).unwrap();
     assert_eq!(argmax(&slice0[0..vocab]), solo0[1]);
     assert_eq!(argmax(&slice0[vocab..2 * vocab]), solo0[2]);
+    assert!(outs[1].row_off > 0, "slot 1 must exercise row_off > 0");
+    let slice1 = model.engines.read_batch_logits_slice(outs[1].row_off, outs[1].rows).unwrap();
+    assert_eq!(argmax(&slice1[0..vocab]), solo1[1], "slot 1 row_off > 0 slice row 0 mismatch");
+    assert_eq!(argmax(&slice1[vocab..2 * vocab]), solo1[2], "slot 1 row_off > 0 slice row 1 mismatch");
 
     // Partial commit slot 0 (keep=2 of 3) + full commit slot 1 (keep=2 of 2).
     // Both slots now hold deferred MTP `pending_ingest_tokens` in their per-slot `slot_pending_h_buf`!
@@ -159,10 +174,16 @@ fn e2_batch_parity_mtp_deferred_non_anchor_and_mixed_readback() {
         .unwrap();
     model.engines.sync_batch_slot();
 
-    // Round 2 (P0 regression test): DO NOT call `draft()` on slot 0! Feed a non-anchor batch
-    // (simulating n-gram LONG_MATCH after a 2+ accepted draft) on slot 0 with FullLogits readback
-    // and slot 1 with TopK readback. `commit_batch_slot` MUST flush `pending_ingest` before
-    // non-anchor `ingest_verified_from`!
+    // Verify MTP draft correctness on slot 1 right after E2 commit (exercises `row_off > 0` in `ingest_verified_from`
+    // plus deferred `slot_pending_h_buf` fusion on slot 1!).
+    model.engines.select_slot(1).unwrap();
+    let prop1 = model.engines.draft(solo1[2], 2, None).unwrap().expect("MTP must be active on slot 1");
+    assert!(!prop1.tokens.is_empty(), "slot 1 MTP draft after E2 commit must propose >= 1 token");
+
+    // Round 2 (P0 regression tests):
+    // 1. DO NOT call `draft()` on slot 0! Feed a non-anchor batch (simulating n-gram LONG_MATCH after a
+    //    2+ accepted draft) on slot 0 -> `commit_batch_slot` MUST flush `pending_ingest` before non-anchor ingest!
+    // 2. Slot 1 requests FullLogits at `row_off = 1 > 0` (P0 regression for 1-GPU element vs byte offset!).
     let mut cur0 = solo0[2];
     let mut cur1 = solo1[2];
     {
@@ -171,20 +192,20 @@ fn e2_batch_parity_mtp_deferred_non_anchor_and_mixed_readback() {
         let outs = model
             .engines
             .forward_batch(&[
-                BatchForwardSlot { slot: 0, tokens: &f0, tree: None, top_k: None },
-                BatchForwardSlot { slot: 1, tokens: &f1, tree: None, top_k: Some((1, None)) },
+                BatchForwardSlot { slot: 0, tokens: &f0, tree: None, top_k: Some((1, None)) },
+                BatchForwardSlot { slot: 1, tokens: &f1, tree: None, top_k: None },
             ])
             .unwrap();
         let n0 = match &outs[0].read {
-            BatchReadPayload::FullLogits(l) => argmax(l.as_slice()),
-            _ => panic!("expected FullLogits for slot 0"),
+            BatchReadPayload::TopK { rows, .. } => rows[0][0].1,
+            _ => panic!("expected TopK for slot 0"),
         };
         let n1 = match &outs[1].read {
-            BatchReadPayload::TopK { rows, .. } => rows[0][0].1,
-            _ => panic!("expected TopK for slot 1"),
+            BatchReadPayload::FullLogits(l) => argmax(l.as_slice()),
+            _ => panic!("expected FullLogits for slot 1 at row_off > 0"),
         };
         assert_eq!(n0, solo0[3], "slot 0 non-anchor step mismatch");
-        assert_eq!(n1, solo1[3], "slot 1 non-anchor step mismatch");
+        assert_eq!(n1, solo1[3], "slot 1 FullLogits (row_off > 0) step mismatch");
         model
             .engines
             .commit_batch_slot(0, outs[0].row_off, outs[0].rows, outs[0].pos0, &[0], &f0)
@@ -198,9 +219,17 @@ fn e2_batch_parity_mtp_deferred_non_anchor_and_mixed_readback() {
         cur1 = n1;
     }
 
-    // Rounds 3..=10 (8 more 1+1 steps: covers seen==1 eager, seen==2 eager, 3rd pass graph capture,
-    // and 4th..8th graph replays!), verifying exact greedy parity with Solo E1!
+    // Rounds 3..=10: warmup (Round 1 warm_all_slots + Round 2 = 2 eager runs for (0:1,1:1)) -> Round 3 captures
+    // the 1+1 graph, Rounds 4..=10 replay it!
+    // - At step 5: inject 1x NEMO_VOID_PASS (must restore pre-pass GDP and retry inline with exact parity!).
+    // - At step 7: inject 1x cached graph replay miss (must mutate GDP, restore pre-pass GDP, run eagerly with exact parity!).
     for step in 4..12 {
+        if step == 5 {
+            model.engines.void_next_passes(1);
+        }
+        if step == 7 {
+            model.engines.inject_e2_graph_miss_once();
+        }
         let f0 = [cur0];
         let f1 = [cur1];
         let outs = model
@@ -232,7 +261,60 @@ fn e2_batch_parity_mtp_deferred_non_anchor_and_mixed_readback() {
         cur0 = n0;
         cur1 = n1;
     }
-    eprintln!("NemoChonk E2 GPU parity PASS (MTP on: partial rewind, deferred->non-anchor P0, mixed TopK/TopKZ/FullLogits, graph replay)");
+
+    // Active-slot failure isolation + sibling MTP protection + P1-1 (`reset()` must not zero `last_batch_rows`):
+    // Run one more 1+1 pass, deliberately fail commit on active slot 0 (invalid path), reset slot 0,
+    // then verify slot 1 can STILL read its FullLogits slice, commit cleanly, and match solo1[12] + draft!
+    {
+        model.engines.select_slot(0).unwrap();
+        let f0 = [cur0];
+        let f1 = [cur1];
+        let outs = model
+            .engines
+            .forward_batch(&[
+                BatchForwardSlot { slot: 0, tokens: &f0, tree: None, top_k: Some((1, None)) },
+                BatchForwardSlot { slot: 1, tokens: &f1, tree: None, top_k: Some((1, None)) },
+            ])
+            .unwrap();
+        assert!(
+            model
+                .engines
+                .commit_batch_slot(0, outs[0].row_off, outs[0].rows, outs[0].pos0, &[1], &f0)
+                .is_err(),
+            "non-contiguous path on active slot 0 must fail"
+        );
+        model.engines.reset_slot(0);
+        // P1-1 regression: sibling slot 1 MUST still be able to read its FullLogits slice after slot 0 reset!
+        let s1_logits = model
+            .engines
+            .read_batch_logits_slice(outs[1].row_off, outs[1].rows)
+            .expect("sibling slot 1 FullLogits fallback must survive active slot 0 reset");
+        assert_eq!(argmax(&s1_logits), solo1[12], "sibling slot 1 logits after slot 0 reset mismatch");
+        model
+            .engines
+            .commit_batch_slot(1, outs[1].row_off, outs[1].rows, outs[1].pos0, &[0], &f1)
+            .unwrap();
+        model.engines.sync_batch_slot();
+        model.engines.select_slot(1).unwrap();
+        let prop1_after = model.engines.draft(solo1[12], 2, None).unwrap().expect("slot 1 MTP intact");
+        assert!(!prop1_after.tokens.is_empty());
+        assert_eq!(argmax(&model.engines.forward(&[solo1[12]]).unwrap()), solo1[13]);
+    }
+
+    // Exhausted 2x NEMO_VOID_PASS test (re-prefill slot 0 so both slots are valid for E2):
+    model.engines.select_slot(0).unwrap();
+    let _ = model.engines.forward(&p0).unwrap();
+    model.engines.void_next_passes(2);
+    let err = model
+        .engines
+        .forward_batch(&[
+            BatchForwardSlot { slot: 0, tokens: &[solo0[0]], tree: None, top_k: Some((1, None)) },
+            BatchForwardSlot { slot: 1, tokens: &[solo1[13]], tree: None, top_k: Some((1, None)) },
+        ])
+        .err()
+        .expect("2x consecutive VOID passes must exhaust retry and return Err");
+    assert!(err.ends_with(straydog_engine::arch::served::PART_LINK_VOID_SUFFIX), "unexpected error: {err}");
+    eprintln!("NemoChonk E2 GPU parity PASS (MTP on: partial rewind, deferred->non-anchor P0, row_off>0 FullLogits, 1x/2x VOID, graph miss recovery, active-slot failure isolation)");
 }
 
 #[test]
@@ -241,7 +323,7 @@ fn e2_batch_no_mtp_tp2_pre_backup_and_parity() {
         return;
     };
     let root = PathBuf::from(root);
-    let id = bundle::register_local(&root).expect("register local NemoChonk bundle");
+    let (id, data) = nemo_bundle_and_data(&root);
     let (devices, vram_bytes) = nemo_devices();
     let settings = Settings {
         devices,
@@ -260,7 +342,7 @@ fn e2_batch_no_mtp_tp2_pre_backup_and_parity() {
         lora: Vec::new(),
         parallel: ParallelMode::Fixed(2),
     };
-    let mut model = place(&root, id, &root.join(".straydog"), &settings, &|_, _, _| {}).unwrap();
+    let mut model = place(&root, id, &data, &settings, &|_, _, _| {}).unwrap();
     assert!(
         model.engines.supports_batch_decode(),
         "NemoChonk TP resident without MTP must still enable E2 batch decode"
@@ -283,13 +365,21 @@ fn e2_batch_no_mtp_tp2_pre_backup_and_parity() {
     assert_eq!(cur1, solo1[0]);
 
     for step in 1..8 {
+        if step == 3 {
+            // Exercise MTP-absent dedicated pre-pass GDP backup + 1x NEMO_VOID_PASS inline retry!
+            model.engines.void_next_passes(1);
+        }
+        if step == 5 {
+            // Exercise MTP-absent cached graph replay miss recovery!
+            model.engines.inject_e2_graph_miss_once();
+        }
         let f0 = [cur0];
         let f1 = [cur1];
         let outs = model
             .engines
             .forward_batch(&[
                 BatchForwardSlot { slot: 0, tokens: &f0, tree: None, top_k: Some((1, None)) },
-                BatchForwardSlot { slot: 1, tokens: &f1, tree: None, top_k: Some((1, None)) },
+                BatchForwardSlot { slot: 1, tokens: &f1, tree: None, top_k: if step == 2 { None } else { Some((1, None)) } },
             ])
             .unwrap();
         let n0 = match &outs[0].read {
@@ -298,7 +388,7 @@ fn e2_batch_no_mtp_tp2_pre_backup_and_parity() {
         };
         let n1 = match &outs[1].read {
             BatchReadPayload::TopK { rows, .. } => rows[0][0].1,
-            _ => unreachable!(),
+            BatchReadPayload::FullLogits(l) => argmax(l.as_slice()),
         };
         assert_eq!(n0, solo0[step], "no-MTP slot 0 diverged at step {step}");
         assert_eq!(n1, solo1[step], "no-MTP slot 1 diverged at step {step}");
@@ -314,5 +404,5 @@ fn e2_batch_no_mtp_tp2_pre_backup_and_parity() {
         cur0 = n0;
         cur1 = n1;
     }
-    eprintln!("NemoChonk E2 GPU parity PASS (MTP off: TP pre-pass GDP backup + graph replay)");
+    eprintln!("NemoChonk E2 GPU parity PASS (MTP off: TP pre-pass GDP backup, 1x VOID retry, graph miss recovery, row_off>0 FullLogits)");
 }

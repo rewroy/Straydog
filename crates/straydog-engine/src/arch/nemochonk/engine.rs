@@ -147,7 +147,8 @@ impl E2GraphCache {
             self.next_id += 1;
             return id;
         }
-        // Immediately evict the LRU victim so a failed capture can never leave a stale mapping.
+        // Immediately evict the LRU victim (and clear its `seen` count so evicted keys must earn
+        // 2 eager runs again before re-capturing, preventing 3+ slot thrashing).
         let victim = self
             .entries
             .iter()
@@ -155,6 +156,7 @@ impl E2GraphCache {
             .map(|(k, _)| k.clone())
             .expect("E2GraphCache full with no entries");
         let (phys_id, _) = self.entries.remove(&victim).unwrap();
+        self.seen.remove(&victim);
         phys_id
     }
 
@@ -210,6 +212,36 @@ fn build_gdp_copy_table(
     }
     let bytes: &[u8] = unsafe { std::slice::from_raw_parts(ptrs.as_ptr().cast(), ptrs.len() * 8) };
     gpu.upload_bytes(bytes)
+}
+
+/// Pure VRAM formula for one slot's pre-pass GDP save/restore state on TP PartLink.
+fn pre_backup_vram_formula(
+    need_pre_backup: bool,
+    has_mtp_backups: bool,
+    gdp_layers: usize,
+    gdp_bytes_total: u64,
+) -> u64 {
+    if !need_pre_backup {
+        return 0;
+    }
+    let tbl_bytes = (gdp_layers * 4 * 8) as u64;
+    if has_mtp_backups {
+        tbl_bytes
+    } else {
+        gdp_bytes_total.saturating_add(tbl_bytes.saturating_mul(2))
+    }
+}
+
+/// Compute `(idx_bucket, idx_groups)` for one E2 batch slot, clamping `bucket * 2048` to `ctx_limit`
+/// (critical at `FixedSplit` slot boundaries where `slot_rows` is not a multiple of 2048).
+fn e2_idx_groups(pos0: usize, rows: usize, index_top_k: usize, ctx_limit: usize) -> (usize, usize) {
+    let n_kv = pos0 + rows;
+    if n_kv > index_top_k {
+        let bucket = n_kv.div_ceil(2048);
+        (bucket, (bucket * 2048).min(ctx_limit))
+    } else {
+        (0, n_kv)
+    }
 }
 
 /// Default GEMM scratch per device (64 MiB — holds large FP16 expansions and GDP prefill scratch).
@@ -766,6 +798,8 @@ pub struct Engine<'a, T: Tensors> {
     last_batch_rows: usize,
     batch_rewinds: Vec<BatchRewindEntry>,
     e2_graphs: E2GraphCache,
+    inject_void_passes: usize,
+    inject_e2_graph_miss: bool,
     draft_calls: usize,
     draft_accepted: Vec<usize>,
     draft_seconds: f64,
@@ -1642,6 +1676,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
             last_batch_rows: 0,
             batch_rewinds: Vec::new(),
             e2_graphs: E2GraphCache::default(),
+            inject_void_passes: 0,
+            inject_e2_graph_miss: false,
             draft_calls: 0,
             draft_accepted: Vec::new(),
             draft_seconds: 0.0,
@@ -1704,19 +1740,16 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     /// Per-GPU VRAM bytes required by one slot's pre-pass GDP save/restore state on TP PartLink.
     fn pre_backup_slot_vram_bytes(&self) -> u64 {
-        if !self.need_pre_backup() {
-            return 0;
-        }
         let Some(shard) = self.shards.first() else {
             return 0;
         };
-        let tbl_bytes = (shard.gdp.len() * 4 * 8) as u64;
-        if shard.gdp_backup.is_empty() {
-            let gdp: u64 = shard.gdp.values().map(|g| g.state.bytes + g.conv_history.bytes).sum();
-            gdp.saturating_add(tbl_bytes.saturating_mul(2))
-        } else {
-            tbl_bytes
-        }
+        let gdp_bytes: u64 = shard.gdp.values().map(|g| g.state.bytes + g.conv_history.bytes).sum();
+        pre_backup_vram_formula(
+            self.need_pre_backup(),
+            !shard.gdp_backup.is_empty(),
+            shard.gdp.len(),
+            gdp_bytes,
+        )
     }
 
     /// Per-GPU VRAM bytes needed for slot 0's pre-pass GDP backup when entering multi-slot mode
@@ -2201,7 +2234,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.images.clear();
         self.last_verify_base = None;
         self.last_verify_tokens.clear();
-        self.last_batch_rows = 0;
+        // Do NOT clear `last_batch_rows` here: if the active slot fails mid-round and is reset,
+        // sibling slots in the same E2 batch round may still read their FullLogits slice!
         self.batch_rewinds.retain(|r| r.slot != self.active_slot);
         for shard in &mut self.shards {
             for gdp in shard.gdp.values() {
@@ -2667,6 +2701,18 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.run_head(n, true)
     }
 
+    /// Test hook: force the next `count` E2 batch passes to report a PartLink void pass after
+    /// execution so inline pre-pass GDP restore + retry and exhausted-retry paths can be verified.
+    pub fn void_next_passes(&mut self, count: usize) {
+        self.inject_void_passes = count;
+    }
+
+    /// Test hook: force the next cached E2 graph replay to simulate a partial replay miss (after
+    /// mutating GDP state in place) so pre-pass GDP restore + eager fallback can be verified.
+    pub fn inject_e2_graph_miss_once(&mut self) {
+        self.inject_e2_graph_miss = true;
+    }
+
     /// Whether this engine supports E2 continuous slot batching (shared GEMM/MoE/Head + per-slot GDP/MQA).
     pub fn supports_e2_batch(&self) -> bool {
         self.total_slots > 1
@@ -2807,12 +2853,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 ));
             }
             let use_indexer = n_kv > self.hp.index_top_k;
-            let (idx_bucket, idx_groups) = if use_indexer {
-                let bucket = n_kv.div_ceil(2048);
-                (bucket, (bucket * 2048).min(ctx_limit))
-            } else {
-                (0, n_kv)
-            };
+            let (idx_bucket, idx_groups) = e2_idx_groups(pos0, rows, self.hp.index_top_k, ctx_limit);
             specs.push(BatchSlotSpec {
                 slot: inp.slot,
                 row_off,
@@ -2862,7 +2903,14 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
             if use_graph {
                 if let Some(phys_key) = self.e2_graphs.lookup(&graph_key) {
-                    let run_res = {
+                    let run_res = if self.inject_e2_graph_miss {
+                        self.inject_e2_graph_miss = false;
+                        // Mutate GDP state in place via the graph first, then report a partial miss
+                        // so recovery MUST restore pre-pass GDP before re-running eagerly.
+                        let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
+                        let _ = Backend::graph_run_all(&mut gpus, phys_key)?;
+                        Ok(false)
+                    } else {
                         let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
                         Backend::graph_run_all(&mut gpus, phys_key)
                     };
@@ -3039,7 +3087,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 (Vec::new(), failed)
             };
 
-            if part_failed {
+            let injected_void = if self.inject_void_passes > 0 {
+                self.inject_void_passes -= 1;
+                true
+            } else {
+                false
+            };
+            if part_failed || injected_void {
                 self.part_dirty = true;
                 if attempt == 0 && need_pre_backup {
                     self.ensure_part_clean()?;
@@ -3064,8 +3118,15 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     let res = topk_iter.next().expect("topk result count mismatch");
                     BatchSlotRead::TopK { rows: res.rows, totals: res.totals }
                 } else {
-                    let logits = self.read_batch_logits_slice(spec.row_off, spec.rows)?;
-                    BatchSlotRead::FullLogits(logits)
+                    match self.read_batch_logits_slice(spec.row_off, spec.rows) {
+                        Ok(logits) => BatchSlotRead::FullLogits(logits),
+                        Err(err) => {
+                            if self.part_linked {
+                                self.part_dirty = true;
+                            }
+                            return Err(err);
+                        }
+                    }
                 };
                 outputs.push(BatchSlotOutput {
                     slot: spec.slot,
@@ -3105,8 +3166,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let mut flat = vec![0.0f32; rows * vocab];
         if self.shards.len() == 1 {
             let s = &mut self.shards[0];
-            let byte_off = row_off * s.vocab_rows * 4;
-            s.gpu.read_buffer(&s.work.logits, byte_off, &mut flat)?;
+            // `read_buffer` takes an element offset (f32 count), NOT a byte offset!
+            let elem_off = row_off * s.vocab_rows;
+            s.gpu.read_buffer(&s.work.logits, elem_off, &mut flat)?;
         } else {
             for shard in &mut self.shards {
                 let byte_off = (row_off * shard.vocab_rows * 4) as u64;
@@ -5731,10 +5793,14 @@ mod tests {
         assert_eq!(cache.entries.len(), MAX_E2_GRAPHS);
         assert!(cache.lookup(&keys[0]).is_some()); // touch k0; k1 is now oldest
 
-        // Reserving when full immediately evicts LRU victim k1 even before insert (failed-capture safety).
+        // Reserving when full immediately evicts LRU victim k1 (and clears its `seen` entry so
+        // it must earn 2 eager runs before re-capturing, preventing 3+ slot thrashing).
         let evicted_id = cache.reserve_id();
         assert_eq!(evicted_id, 1);
         assert!(cache.lookup(&keys[1]).is_none());
+        assert!(!cache.should_capture(&keys[1])); // eager #1 after eviction
+        assert!(!cache.should_capture(&keys[1])); // eager #2 after eviction
+        assert!(cache.should_capture(&keys[1]));  // ready on 3rd pass
         // Recycling returns the ID cleanly to the next reserve_id().
         cache.recycle_id(evicted_id);
         assert_eq!(cache.reserve_id(), 1);
@@ -5754,5 +5820,34 @@ mod tests {
             assert!(!cache.should_capture(&k));
             assert!(cache.seen.len() <= MAX_SEEN_KEYS);
         }
+    }
+
+    #[test]
+    fn e2_pre_backup_vram_and_fixed_split_idx_groups_clamping() {
+        let gdp_layers = 18usize;
+        let gdp_bytes = 20u64 << 20; // ~20 MiB/GPU on TP=2
+        let tbl_bytes = (gdp_layers * 4 * 8) as u64;
+
+        // TP=1 (no PartLink): zero pre-backup VRAM overhead regardless of MTP.
+        assert_eq!(pre_backup_vram_formula(false, true, gdp_layers, gdp_bytes), 0);
+        assert_eq!(pre_backup_vram_formula(false, false, gdp_layers, gdp_bytes), 0);
+
+        // TP=2 PartLink + MTP present: reuses backup index 4, only adds save table (~576 B/slot).
+        assert_eq!(pre_backup_vram_formula(true, true, gdp_layers, gdp_bytes), tbl_bytes);
+
+        // TP=2 PartLink + MTP absent: allocates 1 GDP backup + save & restore tables per slot (incl. slot 0).
+        assert_eq!(
+            pre_backup_vram_formula(true, false, gdp_layers, gdp_bytes),
+            gdp_bytes + 2 * tbl_bytes
+        );
+
+        // FixedSplit 3-way split of 131072 context => slot_rows = (131072 / 3) & !31 = 43680.
+        // Near the boundary (pos0 = 43678, rows = 2 => n_kv = 43680), bucket = ceil(43680 / 2048) = 22,
+        // bucket * 2048 = 45056 > 43680, so idx_groups MUST clamp to ctx_limit = 43680!
+        let slot_rows = (131_072usize / 3) & !31;
+        assert_eq!(slot_rows, 43_680);
+        assert_eq!(e2_idx_groups(2040, 2, 2048, slot_rows), (0, 2042)); // dense MQA
+        assert_eq!(e2_idx_groups(2048, 2, 2048, slot_rows), (2, 4096)); // sparse bucket 2
+        assert_eq!(e2_idx_groups(slot_rows - 2, 2, 2048, slot_rows), (22, slot_rows)); // clamped!
     }
 }

@@ -64,6 +64,22 @@ pub struct Engines {
     checkpoints: CheckpointSlots<Vec<Snapshot>>,
 }
 
+impl Engines {
+    /// Test hook: force the next `count` E2 batch passes to trigger a PartLink void pass.
+    pub fn void_next_passes(&mut self, count: usize) {
+        if let Some(eng) = self.engines.first_mut() {
+            eng.void_next_passes(count);
+        }
+    }
+
+    /// Test hook: force the next cached E2 graph replay to simulate a partial replay miss.
+    pub fn inject_e2_graph_miss_once(&mut self) {
+        if let Some(eng) = self.engines.first_mut() {
+            eng.inject_e2_graph_miss_once();
+        }
+    }
+}
+
 impl served::Engines for Engines {
     fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         if self.engines.len() == 1 {
