@@ -368,6 +368,22 @@ const float* gdn_history_snapshot(Device& d, const float* history, size_t parts 
     if (queue) check(hipMemcpyAsync(snapshot, history, count * sizeof(float), hipMemcpyDeviceToDevice, d.stream));
     return snapshot;
 }
+// Single-block kernel copy of a DeltaNet conv history into `d.input + gdn_history_offset` so
+// E2 continuous batching avoids `hipMemcpyAsync` inside graphs (preserving RDNA4 `direct_replay`).
+__global__ void __launch_bounds__(256) gdn_copy_history_kernel(float4* __restrict__ dst, const float4* __restrict__ src, size_t count4) {
+    SD_KERNEL_ACQUIRE;
+    for (size_t i = threadIdx.x; i < count4; i += blockDim.x) dst[i] = src[i];
+}
+template<class M>
+const float* gdn_history_snapshot_kernel(Device& d, const float* history, size_t parts = 1) {
+    const float* snapshot = gdn_history_snapshot<M>(d, history, parts, false);
+    const size_t count4 = (4 * QwenLayer<M>::channels / parts) / 4;
+    gdn_copy_history_kernel<<<1, 256, 0, d.stream>>>(
+        reinterpret_cast<float4*>(const_cast<float*>(snapshot)),
+        reinterpret_cast<const float4*>(history),
+        count4);
+    return snapshot;
+}
 // gdn_history_snapshot's copy for a HyperConnection's launch to carry (HcCopy).
 template<class M>
 HcCopy gdn_history_copy(Device& d, const float* history, size_t parts) {

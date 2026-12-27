@@ -658,6 +658,68 @@ void verify_layer_part(Device& d, DecoderLayer& plan, size_t steps, const Verify
     dflash2_tap_verify<M>(d, plan.index, v.hidden, 0, steps);
 }
 
+// E2 continuous-batched counterpart of `verify_layer_part`: shares HyperConnection, dense projections,
+// SumLink reductions, and Routed+Shared MoE across all `total_steps` rows while running per-slot
+// DeltaNet recurrence (with kernel-copied conv history for RDNA4 direct_replay) or QSA attention.
+template<class M>
+void verify_layer_part_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slots, size_t num_slots,
+                             size_t total_steps, const VerifyLayout& v, const DecoderLayer* next) {
+    using H = QwenHeads<M, 2>;
+    constexpr size_t W = M::hidden;
+    void* const* pointers = plan.pointers.data(); const int* kinds = plan.kinds.data();
+    const bool linear = decoder_linear<M>(plan.index);
+    const size_t attention = linear ? 9 : 10;
+    Matrix hc[4];
+    hc_operands<M>(pointers, kinds, hc);
+    hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, W + 4, HcCopy{});
+    dflash2_tap_input_verify<M>(d, plan.index, v.mixed, W + 4, 0, total_steps);
+    Matrix m[6];
+    qwen_part_matrices<M>(plan, linear, m);
+    if (linear) {
+        size_t offset = 0;
+        for (size_t i = 0; i < 4; ++i) { m[i].output_offset = offset; offset += m[i].rows; }
+        gemv(d, m, 4, v.mixed, plan.projections, total_steps, W + 4, H::projection);
+        void* const* p = pointers + 4;
+        for (size_t s = 0; s < num_slots; ++s) {
+            const DecoderSlotState& st = plan.slot_states[slots[s].slot];
+            const size_t off = slots[s].row_off;
+            const size_t n_i = slots[s].rows;
+            auto* conv = static_cast<float*>(st.states[0]);
+            auto* recurrent = static_cast<float*>(st.states[1]);
+            const float* history_in = gdn_history_snapshot_kernel<M>(d, conv, 2);
+            gdn_tokens<H><<<unsigned(H::value), gdn_threads, 0, d.stream>>>(
+                recurrent, history_in, recurrent, conv,
+                static_cast<const float*>(p[5]), static_cast<const float*>(p[6]), static_cast<const float*>(p[7]),
+                static_cast<const float*>(p[8]), plan.projections + off * H::projection, H::projection,
+                n_i, st.snapshot, v.post + off * H::gate);
+        }
+        gemv(d, &m[4], 1, v.post, v.branch, total_steps, H::gate, W);
+    } else {
+        size_t offset = 0;
+        for (size_t i = 0; i < 5; ++i) { m[i].output_offset = offset; offset += m[i].rows; }
+        gemv(d, m, 5, v.mixed, v.qsa, total_steps, W + 4, verify_qsa<M>);
+        for (size_t s = 0; s < num_slots; ++s) {
+            const DecoderSlotState& st = plan.slot_states[slots[s].slot];
+            const size_t off = slots[s].row_off;
+            const size_t n_i = slots[s].rows;
+            qsa_decode_attend_rows<H>(d, pointers + 4, st.states[0], st.states[1], st.states[2], plan.context,
+                                      v.positions + off, v.positions + verify_ropes + off,
+                                      v.qsa + off * verify_qsa<M>, verify_qsa<M>,
+                                      v.attended + off * H::query * 256, n_i);
+        }
+        gemv(d, &m[5], 1, v.attended, v.branch, total_steps, H::query * 256, W);
+    }
+    hc_operands<M>(pointers + 4 + attention, kinds + 4 + attention, hc);
+    qwen_sum_rows<M>(d, v.branch, total_steps, v.hidden, v.mixed, W + 4, nullptr, hc);
+    hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, W + 4);
+    const TokenMoe moe = token_moe<M>(d, plan.moe, total_steps);
+    moe_tokens_experts<M>(d, moe, total_steps, v.mixed, W + 4);
+    Matrix after[4];
+    if (next) hc_operands<M>(next->pointers.data(), next->kinds.data(), after);
+    qwen_sum_rows<M>(d, nullptr, total_steps, v.hidden, v.mixed, W + 4, &moe, next ? after : nullptr);
+    dflash2_tap_verify<M>(d, plan.index, v.hidden, 0, total_steps);
+}
+
 // A prefill batch through a layer's part: prefill_span's steps, the HyperConnections and residual updates of this device's rows
 // (BatchRows), each output a part of a sum.
 // `normalized`: the layer before's last scatter normalized the rows for this layer's first HyperConnection; `next`: this layer's

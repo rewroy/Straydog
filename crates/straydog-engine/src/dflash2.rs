@@ -487,9 +487,15 @@ impl Policy {
         self.latency_curve()[k.min(MAX_DRAFTS)]
     }
 
-    /// Choose the draft count `k in 0..=step_probs.len()` minimizing expected `ms / token`,
-    /// using power-calibrated per-step probabilities `q_j = p_j^gamma`.
-    pub fn choose_drafts(&mut self, step_probs: &[f32]) -> usize {
+    /// Read-only check for E2 batched drafting: whether the policy currently allows drafting
+    /// without mutating `pause_left` (preserves `N == 1` policy purity).
+    pub fn should_draft_readonly(&self) -> bool {
+        self.pause_left == 0
+    }
+
+    /// Read-only variant of [`Policy::choose_drafts`] for E2 batched passes: computes the
+    /// optimal draft width from the learned latency curve without mutating `last_len`/`last_probs`.
+    pub fn choose_drafts_readonly(&self, step_probs: &[f32]) -> usize {
         let max_k = step_probs.len().min(MAX_DRAFTS);
         let curve = self.latency_curve();
         let gamma = self.gamma;
@@ -508,6 +514,13 @@ impl Policy {
                 best_k = k;
             }
         }
+        best_k
+    }
+
+    /// Choose the draft count `k in 0..=step_probs.len()` minimizing expected `ms / token`,
+    /// using power-calibrated per-step probabilities `q_j = p_j^gamma`.
+    pub fn choose_drafts(&mut self, step_probs: &[f32]) -> usize {
+        let best_k = self.choose_drafts_readonly(step_probs);
         self.last_len = best_k;
         for (dst, &src) in self.last_probs[..best_k].iter_mut().zip(&step_probs[..best_k]) {
             *dst = src;

@@ -158,6 +158,9 @@ impl Backend {
         }
         // (its K/V ring and work buffers; its weights are in the table of tensors)
         self.charge_bytes(super::ledger::DRAFTER, self.memory()?.0.saturating_sub(before));
+        // E2: per-slot DFlash2 K or V ring bytes on this GPU (FP16 = 2 bytes, 5 layers * 2048 positions * kv_width).
+        // `operands[4 + 4]` is layer 0 `k_proj` (rows = kv_heads_per_gpu * head_dim).
+        self.dflash2_ring_bytes = (LAYERS as u64) * (SLIDING_WINDOW as u64) * operands[4 + 4].rows * 2;
         self.dflash2_dims = Some(dims);
         Ok(())
     }
@@ -220,6 +223,22 @@ impl Backend {
         }
         // SAFETY: live device handle; `source_kind = 0` reads device-resident verify tap.
         check(unsafe { ffi::sd_dflash2_ingest(self.handle, 0, std::ptr::null(), base_pos, rows as u64) })?;
+        Ok(())
+    }
+
+    /// E2: ingest `rows` committed verify-pass target features starting at `row_off` in the shared
+    /// verify tap directly into `slot`'s DFlash2 sliding KV ring at `[base_pos, base_pos + rows)`.
+    pub fn dflash2_ingest_verify_slot(&self, slot: usize, row_off: usize, base_pos: u64, rows: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if row_off + rows > VERIFY_MAX {
+            return Err("invalid Straydog DFlash2 verify slot ingest rows".into());
+        }
+        // SAFETY: live device handle; slot and row range validated by native code.
+        check(unsafe {
+            ffi::sd_dflash2_ingest_verify_slot(self.handle, slot as u64, row_off as u64, base_pos, rows as u64)
+        })?;
         Ok(())
     }
 

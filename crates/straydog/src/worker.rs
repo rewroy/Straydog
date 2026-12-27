@@ -3225,57 +3225,7 @@ fn step_qwen_active_task(
         }
     };
     if let Some((keep, period)) = active.found_loop.take() {
-        if active.first_metrics.is_none() {
-            active.first_metrics = Some(active.task.take_metrics());
-        }
-        let cut = keep.max(active.sent);
-        let refused_tok = active.reply.get(cut).copied();
-        active.loops += 1;
-        active.loop_dropped += active.reply.len().saturating_sub(cut);
-        eprintln!(
-            "Straydog loop guard: a loop of {period}-token blocks from token {} of the reply; {} tokens let go{}",
-            keep.saturating_sub(period),
-            active.reply.len().saturating_sub(cut),
-            if active.loops == LOOPS_ENDING { ", the reply ends" } else { "" }
-        );
-        active.reply.truncate(cut);
-        active.waiting.clear();
-        active.guard.truncate(cut);
-        if active.loops == LOOPS_ENDING || cut >= active.max_new || active.cancel.load(Ordering::SeqCst) {
-            return Ok(false);
-        }
-        use pyjson::Value as Py;
-        let rebuilt = Constraint::from_request(
-            active.body.get("constraint").unwrap_or(&Py::Null),
-            text.token_bytes(),
-            &END_TOKENS,
-            active.thinking,
-        )
-        .and_then(|held| Constraint::suppressing(held, active.body.get("suppress").unwrap_or(&Py::Null), text.token_bytes()))
-        .map_err(refused)?;
-        active.constraint = rebuilt;
-        if let Some(held) = active.constraint.as_mut() {
-            for &tok in &active.reply {
-                held.advance(tok);
-            }
-        }
-        if let Some(tok) = refused_tok {
-            let steps = (2 * period).max(32) as u32;
-            match active.constraint.as_mut() {
-                Some(held) => held.ban(tok, steps),
-                None => active.constraint = Some(Constraint::banning(text.token_bytes(), tok, steps)),
-            }
-        }
-        let next_prompt: Vec<u32> = active.agreed.iter().chain(&active.reply).copied().collect();
-        let remaining = active.max_new.saturating_sub(active.reply.len());
-        if remaining == 0 {
-            return Ok(false);
-        }
-        active.task = engine
-            .model
-            .start_task_on_slot(active.slot, &next_prompt, remaining, &active.sampling, active.seed, false, active.checkpoint)
-            .map_err(|e| engine_failed(e, "loop_restart"))?;
-        return Ok(true);
+        return handle_qwen_loop_restart(engine, text, active, keep, period);
     }
     match outcome {
         StepOutcome::Yield { .. } => Ok(true),
@@ -3294,6 +3244,439 @@ fn step_qwen_active_task(
             Ok(false)
         }
     }
+}
+
+/// Handle a detected repetition loop on `active` (shared by E1 `step_qwen_active_task` and E2
+/// `step_qwen_e2_batch`). Returns `Ok(true)` if the task was restarted with a ban constraint, or
+/// `Ok(false)` if the reply should terminate now.
+fn handle_qwen_loop_restart(
+    engine: &mut Engine,
+    text: &Text,
+    active: &mut QwenActiveTask<'_>,
+    keep: usize,
+    period: usize,
+) -> Result<bool, Failure> {
+    if active.first_metrics.is_none() {
+        active.first_metrics = Some(active.task.take_metrics());
+    }
+    let cut = keep.max(active.sent);
+    let refused_tok = active.reply.get(cut).copied();
+    active.loops += 1;
+    active.loop_dropped += active.reply.len().saturating_sub(cut);
+    eprintln!(
+        "Straydog loop guard: a loop of {period}-token blocks from token {} of the reply; {} tokens let go{}",
+        keep.saturating_sub(period),
+        active.reply.len().saturating_sub(cut),
+        if active.loops == LOOPS_ENDING { ", the reply ends" } else { "" }
+    );
+    active.reply.truncate(cut);
+    active.waiting.clear();
+    active.guard.truncate(cut);
+    if active.loops == LOOPS_ENDING || cut >= active.max_new || active.cancel.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    use pyjson::Value as Py;
+    let rebuilt = Constraint::from_request(
+        active.body.get("constraint").unwrap_or(&Py::Null),
+        text.token_bytes(),
+        &END_TOKENS,
+        active.thinking,
+    )
+    .and_then(|held| Constraint::suppressing(held, active.body.get("suppress").unwrap_or(&Py::Null), text.token_bytes()))
+    .map_err(refused)?;
+    active.constraint = rebuilt;
+    if let Some(held) = active.constraint.as_mut() {
+        for &tok in &active.reply {
+            held.advance(tok);
+        }
+    }
+    if let Some(tok) = refused_tok {
+        let steps = (2 * period).max(32) as u32;
+        match active.constraint.as_mut() {
+            Some(held) => held.ban(tok, steps),
+            None => active.constraint = Some(Constraint::banning(text.token_bytes(), tok, steps)),
+        }
+    }
+    let next_prompt: Vec<u32> = active.agreed.iter().chain(&active.reply).copied().collect();
+    let remaining = active.max_new.saturating_sub(active.reply.len());
+    if remaining == 0 {
+        return Ok(false);
+    }
+    active.task = engine
+        .model
+        .start_task_on_slot(active.slot, &next_prompt, remaining, &active.sampling, active.seed, false, active.checkpoint)
+        .map_err(|e| engine_failed(e, "loop_restart"))?;
+    Ok(true)
+}
+
+/// Run one E2 Continuous Slot Batching round across all eligible decode tasks in `active_tasks`.
+/// Returns `(fatal_exit, ran_batch)` so `serve_qwen_multi` can either continue or fall back to E1.
+fn step_qwen_e2_batch(
+    engine: &Arc<Mutex<Engine>>,
+    text: &Text,
+    output: &Output,
+    tracker: &JobTracker,
+    active_tasks: &mut Vec<QwenActiveTask<'_>>,
+    rr_cursor: usize,
+) -> (bool, bool) {
+    use straydog_engine::model::{QwenBatchEntry, QwenBatchTaskOutcome};
+
+    let token_bytes = text.token_bytes();
+    let eligible_mask: Vec<bool> = active_tasks
+        .iter()
+        .map(|a| {
+            !a.cancel.load(Ordering::SeqCst)
+                && a.task.e2_eligible(!a.image_spans.is_empty(), a.constraint.is_some())
+        })
+        .collect();
+    let looped_flags: Vec<AtomicBool> = active_tasks
+        .iter()
+        .map(|a| AtomicBool::new(a.found_loop.is_some()))
+        .collect();
+
+    let batch_res = {
+        let mut eng = engine.lock().unwrap();
+        let _running = straydog_engine::banks::RequestRunning::begin();
+        // Build per-task closures referencing disjoint fields of each `QwenActiveTask`.
+        let mut callbacks: Vec<(
+            Box<dyn Fn() -> bool + '_>,
+            Box<dyn FnMut(u32) + '_>,
+        )> = Vec::with_capacity(active_tasks.len());
+        let mut task_refs: Vec<(
+            &mut straydog_engine::model::QwenTask,
+            Option<&mut Constraint>,
+        )> = Vec::with_capacity(active_tasks.len());
+
+        for (active, looped_flag) in active_tasks.iter_mut().zip(looped_flags.iter()) {
+            let (mut reasoning, mut in_tool) =
+                reply_places(&active.reply, active.think_close, active.tool_open, active.tool_close);
+            let QwenActiveTask {
+                ref id,
+                started,
+                ref cancel,
+                ref mut think_close,
+                any_close,
+                tool_open,
+                tool_close,
+                ref mut stream,
+                ref mut generated,
+                ref mut first_text,
+                ref mut decode_error,
+                guarding,
+                ref mut guard,
+                ref mut reply,
+                ref mut waiting,
+                ref mut sent,
+                ref mut found_loop,
+                ref mut constraint,
+                ref mut task,
+                ..
+            } = *active;
+            let reasoning_close = *think_close;
+            let tb = Arc::clone(&token_bytes);
+            let cancel_fn: Box<dyn Fn() -> bool + '_> =
+                Box::new(move || cancel.load(Ordering::SeqCst) || looped_flag.load(Ordering::SeqCst));
+            let on_token: Box<dyn FnMut(u32) + '_> = Box::new(move |token: u32| {
+                if found_loop.is_some() || decode_error.is_some() {
+                    return;
+                }
+                reply.push(token);
+                let bounds = if reasoning { loop_guard::REASONING } else { loop_guard::ANSWER };
+                let seen = guard.push(token, bounds, loop_guard::word(tb.bytes_of(token)));
+                if Some(token) == reasoning_close {
+                    reasoning = false;
+                }
+                if Some(token) == tool_open {
+                    in_tool = true;
+                } else if Some(token) == tool_close {
+                    in_tool = false;
+                }
+                match seen {
+                    Seen::Loop { keep, period } if guarding && !in_tool => {
+                        *found_loop = Some((keep, period));
+                        looped_flag.store(true, Ordering::SeqCst);
+                    }
+                    Seen::Repeating if guarding && !in_tool => {
+                        waiting.push(token);
+                    }
+                    _ => {
+                        for waited in waiting.drain(..).chain([token]) {
+                            *sent += 1;
+                            emit_qwen_live_token(
+                                id, started, generated, first_text, think_close, any_close,
+                                stream, decode_error, output, waited,
+                            );
+                        }
+                    }
+                }
+            });
+            callbacks.push((cancel_fn, on_token));
+            task_refs.push((task, constraint.as_mut()));
+        }
+
+        let mut entries: Vec<QwenBatchEntry<'_>> = task_refs
+            .into_iter()
+            .zip(callbacks.iter_mut())
+            .map(|((task, constraint), (cancel_fn, on_token))| QwenBatchEntry {
+                task,
+                constraint,
+                cancelled: &**cancel_fn,
+                on_token: &mut **on_token,
+            })
+            .collect();
+
+        eng.model.step_batch_tasks(&mut entries, rr_cursor)
+    };
+
+    let batch = match batch_res {
+        Ok(b) => b,
+        Err(message) => {
+            let failure = engine_failed(message, concat!(file!(), ":", line!(), " model.step_batch_tasks"));
+            let mut fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+            let msg = failure.message.clone();
+            if fatal {
+                if let Ok(eng) = engine.lock() {
+                    if let Some(first) = active_tasks.first() {
+                        eprintln!(
+                            "Straydog failure place: {}",
+                            failure_place(first.read, first.generated, first.agreed.len(), &eng.model)
+                        );
+                    }
+                }
+                for active in active_tasks.drain(..) {
+                    let slot = active.slot;
+                    let id = active.id;
+                    if let Ok(mut eng) = engine.lock() {
+                        let _ = eng.model.finish_slot(slot, false);
+                    }
+                    tracker.finish(&id);
+                    output.send(&qwen_failure_event(&id, Failure {
+                        message: msg.clone(),
+                        class: failure.class,
+                        fatal: true,
+                        kind: failure.kind,
+                    }));
+                }
+                return (true, true);
+            }
+            // Non-fatal error: fail ONLY E2-participating tasks; unrelated Prefill/image/constrained tasks survive (Claude P1-2).
+            for idx in (0..active_tasks.len()).rev() {
+                if !eligible_mask[idx] {
+                    continue;
+                }
+                let active = active_tasks.remove(idx);
+                let slot = active.slot;
+                let id = active.id;
+                {
+                    let mut eng = engine.lock().unwrap();
+                    if let Err(exc) = eng.model.finish_slot(slot, false) {
+                        eprintln!("Straydog could not release slot {slot} after E2 batch error: {exc}");
+                        fatal = true;
+                    }
+                    let adm = eng.model.admission_check(0);
+                    tracker.set_pressure_str(adm.pressure);
+                    tracker.set_effective_parallel(adm.effective_parallel);
+                }
+                tracker.finish(&id);
+                output.send(&qwen_failure_event(&id, Failure {
+                    message: msg.clone(),
+                    class: failure.class,
+                    fatal,
+                    kind: failure.kind,
+                }));
+            }
+            return (fatal, true);
+        }
+    };
+
+    let ran_batch = batch.ran_batch;
+    let mut fatal_exit = false;
+    // Process outcomes in reverse index order so removals preserve lower indices.
+    for (idx, outcome) in batch.outcomes.into_iter().enumerate().rev() {
+        if let Some(failure) = active_tasks[idx].decode_error.take() {
+            let failed = active_tasks.remove(idx);
+            let slot = failed.slot;
+            let id = failed.id;
+            let mut fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+            {
+                let mut eng = engine.lock().unwrap();
+                if let Err(exc) = eng.model.finish_slot(slot, false) {
+                    eprintln!("Straydog could not release slot {slot} after decode error: {exc}");
+                    fatal = true;
+                }
+                let adm = eng.model.admission_check(0);
+                tracker.set_pressure_str(adm.pressure);
+                tracker.set_effective_parallel(adm.effective_parallel);
+            }
+            tracker.finish(&id);
+            output.send(&qwen_failure_event(&id, failure));
+            if fatal {
+                fatal_exit = true;
+            }
+            continue;
+        }
+        if let QwenBatchTaskOutcome::Failed(message) = outcome {
+            let failure = engine_failed(message, concat!(file!(), ":", line!(), " model.step_batch_tasks"));
+            let failed = active_tasks.remove(idx);
+            let slot = failed.slot;
+            let id = failed.id;
+            let mut fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+            {
+                let mut eng = engine.lock().unwrap();
+                if fatal {
+                    eprintln!(
+                        "Straydog failure place: {}",
+                        failure_place(failed.read, failed.generated, failed.agreed.len(), &eng.model)
+                    );
+                }
+                if let Err(exc) = eng.model.finish_slot(slot, false) {
+                    eprintln!("Straydog could not release slot {slot} after E2 batch failure: {exc}");
+                    fatal = true;
+                }
+                let adm = eng.model.admission_check(0);
+                tracker.set_pressure_str(adm.pressure);
+                tracker.set_effective_parallel(adm.effective_parallel);
+            }
+            tracker.finish(&id);
+            output.send(&qwen_failure_event(&id, failure));
+            if fatal {
+                fatal_exit = true;
+            }
+            continue;
+        }
+        if let Some((keep, period)) = active_tasks[idx].found_loop.take() {
+            let restart_res = {
+                let mut eng = engine.lock().unwrap();
+                handle_qwen_loop_restart(&mut eng, text, &mut active_tasks[idx], keep, period)
+            };
+            match restart_res {
+                Ok(true) => continue,
+                Ok(false) => {
+                    let finished = active_tasks.remove(idx);
+                    let keep_slot = !finished.cancel.load(Ordering::SeqCst);
+                    let slot = finished.slot;
+                    let id = finished.id.clone();
+                    let (done_or_err, adm) = {
+                        let mut eng = engine.lock().unwrap();
+                        let done = build_qwen_active_done(&eng, finished, output);
+                        let _ = eng.model.finish_slot(slot, keep_slot);
+                        let adm = eng.model.admission_check(0);
+                        (done, adm)
+                    };
+                    tracker.set_pressure_str(adm.pressure);
+                    tracker.set_effective_parallel(adm.effective_parallel);
+                    match done_or_err {
+                        Ok(mut done) => {
+                            done["pressure"] = adm.pressure.into();
+                            done["effective_parallel"] = adm.effective_parallel.into();
+                            tracker.finish(&id);
+                            output.send(&done);
+                        }
+                        Err(failure) => {
+                            let fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+                            tracker.finish(&id);
+                            output.send(&qwen_failure_event(&id, failure));
+                            if fatal {
+                                fatal_exit = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Err(failure) => {
+                    let failed = active_tasks.remove(idx);
+                    let slot = failed.slot;
+                    let id = failed.id;
+                    let mut fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+                    {
+                        let mut eng = engine.lock().unwrap();
+                        if let Err(exc) = eng.model.finish_slot(slot, false) {
+                            eprintln!("Straydog could not release slot {slot} after loop restart error: {exc}");
+                            fatal = true;
+                        }
+                        let adm = eng.model.admission_check(0);
+                        tracker.set_pressure_str(adm.pressure);
+                        tracker.set_effective_parallel(adm.effective_parallel);
+                    }
+                    tracker.finish(&id);
+                    output.send(&qwen_failure_event(&id, failure));
+                    if fatal {
+                        fatal_exit = true;
+                    }
+                    continue;
+                }
+            }
+        }
+        match outcome {
+            QwenBatchTaskOutcome::Skipped | QwenBatchTaskOutcome::Continue => {}
+            QwenBatchTaskOutcome::Done => {
+                let mut finished = active_tasks.remove(idx);
+                for waited in finished.waiting.drain(..) {
+                    finished.sent += 1;
+                    emit_qwen_live_token(
+                        &finished.id, finished.started, &mut finished.generated, &mut finished.first_text,
+                        &mut finished.think_close, finished.any_close, &mut finished.stream,
+                        &mut finished.decode_error, output, waited,
+                    );
+                }
+                let decode_err = finished.decode_error.take();
+                let keep_slot = decode_err.is_none() && !finished.cancel.load(Ordering::SeqCst);
+                let slot = finished.slot;
+                let id = finished.id.clone();
+                if let Some(failure) = decode_err {
+                    let mut fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+                    {
+                        let mut eng = engine.lock().unwrap();
+                        if let Err(exc) = eng.model.finish_slot(slot, false) {
+                            eprintln!("Straydog could not release slot {slot} after waiting flush error: {exc}");
+                            fatal = true;
+                        }
+                        let adm = eng.model.admission_check(0);
+                        tracker.set_pressure_str(adm.pressure);
+                        tracker.set_effective_parallel(adm.effective_parallel);
+                    }
+                    tracker.finish(&id);
+                    output.send(&qwen_failure_event(&id, failure));
+                    if fatal {
+                        fatal_exit = true;
+                    }
+                    continue;
+                }
+                let (done_or_err, adm) = {
+                    let mut eng = engine.lock().unwrap();
+                    let done = build_qwen_active_done(&eng, finished, output);
+                    let _ = eng.model.finish_slot(slot, keep_slot);
+                    let adm = eng.model.admission_check(0);
+                    (done, adm)
+                };
+                tracker.set_pressure_str(adm.pressure);
+                tracker.set_effective_parallel(adm.effective_parallel);
+                match done_or_err {
+                    Ok(mut done) => {
+                        done["pressure"] = adm.pressure.into();
+                        done["effective_parallel"] = adm.effective_parallel.into();
+                        tracker.finish(&id);
+                        output.send(&done);
+                    }
+                    Err(failure) => {
+                        let fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+                        tracker.finish(&id);
+                        output.send(&qwen_failure_event(&id, failure));
+                        if fatal {
+                            fatal_exit = true;
+                        }
+                    }
+                }
+            }
+            QwenBatchTaskOutcome::Failed(_) => unreachable!("handled before found_loop"),
+        }
+    }
+    if active_tasks.is_empty() && !fatal_exit {
+        if let Ok(mut eng) = engine.lock() {
+            eng.after_request();
+        }
+    }
+    (fatal_exit, ran_batch)
 }
 
 fn build_qwen_active_done(engine: &Engine, mut active: QwenActiveTask<'_>, output: &Output) -> Result<Value, Failure> {
@@ -3614,7 +3997,50 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                         continue;
                     }
                     rr_cursor %= active_tasks.len();
-                    let idx = rr_cursor;
+                    let mut idx = rr_cursor;
+                    // E2 Continuous Slot Batching: when >= 2 VRAM-resident decode tasks are ready and the
+                    // current RR task is E2-eligible, run one shared E2 GPU pass across all eligible tasks.
+                    // Non-E2 tasks (Prefill, images, constrained Plain) interleave 1:1 without starvation (Claude Note #3).
+                    let e2_ready_count = active_tasks
+                        .iter()
+                        .filter(|t| {
+                            !t.cancel.load(Ordering::SeqCst)
+                                && t.task.e2_eligible(!t.image_spans.is_empty(), t.constraint.is_some())
+                        })
+                        .count();
+                    let idx_e2_eligible = !active_tasks[idx].cancel.load(Ordering::SeqCst)
+                        && active_tasks[idx]
+                            .task
+                            .e2_eligible(!active_tasks[idx].image_spans.is_empty(), active_tasks[idx].constraint.is_some());
+                    let supports_e2 = engine.lock().unwrap().model.supports_e2_batch();
+                    if supports_e2 && e2_ready_count >= 2 && idx_e2_eligible {
+                        let (fatal_exit, ran_batch) =
+                            step_qwen_e2_batch(&engine, &text, &output, &tracker, &mut active_tasks, idx);
+                        if fatal_exit {
+                            return;
+                        }
+                        if active_tasks.is_empty() {
+                            rr_cursor = 0;
+                            continue;
+                        }
+                        // Give any waiting non-E2 task (Prefill, image, constrained Plain) the very next turn;
+                        // otherwise rotate `rr_cursor` across E2 participants for fair row-cap remainder sharing.
+                        let next_non_e2 = (1..=active_tasks.len())
+                            .map(|off| (idx + off) % active_tasks.len())
+                            .find(|&pos| {
+                                !active_tasks[pos]
+                                    .task
+                                    .e2_eligible(!active_tasks[pos].image_spans.is_empty(), active_tasks[pos].constraint.is_some())
+                            });
+                        rr_cursor = next_non_e2.unwrap_or_else(|| (idx + 1) % active_tasks.len());
+                        if ran_batch {
+                            continue;
+                        }
+                        // E2 pre-check fell back cleanly to E1 (e.g. Plain END_TOKENS dropped count below 2):
+                        // fall through immediately to E1 on the refreshed `idx`.
+                        rr_cursor %= active_tasks.len();
+                        idx = rr_cursor;
+                    }
                     let adaptive_quantum = {
                         let sw = engine.lock().unwrap().model.last_switch_seconds();
                         // Keep slot-switch overhead <= 5% even on long concurrent conversations (P1-6).

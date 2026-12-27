@@ -26,6 +26,262 @@ impl Backend {
         Ok(())
     }
 
+    /// Exact per-GPU VRAM bytes needed to allocate one additional full-context `IndependentFull`
+    /// VRAM slot on this device (live states + DeltaNet snapshots + PLE + optional DFlash2 rings).
+    pub fn one_vram_slot_bytes(&self) -> u64 {
+        const PER_SLOT_PREFIXES: [&str; 6] = [
+            "@conv:", "@delta:", "@qsa:", "@indexer:", "@ple:", "@ple-snapshot:",
+        ];
+        let mut total = 0u64;
+        for (key, entry) in &self.states {
+            if PER_SLOT_PREFIXES.iter().any(|p| key.starts_with(p)) {
+                let bytes = entry.rows.saturating_mul(entry.cols).saturating_mul(4);
+                total = total.saturating_add(bytes).saturating_add(ALLOCATION_TAIL);
+            }
+        }
+        // Linear decoder layers also need one DeltaNet snapshot buffer (`conv + delta`) per extra slot.
+        for &layer in &self.decoder_layers {
+            if !self.shape.is_attention(layer) {
+                let pfx = format!("blk.{layer}.");
+                let conv_b = self
+                    .states
+                    .get(&format!("@conv:{pfx}"))
+                    .map_or(0, |e| e.rows * e.cols * 4);
+                let delta_b = self
+                    .states
+                    .get(&format!("@delta:{pfx}"))
+                    .map_or(0, |e| e.rows * e.cols * 4);
+                let snap_b = conv_b.saturating_add(delta_b);
+                if snap_b > 0 {
+                    total = total.saturating_add(snap_b).saturating_add(ALLOCATION_TAIL);
+                }
+            }
+        }
+        if self.dflash2_dims.is_some() && self.dflash2_ring_bytes > 0 {
+            total = total
+                .saturating_add(self.dflash2_ring_bytes.saturating_mul(2))
+                .saturating_add(ALLOCATION_TAIL.saturating_mul(2));
+        }
+        total
+    }
+
+    /// Allocate `total_slots` (`>= 2`) independent VRAM slots on this GPU.
+    /// Precondition: slot 0 has already run `verify_reserve()` and allocated `@ple:blk.1.`,
+    /// `@ple-snapshot:blk.1.`, and `@ple-rows:blk.1.` (when PLE lives on this GPU).
+    /// Rolls back all newly allocated buffers on error so slot 0 stays completely untouched.
+    pub fn configure_vram_slots(&mut self, total_slots: usize) -> Result<()> {
+        if total_slots <= 1 {
+            return Ok(());
+        }
+        if !self.vram_slots.is_empty() {
+            return Err("Straydog VRAM slots are already configured".into());
+        }
+        const PER_SLOT_PREFIXES: [&str; 6] = [
+            "@conv:", "@delta:", "@qsa:", "@indexer:", "@ple:", "@ple-snapshot:",
+        ];
+        // Snapshot slot 0's per-slot entries from `self.states`.
+        let mut slot0_map: HashMap<String, Entry> = HashMap::new();
+        for (key, &entry) in &self.states {
+            if PER_SLOT_PREFIXES.iter().any(|p| key.starts_with(p)) {
+                slot0_map.insert(key.clone(), entry);
+            }
+        }
+        let has_ple = slot0_map.contains_key("@ple:blk.1.") && slot0_map.contains_key("@ple-snapshot:blk.1.");
+        let mut decoder_layers: Vec<usize> = self.decoder_layers.iter().copied().collect();
+        decoder_layers.sort_unstable();
+
+        let mut newly_alloc: Vec<*mut c_void> = Vec::new();
+        let mut built: Vec<BackendSlotState> = Vec::with_capacity(total_slots);
+        built.push(BackendSlotState {
+            states: slot0_map.clone(),
+            snapshots: HashMap::new(),
+            dflash2_rings: None,
+        });
+
+        let build_res: Result<()> = (|| {
+            if has_ple {
+                let h0 = slot0_map["@ple:blk.1."].pointer;
+                let s0 = slot0_map["@ple-snapshot:blk.1."].pointer;
+                // SAFETY: live device handle and slot 0 PLE buffers.
+                check(unsafe { ffi::sd_qwen_register_ple_slot(self.handle, 0, h0, s0) })?;
+            }
+            for slot in 1..total_slots {
+                let mut map: HashMap<String, Entry> = HashMap::with_capacity(slot0_map.len());
+                for (key, &base) in &slot0_map {
+                    let bytes = base.rows.saturating_mul(base.cols).saturating_mul(4);
+                    // SAFETY: live device handle.
+                    let ptr = pointer(unsafe { ffi::sd_allocate(self.handle, bytes) })?;
+                    newly_alloc.push(ptr);
+                    if RECURRENT.iter().any(|p| key.starts_with(p)) || key.starts_with("@ple-snapshot:") {
+                        // SAFETY: newly allocated device buffer.
+                        check(unsafe { ffi::sd_zero(self.handle, ptr) })?;
+                    }
+                    map.insert(
+                        key.clone(),
+                        Entry { pointer: ptr, kind: base.kind, rows: base.rows, cols: base.cols },
+                    );
+                }
+                let mut snaps: HashMap<usize, *mut c_void> = HashMap::new();
+                for &layer in &decoder_layers {
+                    let pfx = format!("blk.{layer}.");
+                    if !self.shape.is_attention(layer) {
+                        let conv = map
+                            .get(&format!("@conv:{pfx}"))
+                            .ok_or_else(|| format!("missing @conv:{pfx} for VRAM slot {slot}"))?;
+                        let delta = map
+                            .get(&format!("@delta:{pfx}"))
+                            .ok_or_else(|| format!("missing @delta:{pfx} for VRAM slot {slot}"))?;
+                        let snap_bytes = (conv.rows * conv.cols + delta.rows * delta.cols) * 4;
+                        // SAFETY: live device handle.
+                        let snap_ptr = pointer(unsafe { ffi::sd_allocate(self.handle, snap_bytes) })?;
+                        newly_alloc.push(snap_ptr);
+                        snaps.insert(layer, snap_ptr);
+                        // SAFETY: all pointers belong to this device.
+                        check(unsafe {
+                            ffi::sd_qwen_register_slot(
+                                self.handle,
+                                slot as u64,
+                                layer as u64,
+                                conv.pointer,
+                                delta.pointer,
+                                std::ptr::null_mut(),
+                                snap_ptr,
+                            )
+                        })?;
+                    } else {
+                        let qsa = map
+                            .get(&format!("@qsa:{pfx}"))
+                            .ok_or_else(|| format!("missing @qsa:{pfx} for VRAM slot {slot}"))?;
+                        let idx = map
+                            .get(&format!("@indexer:{pfx}"))
+                            .ok_or_else(|| format!("missing @indexer:{pfx} for VRAM slot {slot}"))?;
+                        let scratch = self.state_entry("@scratch:qsa")?.pointer;
+                        // SAFETY: all pointers belong to this device.
+                        check(unsafe {
+                            ffi::sd_qwen_register_slot(
+                                self.handle,
+                                slot as u64,
+                                layer as u64,
+                                qsa.pointer,
+                                idx.pointer,
+                                scratch,
+                                std::ptr::null_mut(),
+                            )
+                        })?;
+                    }
+                }
+                if has_ple {
+                    let h = map["@ple:blk.1."].pointer;
+                    let s = map["@ple-snapshot:blk.1."].pointer;
+                    // SAFETY: live device handle and newly allocated PLE slot buffers.
+                    check(unsafe { ffi::sd_qwen_register_ple_slot(self.handle, slot as u64, h, s) })?;
+                }
+                let dflash2_rings = if self.dflash2_dims.is_some() && self.dflash2_ring_bytes > 0 {
+                    // SAFETY: live device handle.
+                    let k_ring = pointer(unsafe { ffi::sd_allocate(self.handle, self.dflash2_ring_bytes) })?;
+                    newly_alloc.push(k_ring);
+                    let v_ring = pointer(unsafe { ffi::sd_allocate(self.handle, self.dflash2_ring_bytes) })?;
+                    newly_alloc.push(v_ring);
+                    // SAFETY: live device handle and newly allocated DFlash2 rings.
+                    check(unsafe { ffi::sd_qwen_register_dflash2_slot(self.handle, slot as u64, k_ring, v_ring) })?;
+                    Some((k_ring, v_ring))
+                } else {
+                    None
+                };
+                built.push(BackendSlotState { states: map, snapshots: snaps, dflash2_rings });
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = build_res {
+            // SAFETY: clear C++ slot references before releasing newly allocated buffers.
+            unsafe {
+                let _ = ffi::sd_qwen_clear_vram_slots(self.handle);
+                for ptr in newly_alloc {
+                    let _ = ffi::sd_release(self.handle, ptr);
+                }
+            }
+            return Err(err);
+        }
+
+        self.vram_slots = built;
+        self.vram_slot_allocs = newly_alloc;
+        self.active_vram_slot = 0;
+        self.charge(ledger::STATE);
+        Ok(())
+    }
+
+    /// Roll back VRAM slots on this GPU (called by `Group::configure_vram_slots` if a peer GPU fails).
+    pub fn rollback_vram_slots(&mut self) {
+        if self.vram_slots.is_empty() && self.vram_slot_allocs.is_empty() {
+            return;
+        }
+        if self.active_vram_slot != 0 {
+            let _ = self.select_vram_slot(0);
+        }
+        unsafe {
+            let _ = ffi::sd_qwen_clear_vram_slots(self.handle);
+            for ptr in self.vram_slot_allocs.drain(..) {
+                let _ = ffi::sd_release(self.handle, ptr);
+            }
+        }
+        self.vram_slots.clear();
+        self.active_vram_slot = 0;
+        self.charge(ledger::STATE);
+    }
+
+    /// O(1) switch of both Rust `Backend` state views (`states`, `checkpoint_states`) and C++
+    /// `DecoderLayer` / `DFlash2` slot pointers to VRAM slot `slot`.
+    pub fn select_vram_slot(&mut self, slot: usize) -> Result<()> {
+        if self.vram_slots.is_empty() || slot == self.active_vram_slot {
+            return Ok(());
+        }
+        if slot >= self.vram_slots.len() {
+            return Err(format!(
+                "invalid Straydog VRAM slot {slot} (total {})",
+                self.vram_slots.len()
+            ));
+        }
+        // SAFETY: live handle and registered slot.
+        check(unsafe { ffi::sd_qwen_select_slot(self.handle, slot as u64) })?;
+        for (key, &entry) in &self.vram_slots[slot].states {
+            if let Some(live) = self.states.get_mut(key) {
+                *live = entry;
+            }
+        }
+        if !self.checkpoint_states.is_empty() {
+            self.checkpoint_states = self
+                .states
+                .iter()
+                .filter(|(k, _)| RECURRENT.iter().any(|p| k.starts_with(p)))
+                .map(|(_, e)| e.pointer)
+                .collect();
+        }
+        self.active_vram_slot = slot;
+        Ok(())
+    }
+
+    /// Reset ONLY VRAM slot `slot`'s recurrent states (DeltaNet conv/recurrent, PLE history) and
+    /// DFlash2 ring cursors without disturbing any other slot or zeroing QSA KV.
+    pub fn reset_vram_slot(&mut self, slot: usize) -> Result<()> {
+        if self.vram_slots.is_empty() {
+            return if slot == 0 { self.reset_state() } else { Ok(()) };
+        }
+        let st = self
+            .vram_slots
+            .get(slot)
+            .ok_or_else(|| format!("invalid Straydog VRAM slot {slot}"))?;
+        for (key, entry) in &st.states {
+            if RECURRENT.iter().any(|p| key.starts_with(p)) {
+                // SAFETY: an allocation belonging to this device and slot.
+                check(unsafe { ffi::sd_zero(self.handle, entry.pointer) })?;
+            }
+        }
+        // SAFETY: live device handle.
+        check(unsafe { ffi::sd_qwen_reset_dflash2_slot(self.handle, slot as u64) })?;
+        Ok(())
+    }
+
     /// `count` page-locked host copies of the recurrent state (DeltaNet, its convolution, PLE
     /// history); their bytes. K/V and the indexer are indexed by position and need none.
     pub fn reserve_checkpoints(&mut self, count: usize) -> Result<u64> {

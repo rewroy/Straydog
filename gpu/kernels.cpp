@@ -1167,6 +1167,172 @@ int sd_ple_replay(void* handle,void* const* pointers,const int* kinds,void* hist
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
+
+int sd_qwen_register_slot(void* handle, uint64_t slot, uint64_t layer, void* s0, void* s1, void* s2, void* snapshot) {
+    try {
+        Device& d = device(handle);
+        auto found = d.decoder.find(size_t(layer));
+        if (found == d.decoder.end()) throw std::runtime_error("unknown Straydog decoder layer for VRAM slot");
+        DecoderLayer& plan = found->second;
+        if (plan.slot_states.empty()) {
+            DecoderSlotState s0_state{};
+            for (int i = 0; i < 3; ++i) s0_state.states[i] = plan.states[i];
+            s0_state.snapshot = plan.snapshot;
+            plan.slot_states.push_back(s0_state);
+        }
+        if (size_t(slot) >= plan.slot_states.size()) plan.slot_states.resize(size_t(slot) + 1);
+        DecoderSlotState st{};
+        st.states[0] = s0;
+        st.states[1] = s1;
+        st.states[2] = s2;
+        st.snapshot = static_cast<float*>(snapshot);
+        plan.slot_states[size_t(slot)] = st;
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_qwen_register_ple_slot(void* handle, uint64_t slot, void* history, void* snapshot) {
+    try {
+        Device& d = device(handle);
+        if (size_t(slot) >= d.ple_slots.size()) d.ple_slots.resize(size_t(slot) + 1);
+        d.ple_slots[size_t(slot)] = {history, snapshot};
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_qwen_register_dflash2_slot(void* handle, uint64_t slot, void* k_ring, void* v_ring) {
+    try {
+        Device& d = device(handle);
+        if (!d.dflash2) throw std::runtime_error("DFlash2 is not initialized on this device");
+        if (d.dflash2_slots.empty()) {
+            d.dflash2_slots.push_back({d.dflash2->k_ring, d.dflash2->v_ring, d.dflash2->ring_begin, d.dflash2->ring_end});
+        }
+        if (size_t(slot) >= d.dflash2_slots.size()) d.dflash2_slots.resize(size_t(slot) + 1);
+        d.dflash2_slots[size_t(slot)] = {static_cast<__half*>(k_ring), static_cast<__half*>(v_ring), 0, 0};
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_qwen_select_slot(void* handle, uint64_t slot) {
+    try {
+        Device& d = device(handle);
+        const size_t target = size_t(slot);
+        for (auto& entry : d.decoder) {
+            DecoderLayer& plan = entry.second;
+            if (plan.slot_states.empty()) continue;
+            if (target >= plan.slot_states.size()) throw std::runtime_error("invalid Straydog VRAM slot");
+            const DecoderSlotState& next = plan.slot_states[target];
+            for (int i = 0; i < 3; ++i) {
+                void* old_ptr = plan.states[i];
+                void* new_ptr = next.states[i];
+                if (old_ptr != new_ptr) {
+                    if (old_ptr) {
+                        for (void*& dep : plan.dependencies) {
+                            if (dep == old_ptr) dep = new_ptr;
+                        }
+                    }
+                    plan.states[i] = new_ptr;
+                }
+            }
+            plan.snapshot = next.snapshot;
+        }
+        if (d.dflash2 && !d.dflash2_slots.empty()) {
+            if (target >= d.dflash2_slots.size()) throw std::runtime_error("invalid Straydog DFlash2 VRAM slot");
+            if (d.active_vram_slot < d.dflash2_slots.size()) {
+                d.dflash2_slots[d.active_vram_slot].ring_begin = d.dflash2->ring_begin;
+                d.dflash2_slots[d.active_vram_slot].ring_end = d.dflash2->ring_end;
+            }
+            const auto& ds = d.dflash2_slots[target];
+            d.dflash2->k_ring = ds.k_ring;
+            d.dflash2->v_ring = ds.v_ring;
+            d.dflash2->ring_begin = ds.ring_begin;
+            d.dflash2->ring_end = ds.ring_end;
+        }
+        d.active_vram_slot = target;
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_qwen_reset_dflash2_slot(void* handle, uint64_t slot) {
+    try {
+        Device& d = device(handle);
+        const size_t idx = size_t(slot);
+        if (idx < d.dflash2_slots.size()) {
+            d.dflash2_slots[idx].ring_begin = 0;
+            d.dflash2_slots[idx].ring_end = 0;
+        }
+        if (d.dflash2 && idx == d.active_vram_slot) {
+            d.dflash2->ring_begin = 0;
+            d.dflash2->ring_end = 0;
+        }
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_qwen_clear_vram_slots(void* handle) {
+    try {
+        Device& d = device(handle);
+        if (d.active_vram_slot != 0) {
+            (void)sd_qwen_select_slot(handle, 0);
+        }
+        for (auto& entry : d.decoder) entry.second.slot_states.clear();
+        d.ple_slots.clear();
+        d.dflash2_slots.clear();
+        d.active_vram_slot = 0;
+        d.batch_pending_mask = 0;
+        d.batch_pending_slots.clear();
+        d.batch_graph_seen.clear();
+        d.batch_graph_registered.clear();
+        d.gdn_batch_replays.clear();
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_verify_batch_queue(void* handle, uint64_t begin, uint64_t end, const sd_batch_slot* slots, uint64_t num_slots,
+                          const float* input) {
+    try {
+        Device& d = device(handle);
+        with_qwen_model(d.qwen_model, [&](auto m) {
+            verify_batch_queue<decltype(m)>(d, size_t(begin), size_t(end), slots, size_t(num_slots), input);
+        });
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_ple_front_batch(void* handle, void* const* pointers, const int* kinds, const sd_batch_slot* slots, uint64_t num_slots,
+                       void* kept, uint64_t layer, const float* embeddings) {
+    try {
+        Device& d = device(handle);
+        ple_front_batch(d, pointers, kinds, slots, size_t(num_slots), kept, size_t(layer), embeddings);
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_ple_replay_batch(void* handle, void* const* pointers, const int* kinds, uint64_t slot, uint64_t row_off,
+                        uint64_t kept_rows, void* kept, const float* embeddings) {
+    try {
+        Device& d = device(handle);
+        ple_replay_batch(d, pointers, kinds, size_t(slot), size_t(row_off), size_t(kept_rows), kept, embeddings);
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_verify_batch_commit(void* handle, uint64_t begin, uint64_t end, uint64_t slot, uint64_t row_off,
+                           uint64_t rows_fed, uint64_t kept) {
+    try {
+        Device& d = device(handle);
+        verify_batch_commit(d, size_t(begin), size_t(end), size_t(slot), size_t(row_off), size_t(rows_fed), size_t(kept));
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_verify_batch_abort(void* handle, uint64_t begin, uint64_t end, uint64_t slot) {
+    try {
+        Device& d = device(handle);
+        verify_batch_abort(d, size_t(begin), size_t(end), size_t(slot));
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
 __global__ void draft_gather_rows(const uint8_t* head, size_t row_bytes, const int32_t* tokens, uint8_t* rows) {
     const uint8_t* from = head + size_t(tokens[blockIdx.x]) * row_bytes;
     uint8_t* to = rows + size_t(blockIdx.x) * row_bytes;

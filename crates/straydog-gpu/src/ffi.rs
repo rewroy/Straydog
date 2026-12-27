@@ -121,7 +121,12 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn sd_expansions_forget(handle: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int;
-    pub fn sd_expansions_pause(handle: *mut ::std::os::raw::c_void, paused: ::std::os::raw::c_int) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_expansions_pause(
+        handle: *mut ::std::os::raw::c_void,
+        paused: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn sd_write(
@@ -2551,6 +2556,119 @@ unsafe extern "C" {
         embeddings: *const f32,
     ) -> ::std::os::raw::c_int;
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_batch_slot {
+    pub slot: u32,
+    pub row_off: u32,
+    pub rows: u32,
+    pub position: u32,
+    pub rope_delta: u32,
+}
+unsafe extern "C" {
+    pub fn sd_qwen_register_slot(
+        handle: *mut ::std::os::raw::c_void,
+        slot: u64,
+        layer: u64,
+        s0: *mut ::std::os::raw::c_void,
+        s1: *mut ::std::os::raw::c_void,
+        s2: *mut ::std::os::raw::c_void,
+        snapshot: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_qwen_register_ple_slot(
+        handle: *mut ::std::os::raw::c_void,
+        slot: u64,
+        history: *mut ::std::os::raw::c_void,
+        snapshot: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_qwen_register_dflash2_slot(
+        handle: *mut ::std::os::raw::c_void,
+        slot: u64,
+        k_ring: *mut ::std::os::raw::c_void,
+        v_ring: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_qwen_select_slot(
+        handle: *mut ::std::os::raw::c_void,
+        slot: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_qwen_reset_dflash2_slot(
+        handle: *mut ::std::os::raw::c_void,
+        slot: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_qwen_clear_vram_slots(handle: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_verify_batch_queue(
+        handle: *mut ::std::os::raw::c_void,
+        begin: u64,
+        end: u64,
+        slots: *const sd_batch_slot,
+        num_slots: u64,
+        input: *const f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ple_front_batch(
+        handle: *mut ::std::os::raw::c_void,
+        pointers: *const *mut ::std::os::raw::c_void,
+        kinds: *const ::std::os::raw::c_int,
+        slots: *const sd_batch_slot,
+        num_slots: u64,
+        kept: *mut ::std::os::raw::c_void,
+        layer: u64,
+        embeddings: *const f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ple_replay_batch(
+        handle: *mut ::std::os::raw::c_void,
+        pointers: *const *mut ::std::os::raw::c_void,
+        kinds: *const ::std::os::raw::c_int,
+        slot: u64,
+        row_off: u64,
+        kept_rows: u64,
+        kept: *mut ::std::os::raw::c_void,
+        embeddings: *const f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_verify_batch_commit(
+        handle: *mut ::std::os::raw::c_void,
+        begin: u64,
+        end: u64,
+        slot: u64,
+        row_off: u64,
+        rows_fed: u64,
+        kept: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_verify_batch_abort(
+        handle: *mut ::std::os::raw::c_void,
+        begin: u64,
+        end: u64,
+        slot: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_ingest_verify_slot(
+        handle: *mut ::std::os::raw::c_void,
+        slot: u64,
+        row_off: u64,
+        base_pos: u64,
+        rows: u64,
+    ) -> ::std::os::raw::c_int;
+}
 unsafe extern "C" {
     pub fn sd_draft_step(
         handle: *mut ::std::os::raw::c_void,
@@ -3497,32 +3615,6 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
-    pub fn sd_dflash2_ring_info(
-        handle: *mut ::std::os::raw::c_void,
-        ring_begin: *mut u64,
-        ring_end: *mut u64,
-        bytes_out: *mut u64,
-    ) -> ::std::os::raw::c_int;
-}
-unsafe extern "C" {
-    pub fn sd_dflash2_save_ring(
-        handle: *mut ::std::os::raw::c_void,
-        dst: *mut ::std::os::raw::c_void,
-        bytes: u64,
-        ring_begin: *mut u64,
-        ring_end: *mut u64,
-    ) -> ::std::os::raw::c_int;
-}
-unsafe extern "C" {
-    pub fn sd_dflash2_restore_ring(
-        handle: *mut ::std::os::raw::c_void,
-        src: *const ::std::os::raw::c_void,
-        bytes: u64,
-        ring_begin: u64,
-        ring_end: u64,
-    ) -> ::std::os::raw::c_int;
-}
-unsafe extern "C" {
     pub fn sd_dflash2_ingest(
         handle: *mut ::std::os::raw::c_void,
         source_kind: ::std::os::raw::c_int,
@@ -3553,6 +3645,32 @@ unsafe extern "C" {
         top_count: ::std::os::raw::c_uint,
         best_out: *mut f32,
         hidden_proj_out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_ring_info(
+        handle: *mut ::std::os::raw::c_void,
+        ring_begin: *mut u64,
+        ring_end: *mut u64,
+        bytes_out: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_save_ring(
+        handle: *mut ::std::os::raw::c_void,
+        dst: *mut ::std::os::raw::c_void,
+        bytes: u64,
+        ring_begin: *mut u64,
+        ring_end: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_restore_ring(
+        handle: *mut ::std::os::raw::c_void,
+        src: *const ::std::os::raw::c_void,
+        bytes: u64,
+        ring_begin: u64,
+        ring_end: u64,
     ) -> ::std::os::raw::c_int;
 }
 #[repr(C)]

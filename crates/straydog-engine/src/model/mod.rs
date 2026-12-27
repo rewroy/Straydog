@@ -182,6 +182,86 @@ const PARK_SLOTS: [usize; 2] = [CHECKPOINTS.len(), CHECKPOINTS.len() + 1];
 /// First recurrent checkpoint slot reserved for S1 concurrent slots when `--parallel > 1`.
 const CONCURRENT_SLOT_BASE: usize = CHECKPOINTS.len() + PARK_SLOTS.len();
 
+/// Exact per-GPU VRAM bytes required by one additional full-context `IndependentFull` VRAM slot
+/// (DeltaNet live + snapshot, QSA KV + indexer, PLE `blk.1.`, optional DFlash2 KV rings, optional MTP layer).
+pub(crate) fn vram_slot_bytes_per_gpu(
+    shape: Shape,
+    context: u64,
+    parts: bool,
+    kv_format: crate::gpu::KvFormat,
+    has_mtp: bool,
+    has_dflash2: bool,
+) -> u64 {
+    let denom: u64 = if parts { 2 } else { 1 };
+    let delta_layers = shape.delta_layers() as u64;
+    let delta_channels_per_gpu = (shape.delta_channels() as u64) / denom;
+    let delta_v_heads_per_gpu = (shape.delta_value_heads as u64) / denom;
+    // Live + snapshot (`conv` + `recurrent`), 4 bytes per f32, * 2 for snapshot (`projections` shared with slot 0).
+    let delta_one = (4 * delta_channels_per_gpu + delta_v_heads_per_gpu * 128 * 128) * 4;
+    let delta_bytes = delta_layers * delta_one * 2;
+    // QSA KV planes per GPU: full = 4 (2 KV heads * K/V), TP=2 parts = 2 (1 KV head * K/V).
+    let kv_planes_per_gpu = if parts { 2u64 } else { 4u64 };
+    let qsa_one = kv_planes_per_gpu * context * kv_format.row_bytes()
+        + (128 * (context / 4 + 1) + 16 * 128) * 4;
+    let qsa_layers = shape.attention_layers() as u64 + u64::from(has_mtp);
+    let qsa_bytes = qsa_layers * qsa_one;
+    // PLE (`blk.1.`): live + snapshot (`10 * hc_width * 4 * 2`).
+    let ple_bytes = 2 * 10 * (shape.hc_width() as u64) * 4;
+    // DFlash2 sliding KV rings (K + V, FP16, 5 layers * 2048 positions).
+    let dflash2_bytes = if has_dflash2 {
+        let dflash_kv_heads_total: u64 = if shape.model == crate::bundle::QWEN4 { 2 } else { 8 };
+        let dflash_kv_heads_per_gpu = (dflash_kv_heads_total / denom).max(1);
+        (crate::dflash2::LAYERS as u64) * 2 * dflash_kv_heads_per_gpu * 128 * (crate::dflash2::SLIDING_WINDOW as u64) * 2
+    } else {
+        0
+    };
+    delta_bytes + qsa_bytes + ple_bytes + dflash2_bytes + (16 << 20)
+}
+
+/// VRAM headroom reserved per GPU before sizing additional E2 VRAM slots (graph captures + slot-0 `verify_reserve`).
+pub(crate) const VRAM_SLOT_HEADROOM: u64 = (512 << 20) + VERIFY_BYTES;
+
+/// Pure planner for how many full-context VRAM slots fit within `min_free_vram` across GPUs
+/// while preserving at least `headroom` bytes per GPU (Vision weights/workspace + slack on `Auto`,
+/// base graph/verify headroom + slack on `Fixed`).
+/// Returns `1` (keep E1 host-parked slots) when fewer than 2 VRAM slots fit cleanly.
+pub(crate) fn plan_qwen_vram_slots_with_headroom(
+    total_slots: usize,
+    min_free_vram: u64,
+    one_slot_bytes: u64,
+    headroom: u64,
+) -> usize {
+    if total_slots < 2 || one_slot_bytes == 0 {
+        return 1;
+    }
+    let usable = min_free_vram.saturating_sub(headroom);
+    let extra = (usable / one_slot_bytes).min((total_slots - 1) as u64) as usize;
+    let chosen = 1 + extra;
+    if chosen >= 2 { chosen } else { 1 }
+}
+
+/// Convenience wrapper using [`VRAM_SLOT_HEADROOM`].
+#[cfg(test)]
+pub(crate) fn plan_qwen_vram_slots(total_slots: usize, min_free_vram: u64, one_slot_bytes: u64) -> usize {
+    plan_qwen_vram_slots_with_headroom(total_slots, min_free_vram, one_slot_bytes, VRAM_SLOT_HEADROOM)
+}
+
+/// Compute per-GPU headroom reserved before allocating additional E2 VRAM slots.
+/// - `ParallelMode::Auto`: protects Vision resident weights + max-image workspace + margin +
+///   `PARK_MARGIN` (512 MiB) + `Backend::slack` so `N == 1` Vision & parking never degrade (P1-1).
+/// - `ParallelMode::Fixed(_)`: reserves graph/verify headroom + `Backend::slack`.
+pub(crate) fn vram_slot_headroom(mode: ParallelMode, shape: Shape, min_gpu_budget: u64) -> u64 {
+    let base = VRAM_SLOT_HEADROOM.max(crate::gpu::Backend::slack(min_gpu_budget));
+    match mode {
+        ParallelMode::Auto => {
+            const PARK_HEADROOM: u64 = 512 << 20;
+            base.saturating_add(crate::qwen_vision::auto_vram_reserve_bytes(shape.hidden))
+                .saturating_add(PARK_HEADROOM)
+        }
+        ParallelMode::Fixed(_) | ParallelMode::Single => base,
+    }
+}
+
 /// Pure placement planner for `qwen4exp` (`Qwen3.8-Flash-Next` / `Qwen4-35B-A3B`) S1 slots.
 /// - `Single`: always `(1, Single, None)` (0 extra checkpoint slots, zero overhead).
 /// - `Auto`: selects `MAX_AUTO_PARALLEL` (`2`, `IndependentFull`) only when host memory and
@@ -1408,6 +1488,16 @@ impl Parked {
     }
 }
 
+/// Non-active VRAM slot sequence metadata (`Model::slot_meta[slot]`).
+/// Authoritative state for `active_slot` always lives on `Model.{history, images, final_hidden}`.
+/// `rope_delta` is a GPU shadow cache and is NEVER stored here (always synced via `Model::sync_rope`).
+#[derive(Default)]
+struct VramSlotMeta {
+    history: Vec<u32>,
+    images: Vec<ImageSpan>,
+    final_hidden: Option<Vec<f32>>,
+}
+
 /// Parked GPU+host sequence state for an inactive S1 concurrent slot (`slots[active_slot].state` is always `None`).
 struct SlotState {
     tokens: Vec<u32>,
@@ -1918,6 +2008,8 @@ pub struct Model {
     warm_stop: Option<&'static std::sync::atomic::AtomicBool>,
     /// Total S1 concurrent slots (`1` for `Single`, `>= 2` for `IndependentFull`).
     total_slots: usize,
+    /// Number of independent full-context VRAM slots (`1` = E1 host-parked; `>= 2` = E2 VRAM-resident).
+    vram_slots: usize,
     /// Active S1 slot layout.
     slot_layout: SlotLayout,
     /// Currently active S1 slot whose sequence state resides live on the GPUs.
@@ -1926,6 +2018,8 @@ pub struct Model {
     last_kept_slot: Option<usize>,
     /// Per-S1-slot metadata and parked state (`slots[active_slot].state` is always `None`).
     slots: Vec<QwenSlotMeta>,
+    /// Non-active VRAM slot sequence metadata (authoritative for `slot != active_slot` when `vram_slots >= 2`).
+    slot_meta: Vec<VramSlotMeta>,
     /// Wall-clock seconds of the most recent S1 slot switch (for adaptive quantum sizing, P1-6).
     last_switch_seconds: f64,
 }
@@ -1963,6 +2057,21 @@ impl Model {
     /// The model's sizes.
     pub fn shape(&self) -> Shape {
         self.weights.shape
+    }
+
+    /// Number of independent full-context VRAM slots (`>= 2` enables O(1) VRAM switching and E2 batching).
+    pub fn vram_slots(&self) -> usize {
+        self.vram_slots
+    }
+
+    /// Whether E2 Continuous Slot Batching is active on this model (Design §2.2).
+    pub fn supports_e2_batch(&self) -> bool {
+        !self.partial
+            && !self.host_kv
+            && (self.group.backends.len() == 1 || self.group.parts())
+            && self.kv_capacity == self.context
+            && self.vram_slots >= 2
+            && crate::arch::common::e2_batch_enabled()
     }
 
     /// Hidden rows (HyperConnection's width of values each) in `values`.
@@ -2070,10 +2179,31 @@ impl Model {
                 // state and its widest batch (Group::set_experts_both): a prompt batch's experts of each device's own rows without the
                 // exchanges of the parts' sums (Qwen4 on two R9700: a fresh 8K read 0.70 -> 0.62 s, 32K 3.00 -> 2.69-2.81 s, 14.4 -> 24.8
                 // GiB a device). STRAYDOG_EXPERTS_BOTH=0 keeps the halves (README, Numerics: the sums' order is another).
+                // Design §2.3: Under `ParallelMode::Auto`, `experts_both` and `wide` ALWAYS take priority (zero N=1 degradation);
+                // under explicit `ParallelMode::Fixed(n >= 2)` with VRAM K/V, reserve `(n - 1)` extra full-context VRAM slots
+                // before allowing `experts_both` so explicit `--parallel N` gets VRAM priority.
                 if group.parts() && weights.shape.model == crate::bundle::QWEN4
                     && std::env::var("STRAYDOG_EXPERTS_BOTH").map_or(true, |value| value != "0") {
                     group.set_experts_both(true);
-                    let planned = group.planned_state_bytes(context64, batch.max(wide) as u64, drafting, host)?;
+                    let mut planned = group.planned_state_bytes(context64, batch.max(wide) as u64, drafting, host)?;
+                    if let ParallelMode::Fixed(req) = parallel {
+                        let req_slots = req.clamp(1, 16);
+                        if req_slots >= 2 && !host {
+                            let reserve = (req_slots as u64 - 1)
+                                .saturating_mul(vram_slot_bytes_per_gpu(
+                                    weights.shape,
+                                    context64,
+                                    group.parts(),
+                                    crate::gpu::KvFormat::selected(),
+                                    drafting && keep,
+                                    keep && weights.dflash2,
+                                ))
+                                .saturating_add(VRAM_SLOT_HEADROOM);
+                            for p in &mut planned {
+                                *p = p.saturating_add(reserve);
+                            }
+                        }
+                    }
                     if group.pin_lack_model_for(&planned_resident_requirements(&weights, keep, hard_keep_count), Some(&planned), hard_keep_count.map(|k| k as u64))? != 0 {
                         group.set_experts_both(false);
                     }
@@ -2308,10 +2438,12 @@ impl Model {
             prompt_cold: None,
             warm_stop: None,
             total_slots,
+            vram_slots: 1,
             slot_layout,
             active_slot: 0,
             last_kept_slot: None,
             slots,
+            slot_meta: Vec::new(),
             last_switch_seconds: 0.0,
         };
         // Placement allocates every weight before any is read; reading then fills them.
@@ -2475,6 +2607,62 @@ impl Model {
             }
         } else if dflash2_requested && model.resident && model.weights.dflash2 {
             model.draft_vocabulary = model.group.draft_vocabulary_dflash2(&head, draft_rows, &[], true)?;
+        }
+        // E2: Configure independent full-context VRAM slots on full-residency VRAM-KV setups (1 GPU or TP=2 parts).
+        // Under `ParallelMode::Auto`, `wide` and `experts_both` already ran above (N=1 zero degradation);
+        // we allocate as many full-context VRAM slots as fit in remaining VRAM (falling back cleanly to E1 if < 2 fit).
+        if model.resident
+            && !model.partial
+            && !model.host_kv
+            && (model.group.backends.len() == 1 || model.group.parts())
+            && model.kv_capacity == model.context
+            && model.total_slots >= 2
+        {
+            let est_one = vram_slot_bytes_per_gpu(
+                model.weights.shape,
+                context64,
+                model.group.parts(),
+                crate::gpu::KvFormat::selected(),
+                model.weights.drafter,
+                model.dflash2_active(),
+            );
+            let measured_one = model.group.one_vram_slot_bytes();
+            let one_slot = measured_one.max(est_one);
+            let (min_free, min_budget) = model
+                .group
+                .backends
+                .iter()
+                .filter_map(|b| b.memory().ok().map(|(used, budget)| (budget.saturating_sub(used), budget)))
+                .fold((u64::MAX, u64::MAX), |(mf, mb), (f, b)| (mf.min(f), mb.min(b)));
+            let min_free = if min_free == u64::MAX { 0 } else { min_free };
+            let min_budget = if min_budget == u64::MAX { 0 } else { min_budget };
+            let headroom = vram_slot_headroom(parallel, model.weights.shape, min_budget);
+            let chosen_vram_slots =
+                plan_qwen_vram_slots_with_headroom(model.total_slots, min_free, one_slot, headroom);
+            if chosen_vram_slots >= 2 {
+                match model.group.configure_vram_slots(chosen_vram_slots) {
+                    Ok(()) => {
+                        model.vram_slots = chosen_vram_slots;
+                        model.slot_meta = (0..chosen_vram_slots).map(|_| VramSlotMeta::default()).collect();
+                        model.slot_layout = SlotLayout::IndependentFull;
+                        if chosen_vram_slots < model.total_slots {
+                            model.total_slots = chosen_vram_slots;
+                            model.slots.truncate(chosen_vram_slots);
+                        }
+                        eprintln!(
+                            "Straydog qwen4exp E2 VRAM slots: {} ({:.2} GiB/slot/GPU, min free {:.2} GiB)",
+                            model.vram_slots,
+                            one_slot as f64 / (1u64 << 30) as f64,
+                            min_free as f64 / (1u64 << 30) as f64,
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "WARN Straydog qwen4exp E2 VRAM slots ({chosen_vram_slots}) allocation failed ({err}); falling back to E1 host slots"
+                        );
+                    }
+                }
+            }
         }
         // The K/V stages take the VRAM left after the decoder, any expert slots and a draft's vocabulary.
         model.group.grow_kv_stages(context64)?;
@@ -3294,7 +3482,9 @@ mod generate;
 mod prefill;
 pub mod ranking_qwen38;
 
-pub use generate::QwenTask;
+#[doc(hidden)]
+pub use generate::fail_next_e2_ple_for_test;
+pub use generate::{QwenBatchEntry, QwenBatchResult, QwenBatchTaskOutcome, QwenTask};
 
 #[cfg(all(test, feature = "prefill-observer", any(feature = "hip", feature = "cuda")))]
 #[path = "../layer_prefill_diagnostics.rs"]

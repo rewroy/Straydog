@@ -597,6 +597,16 @@ fn resident_weights_bytes(row: usize) -> u64 {
     (DEPTH as u64) * (block_w + block_v) + merger_w + merger_v
 }
 
+/// Conservative VRAM bytes reserved under `ParallelMode::Auto` so allocating extra E2 VRAM slots
+/// never starves Qwen Vision resident weights + maximum single-image encoding workspace + margin.
+pub(crate) fn auto_vram_reserve_bytes(row: usize) -> u64 {
+    let max_patches = MAX_PIXELS / (PATCH * PATCH);
+    let max_work = DevicePlaces::new(&[max_patches], row).map_or(700u64 << 20, |p| p.total);
+    resident_weights_bytes(row)
+        .saturating_add(max_work)
+        .saturating_add(256 << 20)
+}
+
 /// Upload a block's or merger's BF16 products directly from the mmap (avoiding ~864 MB host copy)
 /// and convert each in-place to FP16, while coalescing the small F32 vector tensors into one transfer.
 fn upload_part_at(
