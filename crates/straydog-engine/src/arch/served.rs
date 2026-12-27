@@ -1252,6 +1252,10 @@ impl PrefillState {
                     SegmentFinish::SaveCaptured { position } => {
                         let saving = Instant::now();
                         if let Err(error) = session.save_checkpoint_of(false, Some(position)) {
+                            if error.contains("engine lost") {
+                                session.reset_active_slot();
+                                return Err(error);
+                            }
                             eprintln!("WARN Straydog kept no checkpoint at the turn {position} tokens in: {error}");
                         }
                         self.checkpoint_seconds += saving.elapsed().as_secs_f64();

@@ -473,6 +473,236 @@ impl LayerKv {
     }
 }
 
+/// Staged ring-window snapshot (`[start_pos, start_pos + rows)`) using `SWA_PAGE_ROWS` immutable
+/// `Arc<Vec<u8>>` pages plus a trailing partial page, reusing overlapping pages and tail prefix
+/// from a prior same-lineage `base` snapshot whenever available.
+struct StagedRingWindow {
+    start_pos: usize,
+    rows: usize,
+    cache_rows: usize,
+    row_bytes: usize,
+    first_page: usize,
+    reused_k: Vec<Arc<Vec<u8>>>,
+    reused_v: Vec<Arc<Vec<u8>>>,
+    new_pages_k: Vec<(Vec<u8>, usize, usize, usize)>,
+    new_pages_v: Vec<(Vec<u8>, usize, usize, usize)>,
+    tail_k: Vec<u8>,
+    tail_v: Vec<u8>,
+    tail_d2h_pos: usize,
+    tail_d2h_rows: usize,
+    tail_dst_off: usize,
+}
+
+impl StagedRingWindow {
+    fn into_layer_kv(mut self) -> (LayerKv, LayerKv) {
+        for (pk, _, _, _) in self.new_pages_k {
+            self.reused_k.push(Arc::new(pk));
+        }
+        for (pv, _, _, _) in self.new_pages_v {
+            self.reused_v.push(Arc::new(pv));
+        }
+        (
+            LayerKv::SwaPaged {
+                start_pos: self.start_pos,
+                rows: self.rows,
+                row_bytes: self.row_bytes,
+                first_page: self.first_page,
+                pages: self.reused_k,
+                tail: self.tail_k,
+            },
+            LayerKv::SwaPaged {
+                start_pos: self.start_pos,
+                rows: self.rows,
+                row_bytes: self.row_bytes,
+                first_page: self.first_page,
+                pages: self.reused_v,
+                tail: self.tail_v,
+            },
+        )
+    }
+}
+
+fn stage_ring_window(
+    start_pos: usize,
+    end_pos: usize,
+    cache_rows: usize,
+    row_b: usize,
+    base_kv: Option<(usize, &LayerKv, &LayerKv)>,
+) -> StagedRingWindow {
+    let rows = end_pos.saturating_sub(start_pos);
+    if rows == 0 {
+        return StagedRingWindow {
+            start_pos,
+            rows: 0,
+            cache_rows,
+            row_bytes: row_b,
+            first_page: start_pos / SWA_PAGE_ROWS,
+            reused_k: Vec::new(),
+            reused_v: Vec::new(),
+            new_pages_k: Vec::new(),
+            new_pages_v: Vec::new(),
+            tail_k: Vec::new(),
+            tail_v: Vec::new(),
+            tail_d2h_pos: end_pos,
+            tail_d2h_rows: 0,
+            tail_dst_off: 0,
+        };
+    }
+    let page_bytes = SWA_PAGE_ROWS * row_b;
+    let first_page = start_pos / SWA_PAGE_ROWS;
+    let end_page = end_pos / SWA_PAGE_ROWS;
+    let tail_rows = end_pos % SWA_PAGE_ROWS;
+    let tail_bytes = tail_rows * row_b;
+
+    let base_layer = base_kv.and_then(|(b_end, bk, bv)| match (bk, bv) {
+        (
+            LayerKv::SwaPaged {
+                start_pos: bsp,
+                row_bytes: brb,
+                first_page: bfp,
+                pages: bpk,
+                tail: btk,
+                ..
+            },
+            LayerKv::SwaPaged { pages: bpv, tail: btv, .. },
+        ) if *brb == row_b
+            && *bsp <= start_pos
+            && b_end >= start_pos
+            && b_end <= end_pos
+            && bpk.len() == bpv.len()
+            && btk.len() == btv.len() =>
+        {
+            Some((b_end, *bfp, bpk, btk, bpv, btv))
+        }
+        _ => None,
+    });
+
+    let mut reused_k = Vec::with_capacity(end_page.saturating_sub(first_page));
+    let mut reused_v = Vec::with_capacity(end_page.saturating_sub(first_page));
+    let mut next_page = first_page;
+    if let Some((_, bfp, bpk, _, bpv, _)) = base_layer {
+        let b_end_page = bfp + bpk.len();
+        if first_page >= bfp && first_page <= b_end_page {
+            let reuse_end = end_page.min(b_end_page);
+            for p in first_page..reuse_end {
+                reused_k.push(Arc::clone(&bpk[p - bfp]));
+                reused_v.push(Arc::clone(&bpv[p - bfp]));
+            }
+            next_page = reuse_end;
+        }
+    }
+
+    let mut new_pages_k = Vec::with_capacity(end_page.saturating_sub(next_page));
+    let mut new_pages_v = Vec::with_capacity(end_page.saturating_sub(next_page));
+    for p in next_page..end_page {
+        let p_start = p * SWA_PAGE_ROWS;
+        let p_end = p_start + SWA_PAGE_ROWS;
+        let need_lo = start_pos.max(p_start);
+        let mut pk = alloc_uninit_bytes(page_bytes);
+        let mut pv = alloc_uninit_bytes(page_bytes);
+        if need_lo > p_start {
+            let pad = (need_lo - p_start) * row_b;
+            pk[..pad].fill(0);
+            pv[..pad].fill(0);
+        }
+        let (d2h_pos, d2h_rows, dst_off) = if let Some((b_end, bfp, bpk, btk, _, btv)) = base_layer {
+            let b_end_page = bfp + bpk.len();
+            if p == b_end_page && !btk.is_empty() && b_end > need_lo && btk.len() <= page_bytes {
+                let copy_lo = need_lo - p_start;
+                let copy_hi = (b_end - p_start).min(btk.len() / row_b);
+                let off = copy_lo * row_b;
+                let len = copy_hi.saturating_sub(copy_lo) * row_b;
+                if len > 0 {
+                    // SAFETY: `btk`/`btv` and `pk`/`pv` are non-overlapping and in bounds.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(btk.as_ptr().add(off), pk.as_mut_ptr().add(off), len);
+                        std::ptr::copy_nonoverlapping(btv.as_ptr().add(off), pv.as_mut_ptr().add(off), len);
+                    }
+                }
+                let rem_start = p_start + copy_hi;
+                (rem_start, p_end - rem_start, copy_hi * row_b)
+            } else {
+                (need_lo, p_end - need_lo, (need_lo - p_start) * row_b)
+            }
+        } else {
+            (need_lo, p_end - need_lo, (need_lo - p_start) * row_b)
+        };
+        new_pages_k.push((pk, d2h_pos, d2h_rows, dst_off));
+        new_pages_v.push((pv, d2h_pos, d2h_rows, dst_off));
+    }
+
+    let mut tail_k = alloc_uninit_bytes(tail_bytes);
+    let mut tail_v = alloc_uninit_bytes(tail_bytes);
+    let tail_base = end_page * SWA_PAGE_ROWS;
+    let (tail_d2h_pos, tail_d2h_rows, tail_dst_off) = if tail_rows == 0 {
+        (end_pos, 0, 0)
+    } else {
+        let need_lo = start_pos.max(tail_base);
+        if need_lo > tail_base {
+            let pad = (need_lo - tail_base) * row_b;
+            tail_k[..pad].fill(0);
+            tail_v[..pad].fill(0);
+        }
+        if let Some((b_end, bfp, bpk, btk, _, btv)) = base_layer {
+            let b_end_page = bfp + bpk.len();
+            if b_end_page == end_page && !btk.is_empty() && b_end > need_lo && btk.len() <= tail_bytes {
+                let copy_lo = need_lo - tail_base;
+                let copy_hi = (b_end - tail_base).min(btk.len() / row_b);
+                let off = copy_lo * row_b;
+                let len = copy_hi.saturating_sub(copy_lo) * row_b;
+                if len > 0 {
+                    // SAFETY: `btk`/`btv` and `tail_k`/`tail_v` are non-overlapping and in bounds.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(btk.as_ptr().add(off), tail_k.as_mut_ptr().add(off), len);
+                        std::ptr::copy_nonoverlapping(btv.as_ptr().add(off), tail_v.as_mut_ptr().add(off), len);
+                    }
+                }
+                let rem_start = tail_base + copy_hi;
+                (rem_start, end_pos - rem_start, copy_hi * row_b)
+            } else {
+                (need_lo, end_pos - need_lo, (need_lo - tail_base) * row_b)
+            }
+        } else {
+            (need_lo, end_pos - need_lo, (need_lo - tail_base) * row_b)
+        }
+    };
+    StagedRingWindow {
+        start_pos,
+        rows,
+        cache_rows,
+        row_bytes: row_b,
+        first_page,
+        reused_k,
+        reused_v,
+        new_pages_k,
+        new_pages_v,
+        tail_k,
+        tail_v,
+        tail_d2h_pos,
+        tail_d2h_rows,
+        tail_dst_off,
+    }
+}
+
+/// Whole-sequence DFlash2 KV ring snapshot for one Muse-Glimmer [`Engine`].
+#[derive(Default, Clone)]
+struct DFlashSnapshot {
+    ring_begin: usize,
+    ring_end: usize,
+    /// Per shard (TP shards hold distinct DFlash2 KV heads), per DFlash2 layer: `(k_kv, v_kv)`.
+    kv: Vec<Vec<(LayerKv, LayerKv)>>,
+}
+
+impl DFlashSnapshot {
+    fn bytes(&self) -> u64 {
+        self.kv
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|(k, v)| (k.len_bytes() + v.len_bytes()) as u64)
+            .sum()
+    }
+}
+
 /// Whole-sequence state snapshot of one Muse-Glimmer [`Engine`].
 #[derive(Default, Clone)]
 pub struct Snapshot {
@@ -481,6 +711,8 @@ pub struct Snapshot {
     history: Vec<u32>,
     /// Per shard (TP shards hold distinct KV heads), per layer: `(k_kv, v_kv)`.
     kv: Vec<Vec<(LayerKv, LayerKv)>>,
+    /// Optional companion DFlash2 KV ring snapshot covering `[ring_begin, ring_end)`.
+    dflash: Option<DFlashSnapshot>,
 }
 
 impl Snapshot {
@@ -498,15 +730,17 @@ impl Snapshot {
     }
 
     pub fn bytes(&self) -> u64 {
-        self.kv
+        let base: u64 = self
+            .kv
             .iter()
             .flat_map(|s| s.iter())
             .map(|(k, v)| (k.len_bytes() + v.len_bytes()) as u64)
-            .sum()
+            .sum();
+        base + self.dflash.as_ref().map_or(0, DFlashSnapshot::bytes)
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(32 + self.history.len() * 4 + self.bytes() as usize);
+        let mut out = Vec::with_capacity(64 + self.history.len() * 4 + self.bytes() as usize);
         out.extend_from_slice(&(self.position as u64).to_le_bytes());
         out.extend_from_slice(&(self.history.len() as u64).to_le_bytes());
         for &t in &self.history {
@@ -518,6 +752,22 @@ impl Snapshot {
             for (k, v) in shard {
                 k.write_flat_to(&mut out);
                 v.write_flat_to(&mut out);
+            }
+        }
+        match &self.dflash {
+            None => out.extend_from_slice(&0u64.to_le_bytes()),
+            Some(df) => {
+                out.extend_from_slice(&1u64.to_le_bytes());
+                out.extend_from_slice(&(df.ring_begin as u64).to_le_bytes());
+                out.extend_from_slice(&(df.ring_end as u64).to_le_bytes());
+                out.extend_from_slice(&(df.kv.len() as u64).to_le_bytes());
+                for shard in &df.kv {
+                    out.extend_from_slice(&(shard.len() as u64).to_le_bytes());
+                    for (k, v) in shard {
+                        k.write_flat_to(&mut out);
+                        v.write_flat_to(&mut out);
+                    }
+                }
             }
         }
         Ok(out)
@@ -543,8 +793,42 @@ impl Snapshot {
             }
             kv.push(layers);
         }
+        let dflash = if r.remaining() == 0 {
+            None
+        } else {
+            let has_df = r.read_u64()?;
+            match has_df {
+                0 => None,
+                1 => {
+                    let ring_begin = r.read_usize()?;
+                    let ring_end = r.read_usize()?;
+                    if ring_begin > ring_end || ring_end > position {
+                        return Err(format!(
+                            "muse-glimmer snapshot invalid dflash ring range {ring_begin}..{ring_end} (pos {position})"
+                        ));
+                    }
+                    let df_shards = r.read_count(8)?;
+                    let mut df_kv = Vec::with_capacity(df_shards);
+                    for _ in 0..df_shards {
+                        let df_layers = r.read_count(16)?;
+                        let mut layers = Vec::with_capacity(df_layers);
+                        for _ in 0..df_layers {
+                            let k = r.read_len_prefixed()?;
+                            let v = r.read_len_prefixed()?;
+                            if k.len() != v.len() {
+                                return Err("muse-glimmer snapshot dflash K/V byte length mismatch".into());
+                            }
+                            layers.push((LayerKv::Raw(k), LayerKv::Raw(v)));
+                        }
+                        df_kv.push(layers);
+                    }
+                    Some(DFlashSnapshot { ring_begin, ring_end, kv: df_kv })
+                }
+                _ => return Err(format!("muse-glimmer snapshot invalid dflash flag {has_df}")),
+            }
+        };
         r.finish()?;
-        Ok(Snapshot { lineage: 0, position, history, kv })
+        Ok(Snapshot { lineage: 0, position, history, kv, dflash })
     }
 }
 
@@ -1639,7 +1923,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     /// Attach a companion DFlash2 GGUF drafter with an optional explicit draft count override.
     pub fn attach_dflash_with(&mut self, path: &Path, emit_override: Option<usize>) -> Result<(usize, usize)> {
-        let tap_cap = self.settings.batch.min(1024).max(MAX_VERIFY_ROWS);
+        let tap_cap = super::dflash::tap_cap_for_batch(self.settings.batch);
         let tensors = self.tensors;
         let width = self.hp.width;
         let lora_embedding = &self.lora_embedding;
@@ -1659,7 +1943,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         pinned: &crate::pinned::Pinned,
         emit_override: Option<usize>,
     ) -> Result<(usize, usize)> {
-        let tap_cap = self.settings.batch.min(1024).max(MAX_VERIFY_ROWS);
+        let tap_cap = super::dflash::tap_cap_for_batch(self.settings.batch);
         let tensors = self.tensors;
         let width = self.hp.width;
         let lora_embedding = &self.lora_embedding;
@@ -1695,6 +1979,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     pub fn has_dflash(&self) -> bool {
         self.dflash.is_some()
+    }
+
+    pub fn dflash_snapshot_shape(&self) -> Option<(usize, usize, usize, usize)> {
+        self.dflash.as_ref().map(DFlashDrafter::snapshot_shape)
     }
 
     pub fn take_draft_stats(&mut self) -> Option<(usize, Vec<usize>, f64)> {
@@ -2080,6 +2368,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
     pub fn flush_active_pending(&mut self) -> Result<()> {
         if let Some(df) = self.dflash.as_mut() {
             if let Err(err) = df.flush_pending(&mut self.shards, self.linked, self.part_linked, self.settings.half_gemm) {
+                df.reset(self.position);
                 if self.shards.len() > 1 {
                     self.part_dirty = true;
                     self.link_dirty = true;
@@ -3621,7 +3910,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let attn_lora = self.shards[0].layers[l].lora_attn_output.is_some();
             let down_lora = self.shards[0].layers[l].lora_ffn_down.is_some();
             // Optional DFlash2 target-layer input tap (`inpL` before layer `l`) in 1 fused kernel launch.
-            // Copy only the trailing `min(n, tap_cap)` rows so large prefill batches skip older rows outside DFlash2's 1024 window.
+            // Copy only the trailing `min(n, tap_cap)` rows so large prefill batches skip older rows outside DFlash2's sliding window.
             if let Some(df) = &self.dflash {
                 if let Some(slot) = df.hp.target_layers.iter().position(|&tl| tl == l) {
                     let copy_rows = n.min(df.tap_cap);
@@ -4599,6 +4888,26 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 self.settings.batch
             ));
         }
+        // Sync DFlash2 active slot and flush any deferred prefill tap into DFlash2's KV ring before snapshotting (S1-3).
+        self.sync_dflash_slot();
+        self.flush_active_pending()?;
+        // Verify TP=2 links after flush: `run_ingest_body` uses PartLink/Link for trailing chunks <= 16 rows.
+        // If a link void occurred, invalidate the tainted DFlash2 ring and snapshot with `dflash: None`
+        // rather than persisting corrupt drafter KV into checkpoints or base-page reuse chains.
+        let dflash_links_ok = if self.dflash.is_some() && self.shards.len() > 1 {
+            match self.check_links(self.part_linked, self.linked) {
+                Ok(()) => true,
+                Err(err) if err.contains(crate::arch::served::PART_LINK_VOID_SUFFIX) => {
+                    if let Some(df) = self.dflash.as_mut() {
+                        df.reset(self.position);
+                    }
+                    false
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            true
+        };
         let base = base.filter(|b| {
             b.lineage != 0
                 && b.lineage == self.lineage
@@ -4869,14 +5178,47 @@ impl<'a, T: Tensors> Engine<'a, T> {
             staged.push(per_layer);
         }
 
+        let mut staged_df: Option<(usize, usize, Vec<Vec<StagedRingWindow>>)> = if dflash_links_ok {
+            self.dflash.as_ref().map(|df| {
+                let df_win = df.hp.sliding_window;
+                let floor = df.ring_end.saturating_sub(df_win);
+                let df_end = df.ring_end.min(capture_pos);
+                let df_begin = df.ring_begin.max(floor).min(df_end);
+                let base_df = base.and_then(|b| b.dflash.as_ref()).filter(|bdf| {
+                    bdf.kv.len() == df.shards.len()
+                        && bdf.ring_begin <= df_begin
+                        && bdf.ring_end >= df_begin
+                        && bdf.ring_end <= df_end
+                });
+                let mut per_shard = Vec::with_capacity(df.shards.len());
+                for si in 0..df.shards.len() {
+                    let df_kv_share = df.hp.kv_heads / df.shards.len().max(1);
+                    let row_b = df_kv_share * df.hp.head_dim * 2;
+                    let mut layers = Vec::with_capacity(df.hp.layers);
+                    for l in 0..df.hp.layers {
+                        let base_kv = base_df.and_then(|bdf| {
+                            let (bk, bv) = bdf.kv.get(si)?.get(l)?;
+                            Some((bdf.ring_end, bk, bv))
+                        });
+                        layers.push(stage_ring_window(df_begin, df_end, df_win, row_b, base_kv));
+                    }
+                    per_shard.push(layers);
+                }
+                (df_begin, df_end, per_shard)
+            })
+        } else {
+            None
+        };
+
         // Queue async D2H transfers across ALL layers and ALL shards first, then sync every shard
         // unconditionally before returning so no in-flight DMA can outlive `staged` even on error.
         let mut queue_res: Result<()> = Ok(());
         let mut any_queued = false;
+        let df_ref = self.dflash.as_ref();
         for (si, shard) in self.shards.iter_mut().enumerate() {
-            let mut dev_ptrs = Vec::with_capacity(self.hp.layers * 4);
-            let mut host_ptrs = Vec::with_capacity(self.hp.layers * 4);
-            let mut sizes = Vec::with_capacity(self.hp.layers * 4);
+            let mut dev_ptrs = Vec::with_capacity(self.hp.layers * 4 + 32);
+            let mut host_ptrs = Vec::with_capacity(self.hp.layers * 4 + 32);
+            let mut sizes = Vec::with_capacity(self.hp.layers * 4 + 32);
             for (l, layer) in staged[si].iter_mut().enumerate() {
                 let cache = &shard.kv[l];
                 let row_b = shard.kv_share * if cache.kv_q8 { KV_Q8_HEAD_BYTES } else { self.hp.head_dim * 2 };
@@ -4970,9 +5312,53 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     }
                 }
             }
+            if let (Some(df), Some((_, _, df_shards))) = (df_ref, staged_df.as_mut()) {
+                for (l, ring) in df_shards[si].iter_mut().enumerate() {
+                    if ring.rows == 0 {
+                        continue;
+                    }
+                    let (k_buf, v_buf) = df.layer_ring_buffers(si, l);
+                    let k_base = k_buf.base() as *const u8;
+                    let v_base = v_buf.base() as *const u8;
+                    let cr = ring.cache_rows;
+                    let row_b = ring.row_bytes;
+                    let mut queue_ring = |seq_pos: usize, nrows: usize, dst_off: usize, kd: &mut [u8], vd: &mut [u8]| {
+                        if nrows == 0 {
+                            return;
+                        }
+                        let slot0 = seq_pos % cr;
+                        let first_rows = (cr - slot0).min(nrows);
+                        let first_bytes = first_rows * row_b;
+                        let second_bytes = (nrows - first_rows) * row_b;
+                        // SAFETY: byte offsets lie within allocated GPU DFlash2 ring and host buffers.
+                        unsafe {
+                            dev_ptrs.push(k_base.add(slot0 * row_b) as P);
+                            host_ptrs.push(kd.as_mut_ptr().add(dst_off) as M);
+                            sizes.push(first_bytes as u64);
+                            dev_ptrs.push(v_base.add(slot0 * row_b) as P);
+                            host_ptrs.push(vd.as_mut_ptr().add(dst_off) as M);
+                            sizes.push(first_bytes as u64);
+                            if second_bytes > 0 {
+                                dev_ptrs.push(k_base as P);
+                                host_ptrs.push(kd.as_mut_ptr().add(dst_off + first_bytes) as M);
+                                sizes.push(second_bytes as u64);
+                                dev_ptrs.push(v_base as P);
+                                host_ptrs.push(vd.as_mut_ptr().add(dst_off + first_bytes) as M);
+                                sizes.push(second_bytes as u64);
+                            }
+                        }
+                    };
+                    for ((pk, pos, nrows, dst_off), (pv, _, _, _)) in
+                        ring.new_pages_k.iter_mut().zip(ring.new_pages_v.iter_mut())
+                    {
+                        queue_ring(*pos, *nrows, *dst_off, pk, pv);
+                    }
+                    queue_ring(ring.tail_d2h_pos, ring.tail_d2h_rows, ring.tail_dst_off, &mut ring.tail_k, &mut ring.tail_v);
+                }
+            }
             if !sizes.is_empty() {
                 any_queued = true;
-                // SAFETY: `staged` stays allocated and unaliased until all shard syncs complete below.
+                // SAFETY: `staged` and `staged_df` stay allocated and unaliased until all shard syncs complete below.
                 if let Err(err) = unsafe {
                     shard.gpu.muse_kv_transfer_batch(&dev_ptrs, &host_ptrs, &sizes, true, false)
                 } {
@@ -5063,11 +5449,23 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
             kv.push(per_layer);
         }
+        let dflash = staged_df.map(|(ring_begin, ring_end, df_shards)| {
+            let mut df_kv = Vec::with_capacity(df_shards.len());
+            for shard_rings in df_shards {
+                let mut per_layer = Vec::with_capacity(shard_rings.len());
+                for ring in shard_rings {
+                    per_layer.push(ring.into_layer_kv());
+                }
+                df_kv.push(per_layer);
+            }
+            DFlashSnapshot { ring_begin, ring_end, kv: df_kv }
+        });
         Ok(Snapshot {
             lineage: self.lineage,
             position: capture_pos,
             history: self.history[..capture_pos].to_vec(),
             kv,
+            dflash,
         })
     }
 
@@ -5124,12 +5522,42 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let swa_intact = prefix_intact && self.swa_valid_from <= need_swa_from;
         let mut restored_swa_from: Option<usize> = None;
 
+        // Validate optional DFlash2 ring snapshot compatibility and check whether VRAM rings are already intact.
+        let df_compat = match (&self.dflash, &snap.dflash) {
+            (Some(df), Some(dfs))
+                if dfs.kv.len() == df.shards.len()
+                    && dfs.ring_begin <= dfs.ring_end
+                    && dfs.ring_end <= snap.position
+                    && (dfs.ring_end - dfs.ring_begin) <= df.hp.sliding_window =>
+            {
+                let df_rows = dfs.ring_end - dfs.ring_begin;
+                let df_kv_share = df.hp.kv_heads / df.shards.len().max(1);
+                let expected = df_rows * df_kv_share * df.hp.head_dim * 2;
+                let ok = dfs.kv.iter().all(|s| {
+                    s.len() == df.hp.layers
+                        && s.iter().all(|(k, v)| k.len_bytes() == expected && v.len_bytes() == expected)
+                });
+                if ok {
+                    let df_floor = df.ring_end.saturating_sub(df.hp.sliding_window);
+                    let df_intact = prefix_intact
+                        && df.ring_begin <= dfs.ring_begin
+                        && df_floor <= dfs.ring_begin
+                        && df.ring_end >= dfs.ring_end;
+                    Some((dfs.ring_begin, dfs.ring_end, df_intact))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
         let mut queue_res: Result<()> = Ok(());
         let mut any_queued = false;
+        let df_ref = self.dflash.as_ref();
         for (si, shard) in self.shards.iter_mut().enumerate() {
-            let mut dev_ptrs = Vec::with_capacity(self.hp.layers * 4);
-            let mut host_ptrs = Vec::with_capacity(self.hp.layers * 4);
-            let mut sizes = Vec::with_capacity(self.hp.layers * 4);
+            let mut dev_ptrs = Vec::with_capacity(self.hp.layers * 4 + 32);
+            let mut host_ptrs = Vec::with_capacity(self.hp.layers * 4 + 32);
+            let mut sizes = Vec::with_capacity(self.hp.layers * 4 + 32);
             for l in 0..self.hp.layers {
                 let cache = &shard.kv[l];
                 let row_b = shard.kv_share * if cache.kv_q8 { KV_Q8_HEAD_BYTES } else { self.hp.head_dim * 2 };
@@ -5254,9 +5682,86 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     _ => return Err("muse-glimmer snapshot mismatched K/V storage variants".into()),
                 }
             }
+            if let (Some(df), Some(dfs), Some((df_begin, df_end, false))) =
+                (df_ref, snap.dflash.as_ref(), df_compat)
+            {
+                let df_rows = df_end - df_begin;
+                if df_rows > 0 {
+                    let cr = df.hp.sliding_window;
+                    let df_kv_share = df.hp.kv_heads / df.shards.len().max(1);
+                    let row_b = df_kv_share * df.hp.head_dim * 2;
+                    for (l, (kb, vb)) in dfs.kv[si].iter().enumerate() {
+                        let (k_buf, v_buf) = df.layer_ring_buffers(si, l);
+                        let k_base = k_buf.base() as *const u8;
+                        let v_base = v_buf.base() as *const u8;
+                        match (kb, vb) {
+                            (LayerKv::Raw(k), LayerKv::Raw(v)) => {
+                                let slot0 = df_begin % cr;
+                                let first_rows = (cr - slot0).min(df_rows);
+                                let first_bytes = first_rows * row_b;
+                                let second_bytes = k.len() - first_bytes;
+                                // SAFETY: byte offsets lie within allocated GPU DFlash2 ring and validated Raw slice.
+                                unsafe {
+                                    dev_ptrs.push(k_base.add(slot0 * row_b) as P);
+                                    host_ptrs.push(k.as_ptr() as M);
+                                    sizes.push(first_bytes as u64);
+                                    dev_ptrs.push(v_base.add(slot0 * row_b) as P);
+                                    host_ptrs.push(v.as_ptr() as M);
+                                    sizes.push(first_bytes as u64);
+                                    if second_bytes > 0 {
+                                        dev_ptrs.push(k_base as P);
+                                        host_ptrs.push(k.as_ptr().add(first_bytes) as M);
+                                        sizes.push(second_bytes as u64);
+                                        dev_ptrs.push(v_base as P);
+                                        host_ptrs.push(v.as_ptr().add(first_bytes) as M);
+                                        sizes.push(second_bytes as u64);
+                                    }
+                                }
+                            }
+                            (LayerKv::SwaPaged { .. }, LayerKv::SwaPaged { .. }) => {
+                                let mut k_slices = Vec::with_capacity(10);
+                                let mut v_slices = Vec::with_capacity(10);
+                                kb.for_each_swa_slice(|pos, s| k_slices.push((pos, s)));
+                                vb.for_each_swa_slice(|pos, s| v_slices.push((pos, s)));
+                                for ((seq_pos, ks), (_, vs)) in k_slices.into_iter().zip(v_slices.into_iter()) {
+                                    let n_rows = ks.len() / row_b;
+                                    let slot0 = seq_pos % cr;
+                                    let first_rows = (cr - slot0).min(n_rows);
+                                    let first_bytes = first_rows * row_b;
+                                    let second_bytes = ks.len() - first_bytes;
+                                    // SAFETY: byte offsets lie within allocated GPU DFlash2 ring and snapshot pages.
+                                    unsafe {
+                                        dev_ptrs.push(k_base.add(slot0 * row_b) as P);
+                                        host_ptrs.push(ks.as_ptr() as M);
+                                        sizes.push(first_bytes as u64);
+                                        dev_ptrs.push(v_base.add(slot0 * row_b) as P);
+                                        host_ptrs.push(vs.as_ptr() as M);
+                                        sizes.push(first_bytes as u64);
+                                        if second_bytes > 0 {
+                                            dev_ptrs.push(k_base as P);
+                                            host_ptrs.push(ks.as_ptr().add(first_bytes) as M);
+                                            sizes.push(second_bytes as u64);
+                                            dev_ptrs.push(v_base as P);
+                                            host_ptrs.push(vs.as_ptr().add(first_bytes) as M);
+                                            sizes.push(second_bytes as u64);
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                queue_res = Err("muse-glimmer snapshot mismatched DFlash2 K/V storage variants".into());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if queue_res.is_err() {
+                break;
+            }
             if !sizes.is_empty() {
                 any_queued = true;
-                // SAFETY: `snap.kv` stays borrowed until all shard syncs complete below.
+                // SAFETY: `snap.kv` and `snap.dflash` stay borrowed until all shard syncs complete below.
                 if let Err(err) = unsafe {
                     shard.gpu.muse_kv_transfer_batch(&dev_ptrs, &host_ptrs, &sizes, false, false)
                 } {
@@ -5288,13 +5793,21 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 self.swa_valid_from = from;
             }
             if let Some(df) = self.dflash.as_mut() {
-                df.rewind(self.position);
+                if let Some((df_begin, df_end, false)) = df_compat {
+                    df.restore_cursors(df_begin, df_end);
+                } else {
+                    df.rewind(self.position);
+                }
             }
         } else {
             self.lineage = if snap.lineage != 0 { snap.lineage } else { next_lineage_id() };
             self.swa_valid_from = restored_swa_from.unwrap_or(need_swa_from);
             if let Some(df) = self.dflash.as_mut() {
-                df.reset(self.position);
+                if let Some((df_begin, df_end, _)) = df_compat {
+                    df.restore_cursors(df_begin, df_end);
+                } else {
+                    df.reset(self.position);
+                }
             }
         }
         Ok(())
@@ -5307,7 +5820,7 @@ mod tests {
 
     fn row_pattern(pos: usize, row_bytes: usize, salt: u8) -> Vec<u8> {
         (0..row_bytes)
-            .map(|i| (((pos * 31 + i * 7) ^ (salt as usize)) & 0xff) as u8)
+            .map(|i| (((pos * 31 + (pos >> 8) * 17 + i * 7) ^ (salt as usize)) & 0xff) as u8)
             .collect()
     }
 
@@ -5392,6 +5905,7 @@ mod tests {
                         LayerKv::Paged { pages: pages_v, tail: tail_v, total_bytes: full_flat_v.len() },
                     ),
                 ]],
+                dflash: None,
             };
 
             let encoded = snap.to_bytes().expect("encode");
@@ -5431,5 +5945,217 @@ mod tests {
         bad_shards.extend_from_slice(&0u64.to_le_bytes());
         bad_shards.extend_from_slice(&(1u64 << 40).to_le_bytes()); // forged huge shard_count
         assert!(Snapshot::from_bytes(&bad_shards).is_err());
+    }
+
+    #[test]
+    fn snapshot_dflash_ring_roundtrip_and_validation() {
+        let row_bytes = 24usize;
+        let pos = 1000usize;
+        let df_begin = 300usize;
+        let df_end = 950usize;
+        let df_rows = df_end - df_begin;
+        let first_page = df_begin / SWA_PAGE_ROWS;
+        let end_page = df_end / SWA_PAGE_ROWS;
+        let tail_rows = df_end % SWA_PAGE_ROWS;
+        let mut pages_k = Vec::new();
+        let mut pages_v = Vec::new();
+        for p in first_page..end_page {
+            let mut pk = vec![0u8; SWA_PAGE_ROWS * row_bytes];
+            let mut pv = vec![0u8; SWA_PAGE_ROWS * row_bytes];
+            let p0 = p * SWA_PAGE_ROWS;
+            for r in 0..SWA_PAGE_ROWS {
+                let seq = p0 + r;
+                if seq >= df_begin && seq < df_end {
+                    pk[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(&row_pattern(seq, row_bytes, 11));
+                    pv[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(&row_pattern(seq, row_bytes, 12));
+                }
+            }
+            pages_k.push(Arc::new(pk));
+            pages_v.push(Arc::new(pv));
+        }
+        let mut tail_k = vec![0u8; tail_rows * row_bytes];
+        let mut tail_v = vec![0u8; tail_rows * row_bytes];
+        let t0 = end_page * SWA_PAGE_ROWS;
+        for r in 0..tail_rows {
+            let seq = t0 + r;
+            if seq >= df_begin {
+                tail_k[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(&row_pattern(seq, row_bytes, 11));
+                tail_v[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(&row_pattern(seq, row_bytes, 12));
+            }
+        }
+        let snap = Snapshot {
+            lineage: 7,
+            position: pos,
+            history: (0..pos as u32).collect(),
+            kv: vec![vec![(LayerKv::Raw(vec![1u8; 8]), LayerKv::Raw(vec![2u8; 8]))]],
+            dflash: Some(DFlashSnapshot {
+                ring_begin: df_begin,
+                ring_end: df_end,
+                kv: vec![vec![(
+                    LayerKv::SwaPaged {
+                        start_pos: df_begin,
+                        rows: df_rows,
+                        row_bytes,
+                        first_page,
+                        pages: pages_k,
+                        tail: tail_k,
+                    },
+                    LayerKv::SwaPaged {
+                        start_pos: df_begin,
+                        rows: df_rows,
+                        row_bytes,
+                        first_page,
+                        pages: pages_v,
+                        tail: tail_v,
+                    },
+                )]],
+            }),
+        };
+        let encoded = snap.to_bytes().expect("encode with dflash");
+        let decoded = Snapshot::from_bytes(&encoded).expect("decode with dflash");
+        assert_eq!(decoded.bytes(), snap.bytes());
+        let df = decoded.dflash.as_ref().expect("dflash snapshot present");
+        assert_eq!((df.ring_begin, df.ring_end), (df_begin, df_end));
+        let (LayerKv::Raw(dk), LayerKv::Raw(dv)) = &df.kv[0][0] else {
+            panic!("expected Raw dflash kv after from_bytes");
+        };
+        assert_eq!(dk.len(), df_rows * row_bytes);
+        assert_eq!(dv.len(), df_rows * row_bytes);
+        for (idx, seq) in (df_begin..df_end).enumerate() {
+            assert_eq!(&dk[idx * row_bytes..(idx + 1) * row_bytes], &row_pattern(seq, row_bytes, 11));
+            assert_eq!(&dv[idx * row_bytes..(idx + 1) * row_bytes], &row_pattern(seq, row_bytes, 12));
+        }
+
+        // Reject invalid dflash flag and out-of-range cursors.
+        let mut bad_flag = encoded.clone();
+        // Truncate to before has_df=1 and forge has_df=2 by crafting minimal payload:
+        bad_flag.clear();
+        bad_flag.extend_from_slice(&10u64.to_le_bytes()); // pos
+        bad_flag.extend_from_slice(&0u64.to_le_bytes()); // hist
+        bad_flag.extend_from_slice(&0u64.to_le_bytes()); // shards
+        bad_flag.extend_from_slice(&2u64.to_le_bytes()); // invalid has_df
+        assert!(Snapshot::from_bytes(&bad_flag).is_err());
+
+        let mut bad_range = Vec::new();
+        bad_range.extend_from_slice(&10u64.to_le_bytes()); // pos
+        bad_range.extend_from_slice(&0u64.to_le_bytes()); // hist
+        bad_range.extend_from_slice(&0u64.to_le_bytes()); // shards
+        bad_range.extend_from_slice(&1u64.to_le_bytes()); // has_df
+        bad_range.extend_from_slice(&5u64.to_le_bytes()); // ring_begin
+        bad_range.extend_from_slice(&11u64.to_le_bytes()); // ring_end > pos
+        assert!(Snapshot::from_bytes(&bad_range).is_err());
+    }
+
+    #[test]
+    fn stage_ring_window_wraparound_base_reuse_and_restore_match_exact() {
+        let cr = 2048usize;
+        let row_b = 16usize;
+
+        // Helper: simulate GPU ring fill for [begin, end) and execute D2H copies scheduled by StagedRingWindow.
+        let fill_ring = |begin: usize, end: usize| -> (Vec<u8>, Vec<u8>) {
+            let mut rk = vec![0xAAu8; cr * row_b];
+            let mut rv = vec![0x55u8; cr * row_b];
+            for pos in begin..end {
+                let slot = pos % cr;
+                rk[slot * row_b..(slot + 1) * row_b].copy_from_slice(&row_pattern(pos, row_b, 31));
+                rv[slot * row_b..(slot + 1) * row_b].copy_from_slice(&row_pattern(pos, row_b, 37));
+            }
+            (rk, rv)
+        };
+        let run_d2h = |ring: &mut StagedRingWindow, rk: &[u8], rv: &[u8]| {
+            let copy_range = |seq_pos: usize, nrows: usize, dst_off: usize, kd: &mut [u8], vd: &mut [u8]| {
+                if nrows == 0 {
+                    return;
+                }
+                let slot0 = seq_pos % cr;
+                let first_rows = (cr - slot0).min(nrows);
+                let first_bytes = first_rows * row_b;
+                let second_bytes = (nrows - first_rows) * row_b;
+                kd[dst_off..dst_off + first_bytes].copy_from_slice(&rk[slot0 * row_b..slot0 * row_b + first_bytes]);
+                vd[dst_off..dst_off + first_bytes].copy_from_slice(&rv[slot0 * row_b..slot0 * row_b + first_bytes]);
+                if second_bytes > 0 {
+                    kd[dst_off + first_bytes..dst_off + first_bytes + second_bytes].copy_from_slice(&rk[..second_bytes]);
+                    vd[dst_off + first_bytes..dst_off + first_bytes + second_bytes].copy_from_slice(&rv[..second_bytes]);
+                }
+            };
+            for ((pk, pos, nrows, dst_off), (pv, _, _, _)) in
+                ring.new_pages_k.iter_mut().zip(ring.new_pages_v.iter_mut())
+            {
+                copy_range(*pos, *nrows, *dst_off, pk, pv);
+            }
+            copy_range(ring.tail_d2h_pos, ring.tail_d2h_rows, ring.tail_dst_off, &mut ring.tail_k, &mut ring.tail_v);
+        };
+        let verify_restore = |kv: &(LayerKv, LayerKv), begin: usize, end: usize| {
+            let mut dst_k = vec![0u8; cr * row_b];
+            let mut dst_v = vec![0u8; cr * row_b];
+            let mut ks = Vec::new();
+            let mut vs = Vec::new();
+            kv.0.for_each_swa_slice(|p, s| ks.push((p, s)));
+            kv.1.for_each_swa_slice(|p, s| vs.push((p, s)));
+            assert_eq!(ks.len(), vs.len());
+            for ((seq_pos, kslice), (_, vslice)) in ks.into_iter().zip(vs.into_iter()) {
+                let n_rows = kslice.len() / row_b;
+                let slot0 = seq_pos % cr;
+                let first_rows = (cr - slot0).min(n_rows);
+                let first_bytes = first_rows * row_b;
+                let second_bytes = kslice.len() - first_bytes;
+                dst_k[slot0 * row_b..slot0 * row_b + first_bytes].copy_from_slice(&kslice[..first_bytes]);
+                dst_v[slot0 * row_b..slot0 * row_b + first_bytes].copy_from_slice(&vslice[..first_bytes]);
+                if second_bytes > 0 {
+                    dst_k[..second_bytes].copy_from_slice(&kslice[first_bytes..]);
+                    dst_v[..second_bytes].copy_from_slice(&vslice[first_bytes..]);
+                }
+            }
+            for pos in begin..end {
+                let slot = pos % cr;
+                assert_eq!(&dst_k[slot * row_b..(slot + 1) * row_b], &row_pattern(pos, row_b, 31));
+                assert_eq!(&dst_v[slot * row_b..(slot + 1) * row_b], &row_pattern(pos, row_b, 37));
+            }
+        };
+
+        // 1. Empty range (0 rows) even at non-page-aligned cursor.
+        let empty = stage_ring_window(333, 333, cr, row_b, None);
+        assert_eq!(empty.rows, 0);
+        assert_eq!(empty.tail_d2h_rows, 0);
+        let empty_kv = empty.into_layer_kv();
+        assert_eq!(empty_kv.0.len_bytes(), 0);
+
+        // 2. Wraparound snapshot #1: [1800, 3848) crosses cr=2048 ring wrap boundary.
+        let (rk1, rv1) = fill_ring(1800, 3848);
+        let mut s1 = stage_ring_window(1800, 3848, cr, row_b, None);
+        run_d2h(&mut s1, &rk1, &rv1);
+        let kv1 = s1.into_layer_kv();
+        verify_restore(&kv1, 1800, 3848);
+
+        // 3. Incremental snapshot #2 advancing across a page boundary (3848 is mid-page 15, 4120 crosses into page 16):
+        //    reuses overlapping full pages from kv1 via Arc::clone and promotes kv1's tail prefix into the new page 15.
+        let (rk2, rv2) = fill_ring(2072, 4120);
+        let mut s2 = stage_ring_window(2072, 4120, cr, row_b, Some((3848, &kv1.0, &kv1.1)));
+        assert!(!s2.reused_k.is_empty(), "expected Arc page reuse from base snapshot");
+        assert!(!s2.new_pages_k.is_empty(), "expected new full page promoted from base tail");
+        assert_eq!(s2.new_pages_k[0].1, 3848, "new full page must resume D2H right after base tail");
+        run_d2h(&mut s2, &rk2, &rv2);
+        let kv2 = s2.into_layer_kv();
+        // Verify Arc::ptr_eq on reused overlapping pages.
+        if let (LayerKv::SwaPaged { first_page: fp1, pages: p1, .. }, LayerKv::SwaPaged { first_page: fp2, pages: p2, .. }) = (&kv1.0, &kv2.0) {
+            let shared_idx_in_1 = *fp2 - *fp1;
+            assert!(Arc::ptr_eq(&p1[shared_idx_in_1], &p2[0]), "overlapping page must share Arc allocation");
+        } else {
+            panic!("expected SwaPaged");
+        }
+        verify_restore(&kv2, 2072, 4120);
+
+        // 4. Short range strictly inside one partial page (start_pos > tail_base) with tail reuse.
+        let (rk3, rv3) = fill_ring(260, 290);
+        let mut s3a = stage_ring_window(260, 275, cr, row_b, None);
+        run_d2h(&mut s3a, &rk3, &rv3);
+        let kv3a = s3a.into_layer_kv();
+        verify_restore(&kv3a, 260, 275);
+        let mut s3b = stage_ring_window(265, 290, cr, row_b, Some((275, &kv3a.0, &kv3a.1)));
+        assert_eq!(s3b.tail_d2h_pos, 275);
+        assert_eq!(s3b.tail_d2h_rows, 15);
+        run_d2h(&mut s3b, &rk3, &rv3);
+        let kv3b = s3b.into_layer_kv();
+        verify_restore(&kv3b, 265, 290);
     }
 }

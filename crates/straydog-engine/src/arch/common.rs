@@ -642,6 +642,10 @@ impl<'a> BinReader<'a> {
         Ok(self.read_bytes(len)?.to_vec())
     }
 
+    pub fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
     pub fn finish(&self) -> Result<()> {
         if self.pos != self.data.len() {
             return Err(format!("{} has trailing bytes", self.label));
