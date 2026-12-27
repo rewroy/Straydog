@@ -4501,6 +4501,71 @@ unsafe extern "C" {
         is_ring: ::std::os::raw::c_int,
     ) -> ::std::os::raw::c_int;
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_muse_slot_attn_desc {
+    pub k_cache: *mut ::std::os::raw::c_void,
+    pub v_cache: *mut ::std::os::raw::c_void,
+    pub page_table: *const i32,
+    pub cache_rows: u64,
+    pub k_head_bytes: u32,
+    pub v_head_bytes: u32,
+    pub row_off: u32,
+    pub rows: u32,
+    pub flags: u32,
+    pub page_size: u32,
+    pub reserved: u64,
+}
+const _: () = assert!(::std::mem::size_of::<sd_muse_slot_attn_desc>() == 64);
+unsafe extern "C" {
+    pub fn sd_muse_supports_batched_attn(handle: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_qk_norm_rope_kv_batched(
+        handle: *mut ::std::os::raw::c_void,
+        q: *mut f32,
+        k: *const f32,
+        v: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        positions: *const i32,
+        rope_positions: *const i32,
+        rope_freqs: *const f32,
+        descs: *const sd_muse_slot_attn_desc,
+        num_slots: u64,
+        total_rows: u64,
+        q_heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        eps: f32,
+        apply_rope: ::std::os::raw::c_int,
+        kv_q8: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_gqa_attention_batched(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const f32,
+        descs: *const sd_muse_slot_attn_desc,
+        num_slots: u64,
+        positions: *const i32,
+        rope_positions: *const i32,
+        tree_ancestors: *const u8,
+        window: u64,
+        gate: *const f32,
+        total_rows: u64,
+        max_slot_rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: ::std::os::raw::c_int,
+        has_tree: ::std::os::raw::c_int,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
 unsafe extern "C" {
     pub fn sd_op_muse_qk_norm_rope_kv(
         handle: *mut ::std::os::raw::c_void,

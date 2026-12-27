@@ -2718,6 +2718,118 @@ impl Backend {
         })
     }
 
+    /// Whether this device supports descriptor-batched Muse-Glimmer GQA attention (RDNA4 HIP or
+    /// sm_80+ CUDA with `half_gemm`). Returns `false` on older GPUs so callers use per-slot scalar GQA.
+    pub fn muse_supports_batched_attn(&self) -> bool {
+        unsafe { ffi::sd_muse_supports_batched_attn(self.handle()) == 1 }
+    }
+
+    /// Batched multi-slot QK-RMSNorm + optional interleaved RoPE + KV append reading per-slot
+    /// `sd_muse_slot_attn_desc` descriptors from VRAM (1 launch across all E2 slots).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_qk_norm_rope_kv_batched(
+        &mut self,
+        q: M,
+        k: P,
+        v: P,
+        q_norm_w: &Buffer,
+        k_norm_w: &Buffer,
+        positions: P,
+        rope_positions: P,
+        rope_freqs: Option<&Buffer>,
+        descs: P,
+        num_slots: u64,
+        total_rows: u64,
+        q_heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        eps: f32,
+        kv_q8: bool,
+    ) -> Result<()> {
+        let (apply_rope, freqs_ptr) = match rope_freqs {
+            Some(buf) => (1, buf.pointer.cast_const().cast()),
+            None => (0, std::ptr::null()),
+        };
+        check(unsafe {
+            ffi::sd_op_muse_qk_norm_rope_kv_batched(
+                self.handle(),
+                q.cast(),
+                k.cast(),
+                v.cast(),
+                q_norm_w.pointer.cast_const().cast(),
+                k_norm_w.pointer.cast_const().cast(),
+                positions.cast(),
+                rope_positions.cast(),
+                freqs_ptr,
+                descs.cast(),
+                num_slots,
+                total_rows,
+                q_heads,
+                kv_heads,
+                head_dim,
+                eps,
+                apply_rope,
+                c_int::from(kv_q8),
+            )
+        })
+    }
+
+    /// Batched multi-slot GQA attention reading per-slot `sd_muse_slot_attn_desc` descriptors from
+    /// VRAM (1 flash launch + 1 shared reduce launch across all E2 slots).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_gqa_attention_batched(
+        &mut self,
+        q: P,
+        descs: P,
+        num_slots: u64,
+        positions: P,
+        rope_positions: P,
+        tree_ancestors: Option<P>,
+        window: u64,
+        gate: Option<P>,
+        total_rows: u64,
+        max_slot_rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: bool,
+        has_tree: bool,
+        scratch: Option<&Buffer>,
+        out: M,
+    ) -> Result<()> {
+        let (s_ptr, s_bytes) = match scratch {
+            Some(buf) => (buf.pointer.cast(), buf.bytes),
+            None => (std::ptr::null_mut(), 0),
+        };
+        let gate_ptr = gate.map_or(std::ptr::null(), |p| p.cast());
+        let anc_ptr = tree_ancestors.map_or(std::ptr::null(), |p| p.cast());
+        check(unsafe {
+            ffi::sd_op_muse_gqa_attention_batched(
+                self.handle(),
+                q.cast(),
+                descs.cast(),
+                num_slots,
+                positions.cast(),
+                rope_positions.cast(),
+                anc_ptr,
+                window,
+                gate_ptr,
+                total_rows,
+                max_slot_rows,
+                heads,
+                kv_heads,
+                head_dim,
+                scale,
+                c_int::from(kv_q8),
+                c_int::from(has_tree),
+                s_ptr,
+                s_bytes,
+                out.cast(),
+            )
+        })
+    }
+
     /// Fused Muse-Glimmer QK-RMSNorm + optional interleaved RoPE + FP16 or Q8_0 KV append.
     #[allow(clippy::too_many_arguments)]
     pub fn muse_qk_norm_rope_kv(
@@ -3128,8 +3240,9 @@ impl Backend {
         })
     }
 
-    /// Direct FP16 / quantized WMMA multi-matrix dense linear (`1 <= steps <= 16`, up to 4 matrices
-    /// sharing input) for DFlash2, falling back transparently to [`linears`](Self::linears).
+    /// Direct FP16 / quantized WMMA multi-matrix dense linear (`1 <= steps <= 64` on RDNA4,
+    /// `1 <= steps <= 16` on CUDA, up to 4 matrices sharing input) for DFlash2, falling back
+    /// transparently to [`linears`](Self::linears).
     pub fn muse_wmma_linears(
         &mut self,
         items: &[Linear],
@@ -3164,8 +3277,9 @@ impl Backend {
         })
     }
 
-    /// Direct FP16 / quantized WMMA dense linear with fused PartLink send (`1 <= steps <= 16`) for
-    /// DFlash2, falling back transparently to [`linear_send`](Self::linear_send).
+    /// Direct FP16 / quantized WMMA dense linear with fused PartLink send (`1 <= steps <= 64` on
+    /// RDNA4, `1 <= steps <= 16` on CUDA) for DFlash2, falling back transparently to
+    /// [`linear_send`](Self::linear_send) (or 6-row zero-scratch GEMV + `part_send` for >16 rows).
     #[allow(clippy::too_many_arguments)]
     pub fn muse_wmma_linear_send(
         &mut self,

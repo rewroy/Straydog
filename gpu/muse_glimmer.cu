@@ -232,6 +232,129 @@ __global__ void __launch_bounds__(128) muse_qk_norm_rope_kv_kernel(
     }
 }
 
+static_assert(sizeof(sd_muse_slot_attn_desc) == 64, "sd_muse_slot_attn_desc must be 64 bytes");
+
+template <bool KV_Q8>
+__global__ void __launch_bounds__(128) muse_qk_norm_rope_kv_batched_kernel(
+    float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ q_norm_w,
+    const float* __restrict__ k_norm_w,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ rope_positions,
+    const float* __restrict__ rope_freqs,
+    const sd_muse_slot_attn_desc* __restrict__ descs,
+    size_t num_slots,
+    size_t total_rows,
+    size_t q_heads,
+    size_t kv_heads,
+    float eps,
+    int apply_rope) {
+    SD_KERNEL_ACQUIRE;
+    const size_t blk = blockIdx.x;
+    const size_t row = blockIdx.y;
+    const unsigned tid = threadIdx.x; // 0..127
+    if (row >= total_rows || blk >= q_heads + kv_heads) return;
+
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const bool is_q = blk < q_heads;
+
+    float val = 0.0f;
+    size_t q_off = 0;
+    size_t kv_off = 0;
+    if (is_q) {
+        q_off = (row * q_heads + blk) * 128 + tid;
+        val = q[q_off];
+    } else {
+        const size_t kvh = blk - q_heads;
+        kv_off = (row * kv_heads + kvh) * 128 + tid;
+        val = k[kv_off];
+    }
+
+    float ss = val * val;
+    #pragma unroll
+    for (unsigned off = 16; off > 0; off >>= 1) {
+        ss += __shfl_xor(ss, off, 32);
+    }
+    __shared__ float warp_ss[4];
+    if (lane == 0) warp_ss[warp] = ss;
+    __syncthreads();
+    const float total_ss = warp_ss[0] + warp_ss[1] + warp_ss[2] + warp_ss[3];
+    const float inv_rms = rsqrtf(total_ss * (1.0f / 128.0f) + eps);
+    val *= inv_rms * (is_q ? q_norm_w[tid] : k_norm_w[tid]);
+
+    if (apply_rope) {
+        const int32_t pos = rope_positions ? rope_positions[row] : positions[row];
+        const float angle = float(pos) * rope_freqs[tid >> 1];
+        float s, c;
+        sincosf(angle, &s, &c);
+        const float mate = __shfl_xor(val, 1, 32);
+        const bool odd = (tid & 1u) != 0;
+        val = odd ? fmaf(mate, s, val * c) : fmaf(-mate, s, val * c);
+    }
+
+    if (is_q) {
+        q[q_off] = val;
+    } else {
+        const int32_t pos = positions[row];
+        if (pos >= 0) {
+            size_t slot_idx = num_slots;
+            for (size_t s = 0; s < num_slots; ++s) {
+                const uint32_t r0 = descs[s].row_off;
+                if (row >= size_t(r0) && row < size_t(r0) + size_t(descs[s].rows)) {
+                    slot_idx = s;
+                    break;
+                }
+            }
+            if (slot_idx < num_slots) {
+                const sd_muse_slot_attn_desc desc = descs[slot_idx];
+                const size_t cache_rows = size_t(desc.cache_rows);
+                const bool is_ring = (desc.flags & 1u) != 0u;
+                const size_t slot = is_ring ? (size_t(pos) % cache_rows) : size_t(pos);
+                if (slot < cache_rows) {
+                    const size_t kvh = blk - q_heads;
+                    if constexpr (KV_Q8) {
+                        const float vv = v[kv_off];
+                        float k_top = fabsf(val);
+                        float v_top = fabsf(vv);
+                        #pragma unroll
+                        for (unsigned off = 16; off > 0; off >>= 1) {
+                            k_top = fmaxf(k_top, __shfl_xor(k_top, off, 32));
+                            v_top = fmaxf(v_top, __shfl_xor(v_top, off, 32));
+                        }
+                        const __half k_h = float_to_half_rn_sat(k_top * (1.0f / 127.0f));
+                        const __half v_h = float_to_half_rn_sat(v_top * (1.0f / 127.0f));
+                        const float k_sc = __half2float(k_h);
+                        const float v_sc = __half2float(v_h);
+                        const float k_inv = (k_sc > 0.0f) ? (1.0f / k_sc) : 0.0f;
+                        const float v_inv = (v_sc > 0.0f) ? (1.0f / v_sc) : 0.0f;
+                        const int kq_i = max(-127, min(127, int(rintf(val * k_inv))));
+                        const int vq_i = max(-127, min(127, int(rintf(vv * v_inv))));
+                        uint8_t* k_dst = static_cast<uint8_t*>(desc.k_cache) + (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+                        uint8_t* v_dst = static_cast<uint8_t*>(desc.v_cache) + (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+                        reinterpret_cast<int8_t*>(k_dst)[tid] = int8_t(kq_i);
+                        reinterpret_cast<int8_t*>(v_dst)[tid] = int8_t(vq_i);
+                        if (lane == 0u) {
+                            reinterpret_cast<__half*>(k_dst + 128)[warp] = k_h;
+                            reinterpret_cast<__half*>(v_dst + 128)[warp] = v_h;
+                        }
+                        if (tid == 0u) {
+                            *reinterpret_cast<uint64_t*>(k_dst + 136) = 0ull;
+                            *reinterpret_cast<uint64_t*>(v_dst + 136) = 0ull;
+                        }
+                    } else {
+                        const size_t dst = (slot * kv_heads + kvh) * 128 + tid;
+                        static_cast<__half*>(desc.k_cache)[dst] = float_to_half_rn_sat(val);
+                        static_cast<__half*>(desc.v_cache)[dst] = float_to_half_rn_sat(v[kv_off]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // 1b-dflash. Fused DFlash2 QK-RMSNorm + Split-Half RoPE (+ optional FP16 ring KV append)
 //            Grid: (q_heads + kv_heads, rows), Block: 128 (head_dim == 128).
@@ -711,7 +834,7 @@ __global__ void __launch_bounds__(256) muse_tap_compact_kernel(
     SD_KERNEL_ACQUIRE;
     const size_t c = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= feat_dim) return;
-    for (size_t m = 1; m < keep; ++m) {
+    for (size_t m = 0; m < keep; ++m) {
         const size_t src = size_t((packed_path >> (4u * unsigned(m))) & 0xFu);
         if (src != m) {
             tap[m * feat_dim + c] = tap[src * feat_dim + c];
@@ -1592,7 +1715,7 @@ __global__ void __launch_bounds__(128) muse_gqa_wmma_kernel(
 // LDS stays at 8.5 KiB CUDA / 11..28.5 KiB RDNA4, barriers drop to 4/tile, and TILE_Q=16 reads the
 // entire KV cache in ONE single pass for d15 while remaining 100% bitwise identical to TILE_Q=1.
 template<int TILE_Q, bool KV_Q8, bool IS_TREE>
-__global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
+__device__ __forceinline__ void muse_gqa_wmma_verify_body(
     const float* __restrict__ q,
     const void* __restrict__ k_cache,
     const void* __restrict__ v_cache,
@@ -1609,19 +1732,20 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
     size_t splits,
     float* __restrict__ partial_out,
     float* __restrict__ partial_ml,
-    float* __restrict__ out) {
-    SD_KERNEL_ACQUIRE;
+    float* __restrict__ out,
+    size_t split,
+    size_t kvh,
+    size_t row_base,
+    bool runtime_tree) {
     constexpr unsigned THREADS = 32u * unsigned(TILE_Q);
-    const size_t split = blockIdx.x;
-    const size_t kvh = blockIdx.y;
-    const size_t row_base = size_t(blockIdx.z) * TILE_Q;
     const unsigned tid = threadIdx.x;
     const unsigned warp = tid >> 5;   // 0..TILE_Q-1
     const unsigned lane = tid & 31u;  // 0..31
     const size_t r = row_base + warp;
     const size_t h0 = kvh * 16;
 
-    const size_t tree_base = (IS_TREE && rows > 0 && positions[0] >= 0) ? size_t(positions[0]) : SIZE_MAX;
+    const bool use_tree = IS_TREE && runtime_tree;
+    const size_t tree_base = (use_tree && rows > 0 && positions[0] >= 0) ? size_t(positions[0]) : SIZE_MAX;
     size_t min_start = SIZE_MAX;
     size_t max_n_kv = 0;
     size_t my_start = 0;
@@ -1631,7 +1755,7 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
         const size_t ri = row_base + size_t(qi);
         if (ri < rows) {
             const int32_t pos_i = positions[ri];
-            const int32_t rope_i = IS_TREE ? rope_positions[ri] : pos_i;
+            const int32_t rope_i = use_tree ? rope_positions[ri] : pos_i;
             const size_t nk = rope_i >= 0 ? size_t(rope_i) + 1 : 0;
             const size_t sp = (window > 0 && nk > window) ? (nk - window) : 0;
             if (unsigned(qi) == warp) {
@@ -1737,7 +1861,7 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
     for (size_t tile = first_tile; tile <= max_tile; tile += splits) {
         const size_t k_base = tile << 5;
         const size_t tile_len = min(size_t(32), max_n_kv - k_base);
-        const bool is_tree_tile = IS_TREE && (k_base + 32 > tree_base);
+        const bool is_tree_tile = use_tree && (k_base + 32 > tree_base);
         const size_t hist_len = is_tree_tile ? ((tree_base > k_base) ? min(tile_len, tree_base - k_base) : 0) : tile_len;
 
         // Cooperative K load into smem_kv; for linear verify (!IS_TREE), load transposed V into smem_v_t
@@ -2215,6 +2339,82 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
         }
 #endif
     }
+}
+
+template<int TILE_Q, bool KV_Q8, bool IS_TREE>
+__global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
+    const float* __restrict__ q,
+    const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache,
+    size_t cache_rows,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ rope_positions,
+    const uint8_t* __restrict__ tree_ancestors,
+    size_t window,
+    const float* __restrict__ gate,
+    size_t rows,
+    size_t heads,
+    size_t kv_heads,
+    float scale,
+    size_t splits,
+    float* __restrict__ partial_out,
+    float* __restrict__ partial_ml,
+    float* __restrict__ out) {
+    SD_KERNEL_ACQUIRE;
+    muse_gqa_wmma_verify_body<TILE_Q, KV_Q8, IS_TREE>(
+        q, k_cache, v_cache, cache_rows, positions, rope_positions, tree_ancestors, window, gate,
+        rows, heads, kv_heads, scale, splits, partial_out, partial_ml, out,
+        blockIdx.x, blockIdx.y, size_t(blockIdx.z) * TILE_Q, IS_TREE);
+}
+
+template<int TILE_Q, bool KV_Q8, bool HAS_TREE>
+__global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_batched_kernel(
+    const float* __restrict__ q,
+    const sd_muse_slot_attn_desc* __restrict__ descs,
+    size_t q_tiles_per_slot,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ rope_positions,
+    const uint8_t* __restrict__ tree_ancestors,
+    size_t window,
+    const float* __restrict__ gate,
+    size_t heads,
+    size_t kv_heads,
+    float scale,
+    size_t splits,
+    float* __restrict__ partial_out,
+    float* __restrict__ partial_ml,
+    float* __restrict__ out) {
+    SD_KERNEL_ACQUIRE;
+    const size_t slot_idx = size_t(blockIdx.z) / q_tiles_per_slot;
+    const size_t q_tile = size_t(blockIdx.z) % q_tiles_per_slot;
+    const sd_muse_slot_attn_desc desc = descs[slot_idx];
+    const size_t rows = size_t(desc.rows);
+    const size_t row_base = q_tile * TILE_Q;
+    if (row_base >= rows) return;
+    const size_t row_off = size_t(desc.row_off);
+    const bool slot_is_tree = HAS_TREE && ((desc.flags & 2u) != 0u) && (rows > 1);
+    muse_gqa_wmma_verify_body<TILE_Q, KV_Q8, HAS_TREE>(
+        q + row_off * heads * 128,
+        desc.k_cache,
+        desc.v_cache,
+        size_t(desc.cache_rows),
+        positions + row_off,
+        slot_is_tree ? (rope_positions + row_off) : nullptr,
+        slot_is_tree ? (tree_ancestors + row_off * 16) : nullptr,
+        window,
+        gate ? (gate + row_off * heads * 128) : nullptr,
+        rows,
+        heads,
+        kv_heads,
+        scale,
+        splits,
+        partial_out ? (partial_out + row_off * heads * splits * 128) : nullptr,
+        partial_ml ? (partial_ml + row_off * heads * splits * 2) : nullptr,
+        out + row_off * heads * 128,
+        blockIdx.x,
+        blockIdx.y,
+        row_base,
+        slot_is_tree);
 }
 
 // Fused FlashAttention-2 WMMA / Tensor-Core prefill kernel (q_per_kv == 16, head_dim == 128).
@@ -5109,6 +5309,170 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
 #endif
 }
 
+// Multi-tile RDNA4 direct quantized WMMA kernel (`M_TILES = 2, 3, 4` for `steps = 17..64`):
+// decodes each weight tile ONCE and reuses it across all `M_TILES` 16-row tiles (2-4x less HBM
+// weight traffic for batched DFlash2 drafting and small incremental prefills, 0 ULP identical to
+// single-tile `dense_q_wmma_rdna4_kernel`).
+template <int kind, bool LINKED, int WAVES, int M_TILES, bool SOA = false>
+__global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_multi_kernel(
+    DenseWmmaList list,
+    size_t cols,
+    const float* __restrict__ input,
+    size_t input_stride,
+    size_t steps,
+    LinkTail tail,
+    LoraEpilogue lora) {
+    SD_KERNEL_ACQUIRE;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using Unit = DenseUnit<kind>;
+    constexpr int P = DW_BLOCK_K / 16; // 4
+    constexpr int per_unit = Unit::span / DW_BLOCK_K; // 1 for F16/Q8_0, 4 for K-quants/IQ4_XS
+    constexpr int ROWS_PER_BLOCK = 16 * WAVES;
+    constexpr int A_ROWS = 16 * M_TILES;
+    constexpr int THREADS = 32 * WAVES;
+    constexpr int TOTAL_CHUNKS = A_ROWS * 8;
+    constexpr int A_ITERS = TOTAL_CHUNKS / THREADS;
+
+    const unsigned blk = blockIdx.x;
+    int mi = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (i < list.count && blk >= list.items[i].block_start && blk < list.items[i].block_end) {
+            mi = i;
+        }
+    }
+    const DenseWmmaItem it = list.items[mi];
+    const unsigned local_blk = blk - it.block_start;
+
+    const int t = threadIdx.x;
+    const int wave = t >> 5;
+    const int lane = t & 31;
+    const unsigned half = unsigned(lane >> 4);
+    const size_t n_row = size_t(local_blk) * ROWS_PER_BLOCK + size_t(wave) * 16 + size_t(lane & 15);
+    const size_t safe_row = (n_row < it.rows) ? n_row : (it.rows - 1);
+    const uint8_t* w_row = it.data + safe_row * it.row_bytes;
+    const size_t raw_tile = size_t(local_blk) * WAVES + size_t(wave);
+    const size_t num_tiles = (it.rows + 15) / 16;
+    const size_t safe_tile = (raw_tile < num_tiles) ? raw_tile : (num_tiles - 1);
+
+    __shared__ __attribute__((aligned(16))) _Float16 lds_a[2][A_ROWS * DW_LDS_K];
+    auto load_store_a = [&](size_t step, int dst_buf) {
+        #pragma unroll
+        for (int j = 0; j < A_ITERS; ++j) {
+            const int idx = t + j * THREADS;
+            const int arow = idx >> 3;
+            const int chunk = idx & 7;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (size_t(arow) < steps) {
+                const size_t col = dw_step_column<Unit::span>(step, chunk);
+                const float* xp = input + size_t(arow) * input_stride + col;
+                const float4 f0 = *reinterpret_cast<const float4*>(xp);
+                const float4 f1 = *reinterpret_cast<const float4*>(xp + 4);
+                v = make_uint4(dw_pack(f0.x, f0.y), dw_pack(f0.z, f0.w),
+                               dw_pack(f1.x, f1.y), dw_pack(f1.z, f1.w));
+            }
+            *reinterpret_cast<uint4*>(&lds_a[dst_buf][arow * DW_LDS_K + 8 * chunk]) = v;
+        }
+    };
+    auto sync_a = [&]() {
+        if constexpr (WAVES == 1) {
+            __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront");
+        } else {
+            __syncthreads();
+        }
+    };
+
+    const int total_steps = int(cols / DW_BLOCK_K);
+    const int total_units = total_steps / per_unit;
+    Unit next_u, cur_u;
+    if constexpr (SOA && (kind == 12 || kind == 8 || kind == 1)) {
+        next_u.load_soa(it.data, safe_tile, 0, size_t(total_units), unsigned(lane));
+    } else {
+        next_u.load(w_row, 0, half);
+    }
+    load_store_a(0, 0);
+    sync_a();
+
+    moe_float8 sum[M_TILES] = {};
+    for (int u = 0; u < total_units; ++u) {
+        cur_u = next_u;
+        if (u + 1 < total_units) {
+            if constexpr (SOA && (kind == 12 || kind == 8 || kind == 1)) {
+                next_u.load_soa(it.data, safe_tile, size_t(u + 1), size_t(total_units), unsigned(lane));
+            } else {
+                next_u.load(w_row, size_t(u + 1), half);
+            }
+        }
+        #pragma unroll
+        for (int s = 0; s < per_unit; ++s) {
+            const int step = u * per_unit + s;
+            const int buf = step & 1;
+            if (step + 1 < total_steps) load_store_a(size_t(step + 1), buf ^ 1);
+            #pragma unroll
+            for (int q = 0; q < P; ++q) {
+                uint32_t w4[4];
+                cur_u.decode(P * s + q, w4);
+                const moe_half8 b = __builtin_bit_cast(moe_half8, moe_word4{w4[0], w4[1], w4[2], w4[3]});
+                #pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    const moe_half8 x = *reinterpret_cast<const moe_half8*>(
+                        &lds_a[buf][(mt * 16 + (lane & 15)) * DW_LDS_K + 16 * q + 8 * half]);
+                    sum[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(x, b, sum[mt]);
+                }
+            }
+            sync_a();
+        }
+    }
+
+    float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;
+    const bool row_ok = (n_row < it.rows);
+    const float b0 = (row_ok && lora.b && lora.rank == 1u) ? lora.b[n_row] : 0.0f;
+    const bool can_send64 = LINKED && ((it.rows & 1u) == 0u) && ((it.output_stride & 1u) == 0u) &&
+                            ((uintptr_t(peer_slot) & 7u) == 0u);
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const size_t m_idx = size_t(mt) * 16 + size_t(half) * 8 + size_t(i);
+            const bool active = row_ok && (m_idx < steps);
+            float val = 0.0f;
+            if (active) {
+                val = sum[mt][i];
+                if (lora.b) {
+                    if (lora.rank == 1u) {
+                        val = fmaf(b0, lora.t[m_idx], val);
+                    } else {
+                        const float* tm = lora.t + m_idx * lora.rank;
+                        for (uint32_t k = 0; k < lora.rank; ++k) {
+                            val = fmaf(lora.b[size_t(k) * lora.width + n_row], tm[k], val);
+                        }
+                    }
+                }
+                it.output[m_idx * it.output_stride + n_row] = val;
+            }
+            if constexpr (LINKED) {
+                const float odd_val = __shfl_xor(val, 1, 32);
+                if (active) {
+                    const size_t out_idx = m_idx * it.output_stride + n_row;
+                    if (can_send64) {
+                        if ((lane & 1) == 0) {
+                            const uint64_t packed = uint64_t(__float_as_uint(val)) |
+                                                    (uint64_t(__float_as_uint(odd_val)) << 32);
+                            link_send64(peer_slot + out_idx, packed);
+                        }
+                    } else {
+                        link_send(peer_slot + out_idx, val);
+                    }
+                }
+            }
+        }
+    }
+    if constexpr (LINKED) link_tail(tail);
+#else
+    (void)list; (void)cols; (void)input; (void)input_stride; (void)steps; (void)tail; (void)lora;
+#endif
+}
+
 // Single-row (steps == 1) zero-LDS, zero-barrier RDNA4 WMMA specialization:
 // executes the exact same wmma_f32_16x16x16_f16_w32_gfx12 sequence on row 0 (0 ULP identical
 // to multi-row dense_q_wmma_rdna4_kernel) while eliminating all 4.6 KiB LDS traffic and barriers.
@@ -5590,11 +5954,13 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
     if (!d.half_gemm) return false;
 #if defined(__HIPCC__)
     if (!d.rdna4) return false;
+    constexpr size_t MAX_WMMA_STEPS = 64;
 #else
     if (!d.mma_f16) return false;
+    constexpr size_t MAX_WMMA_STEPS = 16;
 #endif
     if (!dense_q_wmma_supported_kind(kind) || !list_in.count || list_in.count > 4 ||
-        !steps || steps > 16 || !cols || (cols % dense_q_wmma_col_align(kind)) != 0 ||
+        !steps || steps > MAX_WMMA_STEPS || !cols || (cols % dense_q_wmma_col_align(kind)) != 0 ||
         (steps > 1 && (!input_stride || (input_stride % 4) != 0)) ||
         (reinterpret_cast<uintptr_t>(input) % 16) != 0) {
         return false;
@@ -5697,13 +6063,51 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
     }
     size_t total_rows = 0;
     for (int i = 0; i < list.count; ++i) total_rows += list.items[i].rows;
-    const int waves = (total_rows <= 1024) ? 1 : (total_rows >= 12288 ? 4 : 2);
+    const int waves = (steps > 16)
+        ? ((total_rows <= 1024) ? 1 : 2)
+        : ((total_rows <= 1024) ? 1 : (total_rows >= 12288 ? 4 : 2));
     const size_t rpb = size_t(16 * waves);
     unsigned total_blocks = 0;
     for (int i = 0; i < list.count; ++i) {
         list.items[i].block_start = total_blocks;
         total_blocks += unsigned((list.items[i].rows + rpb - 1) / rpb);
         list.items[i].block_end = total_blocks;
+    }
+    if (steps > 16) {
+        if (steps > 64) return false;
+        const int mt = int((steps + 15) / 16); // 2, 3, 4
+        #define SD_DW_HIP_M_SOA(fmt, w, thr, mt_val, soa_flag) \
+            if (tail) dense_q_wmma_rdna4_multi_kernel<fmt, true, w, mt_val, soa_flag><<<total_blocks, thr, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora); \
+            else dense_q_wmma_rdna4_multi_kernel<fmt, false, w, mt_val, soa_flag><<<total_blocks, thr, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora);
+        #define SD_DW_HIP_M_DISPATCH(fmt, soa_flag) \
+            if (waves == 1) { \
+                if (mt == 2) { SD_DW_HIP_M_SOA(fmt, 1, 32, 2, soa_flag) } \
+                else if (mt == 3) { SD_DW_HIP_M_SOA(fmt, 1, 32, 3, soa_flag) } \
+                else { SD_DW_HIP_M_SOA(fmt, 1, 32, 4, soa_flag) } \
+            } else { \
+                if (mt == 2) { SD_DW_HIP_M_SOA(fmt, 2, 64, 2, soa_flag) } \
+                else if (mt == 3) { SD_DW_HIP_M_SOA(fmt, 2, 64, 3, soa_flag) } \
+                else { SD_DW_HIP_M_SOA(fmt, 2, 64, 4, soa_flag) } \
+            }
+        if (kind == 12 && all_q4k_soa) {
+            SD_DW_HIP_M_DISPATCH(12, true)
+        } else if (kind == 8 && all_q8_soa) {
+            SD_DW_HIP_M_DISPATCH(8, true)
+        } else if (kind == 1 && all_f16_soa) {
+            SD_DW_HIP_M_DISPATCH(1, true)
+        } else switch (kind) {
+            case 1:  SD_DW_HIP_M_DISPATCH(1, false)  break;
+            case 8:  SD_DW_HIP_M_DISPATCH(8, false)  break;
+            case 12: SD_DW_HIP_M_DISPATCH(12, false) break;
+            case 13: SD_DW_HIP_M_DISPATCH(13, false) break;
+            case 14: SD_DW_HIP_M_DISPATCH(14, false) break;
+            case 23: SD_DW_HIP_M_DISPATCH(23, false) break;
+            default: return false;
+        }
+        #undef SD_DW_HIP_M_DISPATCH
+        #undef SD_DW_HIP_M_SOA
+        check(hipGetLastError());
+        return true;
     }
     #define SD_DW_HIP_W_SOA(fmt, w, thr, soa_flag) \
         if (steps <= 8) { \
@@ -5887,6 +6291,161 @@ int sd_op_muse_qk_norm_rope_kv_tree(void* handle, float* q, const float* k, cons
                                      k_cache, v_cache, cache_rows, is_ring, kv_q8);
 }
 
+int sd_muse_supports_batched_attn(void* handle) {
+    try {
+        auto& d = device(handle);
+#if defined(__HIPCC__)
+        return (d.half_gemm && d.rdna4) ? 1 : 0;
+#else
+        return (d.half_gemm && d.mma_f16) ? 1 : 0;
+#endif
+    } catch (...) {
+        return 0;
+    }
+}
+
+int sd_op_muse_qk_norm_rope_kv_batched(void* handle, float* q, const float* k, const float* v,
+                                       const float* q_norm_w, const float* k_norm_w,
+                                       const int32_t* positions, const int32_t* rope_positions,
+                                       const float* rope_freqs,
+                                       const sd_muse_slot_attn_desc* descs, uint64_t num_slots,
+                                       uint64_t total_rows, uint64_t q_heads, uint64_t kv_heads,
+                                       uint64_t head_dim, float eps, int apply_rope, int kv_q8) {
+    try {
+        auto& d = device(handle);
+        if (!total_rows || !num_slots) return 0;
+        if (head_dim != 128) throw std::runtime_error("muse_qk_norm_rope_kv_batched requires head_dim == 128");
+        if (num_slots > 16 || total_rows > 16)
+            throw std::runtime_error("muse_qk_norm_rope_kv_batched supports <= 16 slots and <= 16 total rows");
+        const uint64_t kv_dim = kv_heads * head_dim;
+        op_span(d, q, checked_floats({total_rows, q_heads, head_dim}), "muse_qk_norm_rope_kv_batched q");
+        op_span(d, k, checked_floats({total_rows, kv_dim}), "muse_qk_norm_rope_kv_batched k");
+        op_span(d, v, checked_floats({total_rows, kv_dim}), "muse_qk_norm_rope_kv_batched v");
+        op_span(d, q_norm_w, checked_floats({head_dim}), "muse_qk_norm_rope_kv_batched q_norm_w");
+        op_span(d, k_norm_w, checked_floats({head_dim}), "muse_qk_norm_rope_kv_batched k_norm_w");
+        op_span(d, positions, checked_floats({total_rows}), "muse_qk_norm_rope_kv_batched positions");
+        if (rope_positions) op_span(d, rope_positions, checked_floats({total_rows}), "muse_qk_norm_rope_kv_batched rope_positions");
+        if (apply_rope) op_span(d, rope_freqs, checked_floats({head_dim / 2}), "muse_qk_norm_rope_kv_batched rope_freqs");
+        op_span(d, descs, checked_product({num_slots, uint64_t(sizeof(sd_muse_slot_attn_desc))}), "muse_qk_norm_rope_kv_batched descs");
+        const dim3 grid(checked_dim(q_heads + kv_heads), checked_dim(total_rows));
+        if (kv_q8) {
+            muse_qk_norm_rope_kv_batched_kernel<true><<<grid, 128, 0, d.stream>>>(
+                q, k, v, q_norm_w, k_norm_w, positions, rope_positions, rope_freqs,
+                descs, size_t(num_slots), size_t(total_rows), size_t(q_heads), size_t(kv_heads),
+                eps, apply_rope);
+        } else {
+            muse_qk_norm_rope_kv_batched_kernel<false><<<grid, 128, 0, d.stream>>>(
+                q, k, v, q_norm_w, k_norm_w, positions, rope_positions, rope_freqs,
+                descs, size_t(num_slots), size_t(total_rows), size_t(q_heads), size_t(kv_heads),
+                eps, apply_rope);
+        }
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_gqa_attention_batched(void* handle, const float* q,
+                                     const sd_muse_slot_attn_desc* descs, uint64_t num_slots,
+                                     const int32_t* positions, const int32_t* rope_positions,
+                                     const uint8_t* tree_ancestors, uint64_t window,
+                                     const float* gate, uint64_t total_rows, uint64_t max_slot_rows,
+                                     uint64_t heads, uint64_t kv_heads, uint64_t head_dim,
+                                     float scale, int kv_q8, int has_tree,
+                                     float* scratch, uint64_t scratch_bytes, float* out) {
+    try {
+        auto& d = device(handle);
+        if (!total_rows || !num_slots || !heads || !kv_heads) return 0;
+        if (head_dim != 128) throw std::runtime_error("muse_gqa_attention_batched requires head_dim == 128");
+        if (heads % kv_heads != 0 || heads / kv_heads != 16)
+            throw std::runtime_error("muse_gqa_attention_batched requires q_per_kv == 16");
+        if (total_rows > 16 || num_slots > 16 || max_slot_rows == 0 || max_slot_rows > 16)
+            throw std::runtime_error("muse_gqa_attention_batched supports <= 16 slots and <= 16 total rows");
+        if (has_tree && (!rope_positions || !tree_ancestors))
+            throw std::runtime_error("muse_gqa_attention_batched with has_tree requires rope_positions and tree_ancestors");
+#if defined(__HIPCC__)
+        if (!d.half_gemm || !d.rdna4) throw std::runtime_error("muse_gqa_attention_batched requires RDNA4 half_gemm");
+#else
+        if (!d.half_gemm || !d.mma_f16) throw std::runtime_error("muse_gqa_attention_batched requires sm_80+ half_gemm");
+#endif
+        op_span(d, q, checked_floats({total_rows, heads, head_dim}), "muse_gqa_attention_batched q");
+        op_span(d, descs, checked_product({num_slots, uint64_t(sizeof(sd_muse_slot_attn_desc))}), "muse_gqa_attention_batched descs");
+        op_span(d, positions, checked_floats({total_rows}), "muse_gqa_attention_batched positions");
+        if (rope_positions) op_span(d, rope_positions, checked_floats({total_rows}), "muse_gqa_attention_batched rope_positions");
+        if (has_tree) op_span(d, tree_ancestors, checked_product({total_rows, uint64_t(16)}), "muse_gqa_attention_batched tree_ancestors");
+        if (gate) op_span(d, gate, checked_floats({total_rows, heads, head_dim}), "muse_gqa_attention_batched gate");
+        op_span(d, out, checked_floats({total_rows, heads, head_dim}), "muse_gqa_attention_batched out");
+
+        size_t splits = 1;
+        if (scratch) {
+            const uint64_t cap_rows = 16;
+            const size_t swa_cap = (window > 0 && window <= 2048) ? ((kv_heads >= 4) ? size_t(16) : size_t(32)) : size_t(64);
+            for (size_t cand : {size_t(64), size_t(32), size_t(16)}) {
+                if (cand > swa_cap) continue;
+                const size_t need = checked_floats({cap_rows, heads, uint64_t(cand), head_dim + 2});
+                if (scratch_bytes >= need) {
+                    splits = cand;
+                    break;
+                }
+            }
+            if (splits == 1) {
+                const size_t cand = 16;
+                const size_t need = checked_floats({total_rows, heads, uint64_t(cand), head_dim + 2});
+                if (scratch_bytes >= need) splits = cand;
+            }
+        }
+        float* partial_out = splits > 1 ? scratch : nullptr;
+        float* partial_ml = splits > 1 ? (scratch + total_rows * heads * splits * head_dim) : nullptr;
+        if (splits > 1) {
+            op_span(d, scratch, checked_floats({total_rows, heads, uint64_t(splits), head_dim + 2}), "muse_gqa_attention_batched scratch");
+        }
+
+        auto launch_batched = [&](auto tq_tag) {
+            constexpr int TQ = decltype(tq_tag)::value;
+            const size_t q_tiles = size_t((max_slot_rows + TQ - 1) / TQ);
+            const dim3 grid(checked_dim(splits), checked_dim(kv_heads), checked_dim(num_slots * q_tiles));
+            if (has_tree) {
+                if (kv_q8) {
+                    muse_gqa_wmma_verify_batched_kernel<TQ, true, true><<<grid, 32 * TQ, 0, d.stream>>>(
+                        q, descs, q_tiles, positions, rope_positions, tree_ancestors, size_t(window), gate,
+                        size_t(heads), size_t(kv_heads), scale, splits, partial_out, partial_ml, out);
+                } else {
+                    muse_gqa_wmma_verify_batched_kernel<TQ, false, true><<<grid, 32 * TQ, 0, d.stream>>>(
+                        q, descs, q_tiles, positions, rope_positions, tree_ancestors, size_t(window), gate,
+                        size_t(heads), size_t(kv_heads), scale, splits, partial_out, partial_ml, out);
+                }
+            } else if (kv_q8) {
+                muse_gqa_wmma_verify_batched_kernel<TQ, true, false><<<grid, 32 * TQ, 0, d.stream>>>(
+                    q, descs, q_tiles, positions, nullptr, nullptr, size_t(window), gate,
+                    size_t(heads), size_t(kv_heads), scale, splits, partial_out, partial_ml, out);
+            } else {
+                muse_gqa_wmma_verify_batched_kernel<TQ, false, false><<<grid, 32 * TQ, 0, d.stream>>>(
+                    q, descs, q_tiles, positions, nullptr, nullptr, size_t(window), gate,
+                    size_t(heads), size_t(kv_heads), scale, splits, partial_out, partial_ml, out);
+            }
+        };
+        if (max_slot_rows == 1) {
+            launch_batched(std::integral_constant<int, 1>{});
+        } else if (max_slot_rows == 2) {
+            launch_batched(std::integral_constant<int, 2>{});
+        } else if (max_slot_rows <= 4) {
+            launch_batched(std::integral_constant<int, 4>{});
+        } else {
+            launch_batched(std::integral_constant<int, 8>{});
+        }
+        check(hipGetLastError());
+
+        if (splits > 1) {
+            const size_t n_blks = size_t((heads + 3) / 4);
+            const dim3 rgrid(checked_dim(n_blks), checked_dim(total_rows));
+            muse_gqa_reduce_kernel<<<rgrid, 128, 0, d.stream>>>(
+                partial_out, partial_ml, positions, has_tree ? rope_positions : nullptr,
+                size_t(window), gate, size_t(total_rows), size_t(heads), splits, out);
+            check(hipGetLastError());
+        }
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
 int sd_op_muse_post_add_pre_norm(void* handle, const float* sub_out, const float* post_w, float post_eps,
                                  float* x, const float* pre_w, float pre_eps, float* out_normed,
                                  uint64_t rows, uint64_t width) {
@@ -5944,12 +6503,13 @@ int sd_op_muse_tap_compact(void* handle, float* tap, uint64_t max_rows, uint64_t
                            const uint32_t* path, uint64_t keep) {
     try {
         auto& d = device(handle);
-        if (keep <= 1 || !feat_dim) return 0;
+        if (keep == 0 || !feat_dim) return 0;
         if (keep > 16 || !path || keep > max_rows) throw std::runtime_error("muse_tap_compact: invalid path");
         op_span(d, tap, checked_floats({max_rows, feat_dim}), "muse_tap_compact tap");
-        if (path[0] != 0) throw std::runtime_error("muse_tap_compact: path[0] must be 0");
-        uint64_t packed_path = 0;
-        bool need_work = false;
+        if (path[0] >= max_rows || path[0] >= 16)
+            throw std::runtime_error("muse_tap_compact: path[0] out of range");
+        uint64_t packed_path = uint64_t(path[0] & 0xFu);
+        bool need_work = (path[0] != 0);
         for (uint64_t m = 1; m < keep; ++m) {
             if (path[m] <= path[m - 1] || path[m] >= max_rows || path[m] >= 16)
                 throw std::runtime_error("muse_tap_compact: path must be strictly increasing within max_rows");
@@ -6912,13 +7472,16 @@ int sd_op_muse_wmma_linears(void* handle, const sd_linear* items, uint64_t count
                 const sd_linear& it = items[i];
                 if (!it.rows || !it.cols || it.first_row != 0 || it.input != shared_in ||
                     it.cols != shared_cols || !dense_q_wmma_supported_kind(it.kind) ||
-                    (it.cols % dense_q_wmma_col_align(it.kind)) != 0 ||
-                    (chunked_small_prefill && it.kind == 1)) {
+                    (it.cols % dense_q_wmma_col_align(it.kind)) != 0) {
                     can_wmma = false;
                     break;
                 }
 #if defined(__HIPCC__)
-                if (chunked_small_prefill && steps > 32 &&
+                if (chunked_small_prefill && it.kind == 1 && !d.muse_q8_soa) {
+                    can_wmma = false;
+                    break;
+                }
+                if (chunked_small_prefill && steps > 32 && it.kind != 1 &&
                     muse_is_expansion_cached(d, it.weights, it.rows, it.cols, it.kind)) {
                     can_wmma = false;
                     break;
@@ -6966,6 +7529,14 @@ int sd_op_muse_wmma_linears(void* handle, const sd_linear* items, uint64_t count
                     done[j] = true;
                 }
             }
+#if defined(__HIPCC__)
+            if (steps <= 64) {
+                if (!launch_dense_q_wmma_group(d, kind, grp, size_t(shared_cols),
+                                               shared_in, in_stride, size_t(steps), nullptr)) {
+                    return sd_op_linears(handle, items, count, steps, input_stride, output_stride, scratch, scratch_bytes);
+                }
+            } else
+#endif
             for (size_t off = 0; off < size_t(steps); off += 16) {
                 const size_t chunk = std::min<size_t>(16, size_t(steps) - off);
                 DenseWmmaList sub = grp;
@@ -6990,16 +7561,35 @@ int sd_op_muse_wmma_linear_send(void* handle, int channel, const void* weights, 
     try {
         auto& d = device(handle);
         if (!rows || !cols || !steps) return 0;
-        bool can_wmma = d.half_gemm && steps <= 16 && dense_q_wmma_supported_kind(kind) &&
+        bool can_wmma = d.half_gemm && steps <= 64 && dense_q_wmma_supported_kind(kind) &&
                         (cols % dense_q_wmma_col_align(kind)) == 0 && (cols % 4) == 0 &&
                         (reinterpret_cast<uintptr_t>(input) % 16) == 0;
 #if defined(__HIPCC__)
         can_wmma &= d.rdna4;
 #else
-        can_wmma &= d.mma_f16;
+        can_wmma &= d.mma_f16 && steps <= 16;
 #endif
+        auto fallback_send = [&]() -> int {
+            if (steps <= 16) {
+                return sd_op_linear_send(handle, channel, weights, kind, rows, cols, input, steps, output);
+            }
+            const LinkTail ft = part_send_tail(d, channel);
+            if (rows > ft.capacity / steps) throw std::runtime_error("muse_wmma_linear_send exceeds part link capacity");
+            // `gemv_verify_vectors = 6` is the universal zero-scratch GEMV row limit across all
+            // non-RDNA4 GPUs and non-q8_wide kinds (F16/BF16, see ops_abi.hpp:146-169). Note that
+            // kind 12 (Q4_K) SoA buffers require scratch on GEMV and are handled by the RDNA4 WMMA
+            // path above or routed by the caller to scratch-backed `linear_opt` + `part_send`.
+            for (uint64_t off = 0; off < steps; off += 6) {
+                const uint64_t chunk = std::min<uint64_t>(6, steps - off);
+                int rc = sd_op_linear(handle, weights, kind, rows, cols, 0,
+                                      input + off * cols, cols, chunk,
+                                      output + off * rows, rows, nullptr, 0);
+                if (rc != 0) return rc;
+            }
+            return sd_op_part_send(handle, channel, output, steps, rows, 0, rows);
+        };
         if (!can_wmma) {
-            return sd_op_linear_send(handle, channel, weights, kind, rows, cols, input, steps, output);
+            return fallback_send();
         }
         const LinkTail tail = part_send_tail(d, channel);
         if (rows > tail.capacity / steps) throw std::runtime_error("muse_wmma_linear_send exceeds part link capacity");
@@ -7011,7 +7601,7 @@ int sd_op_muse_wmma_linear_send(void* handle, int channel, const void* weights, 
         grp.count = 1;
         grp.items[0] = {static_cast<const uint8_t*>(weights), rb, size_t(rows), output, size_t(rows), 0, 0};
         if (!launch_dense_q_wmma_group(d, kind, grp, size_t(cols), input, size_t(cols), size_t(steps), &tail)) {
-            return sd_op_linear_send(handle, channel, weights, kind, rows, cols, input, steps, output);
+            return fallback_send();
         }
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -7792,13 +8382,13 @@ int sd_op_muse_wmma_linear_lora(void* handle, const void* weights, int kind, uin
         if (!lora_rank || lora_rank > 4096) throw std::runtime_error("invalid muse_wmma_linear_lora rank");
         op_span(d, lora_b, size_t(checked_product({lora_rank, rows})) * 4, "muse_wmma_linear_lora lora_b");
         op_span(d, lora_t, size_t(checked_product({steps, lora_rank})) * 4, "muse_wmma_linear_lora lora_t");
-        bool can_wmma = d.half_gemm && steps <= 16 && dense_q_wmma_supported_kind(kind) &&
+        bool can_wmma = d.half_gemm && steps <= 64 && dense_q_wmma_supported_kind(kind) &&
                         (cols % dense_q_wmma_col_align(kind)) == 0 && (cols % 4) == 0 &&
                         (reinterpret_cast<uintptr_t>(input) % 16) == 0;
 #if defined(__HIPCC__)
         can_wmma &= d.rdna4;
 #else
-        can_wmma &= d.mma_f16;
+        can_wmma &= d.mma_f16 && steps <= 16;
 #endif
         if (can_wmma) {
             const size_t rb = matrix_row_bytes(kind, cols);
@@ -7834,13 +8424,13 @@ int sd_op_muse_wmma_linear_send_lora(void* handle, int channel, const void* weig
         if (rows > tail.capacity / steps) throw std::runtime_error("muse_wmma_linear_send_lora exceeds part link capacity");
         op_span(d, lora_b, size_t(checked_product({lora_rank, rows})) * 4, "muse_wmma_linear_send_lora lora_b");
         op_span(d, lora_t, size_t(checked_product({steps, lora_rank})) * 4, "muse_wmma_linear_send_lora lora_t");
-        bool can_wmma = d.half_gemm && steps <= 16 && dense_q_wmma_supported_kind(kind) &&
+        bool can_wmma = d.half_gemm && steps <= 64 && dense_q_wmma_supported_kind(kind) &&
                         (cols % dense_q_wmma_col_align(kind)) == 0 && (cols % 4) == 0 &&
                         (reinterpret_cast<uintptr_t>(input) % 16) == 0;
 #if defined(__HIPCC__)
         can_wmma &= d.rdna4;
 #else
-        can_wmma &= d.mma_f16;
+        can_wmma &= d.mma_f16 && steps <= 16;
 #endif
         if (can_wmma) {
             const size_t rb = matrix_row_bytes(kind, cols);

@@ -278,6 +278,7 @@ const STEP_META_WORDS: usize = 96; // 384 B total metadata (stays tiny; keeps em
 pub(super) struct Work {
     embed_in: Buffer,      // [batch, width]
     step_meta: Buffer,     // packed [pos, rope_pos, tree_ancestors] (384 B: 1 tiny H2D write on decode/verify)
+    slot_descs: Buffer,    // [layers, MAX_VERIFY_ROWS] sd_muse_slot_attn_desc (64 B each, ~52 KiB for E2 batched ops)
     x: Buffer,             // [batch, width]
     normed: Buffer,        // [batch, width]
     q: Buffer,             // [batch, q_share * head_dim]
@@ -839,6 +840,7 @@ pub struct Engine<'a, T: Tensors> {
     shards: Vec<Shard>,
     linked: bool,
     part_linked: bool,
+    part_link_rows: usize,
     link_dirty: bool,
     part_dirty: bool,
     last_used_link: bool,
@@ -1222,6 +1224,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let work = Work {
                 embed_in: floats(&mut gpu, b * w)?,
                 step_meta: floats(&mut gpu, STEP_META_WORDS)?,
+                slot_descs: gpu.buffer((hp.layers * MAX_VERIFY_ROWS * std::mem::size_of::<straydog_gpu::ffi::sd_muse_slot_attn_desc>()) as u64)?,
                 x: floats(&mut gpu, b * w)?,
                 normed: floats(&mut gpu, b * w)?,
                 q: floats(&mut gpu, b * q_share * hp.head_dim)?,
@@ -1291,10 +1294,18 @@ impl<'a, T: Tensors> Engine<'a, T> {
         } else {
             false
         };
-        let part_linked = if let [first, second] = &mut shards[..] {
-            Backend::link_parts(&mut first.gpu, &mut second.gpu, (16 * hp.width) as u64).is_ok()
+        let (part_linked, part_link_rows) = if let [first, second] = &mut shards[..] {
+            // 64 * width (~1.8 MiB/GPU) covers both 16-row target E2 verify and 4-slot x 16-row
+            // batched DFlash2 drafting over PartLink; fall back to the original 16 * width if tight.
+            if Backend::link_parts(&mut first.gpu, &mut second.gpu, (64 * hp.width) as u64).is_ok() {
+                (true, 64)
+            } else if Backend::link_parts(&mut first.gpu, &mut second.gpu, (16 * hp.width) as u64).is_ok() {
+                (true, 16)
+            } else {
+                (false, 0)
+            }
         } else {
-            false
+            (false, 0)
         };
         shards.iter_mut().for_each(|shard| shard.gpu.charge(ledger::WORK));
 
@@ -1306,6 +1317,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             shards,
             linked,
             part_linked,
+            part_link_rows,
             link_dirty: false,
             part_dirty: false,
             last_used_link: false,
@@ -2166,6 +2178,165 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok((tree.tokens.len() >= 2).then_some(tree))
     }
 
+    /// Batched multi-slot DFlash2 speculative tree drafting for E2 continuous slot batching (S2-3).
+    /// Flushes any deferred prefill taps on participating slots, shares all 5-layer DFlash2 GEMM
+    /// weight reads + TP all-reduces + one shared `lm_head` + one D2H sync across slots, and
+    /// includes 1x inline `PartLink` void retry.
+    pub fn draft_trees_batch(
+        &mut self,
+        requests: &[crate::arch::served::BatchDraftSlot],
+    ) -> Result<Option<Vec<Option<DraftTree>>>> {
+        let Some(df) = self.dflash.as_ref() else {
+            return Ok(None);
+        };
+        if requests.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let emit_drafts = df.emit_drafts;
+        let block_size = df.hp.block_size;
+        let half = self.settings.half_gemm;
+        let linked = self.linked;
+        let part_linked = self.part_linked;
+
+        // Reset dirty TP links before flushing deferred taps, and always restore `active_slot`.
+        self.reset_links_if_dirty()?;
+        self.flush_active_pending()?;
+        let saved_active = self.active_slot;
+        for req in requests {
+            if req.slot >= self.total_slots {
+                if let Some(df) = self.dflash.as_mut() {
+                    df.select_slot(saved_active);
+                }
+                return Err(format!(
+                    "Muse-Glimmer draft_trees_batch slot {} out of range (total {})",
+                    req.slot, self.total_slots
+                ));
+            }
+            if let Some(df) = self.dflash.as_mut() {
+                df.select_slot(req.slot);
+                if let Err(err) = df.flush_pending(&mut self.shards, linked, part_linked, half) {
+                    df.select_slot(saved_active);
+                    self.part_dirty = true;
+                    self.link_dirty = true;
+                    return Err(err);
+                }
+            }
+        }
+        if let Some(df) = self.dflash.as_mut() {
+            df.select_slot(saved_active);
+        }
+
+        // Decode anchor embeddings per slot; isolate per-slot embedding errors so peers stay intact.
+        let mut embs: Vec<Vec<f32>> = Vec::with_capacity(requests.len());
+        let mut positions: Vec<usize> = Vec::with_capacity(requests.len());
+        let mut cap_nodes_list: Vec<usize> = Vec::with_capacity(requests.len());
+        let mut cap_depth_list: Vec<usize> = Vec::with_capacity(requests.len());
+        for req in requests {
+            let pos = self.slot_position(req.slot);
+            let avail = self.slot_rows.saturating_sub(pos);
+            let mut cap_nodes = req.max_nodes.min(emit_drafts + 1).min(MAX_VERIFY_ROWS).min(avail);
+            let mut cap_depth = req.max_depth.min(emit_drafts);
+            let emb = if cap_nodes >= 2 && cap_depth >= 1 {
+                match self.decode_embeddings_for_slot(req.slot, &[req.anchor], pos) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        cap_nodes = 0;
+                        cap_depth = 0;
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            embs.push(emb);
+            positions.push(pos);
+            cap_nodes_list.push(cap_nodes);
+            cap_depth_list.push(cap_depth);
+        }
+
+        let df_reqs: Vec<super::dflash::DFlashBatchDraftReq<'_>> = requests
+            .iter()
+            .enumerate()
+            .map(|(i, req)| super::dflash::DFlashBatchDraftReq {
+                slot: req.slot,
+                embeddings: &embs[i],
+                anchor: req.anchor,
+                max_nodes: cap_nodes_list[i],
+                max_depth: cap_depth_list[i],
+                start_pos: positions[i],
+                temperature: req.temperature,
+            })
+            .collect();
+
+        let used_part = self.shards.len() > 1 && part_linked && block_size <= 16;
+        let used_link = self.shards.len() > 1 && !used_part && linked && block_size <= 16;
+        let t0 = Instant::now();
+        for attempt in 0..2 {
+            self.reset_links_if_dirty()?;
+            let res = {
+                let df = self.dflash.as_mut().unwrap();
+                df.draft_trees_batch(
+                    &mut self.shards,
+                    linked,
+                    part_linked,
+                    self.part_link_rows,
+                    &self.hp,
+                    &df_reqs,
+                    half,
+                )
+            };
+            if let Some(df) = self.dflash.as_mut() {
+                df.select_slot(saved_active);
+            }
+            match res {
+                Ok(trees) => {
+                    if used_part {
+                        let mut part_failed = false;
+                        for shard in &mut self.shards {
+                            if shard.gpu.part_failed()? {
+                                part_failed = true;
+                            }
+                        }
+                        if part_failed {
+                            self.part_dirty = true;
+                            if attempt == 0 {
+                                continue;
+                            }
+                            return Err(format!(
+                                "Muse-Glimmer DFlash2 batch draft {}",
+                                crate::arch::served::PART_LINK_VOID_SUFFIX
+                            ));
+                        }
+                    }
+                    if let Err(err) = self.check_links(false, used_link) {
+                        if attempt == 0 && err.ends_with(crate::arch::served::PART_LINK_VOID_SUFFIX) {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    let active_runs = cap_nodes_list
+                        .iter()
+                        .zip(&cap_depth_list)
+                        .filter(|&(&cn, &cd)| cn >= 2 && cd >= 1)
+                        .count();
+                    self.draft_calls += active_runs;
+                    self.draft_seconds += t0.elapsed().as_secs_f64();
+                    return Ok(Some(trees));
+                }
+                Err(e) => {
+                    if used_part {
+                        self.part_dirty = true;
+                    }
+                    if used_link {
+                        self.link_dirty = true;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Err("Muse-Glimmer DFlash2 batch draft retry exhausted".into())
+    }
+
     /// Rewind after `forward_verify`, keeping the first `keep` tokens and ingesting their target taps into DFlash2.
     pub fn rewind_verify(&mut self, keep: usize) -> Result<()> {
         let base = self.last_verify_base.take().ok_or("no Muse-Glimmer verify to rewind")?;
@@ -2472,7 +2643,49 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let meta_words = if has_any_tree {
             STEP_ANC_WORDS + total_rows * 4
         } else {
-            total_rows
+            STEP_ROPE_WORDS + total_rows
+        };
+        let max_slot_rows = specs.iter().map(|&(_, _, r, _, _)| r).max().unwrap_or(1);
+        let use_slot_descs = self.settings.half_gemm
+            && specs.len() <= MAX_VERIFY_ROWS
+            && self
+                .shards
+                .first()
+                .is_some_and(|s| s.kv_share > 0 && s.q_share / s.kv_share == 16 && self.hp.head_dim == 128)
+            && self.shards.iter().all(|s| s.gpu.muse_supports_batched_attn());
+        let per_shard_descs: Vec<Vec<straydog_gpu::ffi::sd_muse_slot_attn_desc>> = if use_slot_descs {
+            let num_slots = specs.len();
+            self.shards
+                .iter()
+                .map(|shard| {
+                    let mut v = Vec::with_capacity(self.hp.layers * num_slots);
+                    for l in 0..self.hp.layers {
+                        for &(slot, row_off, r, _, is_tree) in &specs {
+                            let kv = &shard.slot_kvs[slot][l];
+                            let hb = if kv.kv_q8 { 144u32 } else { 256u32 };
+                            let flags = u32::from(kv.is_ring)
+                                | (u32::from(is_tree) << 1)
+                                | (u32::from(kv.kv_q8) << 2);
+                            v.push(straydog_gpu::ffi::sd_muse_slot_attn_desc {
+                                k_cache: kv.k.base(),
+                                v_cache: kv.v.base(),
+                                page_table: std::ptr::null(),
+                                cache_rows: kv.rows as u64,
+                                k_head_bytes: hb,
+                                v_head_bytes: hb,
+                                row_off: row_off as u32,
+                                rows: r as u32,
+                                flags,
+                                page_size: 0,
+                                reserved: 0,
+                            });
+                        }
+                    }
+                    v
+                })
+                .collect()
+        } else {
+            Vec::new()
         };
 
         // Collect Top-K slices ONLY for slots that requested Top-K; slots requesting full logits
@@ -2494,9 +2707,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
         // Run shared forward + readback with 1x inline PartLink void retry before committing any slot (P1-5).
         for attempt in 0..2 {
             self.reset_links_if_dirty()?;
-            for shard in &mut self.shards {
+            for (si, shard) in self.shards.iter_mut().enumerate() {
                 shard.gpu.write_buffer(&shard.work.embed_in, 0, &decoded)?;
                 shard.gpu.write_buffer(&shard.work.step_meta, 0, &self.step_meta_host[..meta_words])?;
+                if use_slot_descs {
+                    shard.gpu.write_buffer(&shard.work.slot_descs, 0, &per_shard_descs[si])?;
+                }
             }
             let multi = self.shards.len() > 1;
             let link_cap = MAX_VERIFY_ROWS * self.hp.width;
@@ -2504,19 +2720,31 @@ impl<'a, T: Tensors> Engine<'a, T> {
             self.last_used_part = use_part;
             self.last_used_link = multi && !use_part && self.linked && total_rows * self.hp.width <= link_cap;
 
-            // Bounded Graph capture keyed with bit 63 + per-slot geometry:
-            // 11 bits per slot (`slot: 5 bits [0..31]`, `rows: 5 bits [1..16]`, `is_tree: 1 bit`) * 4 = 44 bits,
-            // plus `specs.len(): 3 bits` at bit 44 (fits cleanly below bit 63; P2-2).
-            // Captures only steady-state shapes seen >= 2 times up to MAX_E2_GRAPHS = 8 (P1-3, P1-9).
-            const MAX_E2_GRAPHS: usize = 8;
-            let graph_key = if specs.len() <= 4 && (self.shards.len() == 1 || self.linked || self.part_linked) {
-                let mut k = 1u64 << 63;
-                for (idx, &(slot, _, r, _, is_tree)) in specs.iter().enumerate() {
-                    let entry = ((slot as u64 & 0x1F) << 6) | ((r as u64 & 0x1F) << 1) | u64::from(is_tree);
-                    k |= entry << (idx * 11);
+            // With `use_slot_descs`, per-slot KV pointers and row ranges live in `work.slot_descs`,
+            // so the captured graph is slot-ID independent (supports up to 16 slots with zero
+            // combinatorial explosion)! Fallback per-slot path keeps the original <= 4 slot key.
+            const MAX_E2_GRAPHS: usize = 16;
+            let graph_key = if self.shards.len() == 1 || self.linked || self.part_linked {
+                if use_slot_descs {
+                    Some(
+                        (1u64 << 63)
+                            | (1u64 << 60)
+                            | ((total_rows as u64) << 32)
+                            | ((specs.len() as u64) << 16)
+                            | ((max_slot_rows as u64) << 8)
+                            | u64::from(has_any_tree),
+                    )
+                } else if specs.len() <= 4 {
+                    let mut k = 1u64 << 63;
+                    for (idx, &(slot, _, r, _, is_tree)) in specs.iter().enumerate() {
+                        let entry = ((slot as u64 & 0x1F) << 6) | ((r as u64 & 0x1F) << 1) | u64::from(is_tree);
+                        k |= entry << (idx * 11);
+                    }
+                    k |= (specs.len() as u64) << 44;
+                    Some(k)
+                } else {
+                    None
                 }
-                k |= (specs.len() as u64) << 44;
-                Some(k)
             } else {
                 None
             };
@@ -2527,7 +2755,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
                     let replayed = Backend::graph_run_all(&mut gpus, key)?;
                     if !replayed {
-                        self.run_body_batched(&specs, total_rows)?;
+                        self.run_body_batched(&specs, total_rows, max_slot_rows, has_any_tree, use_slot_descs)?;
                         // Re-arm capture if backend cleared graphs (e.g. after weight repack).
                         self.e2_graphs.insert(key, 2);
                         self.e2_graphs_captured = self.e2_graphs_captured.saturating_sub(1);
@@ -2550,7 +2778,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         }
                         return Err(err);
                     }
-                    let recorded = self.run_body_batched(&specs, total_rows);
+                    let recorded = self.run_body_batched(&specs, total_rows, max_slot_rows, has_any_tree, use_slot_descs);
                     let keep = recorded.is_ok();
                     for shard in &mut self.shards {
                         shard.gpu.graph_end(key, keep)?;
@@ -2563,13 +2791,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         return Err("recorded Muse-Glimmer E2 graph went missing".into());
                     }
                 } else {
-                    self.run_body_batched(&specs, total_rows)?;
+                    self.run_body_batched(&specs, total_rows, max_slot_rows, has_any_tree, use_slot_descs)?;
                     if self.e2_graphs.len() < 128 || self.e2_graphs.contains_key(&key) {
                         self.e2_graphs.insert(key, state.saturating_add(1));
                     }
                 }
             } else {
-                self.run_body_batched(&specs, total_rows)?;
+                self.run_body_batched(&specs, total_rows, max_slot_rows, has_any_tree, use_slot_descs)?;
             }
 
             self.logits_need_softcap = (self.hp.logit_scale - 1.0).abs() > 1e-7 || self.hp.final_logit_softcap > 0.0;
@@ -2758,13 +2986,175 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         if let Some(df) = self.dflash.as_mut() {
             df.select_slot(slot);
-            if let Err(err) = df.ingest_at(&mut self.shards, self.linked, self.part_linked, row_off, pos0, keep, self.settings.half_gemm) {
+            if df.ingest_at(&mut self.shards, self.linked, self.part_linked, row_off, pos0, keep, self.settings.half_gemm).is_err() {
+                // Target KV & position are already committed; match `commit_batch_slots` by
+                // resetting only the drafter state rather than failing the committed target slot.
+                df.reset_slot(slot, 0);
                 self.part_dirty = true;
                 self.link_dirty = true;
-                return Err(err);
             }
         }
         Ok(())
+    }
+
+    /// Commit 2+ E2 slots together with per-slot error isolation (S2-4): validates each slot
+    /// independently, compacts per-slot non-contiguous KV caches, packs all valid accepted target
+    /// taps into `df.tap[0..total_keep]` in one launch, and runs ONE batched DFlash2 `fc` + 5-layer
+    /// K/V GEMM ingest across valid slots.
+    pub fn commit_batch_slots(&mut self, items: &[crate::arch::served::BatchCommitSlot<'_>]) -> Vec<Result<()>> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        if items.len() == 1 {
+            let it = &items[0];
+            return vec![self.commit_batch_slot(it.slot, it.row_off, it.rows_fed, it.pos0, it.path, it.accepted_tokens)];
+        }
+        // Validate every item individually (slot range, duplicates, monotonic path, slice ordering).
+        let mut results: Vec<Result<()>> = (0..items.len()).map(|_| Ok(())).collect();
+        let mut valid_indices: Vec<usize> = Vec::with_capacity(items.len());
+        let mut seen_slots = 0u32;
+        let mut prev_end = 0usize;
+        let mut total_keep = 0usize;
+        for (idx, it) in items.iter().enumerate() {
+            let keep = it.path.len();
+            if it.slot >= self.total_slots || it.slot >= 32 {
+                results[idx] = Err(format!(
+                    "Muse-Glimmer batch commit slot {} out of range (total {})",
+                    it.slot, self.total_slots
+                ));
+                continue;
+            }
+            if (seen_slots & (1u32 << it.slot)) != 0 {
+                results[idx] = Err(format!("duplicate slot {} in Muse-Glimmer commit_batch_slots", it.slot));
+                continue;
+            }
+            if keep == 0 || keep > it.rows_fed || it.path[0] != 0 || it.accepted_tokens.len() != keep {
+                results[idx] = Err(format!(
+                    "Muse-Glimmer invalid batch commit for slot {}: keep={keep}, rows_fed={}",
+                    it.slot, it.rows_fed
+                ));
+                continue;
+            }
+            let mono_ok = it.path.windows(2).all(|w| w[1] > w[0] && w[1] < it.rows_fed);
+            if !mono_ok {
+                results[idx] = Err(format!(
+                    "Muse-Glimmer non-monotonic batch path {:?} for slot {}",
+                    it.path, it.slot
+                ));
+                continue;
+            }
+            if it.row_off < prev_end {
+                results[idx] = Err(format!(
+                    "Muse-Glimmer overlapping or unsorted batch commit slices: row_off={} < prev_end={prev_end}",
+                    it.row_off
+                ));
+                continue;
+            }
+            seen_slots |= 1u32 << it.slot;
+            prev_end = it.row_off + it.rows_fed;
+            total_keep += keep;
+            valid_indices.push(idx);
+        }
+        if valid_indices.is_empty() {
+            return results;
+        }
+        if valid_indices.len() == 1 || total_keep > MAX_VERIFY_ROWS || prev_end > MAX_VERIFY_ROWS {
+            for idx in valid_indices {
+                let it = &items[idx];
+                results[idx] =
+                    self.commit_batch_slot(it.slot, it.row_off, it.rows_fed, it.pos0, it.path, it.accepted_tokens);
+            }
+            return results;
+        }
+
+        // 1. Per-slot KV compaction (isolated per slot) and CPU cursor/history update.
+        let layers = self.hp.layers as u64;
+        let swa_ring = self.hp.sliding_window + self.settings.batch;
+        let mut global_path: Vec<usize> = Vec::with_capacity(total_keep);
+        let mut df_entries: Vec<(usize, usize, usize)> = Vec::with_capacity(valid_indices.len());
+        let mut committed_indices: Vec<usize> = Vec::with_capacity(valid_indices.len());
+        for idx in valid_indices {
+            let it = &items[idx];
+            let keep = it.path.len();
+            let non_contiguous = it.path.iter().enumerate().any(|(m, &p)| m != p);
+            if non_contiguous {
+                let path_u32: Vec<u32> = it.path.iter().map(|&p| p as u32).collect();
+                let mut compact_err = None;
+                for shard in &mut self.shards {
+                    let tbl = shard
+                        .slot_compact_tables
+                        .get(it.slot)
+                        .copied()
+                        .unwrap_or(shard.kv_compact_table);
+                    if let Err(err) = shard.gpu.muse_kv_compact_batch(
+                        &tbl,
+                        layers,
+                        shard.kv_share as u64,
+                        it.pos0 as u64,
+                        &path_u32,
+                    ) {
+                        compact_err = Some(err);
+                        break;
+                    }
+                }
+                if let Some(err) = compact_err {
+                    results[idx] = Err(err);
+                    continue;
+                }
+            }
+            let new_pos = it.pos0 + keep;
+            let min_valid = (it.pos0 + it.rows_fed).saturating_sub(swa_ring);
+            if it.slot == self.active_slot {
+                self.position = new_pos;
+                self.history.truncate(it.pos0);
+                self.history.extend_from_slice(it.accepted_tokens);
+                self.swa_valid_from = self.swa_valid_from.max(min_valid);
+            } else if let Some(st) = self.slots.get_mut(it.slot) {
+                st.position = new_pos;
+                st.history.truncate(it.pos0);
+                st.history.extend_from_slice(it.accepted_tokens);
+                st.swa_valid_from = st.swa_valid_from.max(min_valid);
+            }
+            if it.rows_fed > 1 {
+                let accepted = keep - 1;
+                if let Some(bucket) = self.draft_accepted.get_mut(accepted) {
+                    *bucket += 1;
+                }
+            }
+            for &p in it.path {
+                global_path.push(it.row_off + p);
+            }
+            df_entries.push((it.slot, it.pos0, keep));
+            committed_indices.push(idx);
+        }
+
+        // 2. ONE global tap compact + ONE batched DFlash2 `fc` + 5-layer K/V GEMM ingest.
+        // Target KV is already committed; if the speculative drafter ingest fails, reset only the
+        // drafter rings and mark TP links dirty without failing the healthy target slots.
+        if !committed_indices.is_empty() {
+            if let Some(df) = self.dflash.as_mut() {
+                if let Err(err) = df
+                    .compact_tap_global(&mut self.shards, prev_end, &global_path)
+                    .and_then(|()| {
+                        df.ingest_batch_slots(
+                            &mut self.shards,
+                            self.linked,
+                            self.part_linked,
+                            &df_entries,
+                            self.settings.half_gemm,
+                        )
+                    })
+                {
+                    eprintln!("WARN Straydog Muse-Glimmer: resetting DFlash2 rings after batch ingest error ({err})");
+                    for &idx in &committed_indices {
+                        df.reset_slot(items[idx].slot, 0);
+                    }
+                    self.part_dirty = true;
+                    self.link_dirty = true;
+                }
+            }
+        }
+        results
     }
 
     /// Execute all 52 resident layers + `lm_head` for an E2 multi-slot batch of `n` total rows.
@@ -2774,6 +3164,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         &mut self,
         specs: &[(usize, usize, usize, usize, bool)],
         n: usize,
+        max_slot_rows: usize,
+        has_any_tree: bool,
+        use_slot_descs: bool,
     ) -> Result<()> {
         let w = self.hp.width as u64;
         let head_dim = self.hp.head_dim as u64;
@@ -2843,107 +3236,158 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     shard.gpu.linears(&items, n as u64, w, 0, &shard.work.scratch)?;
                 }
 
-                let q_row = shard.q_share * self.hp.head_dim;
-                let kv_row = shard.kv_share * self.hp.head_dim;
-                for &(slot, row_off, r, _, is_tree) in specs {
-                    let kv = &shard.slot_kvs[slot][l];
-                    let pos_ptr = shard.work.step_meta.at(STEP_POS_WORDS + row_off);
-                    let q_ptr = shard.work.q.at(row_off * q_row);
-                    let k_ptr = shard.work.k.at(row_off * kv_row);
-                    let v_ptr = shard.work.v.at(row_off * kv_row);
-                    if is_tree {
-                        shard.gpu.muse_qk_norm_rope_kv_tree(
-                            q_ptr,
-                            k_ptr,
-                            v_ptr,
-                            &lw.attn_q_norm,
-                            &lw.attn_k_norm,
-                            pos_ptr,
-                            shard.work.step_meta.at(STEP_ROPE_WORDS + row_off),
-                            is_swa.then_some(&shard.rope_freqs),
-                            r as u64,
-                            shard.q_share as u64,
-                            shard.kv_share as u64,
-                            head_dim,
-                            self.hp.rms_eps,
-                            kv.k.base(),
-                            kv.v.base(),
-                            kv.rows as u64,
-                            kv.is_ring,
-                            kv.kv_q8,
-                        )?;
-                    } else {
-                        shard.gpu.muse_qk_norm_rope_kv(
-                            q_ptr,
-                            k_ptr,
-                            v_ptr,
-                            &lw.attn_q_norm,
-                            &lw.attn_k_norm,
-                            pos_ptr,
-                            is_swa.then_some(&shard.rope_freqs),
-                            r as u64,
-                            shard.q_share as u64,
-                            shard.kv_share as u64,
-                            head_dim,
-                            self.hp.rms_eps,
-                            kv.k.base(),
-                            kv.v.base(),
-                            kv.rows as u64,
-                            kv.is_ring,
-                            kv.kv_q8,
-                        )?;
+                if use_slot_descs {
+                    // ONE fused QK-norm + RoPE + KV-append launch across all E2 slots via GPU descriptor (S2-5).
+                    let desc_words_per_slot = std::mem::size_of::<straydog_gpu::ffi::sd_muse_slot_attn_desc>() / 4;
+                    let layer_desc_ptr = shard.work.slot_descs.at(l * specs.len() * desc_words_per_slot) as P;
+                    let kv_q8 = shard.slot_kvs[specs[0].0][l].kv_q8;
+                    shard.gpu.muse_qk_norm_rope_kv_batched(
+                        shard.work.q.base(),
+                        shard.work.k.base() as P,
+                        shard.work.v.base() as P,
+                        &lw.attn_q_norm,
+                        &lw.attn_k_norm,
+                        shard.work.step_meta.at(STEP_POS_WORDS) as P,
+                        shard.work.step_meta.at(STEP_ROPE_WORDS) as P,
+                        is_swa.then_some(&shard.rope_freqs),
+                        layer_desc_ptr,
+                        specs.len() as u64,
+                        n as u64,
+                        shard.q_share as u64,
+                        shard.kv_share as u64,
+                        head_dim,
+                        self.hp.rms_eps,
+                        kv_q8,
+                    )?;
+                } else {
+                    let q_row = shard.q_share * self.hp.head_dim;
+                    let kv_row = shard.kv_share * self.hp.head_dim;
+                    for &(slot, row_off, r, _, is_tree) in specs {
+                        let kv = &shard.slot_kvs[slot][l];
+                        let pos_ptr = shard.work.step_meta.at(STEP_POS_WORDS + row_off);
+                        let q_ptr = shard.work.q.at(row_off * q_row);
+                        let k_ptr = shard.work.k.at(row_off * kv_row);
+                        let v_ptr = shard.work.v.at(row_off * kv_row);
+                        if is_tree {
+                            shard.gpu.muse_qk_norm_rope_kv_tree(
+                                q_ptr,
+                                k_ptr,
+                                v_ptr,
+                                &lw.attn_q_norm,
+                                &lw.attn_k_norm,
+                                pos_ptr,
+                                shard.work.step_meta.at(STEP_ROPE_WORDS + row_off),
+                                is_swa.then_some(&shard.rope_freqs),
+                                r as u64,
+                                shard.q_share as u64,
+                                shard.kv_share as u64,
+                                head_dim,
+                                self.hp.rms_eps,
+                                kv.k.base(),
+                                kv.v.base(),
+                                kv.rows as u64,
+                                kv.is_ring,
+                                kv.kv_q8,
+                            )?;
+                        } else {
+                            shard.gpu.muse_qk_norm_rope_kv(
+                                q_ptr,
+                                k_ptr,
+                                v_ptr,
+                                &lw.attn_q_norm,
+                                &lw.attn_k_norm,
+                                pos_ptr,
+                                is_swa.then_some(&shard.rope_freqs),
+                                r as u64,
+                                shard.q_share as u64,
+                                shard.kv_share as u64,
+                                head_dim,
+                                self.hp.rms_eps,
+                                kv.k.base(),
+                                kv.v.base(),
+                                kv.rows as u64,
+                                kv.is_ring,
+                                kv.kv_q8,
+                            )?;
+                        }
                     }
                 }
             }
 
-            // 1b. Per-slot GQA Attention (non-fused LoRA), then shared O-proj across all N rows.
+            // 1b. Batched or per-slot GQA Attention (non-fused LoRA), then shared O-proj across all N rows.
             for shard in &mut self.shards {
                 let lw = &shard.layers[l];
-                let q_row = shard.q_share * self.hp.head_dim;
-                for &(slot, row_off, r, _, is_tree) in specs {
-                    let kv = &shard.slot_kvs[slot][l];
-                    let pos_ptr = shard.work.step_meta.at(STEP_POS_WORDS + row_off);
-                    let q_ptr = shard.work.q.at(row_off * q_row);
-                    let gate_ptr = shard.work.attn_gate.at(row_off * q_row);
-                    let out_ptr = shard.work.attn_out.at(row_off * q_row);
-                    if is_tree {
-                        shard.gpu.muse_gqa_attention_tree(
-                            q_ptr,
-                            kv.k.base(),
-                            kv.v.base(),
-                            kv.rows as u64,
-                            pos_ptr,
-                            shard.work.step_meta.at(STEP_ROPE_WORDS + row_off),
-                            shard.work.step_meta.at(STEP_ANC_WORDS + row_off * 4),
-                            window,
-                            Some(gate_ptr),
-                            r as u64,
-                            shard.q_share as u64,
-                            shard.kv_share as u64,
-                            head_dim,
-                            attn_scale,
-                            kv.kv_q8,
-                            Some(&shard.work.attn_scratch),
-                            out_ptr,
-                        )?;
-                    } else {
-                        shard.gpu.muse_gqa_attention(
-                            q_ptr,
-                            kv.k.base(),
-                            kv.v.base(),
-                            kv.rows as u64,
-                            pos_ptr,
-                            window,
-                            Some(gate_ptr),
-                            r as u64,
-                            shard.q_share as u64,
-                            shard.kv_share as u64,
-                            head_dim,
-                            attn_scale,
-                            kv.kv_q8,
-                            Some(&shard.work.attn_scratch),
-                            out_ptr,
-                        )?;
+                if use_slot_descs {
+                    let desc_words_per_slot = std::mem::size_of::<straydog_gpu::ffi::sd_muse_slot_attn_desc>() / 4;
+                    let layer_desc_ptr = shard.work.slot_descs.at(l * specs.len() * desc_words_per_slot) as P;
+                    let kv_q8 = shard.slot_kvs[specs[0].0][l].kv_q8;
+                    shard.gpu.muse_gqa_attention_batched(
+                        shard.work.q.base() as P,
+                        layer_desc_ptr,
+                        specs.len() as u64,
+                        shard.work.step_meta.at(STEP_POS_WORDS) as P,
+                        shard.work.step_meta.at(STEP_ROPE_WORDS) as P,
+                        has_any_tree.then_some(shard.work.step_meta.at(STEP_ANC_WORDS) as P),
+                        window,
+                        Some(shard.work.attn_gate.base() as P),
+                        n as u64,
+                        max_slot_rows as u64,
+                        shard.q_share as u64,
+                        shard.kv_share as u64,
+                        head_dim,
+                        attn_scale,
+                        kv_q8,
+                        has_any_tree,
+                        Some(&shard.work.attn_scratch),
+                        shard.work.attn_out.base(),
+                    )?;
+                } else {
+                    let q_row = shard.q_share * self.hp.head_dim;
+                    for &(slot, row_off, r, _, is_tree) in specs {
+                        let kv = &shard.slot_kvs[slot][l];
+                        let pos_ptr = shard.work.step_meta.at(STEP_POS_WORDS + row_off);
+                        let q_ptr = shard.work.q.at(row_off * q_row);
+                        let gate_ptr = shard.work.attn_gate.at(row_off * q_row);
+                        let out_ptr = shard.work.attn_out.at(row_off * q_row);
+                        if is_tree {
+                            shard.gpu.muse_gqa_attention_tree(
+                                q_ptr,
+                                kv.k.base(),
+                                kv.v.base(),
+                                kv.rows as u64,
+                                pos_ptr,
+                                shard.work.step_meta.at(STEP_ROPE_WORDS + row_off),
+                                shard.work.step_meta.at(STEP_ANC_WORDS + row_off * 4),
+                                window,
+                                Some(gate_ptr),
+                                r as u64,
+                                shard.q_share as u64,
+                                shard.kv_share as u64,
+                                head_dim,
+                                attn_scale,
+                                kv.kv_q8,
+                                Some(&shard.work.attn_scratch),
+                                out_ptr,
+                            )?;
+                        } else {
+                            shard.gpu.muse_gqa_attention(
+                                q_ptr,
+                                kv.k.base(),
+                                kv.v.base(),
+                                kv.rows as u64,
+                                pos_ptr,
+                                window,
+                                Some(gate_ptr),
+                                r as u64,
+                                shard.q_share as u64,
+                                shard.kv_share as u64,
+                                head_dim,
+                                attn_scale,
+                                kv.kv_q8,
+                                Some(&shard.work.attn_scratch),
+                                out_ptr,
+                            )?;
+                        }
                     }
                 }
 

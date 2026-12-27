@@ -284,6 +284,16 @@ impl served::Engines for Engines {
         self.engine.e2_max_total_rows()
     }
 
+    fn draft_trees_batch(
+        &mut self,
+        requests: &[served::BatchDraftSlot],
+    ) -> Result<Option<Vec<Option<DraftTree>>>, String> {
+        if !tree_enabled() || !self.engine.has_dflash() {
+            return Ok(None);
+        }
+        self.engine.draft_trees_batch(requests)
+    }
+
     fn forward_batch(
         &mut self,
         inputs: &[served::BatchForwardSlot<'_>],
@@ -330,6 +340,10 @@ impl served::Engines for Engines {
     ) -> Result<(), String> {
         self.engine
             .commit_batch_slot(slot, row_off, rows_fed, pos0, path, accepted_tokens)
+    }
+
+    fn commit_batch_slots(&mut self, items: &[served::BatchCommitSlot<'_>]) -> Vec<Result<(), String>> {
+        self.engine.commit_batch_slots(items)
     }
 
     fn sync_batch_slot(&mut self) {
@@ -546,11 +560,15 @@ pub(crate) fn plan_muse_parallel(
         ParallelMode::Fixed(n) if n <= 1 => return (1, SlotLayout::Single, context),
         ParallelMode::Fixed(n) => n,
     };
+    let mut full_best: Option<(usize, SlotLayout, usize)> = None;
     if one_slot_vram > 0 && spare_vram >= one_slot_vram {
         let extra = (spare_vram / one_slot_vram) as usize;
         let n = 1usize.saturating_add(extra).min(cap);
         if n >= 2 {
-            return (n, SlotLayout::IndependentFull, context);
+            if matches!(mode, ParallelMode::Auto) || n == cap {
+                return (n, SlotLayout::IndependentFull, context);
+            }
+            full_best = Some((n, SlotLayout::IndependentFull, context));
         }
     }
     // `Auto` MUST NEVER choose `FixedSplit` (Design §3.2 P0-1).
@@ -566,11 +584,51 @@ pub(crate) fn plan_muse_parallel(
     let n = cap.min(max_by_ctx).min(max_by_vram);
     if n >= 2 {
         let slot_rows = (context / n) & !31;
-        if slot_rows >= MIN_SPLIT_CTX {
+        if slot_rows >= MIN_SPLIT_CTX && full_best.is_none_or(|(nf, _, _)| n > nf) {
             return (n, SlotLayout::FixedSplit, slot_rows);
         }
     }
+    if let Some(best) = full_best {
+        return best;
+    }
     (1, SlotLayout::Single, context)
+}
+
+/// Additional per-GPU VRAM headroom to preserve before allocating the optional FP16 prefill
+/// expansion cache so explicit `--parallel N` (`ParallelMode::Fixed(n)`, `n >= 2`) receives all
+/// `n` requested slots. `Single` and `Auto` always return 0 so `N=1` residency is untouched.
+pub(crate) fn expansion_cache_parallel_reserve(
+    mode: ParallelMode,
+    context: usize,
+    is_resident: bool,
+    host_kv: bool,
+    min_free: u64,
+    one_slot_vram: u64,
+    split_extra_vram: u64,
+) -> u64 {
+    if !is_resident || host_kv {
+        return 0;
+    }
+    let ParallelMode::Fixed(n) = mode else {
+        return 0;
+    };
+    if n <= 1 {
+        return 0;
+    }
+    let extra = (n - 1) as u64;
+    let full_reserve = extra.saturating_mul(one_slot_vram).saturating_add(640 << 20);
+    // Prefer full-context `IndependentFull` slots whenever at least 4 GiB still remains for the
+    // expansion cache; otherwise reserve `FixedSplit` headroom when the context permits splitting.
+    if min_free >= full_reserve.saturating_add(4 << 30) {
+        return full_reserve;
+    }
+    let max_split_n = context / MIN_SPLIT_CTX;
+    let slot_rows = (context / n) & !31;
+    if n <= max_split_n && slot_rows >= MIN_SPLIT_CTX {
+        extra.saturating_mul(split_extra_vram).saturating_add(640 << 20)
+    } else {
+        full_reserve
+    }
 }
 
 fn pick_batch(settings: &Settings, min_budget: u64, context: usize) -> usize {
@@ -890,7 +948,18 @@ pub fn place(
             .filter_map(|gpu| gpu.memory().ok().map(|(used, budget)| budget.saturating_sub(used)))
             .min()
             .unwrap_or(0);
-        let margin = if vision.is_some() { 3u64 << 30 } else { 2u64 << 30 };
+        let base_margin = if vision.is_some() { 3u64 << 30 } else { 2u64 << 30 };
+        let vision_extra = if vision.is_some() { 1u64 << 30 } else { 0 };
+        let parallel_reserve = expansion_cache_parallel_reserve(
+            settings.parallel,
+            settings.context,
+            eng_settings.host_ffn_layers == 0,
+            eng_settings.host_kv,
+            min_free,
+            engine.one_slot_vram_bytes(),
+            engine.fixed_split_extra_vram_bytes(),
+        );
+        let margin = base_margin.max(parallel_reserve.saturating_add(vision_extra));
         let cap = engine.full_fp16_expansion_bytes().saturating_add(64 << 20);
         let avail = min_free.saturating_sub(margin).min(cap) & !((256u64 << 20) - 1);
         if avail >= (512 << 20) {
@@ -1196,6 +1265,26 @@ mod tests {
         assert_eq!(
             plan_muse_parallel(ParallelMode::Fixed(2), 32_768, true, false, 1 << 30, one_slot, split_extra),
             (1, SlotLayout::Single, 32_768)
+        );
+        // Explicit --parallel 4 when IndependentFull only fits 3 prefers FixedSplit 4 to honor `--parallel 4`.
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Fixed(4), ctx, true, false, 4 << 30, one_slot, split_extra),
+            (4, SlotLayout::FixedSplit, 65_536)
+        );
+        // Expansion-cache parallel reserve is 0 for Single/Auto and reserves H1 when >= 4 GiB remains, else FixedSplit.
+        assert_eq!(expansion_cache_parallel_reserve(ParallelMode::Single, ctx, true, false, 18 << 30, one_slot, split_extra), 0);
+        assert_eq!(expansion_cache_parallel_reserve(ParallelMode::Auto, ctx, true, false, 18 << 30, one_slot, split_extra), 0);
+        assert_eq!(
+            expansion_cache_parallel_reserve(ParallelMode::Fixed(4), ctx, true, false, 18 << 30, one_slot, split_extra),
+            3 * one_slot + (640 << 20)
+        );
+        assert_eq!(
+            expansion_cache_parallel_reserve(ParallelMode::Fixed(4), ctx, true, false, 6 << 30, one_slot, split_extra),
+            3 * split_extra + (640 << 20)
+        );
+        assert_eq!(
+            expansion_cache_parallel_reserve(ParallelMode::Fixed(2), 32_768, true, false, 6 << 30, one_slot, split_extra),
+            one_slot + (640 << 20)
         );
     }
 
