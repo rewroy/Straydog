@@ -1314,6 +1314,41 @@ int sd_op_nemo_vision_gelu(void* handle, const float* x, uint64_t count, float* 
 int sd_op_muse_kv_append(void* handle, const float* k, const float* v, const int32_t* positions,
                          uint64_t rows, uint64_t kv_heads, uint64_t head_dim,
                          void* k_cache, void* v_cache, uint64_t cache_rows, int is_ring);
+/* Per-slot KV & attention descriptor for E2 multi-slot batched QK-norm/RoPE/KV and GQA attention
+   (S2-5; pre-reserves `page_table`/`page_size` for S4 SharedPaged KV and separate K/V head strides
+   for S5 asymmetric KV quantization). Exactly 64 bytes. */
+typedef struct sd_muse_slot_attn_desc {
+    void* k_cache;
+    void* v_cache;
+    const int32_t* page_table;
+    uint64_t cache_rows;
+    uint32_t k_head_bytes;
+    uint32_t v_head_bytes;
+    uint32_t row_off;
+    uint32_t rows;
+    uint32_t flags;       /* bit 0: is_ring, bit 1: is_tree, bit 2: kv_q8 */
+    uint32_t page_size;
+    uint64_t reserved;
+} sd_muse_slot_attn_desc;
+
+/* Returns 1 when this device supports `sd_op_muse_gqa_attention_batched` (RDNA4 HIP or sm_80+ CUDA
+   with half_gemm enabled), else 0 so callers fall back cleanly to per-slot scalar GQA. */
+int sd_muse_supports_batched_attn(void* handle);
+int sd_op_muse_qk_norm_rope_kv_batched(void* handle, float* q, const float* k, const float* v,
+                                       const float* q_norm_w, const float* k_norm_w,
+                                       const int32_t* positions, const int32_t* rope_positions,
+                                       const float* rope_freqs,
+                                       const sd_muse_slot_attn_desc* descs, uint64_t num_slots,
+                                       uint64_t total_rows, uint64_t q_heads, uint64_t kv_heads,
+                                       uint64_t head_dim, float eps, int apply_rope, int kv_q8);
+int sd_op_muse_gqa_attention_batched(void* handle, const float* q,
+                                     const sd_muse_slot_attn_desc* descs, uint64_t num_slots,
+                                     const int32_t* positions, const int32_t* rope_positions,
+                                     const uint8_t* tree_ancestors, uint64_t window,
+                                     const float* gate, uint64_t total_rows, uint64_t max_slot_rows,
+                                     uint64_t heads, uint64_t kv_heads, uint64_t head_dim,
+                                     float scale, int kv_q8, int has_tree,
+                                     float* scratch, uint64_t scratch_bytes, float* out);
 int sd_op_muse_qk_norm_rope_kv(void* handle, float* q, const float* k, const float* v,
                                const float* q_norm_w, const float* k_norm_w,
                                const int32_t* positions, const float* rope_freqs,

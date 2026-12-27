@@ -3798,3 +3798,124 @@ fn non_muse_q4k_wmma_preserves_row_major_and_captured_graph() {
     gpu.read_buffer(&d_w, 0, &mut got_bytes).unwrap();
     assert_eq!(got_bytes, w_bytes, "Q4_K weights were mutated without muse_q8_soa enabled");
 }
+
+#[test]
+fn muse_wmma_multi_tile_and_linear_send_over16_match_reference() {
+    let mut g0 = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    g0.configure_gemm(2, true).unwrap();
+    let rows = 64usize;
+    let cols = 512usize;
+    let scratch0 = g0.buffer(16 << 20).unwrap();
+
+    // Build deterministic weights for Q4_K (12), F16 (1), and BF16 (30 — unsupported by WMMA,
+    // forcing the >16-row fallback path).
+    let make_w = |kind: u32, salt: u64| -> Vec<u8> {
+        let rb = crate::formats::matrix_bytes(kind, 1, cols).unwrap();
+        let mut bytes = vec![0u8; rows * rb];
+        let mut st = 0x9e3779b97f4a7c15u64 ^ salt ^ (u64::from(kind) << 16);
+        let mut next = || -> u8 {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (st >> 33) as u8
+        };
+        for r in 0..rows {
+            let row = &mut bytes[r * rb..(r + 1) * rb];
+            if kind == 1 {
+                for c in 0..cols {
+                    let v = (((r * 19 + c * 7 + salt as usize) % 251) as f32 - 125.0) * 0.004;
+                    row[2 * c..2 * c + 2].copy_from_slice(&crate::formats::f32_to_f16(v).to_le_bytes());
+                }
+            } else if kind == 30 {
+                for c in 0..cols {
+                    let v = (((r * 23 + c * 11 + salt as usize) % 251) as f32 - 125.0) * 0.004;
+                    let bf = (v.to_bits() >> 16) as u16;
+                    row[2 * c..2 * c + 2].copy_from_slice(&bf.to_le_bytes());
+                }
+            } else {
+                for b in row.iter_mut() {
+                    *b = next();
+                }
+                for blk in 0..(cols / 256) {
+                    let d = (0x2600u16 + (((r + blk) & 3) as u16) * 0x100).to_le_bytes();
+                    let dmin = 0x2200u16.to_le_bytes();
+                    row[blk * 144..blk * 144 + 2].copy_from_slice(&d);
+                    row[blk * 144 + 2..blk * 144 + 4].copy_from_slice(&dmin);
+                }
+            }
+        }
+        bytes
+    };
+
+    let steps = 20usize;
+    let x: Vec<f32> = (0..steps * cols)
+        .map(|i| (((i * 37 + 13) % 257) as f32 - 128.0) * 0.01)
+        .collect();
+    let d_x0 = upload_f32(&mut g0, &x);
+    let d_out0 = g0.buffer((steps * rows * 4) as u64).unwrap();
+    let d_ref0 = g0.buffer((steps * rows * 4) as u64).unwrap();
+
+    for &kind in &[12u32, 1u32, 30u32] {
+        let w = make_w(kind, 1);
+        let d_w = g0.buffer(w.len() as u64).unwrap();
+        g0.write_buffer(&d_w, 0, &w).unwrap();
+        // Reference via row-major `linear` with scratch.
+        g0.linear(&d_w, kind, rows as u64, cols as u64, 0, d_x0.base(), cols as u64, steps as u64, d_ref0.base(), rows as u64, &scratch0).unwrap();
+        let ref_y = read_f32(&mut g0, &d_ref0, steps * rows);
+        let item = [crate::ops::Linear {
+            weights: d_w,
+            kind,
+            rows: rows as u64,
+            cols: cols as u64,
+            first_row: 0,
+            input: d_x0.base(),
+            output: d_out0.base(),
+        }];
+        g0.muse_wmma_linears(&item, steps as u64, cols as u64, rows as u64, &scratch0).unwrap();
+        let got_y = read_f32(&mut g0, &d_out0, steps * rows);
+        let max_err = got_y.iter().zip(&ref_y).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_ref = ref_y.iter().map(|v| v.abs()).fold(1e-6f32, f32::max);
+        assert!(max_err / max_ref < 2e-2, "muse_wmma_linears >16 mismatch kind={kind}: max_err={max_err} max_ref={max_ref}");
+    }
+
+    // On 2+ GPU hosts (e.g. doggybox 2xR9700), directly test `muse_wmma_linear_send` with steps=20
+    // on both Q4_K (multi-tile WMMA linked send) and BF16 (>16 zero-scratch 6-row fallback).
+    if let Ok(mut g1) = Backend::new(1, 512 << 20) {
+        g1.configure_gemm(2, true).unwrap();
+        if Backend::link_parts(&mut g0, &mut g1, (64 * rows) as u64).is_ok() {
+            let d_x1 = upload_f32(&mut g1, &x);
+            let d_part0 = g0.buffer((steps * rows * 4) as u64).unwrap();
+            let d_part1 = g1.buffer((steps * rows * 4) as u64).unwrap();
+            let d_sum0 = g0.buffer((steps * rows * 4) as u64).unwrap();
+            let d_sum1 = g1.buffer((steps * rows * 4) as u64).unwrap();
+            let d_ref1 = g1.buffer((steps * rows * 4) as u64).unwrap();
+            let scratch1 = g1.buffer(16 << 20).unwrap();
+            for &kind in &[12u32, 30u32] {
+                let w0 = make_w(kind, 10);
+                let w1 = make_w(kind, 20);
+                let d_w0 = g0.buffer(w0.len() as u64).unwrap();
+                let d_w1 = g1.buffer(w1.len() as u64).unwrap();
+                g0.write_buffer(&d_w0, 0, &w0).unwrap();
+                g1.write_buffer(&d_w1, 0, &w1).unwrap();
+                g0.linear(&d_w0, kind, rows as u64, cols as u64, 0, d_x0.base(), cols as u64, steps as u64, d_ref0.base(), rows as u64, &scratch0).unwrap();
+                g1.linear(&d_w1, kind, rows as u64, cols as u64, 0, d_x1.base(), cols as u64, steps as u64, d_ref1.base(), rows as u64, &scratch1).unwrap();
+                let ref0 = read_f32(&mut g0, &d_ref0, steps * rows);
+                let ref1 = read_f32(&mut g1, &d_ref1, steps * rows);
+                let expected: Vec<f32> = ref0.iter().zip(&ref1).map(|(a, b)| a + b).collect();
+
+                g0.muse_wmma_linear_send(0, &d_w0, kind, rows as u64, cols as u64, d_x0.base(), steps as u64, d_part0.base()).unwrap();
+                g1.muse_wmma_linear_send(0, &d_w1, kind, rows as u64, cols as u64, d_x1.base(), steps as u64, d_part1.base()).unwrap();
+                g0.part_receive(0, d_part0.base(), (steps * rows) as u64, d_sum0.base()).unwrap();
+                g1.part_receive(0, d_part1.base(), (steps * rows) as u64, d_sum1.base()).unwrap();
+                let got0 = read_f32(&mut g0, &d_sum0, steps * rows);
+                let got1 = read_f32(&mut g1, &d_sum1, steps * rows);
+                for (dev, got) in [(0, &got0), (1, &got1)] {
+                    let max_err = got.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    let max_ref = expected.iter().map(|v| v.abs()).fold(1e-6f32, f32::max);
+                    assert!(
+                        max_err / max_ref < 2e-2,
+                        "muse_wmma_linear_send >16 mismatch dev={dev} kind={kind}: max_err={max_err} max_ref={max_ref}"
+                    );
+                }
+            }
+        }
+    }
+}

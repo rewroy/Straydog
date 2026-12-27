@@ -581,6 +581,14 @@ pub trait Engines {
     fn batch_max_total_rows(&self) -> usize {
         0
     }
+    /// Optionally draft speculative trees for 2+ E2 slots in one batched GPU pass (S2-3).
+    /// Returns `Ok(Some(trees))` aligned 1:1 with `requests`, or `Ok(None)` when unsupported.
+    fn draft_trees_batch(
+        &mut self,
+        _requests: &[BatchDraftSlot],
+    ) -> Result<Option<Vec<Option<DraftTree>>>, String> {
+        Ok(None)
+    }
     /// Execute one E2 batched forward pass across 2+ distinct S1 slots.
     fn forward_batch(&mut self, _inputs: &[BatchForwardSlot<'_>]) -> Result<Vec<BatchForwardOutput>, String> {
         Err("these engines do not support E2 batched decode".into())
@@ -602,8 +610,45 @@ pub trait Engines {
     ) -> Result<(), String> {
         Err("these engines do not support E2 batched decode".into())
     }
+    /// Commit 2+ E2 slots in one batched call with per-slot error isolation (S2-4: allows packing
+    /// accepted taps and running one shared drafter ingest pass across valid slots). Defaults to
+    /// isolated sequential `commit_batch_slot` so one failing slot never aborts healthy peers.
+    fn commit_batch_slots(&mut self, items: &[BatchCommitSlot<'_>]) -> Vec<Result<(), String>> {
+        items
+            .iter()
+            .map(|it| {
+                self.commit_batch_slot(
+                    it.slot,
+                    it.row_off,
+                    it.rows_fed,
+                    it.pos0,
+                    it.path,
+                    it.accepted_tokens,
+                )
+            })
+            .collect()
+    }
     /// Synchronize internal drafter active-slot cursor back to `Engine.active_slot` after an E2 round.
     fn sync_batch_slot(&mut self) {}
+}
+
+/// Per-slot input to [`Engines::draft_trees_batch`].
+pub struct BatchDraftSlot {
+    pub slot: usize,
+    pub anchor: u32,
+    pub max_nodes: usize,
+    pub max_depth: usize,
+    pub temperature: f64,
+}
+
+/// Per-slot input to [`Engines::commit_batch_slots`].
+pub struct BatchCommitSlot<'a> {
+    pub slot: usize,
+    pub row_off: usize,
+    pub rows_fed: usize,
+    pub pos0: usize,
+    pub path: &'a [usize],
+    pub accepted_tokens: &'a [u32],
 }
 
 /// Per-slot input to [`Engines::forward_batch`].
@@ -2833,8 +2878,25 @@ impl<E: Engines> Session<E> {
             top_k: Option<(usize, Option<f64>)>,
         }
         let mut prepared: Vec<PreparedBatchSlot> = Vec::with_capacity(live.len());
-        let mut budget_left = cap_total;
         let total_live = live.len();
+
+        // Pre-plan per-slot row budgets and ngram LONG_MATCH proposals so all engine-tree-draft
+        // slots can run in ONE batched DFlash2 GPU pass (`draft_trees_batch`, S2-3).
+        struct SlotDraftPlan {
+            entry_idx: usize,
+            slot: usize,
+            state: DecodeState,
+            slot_cap: usize,
+            rem_out: usize,
+            takes_drafts: bool,
+            proposal: Vec<u32>,
+            matched: usize,
+            lookup: Option<usize>,
+            pre_tree: Option<DraftTree>,
+            needs_engine_tree: bool,
+        }
+        let mut plans: Vec<SlotDraftPlan> = Vec::with_capacity(total_live);
+        let mut budget_left = cap_total;
         for (pos_idx, (i, slot, mut state)) in live.into_iter().enumerate() {
             let rem_slots = total_live - pos_idx;
             let max_for_this = budget_left.saturating_sub(rem_slots.saturating_sub(1)).max(1);
@@ -2845,13 +2907,16 @@ impl<E: Engines> Session<E> {
             let slot_cap = fair_cap.min(room).min(rem_out.saturating_add(1)).max(1);
             let constraint_ref = entries[i].constraint.as_deref();
             let takes_drafts = constraint_ref.is_none_or(Constraint::takes_drafts);
-            let mut tree: Option<DraftTree> = None;
-            let mut engine_draft = false;
-            let mut slot_prep_err: Option<String> = None;
+            let mut proposal = Vec::new();
+            let mut matched = 0usize;
+            let mut lookup = None;
+            let mut pre_tree = None;
+            let mut needs_engine_tree = false;
 
             if slot_cap >= 2 && state.rows > 1 && takes_drafts {
-                let (proposal, matched) = state.ngrams.propose(slot_cap - 1);
-                let mut lookup = None;
+                let (prop, m) = state.ngrams.propose(slot_cap - 1);
+                proposal = prop;
+                matched = m;
                 if matched >= LONG_MATCH {
                     lookup = Some(state.policy.width(matched).min(proposal.len()).min(slot_cap - 1));
                     if state.probe.is_none() {
@@ -2865,41 +2930,120 @@ impl<E: Engines> Session<E> {
                         drafts.truncate(held.allowed_prefix(&drafts));
                     }
                     if !drafts.is_empty() {
-                        tree = Some(linear_draft_tree(state.next, &drafts));
+                        pre_tree = Some(linear_draft_tree(state.next, &drafts));
                     }
-                } else {
-                    if let Err(err) = self.switch_slot(slot) {
-                        slot_prep_err = Some(err);
-                    } else {
-                        let mut tried_linear = false;
-                        if constraint_ref.is_none() {
-                            match self.engines.draft_tree(state.next, slot_cap, slot_cap - 1, &state.sampling) {
-                                Ok(Some(t)) if t.tokens.len() >= 2 => {
-                                    if t.tokens.iter().any(|&tok| tok as usize >= self.vocabulary) {
-                                        slot_prep_err = Some("Straydog engine drafted a tree token out of range".into());
-                                    } else {
-                                        tree = Some(t);
-                                        engine_draft = true;
-                                    }
-                                }
-                                Ok(_) => {
-                                    tried_linear = true;
-                                }
-                                Err(err) => {
-                                    slot_prep_err = Some(err);
-                                }
+                } else if constraint_ref.is_none() {
+                    needs_engine_tree = true;
+                }
+            }
+            let reserved = if let Some(t) = &pre_tree {
+                t.tokens.len()
+            } else if slot_cap >= 2 && state.rows > 1 && takes_drafts {
+                slot_cap
+            } else {
+                1
+            };
+            budget_left = budget_left.saturating_sub(reserved);
+            plans.push(SlotDraftPlan {
+                entry_idx: i,
+                slot,
+                state,
+                slot_cap,
+                rem_out,
+                takes_drafts,
+                proposal,
+                matched,
+                lookup,
+                pre_tree,
+                needs_engine_tree,
+            });
+        }
+
+        // Attempt batched multi-slot tree drafting when 2+ slots need unconstrained engine tree drafts.
+        let batch_plan_indices: Vec<usize> = plans
+            .iter()
+            .enumerate()
+            .filter_map(|(pi, pl)| pl.needs_engine_tree.then_some(pi))
+            .collect();
+        let mut batched_trees: Vec<Option<Option<DraftTree>>> = vec![None; plans.len()];
+        if batch_plan_indices.len() >= 2 {
+            let reqs: Vec<BatchDraftSlot> = batch_plan_indices
+                .iter()
+                .map(|&pi| {
+                    let pl = &plans[pi];
+                    BatchDraftSlot {
+                        slot: pl.slot,
+                        anchor: pl.state.next,
+                        max_nodes: pl.slot_cap,
+                        max_depth: pl.slot_cap - 1,
+                        temperature: pl.state.sampling.temperature,
+                    }
+                })
+                .collect();
+            match self.engines.draft_trees_batch(&reqs) {
+                Ok(Some(trees)) if trees.len() == batch_plan_indices.len() => {
+                    let stats = self.engines.take_draft_stats();
+                    let n_b = batch_plan_indices.len();
+                    for (k_idx, (&pi, tree_opt)) in batch_plan_indices.iter().zip(trees).enumerate() {
+                        batched_trees[pi] = Some(tree_opt);
+                        if let Some((calls, ref hist, secs)) = stats {
+                            let share_calls = calls / n_b + usize::from(k_idx < calls % n_b);
+                            let share_secs = secs / n_b as f64;
+                            let share_hist = if k_idx == 0 { hist.clone() } else { Vec::new() };
+                            entries[plans[pi].entry_idx]
+                                .task
+                                .decode
+                                .add_draft_stats(Some((share_calls, share_hist, share_secs)));
+                        }
+                    }
+                }
+                Ok(_) | Err(_) => {
+                    // Unsupported (None) or transient batch-draft failure: fall back cleanly to
+                    // per-slot drafting so speculative drafting errors never abort healthy slots.
+                    drop(self.engines.take_draft_stats());
+                }
+            }
+        }
+
+        for (pi, plan) in plans.into_iter().enumerate() {
+            let i = plan.entry_idx;
+            let slot = plan.slot;
+            let mut state = plan.state;
+            let slot_cap = plan.slot_cap;
+            let rem_out = plan.rem_out;
+            let constraint_ref = entries[i].constraint.as_deref();
+            let mut tree: Option<DraftTree> = plan.pre_tree;
+            let mut engine_draft = false;
+            let mut slot_prep_err: Option<String> = None;
+
+            if tree.is_none()
+                && slot_cap >= 2
+                && state.rows > 1
+                && plan.takes_drafts
+                && plan.lookup.is_none_or(|w| w == 0)
+            {
+                if let Some(batched_opt) = batched_trees[pi].take() {
+                    let mut tried_linear = false;
+                    match batched_opt {
+                        Some(t) if t.tokens.len() >= 2 => {
+                            if t.tokens.iter().any(|&tok| tok as usize >= self.vocabulary) {
+                                slot_prep_err = Some("Straydog engine drafted a tree token out of range".into());
+                            } else {
+                                tree = Some(t);
+                                engine_draft = true;
                             }
-                            entries[i].task.decode.add_draft_stats(self.engines.take_draft_stats());
-                        } else {
+                        }
+                        _ => {
                             tried_linear = true;
                         }
-                        if tried_linear && slot_prep_err.is_none() {
+                    }
+                    if tried_linear && slot_prep_err.is_none() {
+                        if let Err(err) = self.switch_slot(slot) {
+                            slot_prep_err = Some(err);
+                        } else {
                             match self.engines.draft(state.next, slot_cap - 1, None) {
                                 Ok(Some(mut prop)) => {
                                     prop.tokens.truncate((slot_cap - 1).min(rem_out));
-                                    if let Some(held) = constraint_ref {
-                                        prop.tokens.truncate(held.allowed_prefix(&prop.tokens));
-                                    }
                                     if !prop.tokens.is_empty() {
                                         if prop.tokens.iter().any(|&tok| tok as usize >= self.vocabulary) {
                                             slot_prep_err = Some("Straydog engine drafted a token out of range".into());
@@ -2910,21 +3054,16 @@ impl<E: Engines> Session<E> {
                                     }
                                 }
                                 Ok(None) => {
-                                    // Match E1 fallback (`served.rs:1544`): call `policy.width(matched)` at most once.
-                                    if matched > 0 {
-                                        let width = lookup
-                                            .unwrap_or_else(|| state.policy.width(matched))
-                                            .min(proposal.len())
+                                    if plan.matched > 0 {
+                                        let width = state
+                                            .policy
+                                            .width(plan.matched)
+                                            .min(plan.proposal.len())
                                             .min(slot_cap - 1)
                                             .min(rem_out);
                                         if width > 0 {
-                                            let mut drafts = proposal[..width].to_vec();
-                                            if let Some(held) = constraint_ref {
-                                                drafts.truncate(held.allowed_prefix(&drafts));
-                                            }
-                                            if !drafts.is_empty() {
-                                                tree = Some(linear_draft_tree(state.next, &drafts));
-                                            }
+                                            let drafts = plan.proposal[..width].to_vec();
+                                            tree = Some(linear_draft_tree(state.next, &drafts));
                                         }
                                     }
                                 }
@@ -2935,6 +3074,72 @@ impl<E: Engines> Session<E> {
                             entries[i].task.decode.add_draft_stats(self.engines.take_draft_stats());
                         }
                     }
+                } else if let Err(err) = self.switch_slot(slot) {
+                    slot_prep_err = Some(err);
+                } else {
+                    let mut tried_linear = false;
+                    if constraint_ref.is_none() {
+                        match self.engines.draft_tree(state.next, slot_cap, slot_cap - 1, &state.sampling) {
+                            Ok(Some(t)) if t.tokens.len() >= 2 => {
+                                if t.tokens.iter().any(|&tok| tok as usize >= self.vocabulary) {
+                                    slot_prep_err = Some("Straydog engine drafted a tree token out of range".into());
+                                } else {
+                                    tree = Some(t);
+                                    engine_draft = true;
+                                }
+                            }
+                            Ok(_) => {
+                                tried_linear = true;
+                            }
+                            Err(err) => {
+                                slot_prep_err = Some(err);
+                            }
+                        }
+                        entries[i].task.decode.add_draft_stats(self.engines.take_draft_stats());
+                    } else {
+                        tried_linear = true;
+                    }
+                    if tried_linear && slot_prep_err.is_none() {
+                        match self.engines.draft(state.next, slot_cap - 1, None) {
+                            Ok(Some(mut prop)) => {
+                                prop.tokens.truncate((slot_cap - 1).min(rem_out));
+                                if let Some(held) = constraint_ref {
+                                    prop.tokens.truncate(held.allowed_prefix(&prop.tokens));
+                                }
+                                if !prop.tokens.is_empty() {
+                                    if prop.tokens.iter().any(|&tok| tok as usize >= self.vocabulary) {
+                                        slot_prep_err = Some("Straydog engine drafted a token out of range".into());
+                                    } else {
+                                        tree = Some(linear_draft_tree(state.next, &prop.tokens));
+                                        engine_draft = true;
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                if plan.matched > 0 {
+                                    let width = plan
+                                        .lookup
+                                        .unwrap_or_else(|| state.policy.width(plan.matched))
+                                        .min(plan.proposal.len())
+                                        .min(slot_cap - 1)
+                                        .min(rem_out);
+                                    if width > 0 {
+                                        let mut drafts = plan.proposal[..width].to_vec();
+                                        if let Some(held) = constraint_ref {
+                                            drafts.truncate(held.allowed_prefix(&drafts));
+                                        }
+                                        if !drafts.is_empty() {
+                                            tree = Some(linear_draft_tree(state.next, &drafts));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                slot_prep_err = Some(err);
+                            }
+                        }
+                        entries[i].task.decode.add_draft_stats(self.engines.take_draft_stats());
+                    }
                 }
             }
             if let Some(err) = slot_prep_err {
@@ -2943,8 +3148,6 @@ impl<E: Engines> Session<E> {
                 outcomes[i] = BatchTaskOutcome::Failed(err);
                 continue;
             }
-            let used_rows = tree.as_ref().map_or(1, |t| t.tokens.len());
-            budget_left = budget_left.saturating_sub(used_rows);
             let top_k = if constraint_ref.is_some() {
                 None
             } else if !state.sampling.needs_logits() {
@@ -3027,6 +3230,22 @@ impl<E: Engines> Session<E> {
         let mut participated: Vec<usize> = Vec::with_capacity(prepared.len());
         let mut mark_candidates: Vec<(usize, usize)> = Vec::new();
         let mut to_finalize: Vec<(usize, Decoded)> = Vec::new();
+        struct VerifiedBatchSlot {
+            entry_idx: usize,
+            slot: usize,
+            state: DecodeState,
+            engine_draft: bool,
+            row_off: usize,
+            rows_fed: usize,
+            pos0: usize,
+            path: Vec<usize>,
+            accepted_tokens: Vec<u32>,
+            committed: Vec<u32>,
+            kept: usize,
+            stop: bool,
+            next_tok: u32,
+        }
+        let mut verified: Vec<VerifiedBatchSlot> = Vec::with_capacity(prepared.len());
         for (mut p, out) in prepared.into_iter().zip(batch_outputs) {
             let entry = &mut entries[p.entry_idx];
             let rows_fed = out.rows;
@@ -3175,53 +3394,85 @@ impl<E: Engines> Session<E> {
             let mut committed = Vec::with_capacity(1 + kept);
             committed.push(p.state.next);
             committed.extend_from_slice(&accepted_tokens[..kept]);
-            if let Err(err) = self.engines.commit_batch_slot(
-                p.slot,
-                out.row_off,
+            verified.push(VerifiedBatchSlot {
+                entry_idx: p.entry_idx,
+                slot: p.slot,
+                state: p.state,
+                engine_draft: p.engine_draft,
+                row_off: out.row_off,
                 rows_fed,
-                out.pos0,
-                &path[..1 + kept],
-                &committed,
-            ) {
-                drop(self.engines.take_draft_stats());
-                self.reset_slot(p.slot);
-                entry.task.stage = TaskStage::Done;
-                outcomes[p.entry_idx] = BatchTaskOutcome::Failed(err);
-                continue;
-            }
-            entry.task.decode.add_draft_stats(self.engines.take_draft_stats());
-            // Update Session's own history for this slot cleanly (active_slot_now never changes inside Step 4).
-            let slot_hist_len = if p.slot == active_slot_now {
-                self.history.extend_from_slice(&committed);
-                self.history.len()
-            } else if let Some(st) = self.slots.get_mut(p.slot) {
-                st.history.extend_from_slice(&committed);
-                st.history.len()
-            } else {
-                0
-            };
-            p.state.done.accepted += kept;
-            if p.engine_draft {
-                p.state.done.engine_accepted += kept;
-            }
-            p.state.ngrams.extend(&accepted_tokens[..kept]);
-            Probe::passed(
-                &mut p.state.probe,
-                &accepted_tokens[..kept].iter().copied().chain([next_tok]).collect::<Vec<_>>(),
-                &mut p.state.done,
-            );
-            participated.push(p.entry_idx);
-            if stop {
-                to_finalize.push((p.entry_idx, p.state.into_decoded()));
-                outcomes[p.entry_idx] = BatchTaskOutcome::Done;
-            } else {
-                if slot_hist_len >= p.state.mark_at {
-                    mark_candidates.push((p.entry_idx, p.slot));
+                pos0: out.pos0,
+                path: path[..1 + kept].to_vec(),
+                accepted_tokens,
+                committed,
+                kept,
+                stop,
+                next_tok,
+            });
+        }
+
+        // Batch-commit all verified slots together with per-slot error isolation (S2-4): healthy
+        // slots continue even if one sibling slot fails commit.
+        if !verified.is_empty() {
+            let commit_items: Vec<BatchCommitSlot<'_>> = verified
+                .iter()
+                .map(|v| BatchCommitSlot {
+                    slot: v.slot,
+                    row_off: v.row_off,
+                    rows_fed: v.rows_fed,
+                    pos0: v.pos0,
+                    path: &v.path,
+                    accepted_tokens: &v.committed,
+                })
+                .collect();
+            let commit_results = self.engines.commit_batch_slots(&commit_items);
+            let engine_tracks_drafts = self.engines.take_draft_stats().is_some();
+            for (mut v, res) in verified.into_iter().zip(commit_results) {
+                if let Err(err) = res {
+                    self.reset_slot(v.slot);
+                    entries[v.entry_idx].task.stage = TaskStage::Done;
+                    outcomes[v.entry_idx] = BatchTaskOutcome::Failed(err);
+                    continue;
                 }
-                p.state.next = next_tok;
-                p.state.next_emitted = false;
-                entry.task.stage = TaskStage::Decode(p.state);
-                outcomes[p.entry_idx] = BatchTaskOutcome::Continue;
+                let entry = &mut entries[v.entry_idx];
+                if engine_tracks_drafts && v.engine_draft && v.rows_fed > 1 {
+                    let mut hist = vec![0usize; v.kept + 1];
+                    hist[v.kept] = 1;
+                    entry.task.decode.add_draft_stats(Some((0, hist, 0.0)));
+                }
+                // Update Session's own history for this slot cleanly (active_slot_now never changes inside Step 4).
+                let slot_hist_len = if v.slot == active_slot_now {
+                    self.history.extend_from_slice(&v.committed);
+                    self.history.len()
+                } else if let Some(st) = self.slots.get_mut(v.slot) {
+                    st.history.extend_from_slice(&v.committed);
+                    st.history.len()
+                } else {
+                    0
+                };
+                v.state.done.accepted += v.kept;
+                if v.engine_draft {
+                    v.state.done.engine_accepted += v.kept;
+                }
+                v.state.ngrams.extend(&v.accepted_tokens[..v.kept]);
+                Probe::passed(
+                    &mut v.state.probe,
+                    &v.accepted_tokens[..v.kept].iter().copied().chain([v.next_tok]).collect::<Vec<_>>(),
+                    &mut v.state.done,
+                );
+                participated.push(v.entry_idx);
+                if v.stop {
+                    to_finalize.push((v.entry_idx, v.state.into_decoded()));
+                    outcomes[v.entry_idx] = BatchTaskOutcome::Done;
+                } else {
+                    if slot_hist_len >= v.state.mark_at {
+                        mark_candidates.push((v.entry_idx, v.slot));
+                    }
+                    v.state.next = v.next_tok;
+                    v.state.next_emitted = false;
+                    entry.task.stage = TaskStage::Decode(v.state);
+                    outcomes[v.entry_idx] = BatchTaskOutcome::Continue;
+                }
             }
         }
 
@@ -5698,5 +5949,166 @@ mod tests {
         finished_slot0.finalize_decoded(&mut sess, done_dummy);
         assert!(sess.marks.is_empty(), "active slot 1 marks must not be polluted by slot 0 finalize_decoded");
         assert_eq!(sess.slots[0].marks, vec![512], "slot 0 marks must land in slot 0's own mark vec");
+    }
+
+    #[test]
+    fn e2_batch_draft_fallback_and_per_slot_commit_isolation() {
+        struct S2IsolationToy {
+            slots: Vec<Toy>,
+            active: usize,
+            fail_batch_draft_once: bool,
+            fail_commit_slot: Option<usize>,
+            batch_draft_calls: usize,
+            per_slot_draft_calls: usize,
+            batch_commit_calls: usize,
+        }
+        impl Engines for S2IsolationToy {
+            fn reset(&mut self) { self.slots[self.active].reset(); }
+            fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> { self.slots[self.active].forward(tokens) }
+            fn counts(&self) -> (u64, u64, u64) { (0, 0, 0) }
+            fn contents(&self) -> Contents { (Vec::new(), Vec::new()) }
+            fn warm(&mut self, _: &[(usize, usize)], _: &[(usize, usize)]) -> Result<(usize, usize, usize), String> { Ok((0, 0, 0)) }
+            fn poll(&mut self) -> Result<usize, String> { Ok(0) }
+            fn devices_per_expert(&self) -> usize { 1 }
+            fn gpus(&self) -> Vec<&Backend> { Vec::new() }
+            fn settle(&mut self) -> Result<(), String> { Ok(()) }
+            fn total_slots(&self) -> usize { self.slots.len() }
+            fn slot_layout(&self) -> SlotLayout { SlotLayout::PerSlotLent }
+            fn select_slot(&mut self, slot: usize) -> Result<(), String> { self.active = slot; Ok(()) }
+            fn reset_slot(&mut self, slot: usize) { self.slots[slot].reset(); }
+            fn verify_rows(&self) -> usize { 8 }
+            fn supports_batch_decode(&self) -> bool { true }
+            fn batch_max_total_rows(&self) -> usize { 16 }
+            fn draft_trees_batch(&mut self, requests: &[BatchDraftSlot]) -> Result<Option<Vec<Option<DraftTree>>>, String> {
+                self.batch_draft_calls += 1;
+                if std::mem::take(&mut self.fail_batch_draft_once) {
+                    return Err("simulated transient batch draft failure".into());
+                }
+                let mut out = Vec::with_capacity(requests.len());
+                for r in requests {
+                    let vocab = self.slots[r.slot].vocabulary as u32;
+                    let d1 = ((r.anchor + 1) % (vocab - 1)) + 1;
+                    out.push(Some(linear_draft_tree(r.anchor, &[d1])));
+                }
+                Ok(Some(out))
+            }
+            fn draft_tree(&mut self, anchor: u32, _max_nodes: usize, _max_depth: usize, _sampling: &Sampling) -> Result<Option<DraftTree>, String> {
+                self.per_slot_draft_calls += 1;
+                let vocab = self.slots[self.active].vocabulary as u32;
+                let d1 = ((anchor + 1) % (vocab - 1)) + 1;
+                Ok(Some(linear_draft_tree(anchor, &[d1])))
+            }
+            fn forward_batch(&mut self, inputs: &[BatchForwardSlot<'_>]) -> Result<Vec<BatchForwardOutput>, String> {
+                let mut out = Vec::with_capacity(inputs.len());
+                let mut row_off = 0usize;
+                for inp in inputs {
+                    let pos0 = self.slots[inp.slot].held.len();
+                    let vocab = self.slots[inp.slot].vocabulary;
+                    let mut rows = Vec::with_capacity(inp.tokens.len());
+                    for &tok in inp.tokens {
+                        let next = ((tok + 1) % (vocab as u32 - 1)) + 1;
+                        rows.push(vec![(5.0f32, next)]);
+                    }
+                    out.push(BatchForwardOutput {
+                        slot: inp.slot,
+                        row_off,
+                        rows: inp.tokens.len(),
+                        pos0,
+                        read: BatchReadPayload::TopK { rows, totals: None },
+                    });
+                    row_off += inp.tokens.len();
+                }
+                Ok(out)
+            }
+            fn verify_tree_into(&mut self, tree: &DraftTree, into: &mut Vec<f32>) -> Result<(), String> {
+                let vocab = self.slots[self.active].vocabulary;
+                into.clear();
+                into.resize(tree.tokens.len() * vocab, -10.0);
+                for (r, &tok) in tree.tokens.iter().enumerate() {
+                    let next = ((tok + 1) % (vocab as u32 - 1)) + 1;
+                    into[r * vocab + next as usize] = 10.0;
+                }
+                Ok(())
+            }
+            fn rewind_tree(&mut self, path: &[usize]) -> Result<(), String> {
+                for _ in path {
+                    self.slots[self.active].held.push(1);
+                }
+                Ok(())
+            }
+            fn commit_batch_slot(&mut self, slot: usize, _row_off: usize, _rows_fed: usize, pos0: usize, _path: &[usize], accepted: &[u32]) -> Result<(), String> {
+                self.batch_commit_calls += 1;
+                if self.fail_commit_slot == Some(slot) {
+                    return Err(format!("simulated commit failure on slot {slot}"));
+                }
+                assert_eq!(self.slots[slot].held.len(), pos0);
+                self.slots[slot].held.extend_from_slice(accepted);
+                Ok(())
+            }
+            // Deliberately inherit the default `commit_batch_slots` implementation so this test
+            // directly verifies per-slot isolation in `Engines::commit_batch_slots`.
+        }
+
+        let files: &'static Pinned = Box::leak(Box::new(Pinned::empty_for_tests()));
+        let mut sess = Session::new(Placed {
+            engines: S2IsolationToy {
+                slots: vec![
+                    Toy { vocabulary: 32, rows: 8, ..Toy::default() },
+                    Toy { vocabulary: 32, rows: 8, ..Toy::default() },
+                ],
+                active: 0,
+                fail_batch_draft_once: true,
+                fail_commit_slot: None,
+                batch_draft_calls: 0,
+                per_slot_draft_calls: 0,
+                batch_commit_calls: 0,
+            },
+            files,
+            vocabulary: 32,
+            layers: 1,
+            experts: 1,
+            context: 1024,
+            batch: 64,
+            end: Vec::new(),
+            turn_start: None,
+            root_end: Vec::new(),
+            card: Sampling::GREEDY,
+            placement: Value::Null,
+            state_bytes: 0,
+            load_seconds: Vec::new(),
+        });
+
+        let mut t0 = sess.start_task_on_slot(0, &[1, 2], 6, &Sampling::GREEDY, 1, &mut |_, _| {}).unwrap();
+        let mut t1 = sess.start_task_on_slot(1, &[10, 11], 6, &Sampling::GREEDY, 2, &mut |_, _| {}).unwrap();
+        let mut o0 = Vec::new();
+        let mut o1 = Vec::new();
+        let _ = t0.step(&mut sess, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |t| o0.push(t), None).unwrap();
+        let _ = t1.step(&mut sess, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |t| o1.push(t), None).unwrap();
+
+        // Round 1 (P1-4): `draft_trees_batch` fails -> must fall back cleanly to per-slot `draft_tree`
+        // without failing either slot!
+        let mut entries = [
+            BatchDecodeEntry { task: &mut t0, cancelled: &|| false, emit: &mut |t| o0.push(t), constraint: None },
+            BatchDecodeEntry { task: &mut t1, cancelled: &|| false, emit: &mut |t| o1.push(t), constraint: None },
+        ];
+        let outcomes = sess.step_batch_decode_round(&mut entries).unwrap();
+        assert_eq!(outcomes, vec![BatchTaskOutcome::Continue, BatchTaskOutcome::Continue]);
+        assert_eq!(sess.engines.batch_draft_calls, 1);
+        assert_eq!(sess.engines.per_slot_draft_calls, 2, "must fall back to per-slot drafting on batch draft error");
+        assert_eq!(sess.engines.batch_commit_calls, 2, "default commit_batch_slots invokes per-slot commit for each slot");
+
+        // Round 2 (P1-3): `commit_batch_slots` fails ONLY slot 0 -> slot 0 fails, slot 1 MUST continue cleanly!
+        sess.engines.fail_commit_slot = Some(0);
+        let mut entries = [
+            BatchDecodeEntry { task: &mut t0, cancelled: &|| false, emit: &mut |t| o0.push(t), constraint: None },
+            BatchDecodeEntry { task: &mut t1, cancelled: &|| false, emit: &mut |t| o1.push(t), constraint: None },
+        ];
+        let outcomes2 = sess.step_batch_decode_round(&mut entries).unwrap();
+        assert!(matches!(outcomes2[0], BatchTaskOutcome::Failed(_)), "slot 0 commit error must fail slot 0");
+        assert_eq!(outcomes2[1], BatchTaskOutcome::Continue, "slot 1 MUST stay healthy when slot 0 fails commit");
+        assert_eq!(sess.engines.batch_draft_calls, 2);
+        // Slot 1 finishes cleanly on its own.
+        let _ = t1.step(&mut sess, StepBudget::Unlimited, &|| false, &mut |_, _| {}, &mut |t| o1.push(t), None).unwrap();
+        assert_eq!(o1.len(), 6, "slot 1 must finish full decode unharmed");
     }
 }
