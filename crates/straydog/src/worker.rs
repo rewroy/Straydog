@@ -3515,6 +3515,35 @@ fn step_qwen_e2_batch(
             }
             continue;
         }
+        if let QwenBatchTaskOutcome::Failed(message) = outcome {
+            let failure = engine_failed(message, concat!(file!(), ":", line!(), " model.step_batch_tasks"));
+            let failed = active_tasks.remove(idx);
+            let slot = failed.slot;
+            let id = failed.id;
+            let mut fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+            {
+                let mut eng = engine.lock().unwrap();
+                if fatal {
+                    eprintln!(
+                        "Straydog failure place: {}",
+                        failure_place(failed.read, failed.generated, failed.agreed.len(), &eng.model)
+                    );
+                }
+                if let Err(exc) = eng.model.finish_slot(slot, false) {
+                    eprintln!("Straydog could not release slot {slot} after E2 batch failure: {exc}");
+                    fatal = true;
+                }
+                let adm = eng.model.admission_check(0);
+                tracker.set_pressure_str(adm.pressure);
+                tracker.set_effective_parallel(adm.effective_parallel);
+            }
+            tracker.finish(&id);
+            output.send(&qwen_failure_event(&id, failure));
+            if fatal {
+                fatal_exit = true;
+            }
+            continue;
+        }
         if let Some((keep, period)) = active_tasks[idx].found_loop.take() {
             let restart_res = {
                 let mut eng = engine.lock().unwrap();
@@ -3639,28 +3668,7 @@ fn step_qwen_e2_batch(
                     }
                 }
             }
-            QwenBatchTaskOutcome::Failed(message) => {
-                let failure = engine_failed(message, concat!(file!(), ":", line!(), " model.step_batch_tasks"));
-                let failed = active_tasks.remove(idx);
-                let slot = failed.slot;
-                let id = failed.id;
-                let mut fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
-                {
-                    let mut eng = engine.lock().unwrap();
-                    if let Err(exc) = eng.model.finish_slot(slot, false) {
-                        eprintln!("Straydog could not release slot {slot} after E2 batch failure: {exc}");
-                        fatal = true;
-                    }
-                    let adm = eng.model.admission_check(0);
-                    tracker.set_pressure_str(adm.pressure);
-                    tracker.set_effective_parallel(adm.effective_parallel);
-                }
-                tracker.finish(&id);
-                output.send(&qwen_failure_event(&id, failure));
-                if fatal {
-                    fatal_exit = true;
-                }
-            }
+            QwenBatchTaskOutcome::Failed(_) => unreachable!("handled before found_loop"),
         }
     }
     if active_tasks.is_empty() && !fatal_exit {

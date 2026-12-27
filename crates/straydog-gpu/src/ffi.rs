@@ -121,7 +121,12 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn sd_expansions_forget(handle: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int;
-    pub fn sd_expansions_pause(handle: *mut ::std::os::raw::c_void, paused: ::std::os::raw::c_int) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_expansions_pause(
+        handle: *mut ::std::os::raw::c_void,
+        paused: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn sd_write(
@@ -2600,9 +2605,7 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
-    pub fn sd_qwen_clear_vram_slots(
-        handle: *mut ::std::os::raw::c_void,
-    ) -> ::std::os::raw::c_int;
+    pub fn sd_qwen_clear_vram_slots(handle: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn sd_verify_batch_queue(
@@ -3612,32 +3615,6 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
-    pub fn sd_dflash2_ring_info(
-        handle: *mut ::std::os::raw::c_void,
-        ring_begin: *mut u64,
-        ring_end: *mut u64,
-        bytes_out: *mut u64,
-    ) -> ::std::os::raw::c_int;
-}
-unsafe extern "C" {
-    pub fn sd_dflash2_save_ring(
-        handle: *mut ::std::os::raw::c_void,
-        dst: *mut ::std::os::raw::c_void,
-        bytes: u64,
-        ring_begin: *mut u64,
-        ring_end: *mut u64,
-    ) -> ::std::os::raw::c_int;
-}
-unsafe extern "C" {
-    pub fn sd_dflash2_restore_ring(
-        handle: *mut ::std::os::raw::c_void,
-        src: *const ::std::os::raw::c_void,
-        bytes: u64,
-        ring_begin: u64,
-        ring_end: u64,
-    ) -> ::std::os::raw::c_int;
-}
-unsafe extern "C" {
     pub fn sd_dflash2_ingest(
         handle: *mut ::std::os::raw::c_void,
         source_kind: ::std::os::raw::c_int,
@@ -3668,6 +3645,32 @@ unsafe extern "C" {
         top_count: ::std::os::raw::c_uint,
         best_out: *mut f32,
         hidden_proj_out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_ring_info(
+        handle: *mut ::std::os::raw::c_void,
+        ring_begin: *mut u64,
+        ring_end: *mut u64,
+        bytes_out: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_save_ring(
+        handle: *mut ::std::os::raw::c_void,
+        dst: *mut ::std::os::raw::c_void,
+        bytes: u64,
+        ring_begin: *mut u64,
+        ring_end: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_restore_ring(
+        handle: *mut ::std::os::raw::c_void,
+        src: *const ::std::os::raw::c_void,
+        bytes: u64,
+        ring_begin: u64,
+        ring_end: u64,
     ) -> ::std::os::raw::c_int;
 }
 #[repr(C)]
