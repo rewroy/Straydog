@@ -158,6 +158,94 @@ impl<'a, T: Tensors> Engine<'a, T> {
         VERIFY_ROWS.min(self.settings.batch).min(experts / self.hp.experts_used).max(1)
     }
 
+    /// Stable E2 batch row cap computed per size class assuming any temporarily reclaimed prefill
+    /// `arena`, `expansions`, and `scratch` tail regions are restored to the expert stores.
+    pub fn e2_stable_verify_rows(&self) -> usize {
+        let experts = self
+            .shards
+            .iter()
+            .map(|shard| {
+                let mut restorable = [0usize; 3];
+                let mut count = 0usize;
+                for reg in [shard.arena_region, shard.expansion_region, shard.scratch_region].into_iter().flatten() {
+                    restorable[count] = reg;
+                    count += 1;
+                }
+                shard
+                    .experts
+                    .pass_limit_with_restored_regions(&restorable[..count])
+                    .min(WAVE.max(VERIFY_ROWS * self.hp.experts_used))
+            })
+            .min()
+            .unwrap_or(0);
+        VERIFY_ROWS.min(self.settings.batch).min(experts / self.hp.experts_used)
+    }
+
+    /// Reclaim S1 slot `slot`'s kv source buffers up to `tokens + STATE_AHEAD` (never shrinking
+    /// active/held regions mid-batch prep).
+    pub(super) fn reserve_state_for_slot(&mut self, slot: usize, tokens: usize) -> Result<()> {
+        let active = self.active_slot;
+        for shard in &mut self.shards {
+            let regions = if slot == active {
+                &mut shard.state_regions
+            } else {
+                &mut shard.inactive_slots[slot]
+                    .as_mut()
+                    .ok_or("DS41 E2 reserve_state target S1 shard slot missing")?
+                    .state_regions
+            };
+            for state in regions {
+                let reach = |t: usize| ((t / state.ratio + 1) as u64 * state.row_bytes).min(state.bytes);
+                let need = reach(tokens + STATE_AHEAD);
+                if need > state.reclaimed {
+                    shard.experts.reclaim_region(&mut shard.gpu, state.region, need)?;
+                    state.reclaimed = need;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Like [`Engine::reserve_rows`], sizing group-indexed `row_regions` (`work.scores`) to
+    /// `max_end` across all slots participating in an E2 batch.
+    pub(super) fn reserve_rows_at(&mut self, n: usize, max_end: usize) -> Result<()> {
+        let batch = self.settings.batch;
+        let rows = n.min(batch).max(VERIFY_ROWS.min(batch)) as u64;
+        let groups = ((max_end + STATE_AHEAD).min(self.settings.context) / self.index_ratio + 1) as u64;
+        for shard in &mut self.shards {
+            for region in &mut shard.row_regions {
+                let need = region.need(rows, groups);
+                if need > region.reclaimed {
+                    shard.experts.reclaim_region(&mut shard.gpu, region.region, need)?;
+                } else if need < region.reclaimed {
+                    let after = shard.gpu.mark(Stream::Compute)?;
+                    shard.experts.restore_region(region.region, after, need);
+                } else {
+                    continue;
+                }
+                region.reclaimed = need;
+            }
+            if let Some(region) = shard.scratch_region {
+                let lendable = shard.scratch.bytes.saturating_sub(DECODE_SCRATCH);
+                let need = if n <= VERIFY_ROWS {
+                    0
+                } else if n <= OWN_ROWS {
+                    SHORT_PROMPT_SCRATCH.saturating_sub(DECODE_SCRATCH).min(lendable)
+                } else {
+                    lendable
+                };
+                if need > shard.scratch_reclaimed {
+                    shard.experts.reclaim_region(&mut shard.gpu, region, need)?;
+                } else if need < shard.scratch_reclaimed {
+                    let after = shard.gpu.mark(Stream::Compute)?;
+                    shard.experts.restore_region(region, after, need);
+                }
+                shard.scratch_reclaimed = need;
+            }
+        }
+        Ok(())
+    }
+
     /// Each device's kv source buffers taken back from its expert store as far as a sequence of
     /// `tokens` reaches and [`STATE_AHEAD`] more, before a pass writes or reads them (between
     /// passes: no slot held); past [`STATE_KEEP`] more, a shorter sequence's, given back (their
@@ -356,6 +444,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             sources: self.sources.iter().map(|(&layer, source)| (layer, (source.groups, source.tail))).collect(),
         });
         self.rewind = None;
+        self.batch_rewinds.clear();
         self.captured = None;
         // (a pass over the captured position keeps the state there: its first `keep` tokens' as a pass of those would leave it)
         self.pass_keep = self.capture.filter(|&at| at > start && at < start + n).map(|at| at - start);
@@ -539,6 +628,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     logits[at..at + part_rows].copy_from_slice(&rows[row * part_rows..(row + 1) * part_rows]);
                 }
                 failed |= (link || self.linked) && rows[outputs * part_rows].to_bits() != 0;
+            }
+            if self.void_streak > 0 {
+                self.void_streak -= 1;
+                failed = true;
             }
             if let Some(left) = self.void_in.as_mut() {
                 failed |= *left == 0;
@@ -1060,6 +1153,570 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
         }
         Ok((None, waited))
+    }
+
+    /// Prefetch Engram rows for all slots participating in an E2 batch using each slot's own history.
+    fn prefetch_engram_batch(&self, inputs: &[BatchSlotInput<'_>]) -> Result<()> {
+        let Some(engram) = self.hp.engram.as_ref() else { return Ok(()) };
+        let mut rows = vec![Vec::new(); engram.tables.len()];
+        for inp in inputs {
+            let (slot_pos, slot_hist) = self.slot_pos_history(inp.slot)?;
+            let mut history = slot_hist[slot_hist.len().saturating_sub(engram.ngram - 1)..].to_vec();
+            for (i, &token) in inp.tokens.iter().enumerate() {
+                let before = &history[history.len().saturating_sub(engram.ngram - 1)..];
+                if token < IMAGE_TOKEN {
+                    for (module, mod_rows) in rows.iter_mut().enumerate() {
+                        engram.rows(module, token, before, slot_pos + i, mod_rows);
+                    }
+                }
+                history.push(token);
+            }
+        }
+        for (table, mod_rows) in engram.tables.iter().zip(&rows) {
+            if !mod_rows.is_empty() {
+                self.tensors.prefetch_rows(table, mod_rows)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Gather Engram rows across all participating E2 batch slots in batch order using each slot's own history.
+    fn engram_rows_batch(&self, module: usize, inputs: &[BatchSlotInput<'_>]) -> Result<((Vec<u8>, u32, usize), f64)> {
+        let engram = self.hp.engram.as_ref().ok_or("no Engram metadata")?;
+        let name = &engram.tables[module];
+        let table = self.tensors.tensor(name)?;
+        let (kind, width) = (table.kind, row_bytes(table.kind, table.dims[0])?);
+        let mut rows = Vec::new();
+        for inp in inputs {
+            let (slot_pos, slot_hist) = self.slot_pos_history(inp.slot)?;
+            let mut history = slot_hist[slot_hist.len().saturating_sub(engram.ngram - 1)..].to_vec();
+            for (i, &token) in inp.tokens.iter().enumerate() {
+                let before = &history[history.len().saturating_sub(engram.ngram - 1)..];
+                engram.rows(module, token, before, slot_pos + i, &mut rows);
+                history.push(token);
+            }
+        }
+        let reading = std::time::Instant::now();
+        let bytes = self.tensors.rows(name, &rows)?;
+        Ok(((bytes, kind, width), reading.elapsed().as_secs_f64()))
+    }
+
+    fn slot_pos_history(&self, slot: usize) -> Result<(usize, &[u32])> {
+        if slot == self.active_slot {
+            Ok((self.position, &self.history))
+        } else {
+            let meta = self
+                .slots_meta
+                .get(slot)
+                .and_then(Option::as_ref)
+                .ok_or("DS41 E2 target S1 slot metadata missing")?;
+            Ok((meta.position, &meta.history))
+        }
+    }
+
+    fn slot_sources_ref(&self, slot: usize) -> Result<&BTreeMap<usize, Source>> {
+        if slot == self.active_slot {
+            Ok(&self.sources)
+        } else {
+            Ok(&self
+                .slots_meta
+                .get(slot)
+                .and_then(Option::as_ref)
+                .ok_or("DS41 E2 target S1 slot metadata missing")?
+                .sources)
+        }
+    }
+
+    fn slot_sources_mut(&mut self, slot: usize) -> Result<&mut BTreeMap<usize, Source>> {
+        if slot == self.active_slot {
+            Ok(&mut self.sources)
+        } else {
+            Ok(&mut self
+                .slots_meta
+                .get_mut(slot)
+                .and_then(Option::as_mut)
+                .ok_or("DS41 E2 target S1 slot metadata missing")?
+                .sources)
+        }
+    }
+
+    /// Execute one E2 continuous-batch decode/verify pass across 2+ distinct S1 slots, sharing
+    /// dense projections, hyper-connections, router, shared/routed MoE loads & GEMMs, and `lm_head`,
+    /// while isolating every slot's KV ring, compressed KV/index sources, Engram history, and attention.
+    ///
+    /// Returns `Ok(Vec::new())` (without mutating GPU or slot state) when live `pass_limit` cannot fit
+    /// a single wave even after restoring `expansions`, `scratch`, and `arena`, signaling clean E1 fallback.
+    pub fn forward_batch(&mut self, inputs: &[BatchSlotInput<'_>]) -> Result<Vec<BatchSlotOutput>> {
+        if self.settings.layers.start != 0 || self.settings.layers.end != self.hp.layers.len() {
+            return Err("DS41 E2 batch decode requires a single full-layer engine".into());
+        }
+        if inputs.len() < 2 {
+            return Err("DS41 E2 forward_batch requires at least 2 slots".into());
+        }
+        let max_total = VERIFY_ROWS.min(self.settings.batch);
+        let mut seen_slots = vec![false; self.state_slots];
+        let mut total_n = 0usize;
+        let mut max_end = 0usize;
+        let mut slot_meta: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(inputs.len()); // (slot, row_off, pos0, n_i)
+        for inp in inputs {
+            if inp.slot >= self.state_slots {
+                return Err(format!("invalid DS41 E2 S1 slot {} (total {})", inp.slot, self.state_slots).into());
+            }
+            if std::mem::replace(&mut seen_slots[inp.slot], true) {
+                return Err(format!("duplicate DS41 E2 S1 slot {}", inp.slot).into());
+            }
+            let n_i = inp.tokens.len();
+            if n_i == 0 {
+                return Err(format!("empty token slice for DS41 E2 slot {}", inp.slot).into());
+            }
+            if inp.tokens.iter().any(|&t| t >= IMAGE_TOKEN) {
+                return Err("DS41 E2 batch decode does not accept image tokens".into());
+            }
+            let pos0 = self.slot_position(inp.slot);
+            if pos0 == 0 && n_i > 1 {
+                return Err(format!("DS41 E2 slot {} cannot verify {n_i} tokens at position 0", inp.slot).into());
+            }
+            if pos0 + n_i > self.settings.context {
+                return Err(format!("DS41 E2 slot {} exceeds context {}", inp.slot, self.settings.context).into());
+            }
+            slot_meta.push((inp.slot, total_n, pos0, n_i));
+            total_n += n_i;
+            max_end = max_end.max(pos0 + n_i);
+        }
+        if total_n > max_total {
+            return Err(format!("DS41 E2 forward_batch total rows {total_n} exceeds cap {max_total}").into());
+        }
+
+        // Release prefill expansions & scratch tail BEFORE checking pass_limit (P2-b), then reclaim
+        // every participating slot's KV regions and `row_regions`.
+        for shard in &mut self.shards {
+            if let (Some(region), true) = (shard.expansion_region, shard.expansions_back) {
+                shard.gpu.pause_expansions(true)?;
+                let after = shard.gpu.mark(Stream::Compute)?;
+                shard.experts.restore_region(region, after, 0);
+                shard.expansions_back = false;
+            }
+        }
+        for &(slot, _, pos0, n_i) in &slot_meta {
+            self.reserve_state_for_slot(slot, pos0 + n_i)?;
+        }
+        self.reserve_rows_at(total_n, max_end)?;
+
+        // Check live pass_limit across all shards; if short, force-restore prefill `arena` even if
+        // `hold_prefill_arena` is set. If still short, fall back cleanly to E1 without mutating state.
+        let need_experts = total_n * self.hp.experts_used;
+        let min_limit = |shards: &[Shard]| shards.iter().map(|s| s.experts.pass_limit()).min().unwrap_or(0);
+        if min_limit(&self.shards) < need_experts {
+            for shard in &mut self.shards {
+                if let Some(region) = shard.arena_region.filter(|_| shard.reclaimed > 0) {
+                    let after = shard.gpu.mark(Stream::Compute)?;
+                    shard.experts.restore_region(region, after, 0);
+                    shard.reclaimed = 0;
+                }
+            }
+            if min_limit(&self.shards) < need_experts {
+                return Ok(Vec::new());
+            }
+        }
+
+        self.select_work(total_n)?;
+        if self.half_policy != Some(false) {
+            for shard in &self.shards {
+                shard.gpu.configure_gemm(GEMM_MIN_BATCH, false)?;
+            }
+            self.half_policy = Some(false);
+        }
+
+        let hp = self.hp.clone();
+        let (hc, w) = (hp.hc, hp.width);
+        let range = self.settings.layers.clone();
+        self.outputs = total_n;
+        self.views.reset_token();
+        self.link_pass = false;
+        self.primed = None;
+        self.rewind = None;
+        self.capture = None;
+        self.pass_keep = None;
+        self.captured = None;
+        self.batch_rewinds.clear();
+        self.image_rows.clear();
+
+        // Record pre-pass `sources` per slot for commit rewind and `VOID_PASS` inline retry.
+        let mut rewinds: Vec<BatchSlotRewind> = Vec::with_capacity(inputs.len());
+        for &(slot, row_off, pos0, n_i) in &slot_meta {
+            let sources = self
+                .slot_sources_ref(slot)?
+                .iter()
+                .map(|(&l, s)| (l, (s.groups, s.tail)))
+                .collect();
+            rewinds.push(BatchSlotRewind { slot, row_off, start: pos0, rows: n_i, sources });
+        }
+
+        // Prefetch embeddings and Engram rows for all participating slots ahead of layer 0.
+        let all_tokens: Vec<u32> = inputs.iter().flat_map(|i| i.tokens.iter().copied()).collect();
+        self.prefetch_embeddings(&all_tokens)?;
+        if hp.layers[range.clone()].iter().any(|plan| plan.engram.is_some()) {
+            self.prefetch_engram_batch(inputs)?;
+        }
+
+        // Build concatenated per-slot schedule and decoded embeddings once (reused on VOID retry).
+        let (mut positions, mut ring_rows_sched, mut visible1, mut visible2) = (
+            Vec::with_capacity(total_n),
+            Vec::with_capacity(total_n),
+            Vec::with_capacity(total_n),
+            Vec::with_capacity(total_n),
+        );
+        for &(_, _, pos0, n_i) in &slot_meta {
+            let (p, rr, v1, v2) = pass_schedule(pos0, n_i, self.ring);
+            positions.extend_from_slice(&p);
+            ring_rows_sched.extend_from_slice(&rr);
+            visible1.extend_from_slice(&v1);
+            visible2.extend_from_slice(&v2);
+        }
+
+        let mut stream = std::mem::take(&mut self.stream_rows);
+        stream.resize(total_n * hc * w, 0.0);
+        {
+            let embed = self.tensors.tensor("token_embd.weight")?;
+            let bytes = row_bytes(embed.kind, embed.dims[0])?;
+            let (kind, data) = (embed.kind, embed.data);
+            let mut row = Vec::with_capacity(w);
+            for (i, &token) in all_tokens.iter().enumerate() {
+                row.clear();
+                formats::decode_into(kind, &data[token as usize * bytes..(token as usize + 1) * bytes], &mut row)?;
+                if row.len() != w {
+                    self.stream_rows = stream;
+                    return Err(format!("token {token}'s embedding has {} values, not {w}", row.len()).into());
+                }
+                stream[i * hc * w..(i + 1) * hc * w]
+                    .chunks_exact_mut(w)
+                    .for_each(|copy| copy.copy_from_slice(&row));
+            }
+        }
+
+        let mut final_logits: Option<Vec<f32>> = None;
+        for attempt in 0..2 {
+            if self.linked && std::mem::replace(&mut self.sums_dirty, true) {
+                self.shards[0].gpu.link_reset()?;
+            }
+            for shard in &mut self.shards {
+                upload_rows(shard, &positions, &ring_rows_sched, &visible1, &visible2)?;
+                shard.gpu.write_buffer(&shard.work.stream, 0, &stream)?;
+            }
+
+            let mut pre_previous: Option<usize> = None;
+            for layer in range.clone() {
+                self.layer_batch(layer, inputs, &slot_meta, total_n, pre_previous, layer > range.start)?;
+                pre_previous = Some(layer % 2);
+            }
+
+            let last_layer = range.end - 1;
+            let part_rows = hp.vocabulary / self.shards.len();
+            let mut logits = vec![0f32; total_n * hp.vocabulary];
+            for shard in &mut self.shards {
+                let work = shard.work.clone();
+                let pre = work.pre_f[last_layer % 2];
+                let norm = shard.dense("output_norm.weight")?;
+                let expand = (
+                    work.out.base() as P,
+                    work.stream2.base() as P,
+                    work.post_f.base() as P,
+                    work.comb_f.base() as P,
+                );
+                shard.gpu.hc_step(
+                    Some(expand),
+                    work.stream.base(),
+                    None,
+                    0,
+                    0.0,
+                    hp.norm_eps,
+                    pre.base(),
+                    norm.buffer.base(),
+                    total_n as u64,
+                    hc as u64,
+                    w as u64,
+                    &work.hc_workspace,
+                    work.x.base(),
+                    None,
+                )?;
+                shard.linear("output.weight", work.x.base(), total_n, work.head.base())?;
+                if self.linked {
+                    shard.gpu.link_status(work.head.at(total_n * part_rows))?;
+                }
+            }
+
+            let mut failed = false;
+            let read = total_n * part_rows + usize::from(self.linked);
+            let bytes = (read * std::mem::size_of::<f32>()) as u64;
+            let parallel = bytes > 0 && bytes <= 1 << 20;
+            if parallel {
+                for shard in &mut self.shards {
+                    let head = shard.work.head;
+                    shard.gpu.read_start(&head, 0, bytes)?;
+                }
+            }
+            let mut rows_buf = vec![0f32; read];
+            for (part, shard) in self.shards.iter_mut().enumerate() {
+                let head = shard.work.head;
+                if parallel {
+                    shard.gpu.read_finish(&mut rows_buf)?;
+                } else {
+                    shard.gpu.read_buffer(&head, 0, &mut rows_buf)?;
+                }
+                for row in 0..total_n {
+                    let at = row * hp.vocabulary + part * part_rows;
+                    logits[at..at + part_rows].copy_from_slice(&rows_buf[row * part_rows..(row + 1) * part_rows]);
+                }
+                failed |= self.linked && rows_buf[total_n * part_rows].to_bits() != 0;
+            }
+            if self.void_streak > 0 {
+                self.void_streak -= 1;
+                failed = true;
+            }
+            if let Some(left) = self.void_in.as_mut() {
+                failed |= *left == 0;
+                *left = left.saturating_sub(1);
+                if failed {
+                    self.void_in = None;
+                }
+            }
+            if !failed {
+                final_logits = Some(logits);
+                break;
+            }
+            // Restore all participating slots' kv sources (including saved tail_kv/tail_gate from
+            // `pass_kv[0]`/`pass_gate[0]`) and retry once inline with `link_reset` (P1-5, P2-d).
+            self.restore_batch_sources(&rewinds)?;
+            if attempt == 1 {
+                self.stream_rows = stream;
+                return Err(VOID_PASS.into());
+            }
+        }
+        self.stream_rows = stream;
+        let logits = final_logits.ok_or(VOID_PASS)?;
+        self.verify_slot_checks()?;
+        self.sums_dirty = false;
+
+        // Commit speculative advancement for each participating slot (rewound by `commit_batch_slot`).
+        for (inp, &(_, _, _, n_i)) in inputs.iter().zip(&slot_meta) {
+            if inp.slot == self.active_slot {
+                self.position += n_i;
+                self.history.extend_from_slice(inp.tokens);
+            } else if let Some(Some(meta)) = self.slots_meta.get_mut(inp.slot) {
+                meta.position += n_i;
+                meta.history.extend_from_slice(inp.tokens);
+            }
+        }
+        self.batch_rewinds = rewinds;
+
+        let vocab = hp.vocabulary;
+        let mut outs = Vec::with_capacity(inputs.len());
+        for &(slot, row_off, pos0, n_i) in &slot_meta {
+            outs.push(BatchSlotOutput {
+                slot,
+                row_off,
+                rows: n_i,
+                pos0,
+                logits: logits[row_off * vocab..(row_off + n_i) * vocab].to_vec(),
+            });
+        }
+        Ok(outs)
+    }
+
+    /// Restore all participating slots' kv sources (`groups`, `tail`, and `tail_kv`/`tail_gate`
+    /// from `pass_kv[0]`/`pass_gate[0]` for ratio > 1 sources with `before_tail > 0`) on `VOID_PASS`.
+    fn restore_batch_sources(&mut self, rewinds: &[BatchSlotRewind]) -> Result<()> {
+        let dim = self.hp.head_dim;
+        let active = self.active_slot;
+        for rw in rewinds {
+            for (&layer, &(before_groups, before_tail)) in &rw.sources {
+                let ratio = {
+                    let src = self.slot_sources_mut(rw.slot)?.get_mut(&layer).ok_or("a kv source went missing")?;
+                    src.groups = before_groups;
+                    src.tail = before_tail;
+                    src.ratio
+                };
+                if ratio > 1 && before_tail > 0 {
+                    for shard in &mut self.shards {
+                        let srows = if rw.slot == active {
+                            shard.sources[&layer]
+                        } else {
+                            shard.inactive_slots[rw.slot]
+                                .as_ref()
+                                .ok_or("DS41 E2 shard slot missing on VOID restore")?
+                                .sources[&layer]
+                        };
+                        shard.gpu.copy(srows.pass_kv.base() as P, srows.tail_kv.base(), (dim * 4) as u64)?;
+                        shard.gpu.copy(srows.pass_gate.base() as P, srows.tail_gate.base(), (dim * 4) as u64)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn layer_batch(
+        &mut self,
+        layer: usize,
+        inputs: &[BatchSlotInput<'_>],
+        slot_meta: &[(usize, usize, usize, usize)],
+        total_n: usize,
+        pre_previous: Option<usize>,
+        mut expand: bool,
+    ) -> Result<()> {
+        let hp = self.hp.clone();
+        let (hc, w) = (hp.hc as u64, hp.width as u64);
+        let plan = &hp.layers[layer];
+        let mut gathered = std::mem::take(&mut self.engram_values);
+        if let Some(module) = plan.engram {
+            let ((bytes, kind, width), _) = self.engram_rows_batch(module, inputs)?;
+            gathered.clear();
+            let columns = hp.engram_columns();
+            formats::decode_into(kind, &bytes[..total_n * columns * width], &mut gathered)?;
+            let expanding = std::mem::take(&mut expand);
+            for shard in &mut self.shards {
+                let work = shard.work.clone();
+                if expanding {
+                    shard.gpu.hc_expand(
+                        work.out.base(),
+                        work.stream2.base(),
+                        work.post_f.base(),
+                        work.comb_f.base(),
+                        total_n as u64,
+                        hc,
+                        w,
+                        work.stream.base(),
+                    )?;
+                }
+                shard.gpu.write_buffer(&work.engram_rows, 0, &gathered)?;
+                shard.linear(&name(layer, "engram_kv"), work.engram_rows.base(), total_n, work.engram_kv.base())?;
+                let gate = shard.dense(&name(layer, "engram_gate"))?;
+                shard.gpu.engram_gate(work.stream.base(), work.engram_kv.base(), gate.buffer.base(), total_n as u64, hc, w, hp.norm_eps)?;
+            }
+        }
+        self.engram_values = gathered;
+
+        // Build per-slot attention specs and compute updated kv-source counters for this layer.
+        let mut slot_attns: Vec<BatchSlotAttention> = Vec::with_capacity(slot_meta.len());
+        let mut kv_updates: Vec<(usize, usize, usize)> = Vec::new();
+        for &(slot, row_off, pos0, n_i) in slot_meta {
+            let (appended, groups, saves) = if let Some(c) = plan.compressed {
+                if c.kv_source == layer {
+                    let src = &self.slot_sources_ref(slot)?[&layer];
+                    let new_groups = src.groups + (src.tail + n_i) / src.ratio;
+                    let new_tail = (src.tail + n_i) % src.ratio;
+                    kv_updates.push((slot, new_groups, new_tail));
+                    // Always save when ratio > 1 and either multi-row (rewind) or tail > 0 (`VOID_PASS` retry).
+                    let save = src.ratio > 1 && (n_i > 1 || src.tail > 0);
+                    (Some((src.ratio, src.tail, src.groups)), new_groups, save)
+                } else {
+                    let g = self.slot_sources_ref(slot)?[&c.kv_source].groups;
+                    (None, g, false)
+                }
+            } else {
+                (None, 0, false)
+            };
+            debug_assert!(plan.compressed.is_none_or(|c| groups == (pos0 + n_i) / c.ratio));
+            slot_attns.push(BatchSlotAttention { slot, row_off, rows: n_i, appended, groups, saves });
+        }
+
+        let devices = self.shards.len();
+        let active_slot = self.active_slot;
+        let ring_rows = self.ring as u64;
+        for index in 0..devices {
+            let work = self.shards[index].work.clone();
+            hc_attention(&mut self.shards[index], &work, &hp, layer, total_n, expand, pre_previous, false)?;
+            tap_features(&mut self.shards[index], &work, &hp, layer, 0, total_n, total_n)?;
+            let target = self.target(&work, 0);
+            batch_attention_ops(
+                &mut self.shards[index],
+                &work,
+                &hp,
+                layer,
+                devices,
+                total_n,
+                active_slot,
+                ring_rows,
+                &slot_attns,
+                target,
+            )?;
+        }
+        for (slot, new_groups, new_tail) in kv_updates {
+            let src = self.slot_sources_mut(slot)?.get_mut(&layer).ok_or("a kv source went missing")?;
+            src.groups = new_groups;
+            src.tail = new_tail;
+        }
+
+        self.sum_parts(0, 0, total_n)?;
+        let publish = self.publishes(layer, total_n, false);
+        if publish {
+            self.shards[0].gpu.route_mailbox_clear()?;
+        }
+        for (index, shard) in self.shards.iter_mut().enumerate() {
+            let work = shard.work.clone();
+            hc_ffn(shard, &work, &hp, layer, total_n, false)?;
+            router_ops(shard, &work, &hp, layer, total_n, false, publish && index == 0)?;
+        }
+        self.moe(layer, 0, total_n, false)?;
+        self.sum_parts(1, 0, total_n)
+    }
+
+    /// Rewind one participating slot of the last [`Engine::forward_batch`] to its first `keep`
+    /// tokens (`1..=rows_fed`), updating `position`, `history`, `sources`, and restoring its
+    /// compressor tail if needed.
+    pub fn commit_batch_slot(&mut self, slot: usize, row_off: usize, rows_fed: usize, pos0: usize, keep: usize) -> Result<()> {
+        let idx = self
+            .batch_rewinds
+            .iter()
+            .position(|r| r.slot == slot)
+            .ok_or_else(|| format!("no DS41 E2 batch rewind record for slot {slot}"))?;
+        let point = self.batch_rewinds.swap_remove(idx);
+        if point.row_off != row_off || point.rows != rows_fed || point.start != pos0 {
+            return Err(format!(
+                "DS41 E2 commit mismatch on slot {slot}: expected (off={}, rows={}, pos0={}), got ({row_off}, {rows_fed}, {pos0})",
+                point.row_off, point.rows, point.start
+            )
+            .into());
+        }
+        if keep == 0 || keep > rows_fed {
+            return Err(format!("DS41 E2 commit keep {keep} out of 1..={rows_fed} on slot {slot}").into());
+        }
+        let new_pos = pos0 + keep;
+        if slot == self.active_slot {
+            self.position = new_pos;
+            self.history.truncate(new_pos);
+            self.primed = None;
+        } else if let Some(Some(meta)) = self.slots_meta.get_mut(slot) {
+            meta.position = new_pos;
+            meta.history.truncate(new_pos);
+        } else {
+            return Err(format!("DS41 E2 commit slot {slot} metadata missing").into());
+        }
+        let dim = self.hp.head_dim;
+        let active = self.active_slot;
+        for (layer, (before_groups, before_tail)) in point.sources {
+            let (new_tail, ratio) = {
+                let src = self.slot_sources_mut(slot)?.get_mut(&layer).ok_or("a kv source went missing")?;
+                src.groups = before_groups + (before_tail + keep) / src.ratio;
+                src.tail = (before_tail + keep) % src.ratio;
+                (src.tail, src.ratio)
+            };
+            if ratio > 1 && new_tail > 0 && keep < rows_fed && rows_fed > 1 {
+                for shard in &mut self.shards {
+                    let srows = if slot == active {
+                        shard.sources[&layer]
+                    } else {
+                        shard.inactive_slots[slot]
+                            .as_ref()
+                            .ok_or("DS41 E2 shard slot missing on commit")?
+                            .sources[&layer]
+                    };
+                    shard.gpu.copy(srows.pass_kv.at(keep * dim) as P, srows.tail_kv.base(), (dim * 4) as u64)?;
+                    shard.gpu.copy(srows.pass_gate.at(keep * dim) as P, srows.tail_gate.base(), (dim * 4) as u64)?;
+                }
+            }
+        }
+        Ok(())
     }
 
 }

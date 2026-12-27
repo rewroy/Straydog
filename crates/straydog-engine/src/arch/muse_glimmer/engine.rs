@@ -48,7 +48,7 @@ pub fn tree_enabled() -> bool {
 
 /// Whether E2 continuous slot batching is enabled for Muse-Glimmer (`STRAYDOG_E2_BATCH=0` disables).
 pub fn e2_batch_enabled() -> bool {
-    std::env::var("STRAYDOG_E2_BATCH").map_or(true, |v| v.trim() != "0")
+    crate::arch::common::e2_batch_enabled()
 }
 
 /// Per-slot input to [`Engine::forward_batch`].

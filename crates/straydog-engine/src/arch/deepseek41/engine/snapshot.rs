@@ -422,19 +422,36 @@ impl<'a, T: Tensors> Engine<'a, T> {
     /// (only checkpoints originating from `self.active_slot` can be overwritten by the active slot's
     /// next pass).
     pub fn finish_snapshot_below(&mut self, snapshot: &mut Snapshot, tokens: usize) -> Result<()> {
-        // Only snapshots whose pending rows still reside in `self.active_slot`'s buffers can collide
-        // with writes from the active slot.
-        if !snapshot.pending || snapshot.slot_id != self.active_slot || self.position >= snapshot.position {
+        self.finish_snapshot_below_for_slot(self.active_slot, snapshot, tokens)
+    }
+
+    /// Slot-scoped [`Engine::finish_snapshot_below`]: finishes pending rows of `snapshot` only up
+    /// to `tokens + STATE_AHEAD` when `snapshot` originated from S1 slot `slot`.
+    pub fn finish_snapshot_below_for_slot(&mut self, slot: usize, snapshot: &mut Snapshot, tokens: usize) -> Result<()> {
+        // Only snapshots whose pending rows still reside in `slot`'s buffers can collide
+        // with writes from `slot`'s upcoming pass.
+        if !snapshot.pending || snapshot.slot_id != slot || self.slot_position(slot) >= snapshot.position {
             return Ok(());
         }
+        let active_slot = self.active_slot;
         let (hp, shard) = (&self.hp, &mut self.shards[0]);
         let (dim, index_dim) = (hp.head_dim, hp.index_dim);
+        let slot_sources = if slot == active_slot {
+            &shard.sources
+        } else {
+            &shard
+                .inactive_slots
+                .get(slot)
+                .and_then(Option::as_ref)
+                .ok_or("a pending snapshot's originating S1 slot is missing")?
+                .sources
+        };
         let mut pending = false;
         for (layer, kept) in &mut snapshot.rows {
             let groups = snapshot.sources.iter().find(|source| source.0 == *layer).ok_or("a snapshot of another engine's layers")?.1;
             let ratio = hp.layers[*layer].compressed.map_or(1, |c| c.ratio);
             let reach = (tokens + STATE_AHEAD) / ratio + 1;
-            let buffers = shard.sources.get(layer).ok_or("a snapshot of another engine's layers")?;
+            let buffers = slot_sources.get(layer).ok_or("a snapshot of another engine's layers")?;
             for ((buffer, width), values) in [(&buffers.rows, dim / 2), (&buffers.keys, index_dim / 2)].into_iter().zip(kept.iter_mut()) {
                 let (len, done) = (groups * width, values.len());
                 let upto = len.min(reach * width);
@@ -510,6 +527,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.position = position;
         self.history.clone_from(&snapshot.history);
         self.rewind = None;
+        self.batch_rewinds.clear();
         self.captured = None;
         self.primed = None;
         Ok(())
@@ -520,6 +538,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
     #[doc(hidden)]
     pub fn void_pass_in(&mut self, passes: usize) {
         self.void_in = Some(passes);
+    }
+
+    /// Tests only: make the next `count` consecutive logit-reading passes end void.
+    #[doc(hidden)]
+    pub fn void_next_passes(&mut self, count: usize) {
+        self.void_streak = count;
     }
 
     /// Whether the held sequence extends `snapshot`'s: the devices then hold its compressed rows and

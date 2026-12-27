@@ -223,6 +223,7 @@ struct Source {
 /// A device's copy of a kv source layer's compressed rows and index keys (BF16: the readers take
 /// them through tagged pointers, [`state_tagged`]), and of the rows of its incomplete group (at most
 /// one: the ratio is 1 or 2).
+#[derive(Clone, Copy)]
 struct SourceRows {
     rows: Buffer,
     keys: Buffer,
@@ -404,6 +405,30 @@ const SLOT_ROWS: usize = 6;
 pub const VERIFY_ROWS: usize = SLOT_ROWS;
 /// Rows the fused router (the router's GEMV and its routes in one launch) takes at once, and publishes to the route mailbox.
 const ROUTER_ROWS: usize = SLOT_ROWS;
+
+/// Per-slot input to [`Engine::forward_batch`].
+pub struct BatchSlotInput<'a> {
+    pub slot: usize,
+    pub tokens: &'a [u32],
+}
+
+/// Per-slot output returned by [`Engine::forward_batch`].
+pub struct BatchSlotOutput {
+    pub slot: usize,
+    pub row_off: usize,
+    pub rows: usize,
+    pub pos0: usize,
+    pub logits: Vec<f32>,
+}
+
+/// Per-slot rewind record saved by [`Engine::forward_batch`] for [`Engine::commit_batch_slot`].
+pub(super) struct BatchSlotRewind {
+    pub(super) slot: usize,
+    pub(super) row_off: usize,
+    pub(super) start: usize,
+    pub(super) rows: usize,
+    pub(super) sources: BTreeMap<usize, (usize, usize)>,
+}
 
 /// Per-S1-slot device-side KV buffers parked when inactive (swapped into `Shard` in O(1) on switch).
 struct ShardSlot {
@@ -602,6 +627,8 @@ pub struct Engine<'a, T: Tensors> {
     captured: Option<(Rewind, usize)>,
     /// Tests only: passes left before one is made void as a part link's timeout makes it ([`Engine::void_pass_in`]).
     void_in: Option<usize>,
+    /// Tests only: consecutive logit-reading passes forced to end void ([`Engine::void_next_passes`]).
+    void_streak: usize,
     /// How many of a decode row's predicted next-layer experts are prefetched (DS41_PREDICT, up to
     /// [`PREDICTED`]; 0, the default, predicts nothing).
     prefetches: usize,
@@ -664,6 +691,8 @@ pub struct Engine<'a, T: Tensors> {
     state_slots: usize,
     /// Parked engine-side slot state (`slots_meta[active_slot]` is always `None`).
     slots_meta: Vec<Option<EngineSlot>>,
+    /// Per-slot rewind snapshots captured by the most recent [`Engine::forward_batch`].
+    batch_rewinds: Vec<BatchSlotRewind>,
     /// Seconds each step of its start took (each device's, the dense weights'), for the load steps
     /// a server reports.
     pub startup: Vec<(String, f64)>,
@@ -908,6 +937,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             pass_keep: None,
             captured: None,
             void_in: None,
+            void_streak: 0,
             hp: std::rc::Rc::new(hp),
             tensors,
             settings,
@@ -939,6 +969,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             active_slot: 0,
             state_slots,
             slots_meta,
+            batch_rewinds: Vec::new(),
             startup,
         };
         if std::env::var("DS41_PROFILE").is_ok_and(|value| value == "host+stamps") {
@@ -1333,6 +1364,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let prev = self.active_slot;
         // Clear transient per-pass scratch/schedule state before switching slots (Design §4.2).
         self.rewind = None;
+        self.batch_rewinds.clear();
         self.capture = None;
         self.pass_keep = None;
         self.captured = None;
@@ -1587,9 +1619,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     /// Forget the active slot's sequence (the caches' contents stay, as warm experts do).
     pub fn reset(&mut self) {
+        let active = self.active_slot;
         self.position = 0;
         self.history.clear();
         self.rewind = None;
+        self.batch_rewinds.retain(|r| r.slot != active);
         self.captured = None;
         self.primed = None;
         for source in self.sources.values_mut() {
@@ -1600,6 +1634,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     /// Forget only S1 slot `slot`'s sequence without disturbing other slots.
     pub fn reset_slot(&mut self, slot: usize) {
+        self.batch_rewinds.retain(|r| r.slot != slot);
         if slot == self.active_slot {
             self.reset();
         } else if let Some(Some(meta)) = self.slots_meta.get_mut(slot) {
