@@ -400,7 +400,7 @@ fn e2_speculative_parity_abort_ple_failure_and_rope_sync() {
     assert!(prefill_to_decode(&mut model, &mut task_bad, &mut bad_out));
     assert!(prefill_to_decode(&mut model, &mut task_ok, &mut ok_out));
     let mut dead_constraint = straydog_engine::constraint::Constraint::from_request(
-        &straydog_engine::pyjson::parse(r#"{"alternatives":["ZXQ_IMPOSSIBLE_98765"]}"#).unwrap(),
+        &straydog_engine::pyjson::parse(r#"{"alternatives":[{"prefix":"ZXQ_IMPOSSIBLE_98765"}]}"#).unwrap(),
         text.token_bytes(),
         &straydog_engine::model::END_TOKENS,
         false,
