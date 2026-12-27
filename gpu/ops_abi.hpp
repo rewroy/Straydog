@@ -291,6 +291,7 @@ int sd_graph_end(void* handle, uint64_t key, int keep) {
             check(instantiated);
         }
         auto& slot = value.graphs[op_graph_key(key)];
+        if (slot.executable || slot.graph) check(hipStreamSynchronize(value.stream));
         if (slot.executable) cleanup(hipGraphExecDestroy(slot.executable));
         if (slot.graph) cleanup(hipGraphDestroy(slot.graph));
         slot = std::move(made);

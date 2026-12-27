@@ -948,13 +948,7 @@ impl served::Engines for Engines {
             && !self.e2_warm_failed
             && crate::arch::common::e2_batch_enabled()
         {
-            let cap = self.engines[0].e2_stable_verify_rows();
-            if let Ok(v) = std::env::var("DS41_E2_MAX_ROWS") {
-                if let Ok(n) = v.trim().parse::<usize>() {
-                    return n.min(cap);
-                }
-            }
-            cap
+            self.engines[0].e2_stable_verify_rows()
         } else {
             0
         }

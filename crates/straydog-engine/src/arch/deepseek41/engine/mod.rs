@@ -438,16 +438,21 @@ pub(super) struct E2GraphKey {
 pub(super) struct E2GraphCache {
     seen: HashMap<E2GraphKey, u8>,
     entries: HashMap<E2GraphKey, (u64, u64)>, // (phys_id, last_used)
+    free_ids: Vec<u64>,
     clock: u64,
     next_id: u64,
     max_entries: usize,
 }
+
+/// Maximum number of logical keys tracked in `seen` before unpromoted entries are pruned.
+const MAX_E2_SEEN: usize = 1024;
 
 impl E2GraphCache {
     pub(super) fn new(max_entries: usize) -> Self {
         Self {
             seen: HashMap::new(),
             entries: HashMap::new(),
+            free_ids: Vec::new(),
             clock: 0,
             next_id: 0,
             max_entries: max_entries.max(1),
@@ -460,13 +465,16 @@ impl E2GraphCache {
 
     /// Record a visit to `key`. Returns `(should_capture, existing_phys_id)`:
     /// - `(false, Some(id))`: already cached; caller should replay `phys_key(id)`.
-    /// - `(true, None)`: warmed (`seen >= 1`); caller should capture and commit via `allocate_and_insert`.
+    /// - `(true, None)`: warmed (`seen >= 1`); caller should capture and commit via `commit`.
     /// - `(false, None)`: cold (`seen == 0`); caller runs ungraphed once to warm allocations/state.
     pub(super) fn lookup(&mut self, key: &E2GraphKey) -> (bool, Option<u64>) {
         self.clock = self.clock.wrapping_add(1);
         if let Some((phys_id, last_used)) = self.entries.get_mut(key) {
             *last_used = self.clock;
             return (false, Some(*phys_id));
+        }
+        if !self.seen.contains_key(key) && self.seen.len() >= MAX_E2_SEEN {
+            self.seen.retain(|k, _| self.entries.contains_key(k));
         }
         let count = self.seen.entry(key.clone()).or_insert(0);
         if *count == 0 {
@@ -477,13 +485,17 @@ impl E2GraphCache {
         }
     }
 
-    /// Reserve a physical ID (reusing the LRU slot when full) without inserting yet; call
-    /// [`commit`](Self::commit) only after every shard succeeds `graph_end(phys_key, true)`.
-    pub(super) fn reserve_id(&mut self) -> (u64, Option<E2GraphKey>) {
+    /// Reserve a physical ID (reusing freed IDs first, then bumping up to `max_entries`, then
+    /// evicting the LRU entry immediately so a failed partial capture on shard 0 can never leave
+    /// a stale host mapping pointing at an overwritten GPU graph).
+    pub(super) fn reserve_id(&mut self) -> u64 {
+        if let Some(id) = self.free_ids.pop() {
+            return id;
+        }
         if (self.next_id as usize) < self.max_entries {
             let id = self.next_id;
             self.next_id += 1;
-            return (id, None);
+            return id;
         }
         let victim = self
             .entries
@@ -491,28 +503,35 @@ impl E2GraphCache {
             .min_by_key(|(_, (_, last_used))| *last_used)
             .map(|(k, &(id, _))| (k.clone(), id));
         if let Some((victim_key, id)) = victim {
-            (id, Some(victim_key))
+            self.entries.remove(&victim_key);
+            id
         } else {
-            (0, None)
+            0
         }
     }
 
-    pub(super) fn commit(&mut self, key: E2GraphKey, phys_id: u64, evicted: Option<E2GraphKey>) {
-        if let Some(ev) = evicted {
-            self.entries.remove(&ev);
+    /// Return a reserved physical ID back to the free list when capture fails before `commit`.
+    pub(super) fn recycle_id(&mut self, phys_id: u64) {
+        if !self.free_ids.contains(&phys_id) {
+            self.free_ids.push(phys_id);
         }
+    }
+
+    pub(super) fn commit(&mut self, key: E2GraphKey, phys_id: u64) {
         self.clock = self.clock.wrapping_add(1);
         self.entries.insert(key, (phys_id, self.clock));
     }
 
     pub(super) fn invalidate(&mut self, key: &E2GraphKey) {
-        self.entries.remove(key);
+        if let Some((id, _)) = self.entries.remove(key) {
+            self.recycle_id(id);
+        }
     }
 }
 
-/// Bounded number of E2 per-layer GPU graphs kept per shard (covers ~8 distinct batch shapes
-/// across all fixed layers with LRU replacement).
-pub(super) const MAX_E2_GRAPHS: usize = 320;
+/// Bounded number of E2 per-layer GPU graphs kept per shard (covers all 12 two-slot row shapes
+/// across all 40 layers with headroom and LRU replacement).
+pub(super) const MAX_E2_GRAPHS: usize = 512;
 
 /// Per-slot rewind record saved by [`Engine::forward_batch`] for [`Engine::commit_batch_slot`].
 pub(super) struct BatchSlotRewind {
@@ -1869,5 +1888,58 @@ mod tests {
                      "blk.2.attn_q_b.bias", "token_embd.weight"] {
             assert!(!divided(name), "{name}");
         }
+    }
+
+    #[test]
+    fn e2_graph_cache_lru_evicts_immediately_and_isolates_bit63() {
+        let mk = |layer: usize, slots: Vec<(usize, usize, bool)>| super::E2GraphKey {
+            layer,
+            segment: 0,
+            expand: true,
+            pre_previous: Some(0),
+            publish: true,
+            merged: true,
+            slots,
+        };
+        let mut cache = super::E2GraphCache::new(2);
+        let k0 = mk(1, vec![(0, 2, true), (1, 2, true)]);
+        let k1 = mk(1, vec![(0, 3, true), (1, 2, true)]);
+        let k2 = mk(1, vec![(0, 1, true), (1, 1, true), (2, 1, false), (3, 1, false)]);
+        assert_eq!(cache.lookup(&k0), (false, None));
+        assert_eq!(cache.lookup(&k0), (true, None));
+        let id0 = cache.reserve_id();
+        assert_eq!(super::E2GraphCache::phys_key(id0) >> 63, 1);
+        cache.commit(k0.clone(), id0);
+        assert_eq!(cache.lookup(&k0), (false, Some(id0)));
+
+        assert_eq!(cache.lookup(&k1), (false, None));
+        assert_eq!(cache.lookup(&k1), (true, None));
+        let id1 = cache.reserve_id();
+        assert_ne!(id0, id1);
+        cache.commit(k1.clone(), id1);
+
+        // Touch k0 so k1 becomes LRU victim.
+        assert_eq!(cache.lookup(&k0), (false, Some(id0)));
+
+        // Reserve for k2 immediately evicts k1 even before commit; recycling returns the ID cleanly.
+        assert_eq!(cache.lookup(&k2), (false, None));
+        assert_eq!(cache.lookup(&k2), (true, None));
+        let id2 = cache.reserve_id();
+        assert_eq!(id2, id1);
+        assert_eq!(cache.lookup(&k1), (true, None), "evicted victim must not stay mapped before commit");
+        // Simulate failed capture: recycle ID and verify it is immediately reused without leaking.
+        cache.recycle_id(id2);
+        let id2_retry = cache.reserve_id();
+        assert_eq!(id2_retry, id1);
+        cache.commit(k2.clone(), id2_retry);
+        assert_eq!(cache.lookup(&k2), (false, Some(id2_retry)));
+        assert_eq!(cache.lookup(&k0), (false, Some(id0)));
+
+        // Invalidate both entries and confirm both physical IDs are reclaimed without collapsing capacity.
+        cache.invalidate(&k0);
+        cache.invalidate(&k2);
+        let r0 = cache.reserve_id();
+        let r1 = cache.reserve_id();
+        assert_ne!(r0, r1, "invalidated IDs must both return to the free list");
     }
 }

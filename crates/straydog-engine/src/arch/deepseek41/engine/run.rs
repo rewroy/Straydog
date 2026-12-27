@@ -1683,32 +1683,33 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     self.e2_graphs.invalidate(&gkey);
                 }
             } else if should_capture {
-                let (phys_id, evicted) = self.e2_graphs.reserve_id();
+                let phys_id = self.e2_graphs.reserve_id();
                 let phys_key = E2GraphCache::phys_key(phys_id);
-                let mut capture_ok = true;
                 let mut cap_err: Option<String> = None;
                 for index in 0..devices {
-                    self.shards[index].gpu.graph_begin()?;
+                    if let Err(e) = self.shards[index].gpu.graph_begin() {
+                        cap_err = Some(e);
+                        break;
+                    }
                     let res = run_fixed_shard(&mut self.shards[index], index);
-                    let keep = res.is_ok();
-                    let end_res = self.shards[index].gpu.graph_end(phys_key, keep);
+                    let end_res = self.shards[index].gpu.graph_end(phys_key, res.is_ok());
                     if let Err(e) = res {
-                        capture_ok = false;
-                        cap_err.get_or_insert(e);
-                    } else if let Err(e) = end_res {
-                        capture_ok = false;
-                        cap_err.get_or_insert(e);
+                        cap_err = Some(e);
+                        break;
+                    }
+                    if let Err(e) = end_res {
+                        cap_err = Some(e);
+                        break;
                     }
                 }
                 if let Some(e) = cap_err {
+                    self.e2_graphs.recycle_id(phys_id);
                     return Err(e);
                 }
-                if capture_ok {
-                    self.e2_graphs.commit(gkey, phys_id, evicted);
-                    for index in 0..devices {
-                        if !self.shards[index].gpu.graph_run(phys_key)? {
-                            return Err("a recorded DS41 E2 graph went missing".into());
-                        }
+                self.e2_graphs.commit(gkey, phys_id);
+                for index in 0..devices {
+                    if !self.shards[index].gpu.graph_run(phys_key)? {
+                        return Err("a recorded DS41 E2 graph went missing".into());
                     }
                 }
             } else {
@@ -1756,6 +1757,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             self.shards[0].gpu.route_mailbox_clear()?;
         }
         if record {
+            // Segment 1 (hc_ffn + router_ops) depends only on `total_n`, not individual slot shapes.
             let fkey = E2GraphKey {
                 layer,
                 segment: 1,
@@ -1763,7 +1765,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 pre_previous: None,
                 publish,
                 merged: false,
-                slots: slot_sig,
+                slots: vec![(0, total_n, false)],
             };
             let run_ffn_shard = |shard: &mut Shard, index: usize| -> Result<()> {
                 let work = shard.work.clone();
@@ -1784,23 +1786,30 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     self.e2_graphs.invalidate(&fkey);
                 }
             } else if should_capture {
-                let (phys_id, evicted) = self.e2_graphs.reserve_id();
+                let phys_id = self.e2_graphs.reserve_id();
                 let phys_key = E2GraphCache::phys_key(phys_id);
                 let mut cap_err: Option<String> = None;
                 for index in 0..devices {
-                    self.shards[index].gpu.graph_begin()?;
+                    if let Err(e) = self.shards[index].gpu.graph_begin() {
+                        cap_err = Some(e);
+                        break;
+                    }
                     let res = run_ffn_shard(&mut self.shards[index], index);
                     let end_res = self.shards[index].gpu.graph_end(phys_key, res.is_ok());
                     if let Err(e) = res {
-                        cap_err.get_or_insert(e);
-                    } else if let Err(e) = end_res {
-                        cap_err.get_or_insert(e);
+                        cap_err = Some(e);
+                        break;
+                    }
+                    if let Err(e) = end_res {
+                        cap_err = Some(e);
+                        break;
                     }
                 }
                 if let Some(e) = cap_err {
+                    self.e2_graphs.recycle_id(phys_id);
                     return Err(e);
                 }
-                self.e2_graphs.commit(fkey, phys_id, evicted);
+                self.e2_graphs.commit(fkey, phys_id);
                 for index in 0..devices {
                     if !self.shards[index].gpu.graph_run(phys_key)? {
                         return Err("a recorded DS41 E2 ffn graph went missing".into());
