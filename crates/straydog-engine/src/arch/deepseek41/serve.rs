@@ -14,7 +14,7 @@ use serde_json::json;
 
 use super::drafter::{self, Drafter, Policy, Rings, SessionPolicy, MAX_SLOTS};
 use super::dspark::Dspark;
-use super::engine::{divided, forward_split, full_snapshot_bytes, pass_row_bytes, score_bytes, verify_split, work_fixed_bytes, Engine, Settings as EngineSettings, Snapshot,
+use super::engine::{divided, forward_split, full_snapshot_bytes, pass_row_bytes, score_bytes, verify_split, work_fixed_bytes, BatchSlotInput, Engine, Settings as EngineSettings, Snapshot,
                     ATTENTION_ROWS, DECODE_SCRATCH, EXPANSIONS, HALF_ROWS, OWN_ROWS, ROWS_LEAST, TAP_LAYERS, TAP_ROWS, VERIFY_ROWS};
 use super::Hparams;
 use crate::arch::checkpoints::{checkpoint_gib_env, CheckpointSlots};
@@ -274,6 +274,8 @@ pub struct Engines {
     last_shrink: Option<Instant>,
     /// Per-engine static geometry for position-based VRAM admission control.
     admission: Vec<EngineAdmissionMeta>,
+    /// Set if the startup E2 warm pass fails, disabling only E2 while preserving E1 S1 slots (P2-1).
+    e2_warm_failed: bool,
 }
 
 /// DSpark beside the engine that runs the layers it reads ([`TAP_LAYERS`]): the drafter, the policy
@@ -306,8 +308,8 @@ struct Drafting {
     rings: Vec<Option<Rings>>,
     /// Per S1 state slot: parked conversation-owned policy state (`skill`, `saved`, `paused`, `chosen`, `last`).
     slot_policies: Vec<SessionPolicy>,
-    /// Per S1 state slot: parked DSpark feature rings when that S1 slot is inactive.
-    slot_rings: Vec<Option<Rings>>,
+    /// Per S1 state slot: whether `draft()` produced non-empty DSpark tokens for the pending E2 round.
+    slot_drafted: Vec<bool>,
     /// Currently active S1 slot mirrored in `self.drafter` and `self.policy`.
     active_slot: usize,
     /// The drafter's file, kept mapped.
@@ -320,6 +322,22 @@ impl Drafting {
         self.drafter.forget_from(0);
         self.policy.reset();
         (self.deciding, self.drafted, self.pending_inject) = (false, false, 0);
+    }
+
+    /// Unified infallible S1 slot switch across `policy`, GPU-resident `drafter` rings, and `active_slot`.
+    fn switch_slot(&mut self, slot: usize) {
+        (self.deciding, self.drafted) = (false, false);
+        if slot == self.active_slot || slot >= self.slot_policies.len() {
+            return;
+        }
+        self.pending_inject = 0;
+        let prev = self.active_slot;
+        if prev < self.slot_policies.len() {
+            self.slot_policies[prev] = self.policy.save_session();
+        }
+        self.policy.load_session(&self.slot_policies[slot]);
+        self.drafter.select_slot(slot);
+        self.active_slot = slot;
     }
 }
 
@@ -342,6 +360,7 @@ impl served::Engines for Engines {
         // A forward pass that was preceded by a truncated draft does not verify it.
         if let Some(drafting) = self.drafting.as_mut() {
             drafting.drafted = false;
+            drafting.slot_drafted.fill(false);
         }
         // Flush deferred rows before a short pass overwrites the tap; a full-ring (>= TAP_ROWS)
         // pass overwrites every row of the ring anyway, so previous deferred rows are discarded.
@@ -648,6 +667,9 @@ impl served::Engines for Engines {
         }
         .min(draft.tokens.len());
         drafting.drafted = width > 0;
+        if let Some(flag) = drafting.slot_drafted.get_mut(drafting.active_slot) {
+            *flag = width > 0;
+        }
         if width == 0 {
             return Ok(None);
         }
@@ -814,21 +836,15 @@ impl served::Engines for Engines {
         }
         let current = self.engines.first().map_or(0, Engine::active_slot);
         if slot == current {
+            if let Some(drafting) = self.drafting.as_mut() {
+                if drafting.active_slot != slot {
+                    drafting.switch_slot(slot);
+                }
+            }
             return Ok(());
         }
         // Flush any deferred DSpark tap injection on the outgoing slot before switching (Design §4.2).
         self.flush_inject()?;
-        if let Some(drafting) = self.drafting.as_mut() {
-            let prev = drafting.active_slot;
-            if prev < drafting.slot_policies.len() {
-                drafting.slot_policies[prev] = drafting.policy.save_session();
-            }
-            if drafting.on && prev < drafting.slot_rings.len() {
-                let mut devices = self.engines[drafting.engine].beside()?;
-                drafting.slot_rings[prev] = Some(drafting.drafter.save_rings(&mut devices)?);
-            }
-            (drafting.deciding, drafting.drafted, drafting.pending_inject) = (false, false, 0);
-        }
         let mut switched = 0usize;
         for engine in &mut self.engines {
             if let Err(err) = engine.select_slot(slot) {
@@ -840,27 +856,7 @@ impl served::Engines for Engines {
             switched += 1;
         }
         if let Some(drafting) = self.drafting.as_mut() {
-            if drafting.on {
-                if let Some(Some(rings)) = drafting.slot_rings.get(slot) {
-                    let restore_res = (|| -> Result<(), String> {
-                        let mut devices = self.engines[drafting.engine].beside()?;
-                        drafting.drafter.restore_rings(&mut devices, rings)
-                    })();
-                    if let Err(err) = restore_res {
-                        for eng in &mut self.engines {
-                            let _ = eng.select_slot(current);
-                        }
-                        drafting.drafter.forget_from(0);
-                        return Err(format!("Straydog engine lost: DS41 drafter restore_rings({slot}) failed: {err}"));
-                    }
-                } else {
-                    drafting.drafter.forget_from(0);
-                }
-            }
-            if slot < drafting.slot_policies.len() {
-                drafting.policy.load_session(&drafting.slot_policies[slot]);
-            }
-            drafting.active_slot = slot;
+            drafting.switch_slot(slot);
         }
         Ok(())
     }
@@ -877,14 +873,15 @@ impl served::Engines for Engines {
         }
         self.hold_pending();
         if let Some(drafting) = self.drafting.as_mut() {
+            drafting.drafter.reset_slot(slot);
             if slot == drafting.active_slot {
                 drafting.forget();
             }
             if let Some(pol) = drafting.slot_policies.get_mut(slot) {
                 *pol = SessionPolicy::default();
             }
-            if let Some(rings) = drafting.slot_rings.get_mut(slot) {
-                *rings = None;
+            if let Some(flag) = drafting.slot_drafted.get_mut(slot) {
+                *flag = false;
             }
         }
     }
@@ -904,14 +901,15 @@ impl served::Engines for Engines {
         }
         self.hold_pending();
         if let Some(drafting) = self.drafting.as_mut() {
+            drafting.drafter.reset_slot(slot);
             if slot == drafting.active_slot {
                 drafting.forget();
             }
             if let Some(pol) = drafting.slot_policies.get_mut(slot) {
                 *pol = SessionPolicy::default();
             }
-            if let Some(rings) = drafting.slot_rings.get_mut(slot) {
-                *rings = None;
+            if let Some(flag) = drafting.slot_drafted.get_mut(slot) {
+                *flag = false;
             }
         }
         Ok(())
@@ -940,6 +938,103 @@ impl served::Engines for Engines {
         }
     }
 
+    fn supports_batch_decode(&self) -> bool {
+        self.batch_max_total_rows() >= 2
+    }
+
+    fn batch_max_total_rows(&self) -> usize {
+        if self.engines.len() == 1
+            && self.state_slots > 1
+            && !self.e2_warm_failed
+            && crate::arch::common::e2_batch_enabled()
+        {
+            self.engines[0].e2_stable_verify_rows()
+        } else {
+            0
+        }
+    }
+
+    fn forward_batch(
+        &mut self,
+        inputs: &[served::BatchForwardSlot<'_>],
+    ) -> Result<Vec<served::BatchForwardOutput>, String> {
+        if self.engines.len() != 1 {
+            return Err("layer-split DeepSeek-V4.1 does not support E2 batched decode".into());
+        }
+        self.flush_inject()?;
+        if let Some(drafting) = self.drafting.as_mut() {
+            (drafting.deciding, drafting.drafted) = (false, false);
+        }
+        for inp in inputs {
+            self.finish_checkpoints_below_for_slot(inp.slot, inp.tokens.len())?;
+        }
+        let mapped: Vec<BatchSlotInput<'_>> = inputs
+            .iter()
+            .map(|inp| BatchSlotInput { slot: inp.slot, tokens: inp.tokens })
+            .collect();
+        let outs = self.engines[0].forward_batch(&mapped)?;
+        if let Some(drafting) = self.drafting.as_mut() {
+            (drafting.deciding, drafting.drafted) = (false, false);
+        }
+        Ok(outs
+            .into_iter()
+            .map(|o| served::BatchForwardOutput {
+                slot: o.slot,
+                row_off: o.row_off,
+                rows: o.rows,
+                pos0: o.pos0,
+                read: served::BatchReadPayload::FullLogits(o.logits),
+            })
+            .collect())
+    }
+
+    fn read_batch_logits_slice(&mut self, _row_off: usize, _rows: usize) -> Result<Vec<f32>, String> {
+        Err("DeepSeek-V4.1 E2 forward_batch already returns full logits".into())
+    }
+
+    fn commit_batch_slot(
+        &mut self,
+        slot: usize,
+        row_off: usize,
+        rows_fed: usize,
+        pos0: usize,
+        path: &[usize],
+        accepted_tokens: &[u32],
+    ) -> Result<(), String> {
+        let keep = accepted_tokens.len();
+        if path.len() != keep || path.iter().enumerate().any(|(i, &node)| node != i) {
+            return Err(format!("DeepSeek-V4.1 E2 requires linear contiguous path, got {path:?}"));
+        }
+        self.engines[0].commit_batch_slot(slot, row_off, rows_fed, pos0, keep)?;
+        if let Some(drafting) = self.drafting.as_mut() {
+            if drafting.on {
+                drafting.switch_slot(slot);
+                let positions: Vec<i32> = (pos0..pos0 + keep).map(|p| p as i32).collect();
+                drafting.drafter.inject_from(&mut self.engines[drafting.engine].beside()?, row_off, &positions)?;
+                let was_drafted = drafting
+                    .slot_drafted
+                    .get_mut(slot)
+                    .map(std::mem::take)
+                    .unwrap_or(false)
+                    && rows_fed > 1;
+                if was_drafted {
+                    drafting.policy.verified_e2(keep.saturating_sub(1));
+                }
+            } else if let Some(flag) = drafting.slot_drafted.get_mut(slot) {
+                *flag = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_batch_slot(&mut self) {
+        if let Some(drafting) = self.drafting.as_mut() {
+            let target_slot = self.engines[drafting.engine].active_slot();
+            drafting.switch_slot(target_slot);
+            drafting.slot_drafted.fill(false);
+        }
+    }
+
     fn warm_all_slots(&mut self, prompt: &[u32]) -> Result<(), String> {
         if self.state_slots <= 1 || prompt.is_empty() {
             return Ok(());
@@ -963,6 +1058,29 @@ impl served::Engines for Engines {
                     }
                 }
                 self.release_slot(slot)?;
+            }
+            // Warm one 2-slot E2 batched pass BEFORE `lend_spare` and release both slots so
+            // no KV `state_regions` stay reclaimed during N=1 idle (P1-11, new P1-3).
+            // Isolate E2 warm failure to disabling E2 only, never downgrading E1 S1 slots (P2-1).
+            if self.supports_batch_decode() && self.state_slots >= 2 {
+                let e2_res: Result<(), String> = (|| {
+                    for slot in 0..2 {
+                        self.select_slot(slot)?;
+                        let _ = forward_split(&mut self.engines, &probe[..1])?;
+                    }
+                    let batch_probe = [
+                        BatchSlotInput { slot: 0, tokens: &probe[..1] },
+                        BatchSlotInput { slot: 1, tokens: &probe[..1] },
+                    ];
+                    let _ = self.engines[0].forward_batch(&batch_probe)?;
+                    Ok(())
+                })();
+                let _ = self.release_slot(1);
+                let _ = self.release_slot(0);
+                if let Err(err) = e2_res {
+                    eprintln!("WARN Straydog DS41: E2 batch warm-up failed ({err}); keeping E1 S1 slots and disabling E2");
+                    self.e2_warm_failed = true;
+                }
             }
             self.select_slot(0)?;
             Ok(())
@@ -1344,13 +1462,22 @@ impl Engines {
     /// reaching that far writes over ([`Engine::finish_snapshot_below`]), as after a reset. One whose
     /// copy fails is given up.
     fn finish_checkpoints_below(&mut self, tokens: usize) -> Result<(), String> {
+        let active_slot = self.engines.first().map_or(0, Engine::active_slot);
+        self.finish_checkpoints_below_for_slot(active_slot, tokens)
+    }
+
+    /// Slot-scoped [`Self::finish_checkpoints_below`]: finishes pending checkpoint rows only up
+    /// to `slot_position(s1_slot) + tokens + STATE_AHEAD` for checkpoints originating from `s1_slot`.
+    fn finish_checkpoints_below_for_slot(&mut self, s1_slot: usize, tokens: usize) -> Result<(), String> {
         for slot in 0..self.checkpoints.len() {
             let Some(snapshots) = self.checkpoints.get_mut(slot) else { continue };
-            if !snapshots.iter().any(Snapshot::pending) {
+            if !snapshots.iter().any(|s| s.pending() && s.slot_id() == s1_slot) {
                 continue;
             }
-            let copied = self.engines.iter_mut().zip(snapshots.iter_mut())
-                .try_for_each(|(engine, snapshot)| engine.finish_snapshot_below(snapshot, engine.position() + tokens));
+            let copied = self.engines.iter_mut().zip(snapshots.iter_mut()).try_for_each(|(engine, snapshot)| {
+                let reach = engine.slot_position(s1_slot) + tokens;
+                engine.finish_snapshot_below_for_slot(s1_slot, snapshot, reach)
+            });
             if let Err(error) = copied {
                 self.checkpoints.take(slot);
                 if let Some(drafting) = self.drafting.as_mut() {
@@ -1436,6 +1563,14 @@ impl Engines {
         Ok(())
     }
 
+    /// Tests only: make the next `count` logit-reading passes fail with `VOID_PASS`.
+    #[doc(hidden)]
+    pub fn void_next_passes(&mut self, count: usize) {
+        if let Some(last) = self.engines.last_mut() {
+            last.void_next_passes(count);
+        }
+    }
+
     /// Tests only: the pass `passes` passes from now that reads logits ends void ([`Engine::void_pass_in`]).
     #[doc(hidden)]
     pub fn void_pass_in(&mut self, passes: usize) {
@@ -1514,8 +1649,8 @@ fn open_dspark(root: &Path, id: bundle::Id, data_dir: &Path, target: &Pinned, gr
 
 /// DSpark onto its engine's devices (the engine's feature tap on, before its first pass), its
 /// VRAM held to what placement counted ([`drafter::footprint`]).
-fn load_dspark(draft: &Pinned, plan: &DsparkPlan, engine: &mut Engine<'static, Pinned>, target: &Pinned, vocabulary: usize)
-               -> Result<Drafter, String> {
+fn load_dspark(draft: &Pinned, plan: &DsparkPlan, engine: &mut Engine<'static, Pinned>, target: &Pinned, vocabulary: usize,
+               state_slots: usize) -> Result<Drafter, String> {
     let allocated = |engine: &Engine<'static, Pinned>| -> Result<Vec<u64>, String> {
         engine.gpus().map(|gpu| Ok(gpu.info()?["allocated_bytes"].as_u64().unwrap_or(0))).collect()
     };
@@ -1523,10 +1658,20 @@ fn load_dspark(draft: &Pinned, plan: &DsparkPlan, engine: &mut Engine<'static, P
     let before = allocated(engine)?;
     engine.charge(ledger::WORK);
     engine.enable_tap()?;
-    let drafter = Drafter::load(&mut engine.beside()?, draft, target, vocabulary, plan.resident, drafter::ranking_for(&draft.header))?;
+    let drafter = Drafter::load_with_slots(
+        &mut engine.beside()?,
+        draft,
+        target,
+        vocabulary,
+        plan.resident,
+        drafter::ranking_for(&draft.header),
+        state_slots,
+    )?;
     engine.charge(ledger::DRAFTER);
     let used: Vec<u64> = allocated(engine)?.iter().zip(&before).map(|(after, before)| after - before).collect();
-    let planned: Vec<u64> = (0..used.len()).map(|index| drafter::footprint(index, used.len(), vocabulary, plan.resident)).collect();
+    let planned: Vec<u64> = (0..used.len())
+        .map(|index| drafter::footprint_with_slots(index, used.len(), vocabulary, plan.resident, state_slots))
+        .collect();
     let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
     eprintln!("Straydog DSpark: {:?} experts a stage, {:?} MiB a GPU (planned {:?}), loaded in {:.1} s",
               plan.resident, used.iter().map(|&bytes| mib(bytes).round()).collect::<Vec<_>>(),
@@ -1791,9 +1936,17 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
         if fixed_n1 > vram {
             return Err(format!("DeepSeek-V4.1 layers {range:?} need more than {:.1} GiB of VRAM on GPU {devices:?}", vram as f64 / (1u64 << 30) as f64));
         }
-        group_fixed_no_state.push(fixed_base_no_state + dspark_cost);
+        // Account for DSpark's per-slot GPU ring sets (768 KiB/GPU/slot) inside `ring_per_slot` so
+        // `plan_ds41_parallel` matches `drafter::footprint_with_slots(..., N)` to the byte (P2-d).
+        let dspark_ring_per_slot = if dspark_cost > 0 {
+            drafter::footprint_with_slots(0, devices.len(), hp.vocabulary, [0, 0, 0], 2)
+                .saturating_sub(drafter::footprint_with_slots(0, devices.len(), hp.vocabulary, [0, 0, 0], 1))
+        } else {
+            0
+        };
+        group_fixed_no_state.push(fixed_base_no_state + dspark_cost.saturating_sub(dspark_ring_per_slot));
         group_static_lent.push(static_lent);
-        group_state_parts.push((ring_per_slot, lent_per_slot, staging, kv_per_tok));
+        group_state_parts.push((ring_per_slot + dspark_ring_per_slot, lent_per_slot, staging, kv_per_tok));
     }
     // Estimate N=1 in-VRAM experts and host tier so `plan_ds41_parallel` has exact planned host slots.
     let n1_own_slots: Vec<usize> = groups
@@ -1912,7 +2065,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
             }
             // DSpark beside its engine (its tensors verify as it takes them)
             let drafter = match (&dspark_files, &dspark_plan) {
-                (Some(draft), Some(plan)) => Some(load_dspark(draft, plan, &mut engines[plan.engine], files, hp.vocabulary)?),
+                (Some(draft), Some(plan)) => Some(load_dspark(draft, plan, &mut engines[plan.engine], files, hp.vocabulary, state_slots)?),
                 _ => None,
             };
             Ok::<_, String>(drafter)
@@ -1926,7 +2079,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
             drafter, policy: Policy::default(), engine: plan.engine, resident: plan.resident, on: true, deciding: false, drafted: false,
             pending_inject: 0, fixed_width: fixed_width(), rings: (0..checkpoint_slots()).map(|_| None).collect(),
             slot_policies: (0..state_slots).map(|_| SessionPolicy::default()).collect(),
-            slot_rings: (0..state_slots).map(|_| None).collect(),
+            slot_drafted: vec![false; state_slots],
             active_slot: 0,
             _files: files,
         }),
@@ -2009,6 +2162,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
             healthy_since: None,
             last_shrink: None,
             admission,
+            e2_warm_failed: false,
         },
         files, vocabulary: hp.vocabulary, layers, experts: hp.experts, context: settings.context, batch,
         end: vec![end], turn_start, root_end, card, placement, state_bytes,

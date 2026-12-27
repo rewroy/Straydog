@@ -257,6 +257,201 @@ pub(super) fn attention_ops(shard: &mut Shard, work: &Work, hp: &Hparams, plan: 
     shard.linear(&name(layer, "attn_output_b"), work.low.base(), n, target)
 }
 
+/// Per-slot descriptor for [`batch_attention_ops`].
+pub(super) struct BatchSlotAttention {
+    pub(super) slot: usize,
+    pub(super) row_off: usize,
+    pub(super) rows: usize,
+    /// `(ratio, tail, first_group)` when `layer` is a kv source for this slot.
+    pub(super) appended: Option<(usize, usize, usize)>,
+    /// Total compressed groups visible through the end of this slot's slice.
+    pub(super) groups: usize,
+    /// Save compressor rows into this slot's `pass_kv` / `pass_gate` (for rewind or `VOID_PASS` retry).
+    pub(super) saves: bool,
+}
+
+/// E2 batched attention across 2+ S1 slots packed into `work[0..total_n]`:
+/// 1. Shared projections (`q_a`, `kv`, optional `indexer.proj`, `attn_q_a_norm`, `attn_q_b`, optional `indexer.attn_q_b`)
+///    over all `total_n` rows.
+/// 2. Strict per-slot serial sequence (`arm(n_i)` -> KV `norm_rope` -> `compress_source` -> `index_select`/`index_candidates`
+///    -> `sparse_attention`) using explicit per-slot offsets for `kv`, `q`, `attended`, `index_q`, `index_w` (`scores` at base 0).
+/// 3. Shared output projections (`wo_a`, `wo_b`) over all `total_n` rows.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn batch_attention_ops(
+    shard: &mut Shard,
+    work: &Work,
+    hp: &Hparams,
+    layer: usize,
+    parts: usize,
+    total_n: usize,
+    active_slot: usize,
+    ring_rows: u64,
+    slots: &[BatchSlotAttention],
+    target: M,
+) -> Result<()> {
+    let (heads, dim, rope) = (hp.heads / parts, hp.head_dim, hp.rope_dims as u64);
+    let groups_out = hp.out_groups / parts;
+    let compressed_meta = hp.layers[layer].compressed;
+    let freqs = if compressed_meta.is_some() { shard.compressed_rope } else { shard.plain };
+    let scratch = shard.active_scratch();
+    let whole = |weight: &Dense, input: M, output: M| Linear {
+        weights: weight.buffer, kind: weight.kind, rows: weight.dims[1] as u64, cols: weight.dims[0] as u64, first_row: 0,
+        input: input as P, output,
+    };
+    let any_index_groups = compressed_meta.is_some_and(|c| c.index_source == layer)
+        && slots.iter().any(|s| s.groups > 0);
+
+    // 1. Shared projections across all `total_n` rows.
+    let (q_a, kv) = (shard.dense(&name(layer, "attn_q_a"))?, shard.dense(&name(layer, "attn_kv"))?);
+    let mut items = vec![whole(&q_a, work.x.base(), work.qr.base()), whole(&kv, work.x.base(), work.kv.base())];
+    if any_index_groups {
+        let proj = shard.dense(&name(layer, "indexer.proj"))?;
+        items.push(whole(&proj, work.x.base(), work.index_w.base()));
+    }
+    shard.gpu.linears(&items, total_n as u64, hp.width as u64, 0, &scratch)?;
+    shard.norm(&name(layer, "attn_q_a_norm"), work.qr.base(), total_n, hp.q_rank, hp.norm_eps)?;
+    shard.linear(&name(layer, "attn_q_b"), work.qr.base(), total_n, work.q.base())?;
+    if any_index_groups {
+        shard.linear(&name(layer, "indexer.attn_q_b"), work.qr.base(), total_n, work.index_q.base())?;
+    }
+
+    // 2. Per-slot serial state updates + attention (strict invariant: arm -> KV norm_rope -> compress -> index -> attention).
+    let kv_norm = shard.dense(&name(layer, "attn_kv_a_norm"))?;
+    let sinks = shard.dense(&name(layer, "attn_sinks"))?;
+    let scale = 1.0 / ((hp.index_dim as f32).sqrt() * (hp.index_heads as f32).sqrt());
+    let attn_scale = 1.0 / (dim as f32).sqrt();
+    for s in slots {
+        let off = s.row_off;
+        let n_i = s.rows;
+        let slot_work = work.view(off);
+        // Explicit per-slot offsets for buffers that `Work::view` keeps at base 0 (P0-1).
+        let slot_kv = work.kv.at(off * dim);
+        let slot_q = work.q.at(off * heads * dim);
+        let slot_attended = work.attended.at(off * heads * dim);
+        let slot_index_q = work.index_q.at(off * hp.index_heads * hp.index_dim);
+        let slot_index_w = work.index_w.at(off * hp.index_heads);
+
+        let slot_ring = if s.slot == active_slot {
+            shard.rings[&layer]
+        } else {
+            shard.inactive_slots[s.slot]
+                .as_ref()
+                .ok_or("DS41 E2 batch target S1 shard slot missing")?
+                .rings[&layer]
+        };
+        let slot_source_for = |shard: &Shard, src_layer: usize| -> Result<SourceRows> {
+            let map = if s.slot == active_slot {
+                &shard.sources
+            } else {
+                &shard.inactive_slots[s.slot]
+                    .as_ref()
+                    .ok_or("DS41 E2 batch target S1 shard slot missing")?
+                    .sources
+            };
+            map.get(&src_layer)
+                .copied()
+                .ok_or_else(|| format!("DS41 E2 missing kv source layer {src_layer} on slot {}", s.slot).into())
+        };
+
+        shard.gpu.attention_turns_arm(if rope > 0 { n_i as u64 } else { 0 })?;
+        shard.gpu.norm_rope(
+            slot_kv,
+            &kv_norm.buffer,
+            n_i as u64,
+            dim as u64,
+            hp.norm_eps,
+            Some((rope, &slot_work.positions, &freqs)),
+            Some(slot_work.ring_rows.base()),
+            slot_ring.base(),
+            ring_rows,
+        )?;
+
+        let mut compressed = None;
+        if let Some(c) = compressed_meta {
+            if let Some((ratio, tail, first_group)) = s.appended {
+                let src = slot_source_for(shard, layer)?;
+                compress_source(shard, &slot_work, src, hp, layer, n_i, freqs, ratio, tail, first_group, s.saves, None)?;
+            }
+            if c.index_source == layer && s.groups > 0 {
+                let keys = slot_source_for(shard, c.kv_source)?.keys;
+                let chosen = slot_work.chosen[&layer];
+                let rotation = (rope, &slot_work.positions, &freqs);
+                let two_level = hp.candidates.filter(|&(_, blocks, block)| s.groups > blocks * block);
+                let within = two_level
+                    .filter(|&(source, _, _)| source < layer)
+                    .map(|(_, blocks, block)| (slot_work.candidates.base().cast_const(), blocks as u64, block as u64));
+                shard.gpu.index_select(
+                    slot_index_q,
+                    state_tagged(&keys),
+                    slot_index_w,
+                    slot_work.visible[c.ratio].base(),
+                    n_i as u64,
+                    s.groups as u64,
+                    hp.index_heads as u64,
+                    hp.index_dim as u64,
+                    scale,
+                    rotation,
+                    work.scores.base(),
+                    hp.index_top_k as u64,
+                    chosen.base(),
+                    within,
+                )?;
+                if let Some((_, blocks, block)) = two_level.filter(|&(source, _, _)| source == layer) {
+                    shard.gpu.index_candidates(
+                        work.scores.base(),
+                        slot_work.visible[c.ratio].base(),
+                        n_i as u64,
+                        s.groups as u64,
+                        blocks as u64,
+                        block as u64,
+                        slot_work.candidates.base(),
+                        &scratch,
+                    )?;
+                }
+            }
+            if s.groups > 0 {
+                let rows = slot_source_for(shard, c.kv_source)?.rows;
+                compressed = Some((rows, s.groups, slot_work.chosen[&c.index_source]));
+            }
+        }
+
+        shard.gpu.sparse_attention(
+            slot_q,
+            slot_ring.base(),
+            ring_rows,
+            slot_work.positions.base(),
+            hp.window as u64,
+            compressed.map(|(rows, groups, _)| (state_tagged(&rows) as P, groups as u64)),
+            compressed.map(|(_, _, chosen)| (chosen.base() as P, hp.index_top_k as u64)),
+            sinks.buffer.base(),
+            n_i as u64,
+            heads as u64,
+            dim as u64,
+            attn_scale,
+            Some((rope, &freqs)),
+            Some(&scratch),
+            slot_attended,
+        )?;
+    }
+
+    // 3. Shared output projections across all `total_n` rows.
+    let wo_a = shard.dense(&name(layer, "attn_output_a"))?;
+    let group_width = hp.heads * dim / hp.out_groups;
+    let projections: Vec<Linear> = (0..groups_out)
+        .map(|g| Linear {
+            weights: wo_a.buffer,
+            kind: wo_a.kind,
+            rows: hp.out_rank as u64,
+            cols: wo_a.dims[0] as u64,
+            first_row: (g * hp.out_rank) as u64,
+            input: work.attended.at(g * group_width) as P,
+            output: work.low.at(g * hp.out_rank),
+        })
+        .collect();
+    shard.gpu.linears(&projections, total_n as u64, (heads * dim) as u64, (groups_out * hp.out_rank) as u64, &scratch)?;
+    shard.linear(&name(layer, "attn_output_b"), work.low.base(), total_n, target)
+}
+
 /// With a feature tap (a drafter beside the engine), a tapped layer's input after its hyper-connections
 /// (Engram applied, before attention) into the tap: the mean of each row's hc copies, for the
 /// pass's last [`TAP_ROWS`] rows (`n` rows; this batch's `rows` from row `first`). Only the tap
@@ -310,6 +505,13 @@ pub(super) fn router_ops(shard: &mut Shard, work: &Work, hp: &Hparams, layer: us
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compress(shard: &mut Shard, work: &Work, hp: &Hparams, layer: usize, n: usize, freqs: Buffer, ratio: usize, tail: usize,
             first_group: usize, save: bool, capture: Option<usize>) -> Result<(usize, usize)> {
+    let source = shard.sources[&layer];
+    compress_source(shard, work, source, hp, layer, n, freqs, ratio, tail, first_group, save, capture)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compress_source(shard: &mut Shard, work: &Work, source: SourceRows, hp: &Hparams, layer: usize, n: usize, freqs: Buffer, ratio: usize,
+            tail: usize, first_group: usize, save: bool, capture: Option<usize>) -> Result<(usize, usize)> {
     let dim = hp.head_dim;
     // rows 1..=n take this pass; row 0 the waiting one, when there is one
     // kv and gate read the same rows of x. One linears call rounds those rows to FP16 once.
@@ -324,10 +526,9 @@ pub(super) fn compress(shard: &mut Shard, work: &Work, hp: &Hparams, layer: usiz
     } else {
         shard.linear(&name(layer, "attn_compressor_kv"), work.x.base(), n, work.pool_kv.at(dim))?;
     }
-    let (rows, keys, tail_kv, tail_gate, pass_kv, pass_gate, mark_kv, mark_gate) = {
-        let source = &shard.sources[&layer];
-        (source.rows, source.keys, source.tail_kv, source.tail_gate, source.pass_kv, source.pass_gate, source.mark_kv, source.mark_gate)
-    };
+    let (rows, keys, tail_kv, tail_gate, pass_kv, pass_gate, mark_kv, mark_gate) = (
+        source.rows, source.keys, source.tail_kv, source.tail_gate, source.pass_kv, source.pass_gate, source.mark_kv, source.mark_gate,
+    );
     if tail > 0 {
         shard.gpu.gather(tail_kv.base(), 1, work.all_rows.base(), 1, dim as u64, work.pool_kv.base())?;
         shard.gpu.gather(tail_gate.base(), 1, work.all_rows.base(), 1, dim as u64, work.pool_gate.base())?;

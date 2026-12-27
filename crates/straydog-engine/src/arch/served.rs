@@ -2623,9 +2623,16 @@ impl SessionTask {
     }
 
     fn finalize_decoded<E: Engines>(&mut self, session: &mut Session<E>, decoded: Decoded) {
-        session.marks.extend(&decoded.marked);
-        let surplus = session.marks.len().saturating_sub(MARKS);
-        session.marks.drain(..surplus);
+        let slot_marks = if self.slot == session.active_slot {
+            &mut session.marks
+        } else if let Some(st) = session.slots.get_mut(self.slot) {
+            &mut st.marks
+        } else {
+            &mut session.marks
+        };
+        slot_marks.extend(&decoded.marked);
+        let surplus = slot_marks.len().saturating_sub(MARKS);
+        slot_marks.drain(..surplus);
         if let Some(prefill) = self.prefill.take() {
             let emitted = decoded.emitted;
             let steps = emitted.saturating_sub(1);
@@ -2809,9 +2816,8 @@ impl<E: Engines> Session<E> {
         // Canonical ascending slot order keeps E2 Graph keys compact and deterministic.
         live.sort_by_key(|&(_, slot, _)| slot);
 
-        // Step 2: Per-slot drafting (supports DFlash2 tree, LONG_MATCH lookup, constrained linear, or plain)
-        // with per-slot error isolation (P1-1).
-        let per_slot_cap = (cap_total / live.len()).max(1);
+        // Step 2: Per-slot drafting (supports DFlash2 tree, linear engine draft, LONG_MATCH / ngram
+        // lookup, constrained linear, or plain) with fair leftover row distribution and per-slot error isolation.
         let slot_ctx = self.slot_context();
         struct PreparedBatchSlot {
             entry_idx: usize,
@@ -2823,11 +2829,16 @@ impl<E: Engines> Session<E> {
             top_k: Option<(usize, Option<f64>)>,
         }
         let mut prepared: Vec<PreparedBatchSlot> = Vec::with_capacity(live.len());
-        for (i, slot, mut state) in live {
+        let mut budget_left = cap_total;
+        let total_live = live.len();
+        for (pos_idx, (i, slot, mut state)) in live.into_iter().enumerate() {
+            let rem_slots = total_live - pos_idx;
+            let max_for_this = budget_left.saturating_sub(rem_slots.saturating_sub(1)).max(1);
+            let fair_cap = budget_left.div_ceil(rem_slots).min(max_for_this).max(1);
             let held_len = self.held_slot(slot).len();
             let room = slot_ctx.saturating_sub(held_len);
             let rem_out = state.max_new.saturating_sub(state.done.emitted);
-            let slot_cap = per_slot_cap.min(room).min(rem_out.saturating_add(1)).max(1);
+            let slot_cap = fair_cap.min(room).min(rem_out.saturating_add(1)).max(1);
             let constraint_ref = entries[i].constraint.as_deref();
             let takes_drafts = constraint_ref.is_none_or(Constraint::takes_drafts);
             let mut tree: Option<DraftTree> = None;
@@ -2855,44 +2866,70 @@ impl<E: Engines> Session<E> {
                 } else {
                     if let Err(err) = self.switch_slot(slot) {
                         slot_prep_err = Some(err);
-                    } else if constraint_ref.is_none() {
-                        match self.engines.draft_tree(state.next, slot_cap, slot_cap - 1, &state.sampling) {
-                            Ok(Some(t)) if t.tokens.len() >= 2 => {
-                                if t.tokens.iter().any(|&tok| tok as usize >= self.vocabulary) {
-                                    slot_prep_err = Some("Straydog engine drafted a tree token out of range".into());
-                                } else {
-                                    tree = Some(t);
-                                    engine_draft = true;
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                slot_prep_err = Some(err);
-                            }
-                        }
-                        entries[i].task.decode.add_draft_stats(self.engines.take_draft_stats());
                     } else {
-                        match self.engines.draft(state.next, slot_cap - 1, None) {
-                            Ok(Some(mut prop)) => {
-                                prop.tokens.truncate((slot_cap - 1).min(rem_out));
-                                if let Some(held) = constraint_ref {
-                                    prop.tokens.truncate(held.allowed_prefix(&prop.tokens));
-                                }
-                                if !prop.tokens.is_empty() {
-                                    if prop.tokens.iter().any(|&tok| tok as usize >= self.vocabulary) {
-                                        slot_prep_err = Some("Straydog engine drafted a token out of range".into());
+                        let mut tried_linear = false;
+                        if constraint_ref.is_none() {
+                            match self.engines.draft_tree(state.next, slot_cap, slot_cap - 1, &state.sampling) {
+                                Ok(Some(t)) if t.tokens.len() >= 2 => {
+                                    if t.tokens.iter().any(|&tok| tok as usize >= self.vocabulary) {
+                                        slot_prep_err = Some("Straydog engine drafted a tree token out of range".into());
                                     } else {
-                                        tree = Some(linear_draft_tree(state.next, &prop.tokens));
+                                        tree = Some(t);
                                         engine_draft = true;
                                     }
                                 }
+                                Ok(_) => {
+                                    tried_linear = true;
+                                }
+                                Err(err) => {
+                                    slot_prep_err = Some(err);
+                                }
                             }
-                            Ok(None) => {}
-                            Err(err) => {
-                                slot_prep_err = Some(err);
-                            }
+                            entries[i].task.decode.add_draft_stats(self.engines.take_draft_stats());
+                        } else {
+                            tried_linear = true;
                         }
-                        entries[i].task.decode.add_draft_stats(self.engines.take_draft_stats());
+                        if tried_linear && slot_prep_err.is_none() {
+                            match self.engines.draft(state.next, slot_cap - 1, None) {
+                                Ok(Some(mut prop)) => {
+                                    prop.tokens.truncate((slot_cap - 1).min(rem_out));
+                                    if let Some(held) = constraint_ref {
+                                        prop.tokens.truncate(held.allowed_prefix(&prop.tokens));
+                                    }
+                                    if !prop.tokens.is_empty() {
+                                        if prop.tokens.iter().any(|&tok| tok as usize >= self.vocabulary) {
+                                            slot_prep_err = Some("Straydog engine drafted a token out of range".into());
+                                        } else {
+                                            tree = Some(linear_draft_tree(state.next, &prop.tokens));
+                                            engine_draft = true;
+                                        }
+                                    }
+                                }
+                                Ok(None) => {
+                                    // Match E1 fallback (`served.rs:1544`): call `policy.width(matched)` at most once.
+                                    if matched > 0 {
+                                        let width = lookup
+                                            .unwrap_or_else(|| state.policy.width(matched))
+                                            .min(proposal.len())
+                                            .min(slot_cap - 1)
+                                            .min(rem_out);
+                                        if width > 0 {
+                                            let mut drafts = proposal[..width].to_vec();
+                                            if let Some(held) = constraint_ref {
+                                                drafts.truncate(held.allowed_prefix(&drafts));
+                                            }
+                                            if !drafts.is_empty() {
+                                                tree = Some(linear_draft_tree(state.next, &drafts));
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    slot_prep_err = Some(err);
+                                }
+                            }
+                            entries[i].task.decode.add_draft_stats(self.engines.take_draft_stats());
+                        }
                     }
                 }
             }
@@ -2902,6 +2939,8 @@ impl<E: Engines> Session<E> {
                 outcomes[i] = BatchTaskOutcome::Failed(err);
                 continue;
             }
+            let used_rows = tree.as_ref().map_or(1, |t| t.tokens.len());
+            budget_left = budget_left.saturating_sub(used_rows);
             let top_k = if constraint_ref.is_some() {
                 None
             } else if !state.sampling.needs_logits() {
@@ -2934,6 +2973,8 @@ impl<E: Engines> Session<E> {
         }
 
         // Step 3: Execute ONE shared batched forward pass across all prepared slots.
+        let (hits_before, host_before, drive_before) = self.engines.counts();
+        let cpu_before = self.engines.cpu_routes();
         let batch_inputs: Vec<BatchForwardSlot<'_>> = prepared
             .iter()
             .map(|p| match &p.tree {
@@ -2952,6 +2993,14 @@ impl<E: Engines> Session<E> {
             })
             .collect();
         let batch_outputs = match self.engines.forward_batch(&batch_inputs) {
+            Ok(out) if out.is_empty() => {
+                // Clean capacity fallback to E1 before any GPU state mutation (keep `next_emitted = true`).
+                for p in prepared {
+                    entries[p.entry_idx].task.stage = TaskStage::Decode(p.state);
+                }
+                self.engines.sync_batch_slot();
+                return Ok(outcomes);
+            }
             Ok(out) => out,
             Err(err) => {
                 // Reset ONLY participating slots (never uninvolved Kept slots, P0-3).
@@ -2972,6 +3021,7 @@ impl<E: Engines> Session<E> {
         let vocabulary = self.vocabulary;
         let active_slot_now = self.active_slot;
         let mut participated: Vec<usize> = Vec::with_capacity(prepared.len());
+        let mut mark_candidates: Vec<(usize, usize)> = Vec::new();
         let mut to_finalize: Vec<(usize, Decoded)> = Vec::new();
         for (mut p, out) in prepared.into_iter().zip(batch_outputs) {
             let entry = &mut entries[p.entry_idx];
@@ -3136,12 +3186,16 @@ impl<E: Engines> Session<E> {
                 continue;
             }
             entry.task.decode.add_draft_stats(self.engines.take_draft_stats());
-            // Update Session's own history for this slot cleanly (P0-3).
-            if p.slot == active_slot_now {
+            // Update Session's own history for this slot cleanly (active_slot_now never changes inside Step 4).
+            let slot_hist_len = if p.slot == active_slot_now {
                 self.history.extend_from_slice(&committed);
+                self.history.len()
             } else if let Some(st) = self.slots.get_mut(p.slot) {
                 st.history.extend_from_slice(&committed);
-            }
+                st.history.len()
+            } else {
+                0
+            };
             p.state.done.accepted += kept;
             if p.engine_draft {
                 p.state.done.engine_accepted += kept;
@@ -3157,6 +3211,9 @@ impl<E: Engines> Session<E> {
                 to_finalize.push((p.entry_idx, p.state.into_decoded()));
                 outcomes[p.entry_idx] = BatchTaskOutcome::Done;
             } else {
+                if slot_hist_len >= p.state.mark_at {
+                    mark_candidates.push((p.entry_idx, p.slot));
+                }
                 p.state.next = next_tok;
                 p.state.next_emitted = false;
                 entry.task.stage = TaskStage::Decode(p.state);
@@ -3164,11 +3221,39 @@ impl<E: Engines> Session<E> {
             }
         }
 
-        // Step 5: Attribute full round wall-clock seconds (draft + forward + verify + commit + ingest, P1-6),
-        // finalize completed tasks, sync 3-layer active_slot (`Session`, `Engine`, `DFlash`), and clear shared profile.
+        // Step 4b: Take periodic marks AFTER all slots committed and updated histories (never switches
+        // slots mid-Step-4 so `batch_rewinds` and `active_slot_now` stay 100% invariant).
+        for (entry_idx, slot) in mark_candidates {
+            if let TaskStage::Decode(ref mut st) = entries[entry_idx].task.stage {
+                let res = self.switch_slot(slot).and_then(|()| {
+                    let history = &self.history;
+                    mark(&mut self.engines, history, &mut st.mark_at, &mut st.done)
+                });
+                if let Err(err) = res {
+                    self.reset_slot(slot);
+                    entries[entry_idx].task.stage = TaskStage::Done;
+                    outcomes[entry_idx] = BatchTaskOutcome::Failed(err);
+                }
+            }
+        }
+
+        // Step 5: Attribute full round wall-clock seconds and expert counts (P2-2),
+        // finalize completed tasks, sync 3-layer active_slot (`Session`, `Engine`, `Drafter`), and clear shared profile.
+        let (hits_after, host_after, drive_after) = self.engines.counts();
+        let cpu_after = self.engines.cpu_routes();
         let round_secs = round_started.elapsed().as_secs_f64();
-        for idx in participated {
+        let n_part = participated.len().max(1) as u64;
+        let d_hits = hits_after.saturating_sub(hits_before);
+        let d_host = host_after.saturating_sub(host_before);
+        let d_drive = drive_after.saturating_sub(drive_before);
+        let d_cpu = cpu_after.saturating_sub(cpu_before);
+        for (k, &idx) in participated.iter().enumerate() {
+            let k = k as u64;
             entries[idx].task.decode.decode_seconds += round_secs;
+            entries[idx].task.decode.vram_hits += d_hits / n_part + u64::from(k < d_hits % n_part);
+            entries[idx].task.decode.host_hits += d_host / n_part + u64::from(k < d_host % n_part);
+            entries[idx].task.decode.drive_reads += d_drive / n_part + u64::from(k < d_drive % n_part);
+            entries[idx].task.decode.cpu_routes += d_cpu / n_part + u64::from(k < d_cpu % n_part);
         }
         for (idx, decoded) in to_finalize {
             entries[idx].task.finalize_decoded(self, decoded);
@@ -5425,5 +5510,189 @@ mod tests {
         // Slot 1 completes cleanly via E1 with exact expected tokens!
         let _ = a1.step(&mut sess2, StepBudget::Unlimited, &|| false, &mut |_, _| {}, &mut |t| ao1.push(t), None).unwrap();
         assert_eq!(ao1, vec![6, 7, 8, 9], "slot 1 must finish cleanly after peer failure");
+    }
+
+    #[test]
+    fn e2_batch_linear_drafter_capacity_fallback_and_slot_mark_isolation() {
+        struct LinearBatchToy {
+            slots: Vec<Toy>,
+            active: usize,
+            capacity_fallback_once: bool,
+            linear_draft_calls: usize,
+            batch_calls: usize,
+        }
+        impl Engines for LinearBatchToy {
+            fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+                self.slots[self.active].held.extend_from_slice(tokens);
+                let vocab = self.slots[self.active].vocabulary;
+                let last = *tokens.last().unwrap_or(&0);
+                let next = (last + 1) % vocab as u32;
+                let mut row = vec![-10.0f32; vocab];
+                row[next as usize] = 10.0;
+                Ok(row)
+            }
+            fn reset(&mut self) {
+                self.slots[self.active].reset();
+            }
+            fn counts(&self) -> (u64, u64, u64) { (0, 0, 0) }
+            fn contents(&self) -> Contents { (Vec::new(), Vec::new()) }
+            fn warm(&mut self, _: &[(usize, usize)], _: &[(usize, usize)]) -> Result<(usize, usize, usize), String> { Ok((0, 0, 0)) }
+            fn poll(&mut self) -> Result<usize, String> { Ok(0) }
+            fn devices_per_expert(&self) -> usize { 1 }
+            fn gpus(&self) -> Vec<&Backend> { Vec::new() }
+            fn settle(&mut self) -> Result<(), String> { Ok(()) }
+            fn total_slots(&self) -> usize {
+                self.slots.len()
+            }
+            fn slot_layout(&self) -> SlotLayout {
+                SlotLayout::PerSlotLent
+            }
+            fn select_slot(&mut self, slot: usize) -> Result<(), String> {
+                self.active = slot;
+                Ok(())
+            }
+            fn reset_slot(&mut self, slot: usize) {
+                self.slots[slot].reset();
+            }
+            fn verify_rows(&self) -> usize {
+                6
+            }
+            fn draft(&mut self, anchor: u32, max: usize, _draw: Option<Draw>) -> Result<Option<Proposal>, String> {
+                self.linear_draft_calls += 1;
+                if self.active == 0 && max >= 2 {
+                    // Slot 0 drafts 2 linear tokens (next = anchor + 1, anchor + 2) matching Toy's rule.
+                    let d1 = (anchor + 1) % self.slots[0].vocabulary as u32;
+                    let d2 = (anchor + 2) % self.slots[0].vocabulary as u32;
+                    Ok(Some(Proposal { tokens: vec![d1, d2], probabilities: Vec::new() }))
+                } else {
+                    // Slot 1 returns None -> plain 1-row (tests mixed 1-row + multi-row batching!).
+                    Ok(None)
+                }
+            }
+            fn mark(&mut self, back_to: Option<usize>) -> Result<bool, String> {
+                self.slots[self.active].mark(back_to)
+            }
+            fn supports_batch_decode(&self) -> bool {
+                true
+            }
+            fn batch_max_total_rows(&self) -> usize {
+                6
+            }
+            fn forward_batch(&mut self, inputs: &[BatchForwardSlot<'_>]) -> Result<Vec<BatchForwardOutput>, String> {
+                self.batch_calls += 1;
+                if std::mem::take(&mut self.capacity_fallback_once) {
+                    return Ok(Vec::new());
+                }
+                let mut out = Vec::with_capacity(inputs.len());
+                let mut row_off = 0usize;
+                for inp in inputs {
+                    let pos0 = self.slots[inp.slot].held.len();
+                    let vocab = self.slots[inp.slot].vocabulary;
+                    let mut full = Vec::with_capacity(inp.tokens.len() * vocab);
+                    for &tok in inp.tokens {
+                        let next = (tok + 1) % vocab as u32;
+                        let mut row = vec![-10.0f32; vocab];
+                        row[next as usize] = 10.0;
+                        full.extend_from_slice(&row);
+                    }
+                    out.push(BatchForwardOutput {
+                        slot: inp.slot,
+                        row_off,
+                        rows: inp.tokens.len(),
+                        pos0,
+                        read: BatchReadPayload::FullLogits(full),
+                    });
+                    row_off += inp.tokens.len();
+                }
+                Ok(out)
+            }
+            fn commit_batch_slot(&mut self, slot: usize, _row_off: usize, _rows_fed: usize, pos0: usize, path: &[usize], accepted: &[u32]) -> Result<(), String> {
+                assert_eq!(path.len(), accepted.len());
+                assert!(path.iter().enumerate().all(|(i, &n)| n == i));
+                assert_eq!(self.slots[slot].held.len(), pos0);
+                self.slots[slot].held.extend_from_slice(accepted);
+                Ok(())
+            }
+        }
+
+        let files: &'static Pinned = Box::leak(Box::new(Pinned::empty_for_tests()));
+        let mut sess = Session::new(Placed {
+            engines: LinearBatchToy {
+                slots: vec![
+                    Toy { vocabulary: 32, rows: 6, keeps_marks: true, ..Toy::default() },
+                    Toy { vocabulary: 32, rows: 6, keeps_marks: true, ..Toy::default() },
+                ],
+                active: 0,
+                capacity_fallback_once: true,
+                linear_draft_calls: 0,
+                batch_calls: 0,
+            },
+            files,
+            vocabulary: 32,
+            layers: 1,
+            experts: 1,
+            context: 1024,
+            batch: 64,
+            end: Vec::new(),
+            turn_start: None,
+            root_end: Vec::new(),
+            card: Sampling::GREEDY,
+            placement: Value::Null,
+            state_bytes: 0,
+            load_seconds: Vec::new(),
+        });
+
+        let mut t0 = sess.start_task_on_slot(0, &[1, 2], 7, &Sampling::GREEDY, 1, &mut |_, _| {}).unwrap();
+        let mut t1 = sess.start_task_on_slot(1, &[10, 11], 5, &Sampling::GREEDY, 2, &mut |_, _| {}).unwrap();
+        let mut o0 = Vec::new();
+        let mut o1 = Vec::new();
+        let _ = t0.step(&mut sess, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |t| o0.push(t), None).unwrap();
+        let _ = t1.step(&mut sess, StepBudget::Slice { prefill_passes: 1, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |t| o1.push(t), None).unwrap();
+
+        // Round 1 triggers `forward_batch() -> Ok(Vec::new())` capacity fallback: must NOT reset either slot
+        // and must preserve `next_emitted = true` so subsequent rounds emit ZERO duplicate tokens!
+        let mut entries = [
+            BatchDecodeEntry { task: &mut t0, cancelled: &|| false, emit: &mut |t| o0.push(t), constraint: None },
+            BatchDecodeEntry { task: &mut t1, cancelled: &|| false, emit: &mut |t| o1.push(t), constraint: None },
+        ];
+        let outcomes = sess.step_batch_decode_round(&mut entries).unwrap();
+        assert_eq!(outcomes, vec![BatchTaskOutcome::Continue, BatchTaskOutcome::Continue]);
+        assert_eq!(o0, vec![3], "slot 0 emitted initial token once before capacity fallback");
+        assert_eq!(o1, vec![12], "slot 1 emitted initial token once before capacity fallback");
+
+        // Subsequent E2 rounds execute linear drafts on slot 0 (3 rows) + plain on slot 1 (1 row).
+        for _ in 0..8 {
+            if t0.phase().is_none() || t1.phase().is_none() {
+                break;
+            }
+            let mut entries = [
+                BatchDecodeEntry { task: &mut t0, cancelled: &|| false, emit: &mut |t| o0.push(t), constraint: None },
+                BatchDecodeEntry { task: &mut t1, cancelled: &|| false, emit: &mut |t| o1.push(t), constraint: None },
+            ];
+            let outcomes = sess.step_batch_decode_round(&mut entries).unwrap();
+            assert!(!outcomes.iter().any(|o| matches!(o, BatchTaskOutcome::Failed(_))));
+        }
+        // Finish whichever task remained via E1.
+        if t0.phase().is_some() {
+            let _ = t0.step(&mut sess, StepBudget::Unlimited, &|| false, &mut |_, _| {}, &mut |t| o0.push(t), None).unwrap();
+        }
+        if t1.phase().is_some() {
+            let _ = t1.step(&mut sess, StepBudget::Unlimited, &|| false, &mut |_, _| {}, &mut |t| o1.push(t), None).unwrap();
+        }
+        assert!(sess.engines.linear_draft_calls >= 2, "E2 must invoke linear draft() when draft_tree() returns None");
+        assert_eq!(o0, vec![3, 4, 5, 6, 7, 8, 9], "slot 0 exact sequence across capacity fallback + linear E2");
+        assert_eq!(o1, vec![12, 13, 14, 15, 16], "slot 1 exact sequence with zero duplicates");
+
+        // Verify `finalize_decoded` isolates `marks` into the task's own slot, never polluting `active_slot`.
+        sess.switch_slot(1).unwrap();
+        sess.marks.clear();
+        sess.slots[0].marks.clear();
+        let mut done_dummy = Decoded::default();
+        done_dummy.marked.push(512);
+        let mut finished_slot0 = sess.start_task_on_slot(0, &[1, 2], 1, &Sampling::GREEDY, 3, &mut |_, _| {}).unwrap();
+        sess.switch_slot(1).unwrap(); // make slot 1 active while finalizing slot 0
+        finished_slot0.finalize_decoded(&mut sess, done_dummy);
+        assert!(sess.marks.is_empty(), "active slot 1 marks must not be polluted by slot 0 finalize_decoded");
+        assert_eq!(sess.slots[0].marks, vec![512], "slot 0 marks must land in slot 0's own mark vec");
     }
 }

@@ -170,6 +170,8 @@ struct Stage {
     /// This device's rows of the shared expert as a slot (Q8_0).
     shared: Buffer,
     ring: Buffer,
+    /// Inactive S1 slots' GPU ring buffers (`slot_rings[active_slot]` is always `None`).
+    slot_rings: Vec<Option<Buffer>>,
 }
 
 /// An expert's (this device's rows of it) slot: its bytes and its matrices' offsets.
@@ -254,8 +256,14 @@ pub struct Drafter {
     /// 64-bit seed), read on the device, so that the head's graph follows it.
     sample: Buffer,
     vocabulary: usize,
-    /// The positions the rings hold.
+    /// Currently active S1 slot index (`0..state_slots`).
+    active_slot: usize,
+    /// Number of S1 slots allocated with resident GPU rings.
+    state_slots: usize,
+    /// The positions the active slot's rings hold.
     held: History,
+    /// Parked `History` for inactive S1 slots (`slot_held[active_slot]` is always `None`).
+    slot_held: Vec<Option<History>>,
     /// The graph keys whose parts have run once (the next time records them).
     ran: HashSet<u64>,
     /// The target's token embedding rows, decoded on the host.
@@ -435,6 +443,7 @@ impl Part {
                 table,
                 shared,
                 ring: gpu.buffer((RING * HEAD_DIM * 4) as u64)?,
+                slot_rings: Vec::new(),
             });
         }
         let frequencies: Vec<f32> = (0..ROPE / 2).map(|i| 10000f32.powf(-(2.0 * i as f32) / ROPE as f32)).collect();
@@ -587,18 +596,24 @@ pub fn splits(devices: usize) -> bool {
 /// the runtime's own memory are the placement's reserve. Placement counts this before it sizes
 /// the expert store; a test holds it to what a load allocates.
 pub fn footprint(index: usize, devices: usize, vocabulary: usize, resident: [usize; 3]) -> u64 {
+    footprint_with_slots(index, devices, vocabulary, resident, 1)
+}
+
+/// [`footprint`] including extra resident GPU rings for `state_slots` S1 slots (768 KiB/GPU per extra slot).
+pub fn footprint_with_slots(index: usize, devices: usize, vocabulary: usize, resident: [usize; 3], state_slots: usize) -> u64 {
     let bytes = |kind: u32, rows: usize, cols: usize| formats::matrix_bytes(kind, rows, cols).expect("DSpark's types") as u64;
     let floats = |count: usize| 4 * count as u64;
     let (heads, groups, ffn, s) = (HEADS / devices, GROUPS / devices, FFN / devices, MAX_SLOTS);
     let head_rows = vocabulary / devices;
     let slot = 2 * bytes(39, ffn, WIDTH) + bytes(39, WIDTH, ffn);
     let shared = 2 * bytes(8, ffn, WIDTH) + bytes(8, WIDTH, ffn);
+    let ring_slots = state_slots.max(1) as u64;
     let mut total = 0;
     for kept in resident {
         total += bytes(8, Q_RANK, WIDTH) + bytes(8, heads * HEAD_DIM, Q_RANK) + bytes(8, HEAD_DIM, WIDTH)
             + bytes(8, groups * OUT_RANK, HEAD_DIM * HEADS / GROUPS) + bytes(8, WIDTH, groups * OUT_RANK);
         total += floats(2 * WIDTH + Q_RANK + HEAD_DIM + heads + 2 * (HC * WIDTH * MIXES + MIXES + 3) + WIDTH * EXPERTS + EXPERTS);
-        total += EXPERTS as u64 * 8 + kept as u64 * slot + shared + floats(RING * HEAD_DIM);
+        total += EXPERTS as u64 * 8 + kept as u64 * slot + shared + ring_slots * floats(RING * HEAD_DIM);
     }
     let coefficients = 3 * floats(2 * s * HC + s * HC * HC);
     total += bytes(8, WIDTH, FEATURES) + floats(2 * WIDTH + ROPE / 2) + coefficients + floats(s * HC);
@@ -616,6 +631,14 @@ impl Drafter {
     /// split among them, keeping `counts` of each stage's routed experts ([`resident_counts`]) in `ranking` order ([`ranking_for`]); its head is theirs ([`Beside`]).
     pub fn load(devices: &mut [Beside<'_>], draft: &impl Tensors, target: &impl Tensors, vocabulary: usize, counts: [usize; 3],
                 ranking: &[[u8; EXPERTS]; 3]) -> Result<Drafter> {
+        Self::load_with_slots(devices, draft, target, vocabulary, counts, ranking, 1)
+    }
+
+    /// [`Drafter::load`] allocating `state_slots` resident GPU ring sets so S1 slot switching is
+    /// an O(1) infallible buffer-handle swap with zero PCIe traffic.
+    pub fn load_with_slots(devices: &mut [Beside<'_>], draft: &impl Tensors, target: &impl Tensors, vocabulary: usize, counts: [usize; 3],
+                           ranking: &[[u8; EXPERTS]; 3], state_slots: usize) -> Result<Drafter> {
+        let state_slots = state_slots.max(1);
         let count = devices.len();
         if count == 0 || !HEADS.is_multiple_of(count) || !GROUPS.is_multiple_of(count) || !FFN.is_multiple_of(32 * count) {
             return Err(format!("DSpark does not split among {count} devices"));
@@ -637,7 +660,14 @@ impl Drafter {
         formats::decode_into(embed_kind, &table.data[NOISE as usize * embed_row_bytes..(NOISE as usize + 1) * embed_row_bytes], &mut noise)?;
         let mut parts = Vec::new();
         for (index, device) in devices.iter_mut().enumerate() {
-            let part = Part::load(device.gpu, draft, index, count, device.head_rows, counts, ranking)?;
+            let mut part = Part::load(device.gpu, draft, index, count, device.head_rows, counts, ranking)?;
+            for stage in &mut part.stages {
+                stage.slot_rings = Vec::with_capacity(state_slots);
+                stage.slot_rings.push(None);
+                for _ in 1..state_slots {
+                    stage.slot_rings.push(Some(device.gpu.buffer((RING * HEAD_DIM * 4) as u64)?));
+                }
+            }
             device.gpu.write_buffer(&part.noise_embed, 0, &noise)?;
             parts.push(part);
         }
@@ -647,6 +677,11 @@ impl Drafter {
         let markov_w1 = upload_q8(gpu, draft, "markov_w1.weight", &[MARKOV, vocabulary])?;
         let markov_w2 = upload_q8(gpu, draft, "markov_w2.weight", &[MARKOV, vocabulary])?;
         let _ = gpu.repack_q8_soa(&markov_w2, vocabulary as u64, MARKOV as u64);
+        let mut slot_held = Vec::with_capacity(state_slots);
+        slot_held.push(None);
+        for _ in 1..state_slots {
+            slot_held.push(Some(History::new()));
+        }
         Ok(Drafter {
             parts,
             markov: [markov_w1, markov_w2],
@@ -658,18 +693,67 @@ impl Drafter {
             anchor: floats(gpu, 1)?,
             sample: floats(gpu, 4)?,
             vocabulary,
+            active_slot: 0,
+            state_slots,
             held: History::new(),
+            slot_held,
             ran: HashSet::new(),
             embed_kind,
             anchor_row: Vec::with_capacity(WIDTH),
         })
     }
 
+    /// Switch the drafter's active S1 slot in O(1) via GPU ring handle swap (infallible, zero PCIe copy).
+    pub fn select_slot(&mut self, slot: usize) {
+        if slot >= self.state_slots || slot == self.active_slot {
+            return;
+        }
+        let prev = self.active_slot;
+        if let Some(next_held) = self.slot_held[slot].take() {
+            let prev_held = std::mem::replace(&mut self.held, next_held);
+            self.slot_held[prev] = Some(prev_held);
+        }
+        for part in &mut self.parts {
+            for stage in &mut part.stages {
+                if let Some(next_ring) = stage.slot_rings[slot].take() {
+                    let prev_ring = std::mem::replace(&mut stage.ring, next_ring);
+                    stage.slot_rings[prev] = Some(prev_ring);
+                }
+            }
+        }
+        self.active_slot = slot;
+    }
+
+    /// Clear ring history metadata for S1 slot `slot` (active or inactive).
+    pub fn reset_slot(&mut self, slot: usize) {
+        if slot >= self.state_slots {
+            return;
+        }
+        if slot == self.active_slot {
+            self.held.forget_from(0);
+        } else if let Some(Some(held)) = self.slot_held.get_mut(slot) {
+            held.forget_from(0);
+        }
+    }
+
     /// Inject the target features of `positions` (each device's tap's first rows) into the rings:
     /// the history of later drafts.
     pub fn inject(&mut self, devices: &mut [Beside<'_>], positions: &[i32]) -> Result<()> {
-        if positions.is_empty() || positions.len() > RING || devices.len() != self.parts.len() {
-            return Err(format!("DSpark injects 1 to {RING} rows on its devices, not {}", positions.len()));
+        self.inject_from(devices, 0, positions)
+    }
+
+    /// Inject the target features of `positions` starting at row `tap_row_offset` in each device's
+    /// tap buffer (used by E2 batched decode so each slot injects its slice without extra copies).
+    pub fn inject_from(&mut self, devices: &mut [Beside<'_>], tap_row_offset: usize, positions: &[i32]) -> Result<()> {
+        if positions.is_empty()
+            || positions.len() > RING
+            || tap_row_offset.saturating_add(positions.len()) > TAP_ROWS
+            || devices.len() != self.parts.len()
+        {
+            return Err(format!(
+                "DSpark injects 1 to {RING} rows (offset {tap_row_offset}) on its devices, not {}",
+                positions.len()
+            ));
         }
         for (part, device) in self.parts.iter().zip(devices.iter_mut()) {
             let gpu = &mut *device.gpu;
@@ -686,7 +770,7 @@ impl Drafter {
             for (piece, rows) in positions.chunks(GEMV_ROWS).enumerate() {
                 let first = piece * GEMV_ROWS;
                 let inject_positions = part.inject_positions.slice((first * 4) as u64, (rows.len() * 4) as u64);
-                gpu.dspark_inject(device.tap.at(first * FEATURES), &inject_positions, rows.len() as u64, &part.fc, &part.encoder_norm, &stages,
+                gpu.dspark_inject(device.tap.at((tap_row_offset + first) * FEATURES), &inject_positions, rows.len() as u64, &part.fc, &part.encoder_norm, &stages,
                                   &part.frequencies, part.encoded.base(), &part.scratch)?;
             }
         }
@@ -833,7 +917,8 @@ impl Drafter {
         }
         self.anchor_row = anchor_row;
         let full = history == RING;
-        let key = |segment: u64| full.then_some(GRAPHS | segment << 8 | slots as u64);
+        let slot_bits = (self.active_slot as u64) << 40;
+        let key = |segment: u64| full.then_some(GRAPHS | slot_bits | segment << 8 | slots as u64);
         let (vocabulary, rows) = (self.vocabulary, block.rows);
         let stages_count = self.parts[0].stages.len();
         let can_merge = full && (devices.len() == 1 || (devices.len() == 2 && devices[0].gpu.has_link_sums() && devices[1].gpu.has_link_sums()));
@@ -1200,6 +1285,27 @@ impl Policy {
         // pass does not falsely trigger PAUSE_ROUNDS while drafts are matching.
         let pass_ms = self.pass_ms.min(2.0 * self.unit_ms * self.cost(width + 1));
         self.save((1 + accepted) as f64 * self.unit_ms - pass_ms - self.draft_ms);
+    }
+
+    /// E2 batched-decode counterpart of [`Policy::verified`]: updates calibration (`seen`) and
+    /// `skill`, and updates `saved` using the cost model (`unit_ms * cost(width + 1)`) rather than
+    /// a stale E1 `pass_ms` so E2 never drains `saved` into false pauses after occasional width-0 drafts.
+    pub fn verified_e2(&mut self, accepted: usize) {
+        let (width, expected) = std::mem::take(&mut self.chosen);
+        for (slot, &confidence) in std::mem::take(&mut self.last).iter().enumerate().take(accepted + 1) {
+            let cell = &mut self.seen[slot.min(MAX_SLOTS - 2)][(confidence.clamp(0.0, 1.0) * 10.0).round() as usize];
+            (cell.0, cell.1) = (cell.0 + 1, cell.1 + u32::from(slot < accepted));
+            self.since_line += 1;
+        }
+        if width == 0 {
+            return;
+        }
+        if expected > 0.05 {
+            let seen = (accepted as f64 / expected).min(1.5);
+            self.skill += (seen - self.skill) * (0.1 * expected).min(0.25);
+        }
+        let modeled_pass = self.unit_ms * self.cost(width + 1);
+        self.save((1 + accepted) as f64 * self.unit_ms - modeled_pass - self.draft_ms);
     }
 
     fn save(&mut self, milliseconds: f64) {
@@ -1649,5 +1755,30 @@ mod tests {
         policy.skill = 1.0;
         assert_eq!(policy.draft_slots(5), 5);
         assert_eq!(policy.draft_slots(2), 2);
+    }
+
+    #[test]
+    fn verified_e2_mixed_width_zero_and_hits_does_not_pause_and_footprint_scales_per_slot() {
+        let mut policy = Policy::new(20.0, 1.0);
+        for round in 0..100 {
+            assert!(policy.drafting(), "E2 policy must not falsely pause at round {round} (saved={})", policy.saved);
+            if round % 5 == 0 {
+                // 20% width-0 rounds (drains `saved` by `-draft_ms`).
+                let w = policy.width(&[0.01; 3], 3);
+                assert_eq!(w, 0);
+            } else {
+                let w = policy.width(&[0.95; 3], 3);
+                assert!(w > 0);
+                policy.verified_e2(w);
+            }
+        }
+        assert!(policy.drafting() && policy.saved > 0.0, "saved should stay positive: {}", policy.saved);
+
+        let f1 = footprint_with_slots(0, 2, 129280, [48, 28, 16], 1);
+        let f2 = footprint_with_slots(0, 2, 129280, [48, 28, 16], 2);
+        let f3 = footprint_with_slots(0, 2, 129280, [48, 28, 16], 3);
+        let expected_delta = (3 * RING * HEAD_DIM * 4) as u64; // 768 KiB/GPU/slot
+        assert_eq!(f2 - f1, expected_delta);
+        assert_eq!(f3 - f2, expected_delta);
     }
 }

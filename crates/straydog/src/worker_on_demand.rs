@@ -1004,7 +1004,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                         let running = Instant::now();
                         let _running_guard = straydog_engine::banks::RequestRunning::begin();
                         rr_cursor %= active_tasks.len();
-                        let idx = rr_cursor;
+                        let mut idx = rr_cursor;
                         let decode_ready_count = active_tasks
                             .iter()
                             .filter(|t| t.session_task.phase() == Some(StepPhase::Decode) && !t.combined_single)
@@ -1013,7 +1013,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                             && decode_ready_count >= 2
                             && active_tasks[idx].session_task.phase() == Some(StepPhase::Decode)
                         {
-                            let (fatal_exit, non_batched_count) = step_batch_decode_tasks(
+                            let (fatal_exit, non_batched_count, made_progress) = step_batch_decode_tasks(
                                 &mut served,
                                 &text,
                                 &model_output,
@@ -1053,8 +1053,15 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                                 model_tracker.set_pressure_str(adm.pressure);
                                 model_tracker.set_effective_parallel(adm.effective_parallel);
                                 last_tend_memory = Instant::now();
+                                continue;
                             }
-                            continue;
+                            if made_progress {
+                                continue;
+                            }
+                            // Zero-progress E2 fallback (e.g. live pass_limit temporarily insufficient):
+                            // refresh `idx` against the reordered `active_tasks` and fall through to E1.
+                            rr_cursor %= active_tasks.len();
+                            idx = rr_cursor;
                         }
                         let budget = task_step_budget(
                             active_tasks[idx].session_task.phase(),
@@ -2434,7 +2441,7 @@ fn step_batch_decode_tasks<E: Engines>(
     queue: &mpsc::Receiver<Job>,
     deferred_jobs: &mut VecDeque<Job>,
     rooming: &mut bool,
-) -> (bool, usize) {
+) -> (bool, usize, bool) {
     let max_batch_slots = served.model.batch_max_total_rows();
     let mut batch_tasks: Vec<ActiveTask> = Vec::with_capacity(active_tasks.len());
     let mut other_tasks: Vec<ActiveTask> = Vec::new();
@@ -2455,17 +2462,35 @@ fn step_batch_decode_tasks<E: Engines>(
         }
     }
     // Count tokens including any held in loop-guard `waiting` buffer so quantum cannot stall (P2-4).
-    let start_counts: Vec<usize> = batch_tasks.iter().map(|t| t.guarded.reply.len()).collect();
+    let mut start_counts: Vec<usize> = batch_tasks.iter().map(|t| t.guarded.reply.len()).collect();
     let mut fatal_exit = false;
+    let mut made_progress = false;
 
     while batch_tasks.len() >= 2 {
-        // Yield promptly whenever a new request or control command arrives.
+        // Re-check live batch capacity every iteration so dynamic shrinking never spins.
+        let cap_now = served.model.batch_max_total_rows();
+        if cap_now < 2 {
+            break;
+        }
+        while batch_tasks.len() > cap_now {
+            if let Some(extra) = batch_tasks.pop() {
+                start_counts.pop();
+                other_tasks.push(extra);
+            }
+        }
+        if batch_tasks.len() < 2 {
+            break;
+        }
+        let pre_round_emitted: usize = batch_tasks.iter().map(|t| t.guarded.reply.len()).sum();
+        // Yield promptly whenever a new request or control command arrives (mark `made_progress` so
+        // the outer loop services `deferred_jobs` immediately instead of running an extra E1 step, P2-3).
         let mut saw_incoming = false;
         while let Ok(pending) = queue.try_recv() {
             deferred_jobs.push_back(pending);
             saw_incoming = true;
         }
         if saw_incoming {
+            made_progress = true;
             break;
         }
         let looped_flags: Vec<AtomicBool> = batch_tasks
@@ -2854,6 +2879,14 @@ fn step_batch_decode_tasks<E: Engines>(
             }
         }
         batch_tasks = survivors;
+        let post_round_emitted: usize = batch_tasks.iter().map(|t| t.guarded.reply.len()).sum();
+        let round_progress = post_round_emitted > pre_round_emitted || any_transition;
+        if round_progress {
+            made_progress = true;
+        } else {
+            // Zero progress (e.g. E2 capacity fallback to E1): exit E2 loop cleanly so caller runs E1.
+            break;
+        }
         if fatal_exit || any_transition {
             break;
         }
@@ -2873,7 +2906,7 @@ fn step_batch_decode_tasks<E: Engines>(
     let other_count = other_tasks.len();
     active_tasks.extend(other_tasks);
     active_tasks.extend(batch_tasks);
-    (fatal_exit, other_count)
+    (fatal_exit, other_count, made_progress)
 }
 
 fn accumulate_task_metrics(task: &mut ActiveTask, metrics: serde_json::Map<String, Value>) {

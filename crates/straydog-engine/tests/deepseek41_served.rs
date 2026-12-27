@@ -337,3 +337,169 @@ fn a_switched_conversation_comes_back_from_its_checkpoint() {
         assert_eq!(top(kept_logits), top(apart_logits), "turn {turn}: the first token");
     }
 }
+
+/// Real-GPU E2 continuous slot batching parity, ratio-2 tail rewind, and `VOID_PASS` inline retry
+/// on DeepSeek-V4.1-Flash-1214 (P1-1):
+/// 1. Mixed 1-row + multi-row E2 batch matches Solo E1 greedy output token-for-token.
+/// 2. Partial acceptance on a ratio-2 kv-source boundary (`before_tail == 1`, feed 3, keep 2)
+///    restores `pass_kv[2]`/`pass_gate[2]` accurately and matches Solo E1 over subsequent tokens.
+/// 3. `void_pass_in(0)` recovers transparently via 1x inline retry with exact logits parity.
+#[test]
+fn e2_batch_decode_parity_tail_rewind_and_void_retry() {
+    let Some(root) = common::model_env("STRAYDOG_DS41", "a pinned DeepSeek-V4.1 bundle directory (1214's UD-IQ1_M, or STRAYDOG_DS41_QUANT's)") else { return };
+    let root = PathBuf::from(root);
+    let settings = Settings {
+        devices: vec![0, 1],
+        split_mode: SplitMode::Experts,
+        vram_bytes: vec![28 << 30; 2],
+        context: 16384,
+        batch: 2048,
+        host_expert_bytes: None,
+        host_memory_bytes: straydog_engine::host::host_memory_bytes(),
+        row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES,
+        half_gemm: false,
+        drafts: true,
+        draft_max: 0,
+        drafter: None,
+        mmproj: None,
+        lora: Vec::new(),
+        parallel: straydog_engine::arch::served::ParallelMode::Fixed(2),
+    };
+    let mut model = place(&root, common::deepseek41_bundle(), &root.join(".straydog"), &settings, &|_, _, _| {}).unwrap();
+    assert!(model.engines.supports_batch_decode(), "DS41 with Fixed(2) must enable E2 batch decode");
+    let text = Text::from_gguf(model.header()).unwrap();
+    let template = ChatTemplate::new(straydog_engine::arch::deepseek41::CHAT_TEMPLATE).unwrap();
+    let render = |prompt: &str| -> Vec<u32> {
+        let messages = pyjson::parse(&format!("[{{\"role\":\"user\",\"content\":{}}}]", serde_json::to_string(prompt).unwrap())).unwrap();
+        text.encode(&template.render(&messages, &pyjson::parse("[]").unwrap(), false, "low").unwrap()).unwrap()
+    };
+    let mut p0 = render("List three primary colors in one short sentence.");
+    let mut p1 = render("What is the square root of 144? Answer briefly.");
+    // Force odd prompt length on slot 0 so ratio-2 kv sources start with `before_tail == 1`!
+    if p0.len() % 2 == 0 {
+        p0.push(p0[p0.len() - 1]);
+    }
+    if p1.len() % 2 == 1 {
+        p1.push(p1[p1.len() - 1]);
+    }
+
+    // Helper: greedy token from flat logits slice.
+    let argmax = |logits: &[f32]| -> u32 {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap()
+    };
+
+    // Baseline Solo E1 outputs on slot 0 and slot 1 (12 greedy tokens each).
+    let solo = |model: &mut Model, prompt: &[u32], steps: usize| -> Vec<u32> {
+        model.engines.select_slot(0).unwrap();
+        model.engines.reset_slot(0);
+        let mut out = Vec::with_capacity(steps);
+        let mut next = argmax(&model.engines.forward(prompt).unwrap());
+        out.push(next);
+        for _ in 1..steps {
+            next = argmax(&model.engines.forward(&[next]).unwrap());
+            out.push(next);
+        }
+        model.engines.release_slot(0).unwrap();
+        out
+    };
+    let solo0 = solo(&mut model, &p0, 12);
+    let solo1 = solo(&mut model, &p1, 12);
+
+    // Prepare both S1 slots via prefill.
+    model.engines.select_slot(0).unwrap();
+    let mut tok0 = argmax(&model.engines.forward(&p0).unwrap());
+    model.engines.select_slot(1).unwrap();
+    let mut tok1 = argmax(&model.engines.forward(&p1).unwrap());
+    assert_eq!(tok0, solo0[0]);
+    assert_eq!(tok1, solo1[0]);
+
+    // Test 1 + 2: Mixed multi-row (3 rows on slot 0 at odd pos => ratio-2 tail=1, partial accept keep=2)
+    // + 1-row plain (on slot 1), followed by 1-row + 1-row continuation parity!
+    let mut e2_0 = vec![tok0];
+    let mut e2_1 = vec![tok1];
+    // Feed [solo0[0], solo0[1], WRONG_DRAFT] on slot 0 (3 rows) and [solo1[0]] on slot 1 (1 row).
+    let wrong_draft = (solo0[2] + 1) % model.vocabulary() as u32;
+    let feed0 = [solo0[0], solo0[1], wrong_draft];
+    let feed1 = [solo1[0]];
+    let outs = model
+        .engines
+        .forward_batch(&[
+            straydog_engine::arch::served::BatchForwardSlot { slot: 0, tokens: &feed0, tree: None, top_k: None },
+            straydog_engine::arch::served::BatchForwardSlot { slot: 1, tokens: &feed1, tree: None, top_k: None },
+        ])
+        .unwrap();
+    assert_eq!(outs.len(), 2);
+    let vocab = model.vocabulary();
+    let (l0, l1) = match (&outs[0].read, &outs[1].read) {
+        (
+            straydog_engine::arch::served::BatchReadPayload::FullLogits(a),
+            straydog_engine::arch::served::BatchReadPayload::FullLogits(b),
+        ) => (a, b),
+        _ => panic!("DS41 E2 must return FullLogits"),
+    };
+    assert_eq!(argmax(&l0[0..vocab]), solo0[1], "slot 0 row 0 must match solo0[1]");
+    assert_eq!(argmax(&l0[vocab..2 * vocab]), solo0[2], "slot 0 row 1 must match solo0[2]");
+    assert_eq!(argmax(&l1[0..vocab]), solo1[1], "slot 1 single-row must match solo1[1]");
+    // Partial commit on slot 0: keep=2 of 3 (restores ratio-2 tail from pass_kv[2]/pass_gate[2]!).
+    model.engines.commit_batch_slot(0, outs[0].row_off, outs[0].rows, outs[0].pos0, &[0, 1], &feed0[..2]).unwrap();
+    model.engines.commit_batch_slot(1, outs[1].row_off, outs[1].rows, outs[1].pos0, &[0], &feed1).unwrap();
+    model.engines.sync_batch_slot();
+    e2_0.push(solo0[1]);
+    tok0 = solo0[2];
+    e2_0.push(tok0);
+    tok1 = solo1[1];
+    e2_1.push(tok1);
+
+    // Test 3: Inject a single `VOID_PASS` via `void_pass_in(0)` on the next E2 round — must recover
+    // inline and match Solo E1 over the remaining tokens!
+    model.engines.void_pass_in(0);
+    for step in 0..8 {
+        let f0 = [tok0];
+        let f1 = [tok1];
+        let outs = model
+            .engines
+            .forward_batch(&[
+                straydog_engine::arch::served::BatchForwardSlot { slot: 0, tokens: &f0, tree: None, top_k: None },
+                straydog_engine::arch::served::BatchForwardSlot { slot: 1, tokens: &f1, tree: None, top_k: None },
+            ])
+            .unwrap();
+        let (l0, l1) = match (&outs[0].read, &outs[1].read) {
+            (
+                straydog_engine::arch::served::BatchReadPayload::FullLogits(a),
+                straydog_engine::arch::served::BatchReadPayload::FullLogits(b),
+            ) => (a, b),
+            _ => panic!("DS41 E2 must return FullLogits"),
+        };
+        let n0 = argmax(l0);
+        let n1 = argmax(l1);
+        model.engines.commit_batch_slot(0, outs[0].row_off, outs[0].rows, outs[0].pos0, &[0], &f0).unwrap();
+        model.engines.commit_batch_slot(1, outs[1].row_off, outs[1].rows, outs[1].pos0, &[0], &f1).unwrap();
+        model.engines.sync_batch_slot();
+        tok0 = n0;
+        tok1 = n1;
+        e2_0.push(tok0);
+        e2_1.push(tok1);
+        assert_eq!(tok0, solo0[3 + step], "slot 0 diverged at post-rewind step {step}");
+        assert_eq!(tok1, solo1[2 + step], "slot 1 diverged at post-rewind step {step}");
+    }
+
+    // Test 4: Two consecutive VOID passes must exhaust the 1x inline retry and surface `VOID_PASS`.
+    model.engines.void_next_passes(2);
+    let f0 = [tok0];
+    let f1 = [tok1];
+    let err = model
+        .engines
+        .forward_batch(&[
+            straydog_engine::arch::served::BatchForwardSlot { slot: 0, tokens: &f0, tree: None, top_k: None },
+            straydog_engine::arch::served::BatchForwardSlot { slot: 1, tokens: &f1, tree: None, top_k: None },
+        ])
+        .err()
+        .expect("two consecutive VOID passes must return Err(VOID_PASS)");
+    assert!(err.ends_with(straydog_engine::arch::served::PART_LINK_VOID_SUFFIX), "unexpected error: {err}");
+    eprintln!("DS41 E2 GPU parity PASS: slot0={} tok exact, slot1={} tok exact (incl. ratio-2 tail rewind, 1x VOID retry, 2x VOID_PASS)", e2_0.len(), e2_1.len());
+}
