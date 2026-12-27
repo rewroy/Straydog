@@ -1124,6 +1124,9 @@ struct Device {
     size_t kv_mirror_rows = 0;
     std::unordered_map<void*,KvMirror> kv_mirrors;
     std::unordered_map<std::string,CachedGraph> graphs;
+    // Replaced op-graphs retired out of `sd_graph_end` (cannot sync while a peer GPU stream on the
+    // same thread is still capturing); destroyed on the next completed readback sync or ~Device().
+    std::vector<CachedGraph> retired_graphs;
     std::unordered_map<void*,std::unique_ptr<ResidentMoe>> resident;
     std::unordered_map<size_t,DecoderLayer> decoder;
     // A span's DeltaNet replay list (verify_span.hpp's GdnReplay entries) by (begin, end): its host bytes and its device copy.
@@ -1315,6 +1318,11 @@ struct Device {
             cleanup(hipGraphExecDestroy(entry.second.executable));
             cleanup(hipGraphDestroy(entry.second.graph));
         }
+        for (auto& g : retired_graphs) {
+            if (g.executable) cleanup(hipGraphExecDestroy(g.executable));
+            if (g.graph) cleanup(hipGraphDestroy(g.graph));
+        }
+        retired_graphs.clear();
         decoder.clear(); resident.clear();
         for (const auto& chunk : slots.chunks) if (chunk.base) cleanup(hipFree(chunk.base));
         if (slots.scratch) cleanup(hipFree(slots.scratch));

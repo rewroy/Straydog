@@ -13,7 +13,7 @@
 //! - Whole-sequence state snapshots (GDP recurrent states + conv histories + MQA KV/indexer rows)
 //!   for multi-turn checkpoints and `--keep-conversation`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +39,210 @@ type M = *mut c_void;
 
 /// Maximum rows run through the single-launch decode / speculative verify / inline-bases path.
 pub const DECODE_ROWS: usize = 6;
+
+/// Index into `slot_gdp_backup` / `slot_gdp_restore_tables` reserved for pre-pass GDP save/restore
+/// during E2 continuous batching (`n_i <= DECODE_ROWS - 1 == 5`, so intermediate backups only use `0..4`).
+const PRE_BACKUP_IDX: usize = DECODE_ROWS - 2;
+
+const MAX_E2_GRAPHS: usize = 16;
+const MAX_SEEN_KEYS: usize = 128;
+const E2_GRAPH_KEY_BIT: u64 = 1u64 << 63;
+
+/// Per-slot input for [`Engine::forward_batch`].
+pub struct BatchSlotInput<'a> {
+    pub slot: usize,
+    pub tokens: &'a [u32],
+    /// `Some((top_k, temperature))` for GPU Top-K / Top-K+Z readback; `None` for full logits.
+    pub top_k: Option<(usize, Option<f64>)>,
+}
+
+/// Per-slot readback payload returned by [`Engine::forward_batch`].
+pub enum BatchSlotRead {
+    TopK {
+        rows: Vec<Vec<(f32, u32)>>,
+        totals: Option<Vec<f64>>,
+    },
+    FullLogits(Vec<f32>),
+}
+
+/// Per-slot output returned by [`Engine::forward_batch`].
+pub struct BatchSlotOutput {
+    pub slot: usize,
+    pub row_off: usize,
+    pub rows: usize,
+    pub pos0: usize,
+    pub read: BatchSlotRead,
+}
+
+#[derive(Clone, Debug)]
+struct BatchRewindEntry {
+    slot: usize,
+    row_off: usize,
+    rows: usize,
+    pos0: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BatchSlotSpec {
+    slot: usize,
+    row_off: usize,
+    rows: usize,
+    pos0: usize,
+    idx_groups: usize,
+    use_indexer: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct E2GraphKey {
+    /// Participating slots in batch order: `(slot, rows, idx_bucket)`.
+    /// `idx_bucket == 0` means dense MQA (`pos0 + rows <= index_top_k`);
+    /// otherwise `idx_bucket = (pos0 + rows).div_ceil(2048)`.
+    slots: Vec<(usize, usize, usize)>,
+}
+
+#[derive(Default)]
+struct E2GraphCache {
+    entries: HashMap<E2GraphKey, (u64, u64)>,
+    seen: HashMap<E2GraphKey, u32>,
+    free_ids: Vec<u64>,
+    next_id: u64,
+    clock: u64,
+}
+
+impl E2GraphCache {
+    #[inline]
+    fn phys_key(phys_id: u64) -> u64 {
+        E2_GRAPH_KEY_BIT | phys_id
+    }
+
+    fn lookup(&mut self, key: &E2GraphKey) -> Option<u64> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.1 = self.clock;
+        Some(Self::phys_key(entry.0))
+    }
+
+    /// Returns `true` when `key` has already completed 2 eager runs and is ready to be captured.
+    fn should_capture(&mut self, key: &E2GraphKey) -> bool {
+        if let Some(count) = self.seen.get_mut(key) {
+            if *count >= 2 {
+                return true;
+            }
+            *count += 1;
+            return false;
+        }
+        if self.seen.len() >= MAX_SEEN_KEYS {
+            self.seen.clear();
+        }
+        self.seen.insert(key.clone(), 1);
+        false
+    }
+
+    fn reserve_id(&mut self) -> u64 {
+        if let Some(id) = self.free_ids.pop() {
+            return id;
+        }
+        if (self.next_id as usize) < MAX_E2_GRAPHS {
+            let id = self.next_id;
+            self.next_id += 1;
+            return id;
+        }
+        // Immediately evict the LRU victim (and clear its `seen` count so evicted keys must earn
+        // 2 eager runs again before re-capturing, preventing 3+ slot thrashing).
+        let victim = self
+            .entries
+            .iter()
+            .min_by_key(|(_, &(_, last_used))| last_used)
+            .map(|(k, _)| k.clone())
+            .expect("E2GraphCache full with no entries");
+        let (phys_id, _) = self.entries.remove(&victim).unwrap();
+        self.seen.remove(&victim);
+        phys_id
+    }
+
+    fn recycle_id(&mut self, phys_id: u64) {
+        if !self.free_ids.contains(&phys_id) {
+            self.free_ids.push(phys_id);
+        }
+    }
+
+    fn insert(&mut self, key: E2GraphKey, phys_id: u64) {
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(key, (phys_id, self.clock));
+    }
+
+    fn invalidate(&mut self, key: &E2GraphKey) {
+        if let Some((phys_id, _)) = self.entries.remove(key) {
+            self.recycle_id(phys_id);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.seen.clear();
+        self.free_ids.clear();
+        self.next_id = 0;
+        self.clock = 0;
+    }
+}
+
+/// Build a single-launch `nemo_gdp_restore_all` pointer table (`layers * 4` u64s:
+/// `[dst_st, src_st, dst_cv, src_cv]` per GDP layer).
+/// When `save_to_backup` is true, copies `state -> backup`; otherwise `backup -> state`.
+fn build_gdp_copy_table(
+    gpu: &mut Backend,
+    gdp_map: &BTreeMap<usize, GdpState>,
+    mut backup_for: impl FnMut(usize) -> (Buffer, Buffer),
+    save_to_backup: bool,
+) -> Result<Buffer> {
+    let mut ptrs = Vec::with_capacity(gdp_map.len() * 4);
+    for (&l, gdp) in gdp_map {
+        let (b_st, b_cv) = backup_for(l);
+        if save_to_backup {
+            ptrs.push(b_st.base() as u64);
+            ptrs.push(gdp.state.base() as u64);
+            ptrs.push(b_cv.base() as u64);
+            ptrs.push(gdp.conv_history.base() as u64);
+        } else {
+            ptrs.push(gdp.state.base() as u64);
+            ptrs.push(b_st.base() as u64);
+            ptrs.push(gdp.conv_history.base() as u64);
+            ptrs.push(b_cv.base() as u64);
+        }
+    }
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(ptrs.as_ptr().cast(), ptrs.len() * 8) };
+    gpu.upload_bytes(bytes)
+}
+
+/// Pure VRAM formula for one slot's pre-pass GDP save/restore state on TP PartLink.
+fn pre_backup_vram_formula(
+    need_pre_backup: bool,
+    has_mtp_backups: bool,
+    gdp_layers: usize,
+    gdp_bytes_total: u64,
+) -> u64 {
+    if !need_pre_backup {
+        return 0;
+    }
+    let tbl_bytes = (gdp_layers * 4 * 8) as u64;
+    if has_mtp_backups {
+        tbl_bytes
+    } else {
+        gdp_bytes_total.saturating_add(tbl_bytes.saturating_mul(2))
+    }
+}
+
+/// Compute `(idx_bucket, idx_groups)` for one E2 batch slot, clamping `bucket * 2048` to `ctx_limit`
+/// (critical at `FixedSplit` slot boundaries where `slot_rows` is not a multiple of 2048).
+fn e2_idx_groups(pos0: usize, rows: usize, index_top_k: usize, ctx_limit: usize) -> (usize, usize) {
+    let n_kv = pos0 + rows;
+    if n_kv > index_top_k {
+        let bucket = n_kv.div_ceil(2048);
+        (bucket, (bucket * 2048).min(ctx_limit))
+    } else {
+        (0, n_kv)
+    }
+}
 
 /// Default GEMM scratch per device (64 MiB — holds large FP16 expansions and GDP prefill scratch).
 pub const DEFAULT_SCRATCH_BYTES: u64 = 64 << 20;
@@ -398,6 +602,12 @@ pub(super) struct Shard {
     slot_gdp: Vec<BTreeMap<usize, GdpState>>,
     slot_gdp_backup: Vec<BTreeMap<usize, Vec<(Buffer, Buffer)>>>,
     slot_gdp_restore_tables: Vec<Vec<Buffer>>,
+    /// Dedicated pre-pass GDP backups (used only when MTP is absent on TP PartLink).
+    slot_gdp_pre_backup: Vec<BTreeMap<usize, (Buffer, Buffer)>>,
+    /// Per-slot single-launch tables (`state -> backup`) for pre-pass GDP save on TP PartLink.
+    slot_gdp_pre_save_tables: Vec<Buffer>,
+    /// Per-slot single-launch tables (`backup -> state`) for pre-pass GDP restore on TP PartLink.
+    slot_gdp_pre_restore_tables: Vec<Buffer>,
     slot_mqa: Vec<BTreeMap<usize, MqaState>>,
     /// Full-context MQA KV view reserved for `FixedSplit` combined-single mode.
     combined_mqa: Option<BTreeMap<usize, MqaState>>,
@@ -585,6 +795,11 @@ pub struct Engine<'a, T: Tensors> {
     images: Vec<(usize, Arc<Vec<f32>>)>,
     last_verify_base: Option<usize>,
     last_verify_tokens: Vec<u32>,
+    last_batch_rows: usize,
+    batch_rewinds: Vec<BatchRewindEntry>,
+    e2_graphs: E2GraphCache,
+    inject_void_passes: usize,
+    inject_e2_graph_miss: bool,
     draft_calls: usize,
     draft_accepted: Vec<usize>,
     draft_seconds: f64,
@@ -1407,6 +1622,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 slot_gdp: Vec::new(),
                 slot_gdp_backup: Vec::new(),
                 slot_gdp_restore_tables: Vec::new(),
+                slot_gdp_pre_backup: Vec::new(),
+                slot_gdp_pre_save_tables: Vec::new(),
+                slot_gdp_pre_restore_tables: Vec::new(),
                 slot_mqa: Vec::new(),
                 combined_mqa: None,
                 experts: experts_store,
@@ -1455,6 +1673,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
             images: Vec::new(),
             last_verify_base: None,
             last_verify_tokens: Vec::new(),
+            last_batch_rows: 0,
+            batch_rewinds: Vec::new(),
+            e2_graphs: E2GraphCache::default(),
+            inject_void_passes: 0,
+            inject_e2_graph_miss: false,
             draft_calls: 0,
             draft_accepted: Vec::new(),
             draft_seconds: 0.0,
@@ -1511,8 +1734,32 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.slot_rows
     }
 
+    fn need_pre_backup(&self) -> bool {
+        self.shards.len() >= 2 && self.part_linked
+    }
+
+    /// Per-GPU VRAM bytes required by one slot's pre-pass GDP save/restore state on TP PartLink.
+    fn pre_backup_slot_vram_bytes(&self) -> u64 {
+        let Some(shard) = self.shards.first() else {
+            return 0;
+        };
+        let gdp_bytes: u64 = shard.gdp.values().map(|g| g.state.bytes + g.conv_history.bytes).sum();
+        pre_backup_vram_formula(
+            self.need_pre_backup(),
+            !shard.gdp_backup.is_empty(),
+            shard.gdp.len(),
+            gdp_bytes,
+        )
+    }
+
+    /// Per-GPU VRAM bytes needed for slot 0's pre-pass GDP backup when entering multi-slot mode
+    /// on TP PartLink (non-zero when MTP is absent: ~20 MiB/GPU for 1 GDP backup + tables).
+    pub fn slot0_pre_backup_vram_bytes(&self) -> u64 {
+        self.pre_backup_slot_vram_bytes()
+    }
+
     /// Per-GPU VRAM bytes required by one additional full S1 slot (`IndependentFull`:
-    /// MQA KV + idx_k + GDP states + GDP verify backups/tables + MTP slot + 128 MiB Graph margin).
+    /// MQA KV + idx_k + GDP states + GDP verify backups/tables + pre-pass backup + MTP slot + 128 MiB Graph margin).
     pub fn one_slot_vram_bytes(&self) -> u64 {
         let Some(shard) = self.shards.first() else {
             return 0;
@@ -1534,12 +1781,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
         mqa.saturating_add(gdp)
             .saturating_add(backup)
             .saturating_add(tables)
+            .saturating_add(self.pre_backup_slot_vram_bytes())
             .saturating_add(mtp)
             .saturating_add(128 << 20)
     }
 
     /// Per-GPU VRAM bytes required by one additional `FixedSplit` S1 slot (shares MQA KV via
-    /// sub-slices, allocates GDP states + GDP backups/tables + MTP `pending_h` + 128 MiB Graph margin).
+    /// sub-slices, allocates GDP states + GDP backups/tables + pre-pass backup + MTP buffers + 128 MiB Graph margin).
     pub fn fixed_split_extra_vram_bytes(&self) -> u64 {
         let Some(shard) = self.shards.first() else {
             return 0;
@@ -1555,6 +1803,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let mtp = self.mtp.as_ref().map_or(0, MtpDrafter::fixed_split_extra_vram_bytes);
         gdp.saturating_add(backup)
             .saturating_add(tables)
+            .saturating_add(self.pre_backup_slot_vram_bytes())
             .saturating_add(mtp)
             .saturating_add(128 << 20)
     }
@@ -1583,10 +1832,14 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let kv_row_b = (self.hp.head_dim * 2) as u64;
         let ik_row_b = (self.hp.index_dim * 2) as u64;
         let backup_slots = DECODE_ROWS - 1;
+        let need_pre_backup = self.need_pre_backup();
         let mut newly_alloc: Vec<Vec<Buffer>> = vec![Vec::new(); self.shards.len()];
         let mut built_gdp: Vec<Vec<BTreeMap<usize, GdpState>>> = Vec::with_capacity(self.shards.len());
         let mut built_bk: Vec<Vec<BTreeMap<usize, Vec<(Buffer, Buffer)>>>> = Vec::with_capacity(self.shards.len());
         let mut built_tbl: Vec<Vec<Vec<Buffer>>> = Vec::with_capacity(self.shards.len());
+        let mut built_pre_bk: Vec<Vec<BTreeMap<usize, (Buffer, Buffer)>>> = Vec::with_capacity(self.shards.len());
+        let mut built_pre_save: Vec<Vec<Buffer>> = Vec::with_capacity(self.shards.len());
+        let mut built_pre_restore: Vec<Vec<Buffer>> = Vec::with_capacity(self.shards.len());
         let mut built_mqa: Vec<Vec<BTreeMap<usize, MqaState>>> = Vec::with_capacity(self.shards.len());
         let mut built_comb: Vec<Option<BTreeMap<usize, MqaState>>> = Vec::with_capacity(self.shards.len());
 
@@ -1624,17 +1877,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         }
                         let mut restore_tables = Vec::with_capacity(backup_slots);
                         for bslot in 0..backup_slots {
-                            let mut ptrs = Vec::with_capacity(gdp_map.len() * 4);
-                            for (&l, gdp) in &gdp_map {
-                                let (b_st, b_cv) = &backups[&l][bslot];
-                                ptrs.push(gdp.state.base() as u64);
-                                ptrs.push(b_st.base() as u64);
-                                ptrs.push(gdp.conv_history.base() as u64);
-                                ptrs.push(b_cv.base() as u64);
-                            }
-                            let bytes: &[u8] =
-                                unsafe { std::slice::from_raw_parts(ptrs.as_ptr().cast(), ptrs.len() * 8) };
-                            let tbl = shard.gpu.upload_bytes(bytes)?;
+                            let tbl = build_gdp_copy_table(
+                                &mut shard.gpu,
+                                &gdp_map,
+                                |l| backups[&l][bslot],
+                                false,
+                            )?;
                             tracked.push(tbl);
                             restore_tables.push(tbl);
                         }
@@ -1645,6 +1893,58 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     per_gdp.push(gdp_map);
                     per_bk.push(bk_map);
                     per_tbl.push(tbls);
+                }
+
+                let mut per_pre_bk = Vec::new();
+                let mut per_pre_save = Vec::new();
+                let mut per_pre_restore = Vec::new();
+                if need_pre_backup {
+                    if has_backups {
+                        per_pre_save.reserve(total_slots);
+                        per_pre_restore.reserve(total_slots);
+                        for s in 0..total_slots {
+                            let save_tbl = build_gdp_copy_table(
+                                &mut shard.gpu,
+                                &per_gdp[s],
+                                |l| per_bk[s][&l][PRE_BACKUP_IDX],
+                                true,
+                            )?;
+                            tracked.push(save_tbl);
+                            per_pre_save.push(save_tbl);
+                            per_pre_restore.push(per_tbl[s][PRE_BACKUP_IDX]);
+                        }
+                    } else {
+                        per_pre_bk.reserve(total_slots);
+                        per_pre_save.reserve(total_slots);
+                        per_pre_restore.reserve(total_slots);
+                        for s in 0..total_slots {
+                            let mut pre_bk_map = BTreeMap::new();
+                            for (&l, gdp) in &per_gdp[s] {
+                                let st = shard.gpu.buffer(gdp.state.bytes)?;
+                                tracked.push(st);
+                                let cv = shard.gpu.buffer(gdp.conv_history.bytes)?;
+                                tracked.push(cv);
+                                pre_bk_map.insert(l, (st, cv));
+                            }
+                            let save_tbl = build_gdp_copy_table(
+                                &mut shard.gpu,
+                                &per_gdp[s],
+                                |l| pre_bk_map[&l],
+                                true,
+                            )?;
+                            tracked.push(save_tbl);
+                            let restore_tbl = build_gdp_copy_table(
+                                &mut shard.gpu,
+                                &per_gdp[s],
+                                |l| pre_bk_map[&l],
+                                false,
+                            )?;
+                            tracked.push(restore_tbl);
+                            per_pre_bk.push(pre_bk_map);
+                            per_pre_save.push(save_tbl);
+                            per_pre_restore.push(restore_tbl);
+                        }
+                    }
                 }
 
                 let mut per_mqa = Vec::with_capacity(total_slots);
@@ -1693,6 +1993,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 built_gdp.push(per_gdp);
                 built_bk.push(per_bk);
                 built_tbl.push(per_tbl);
+                built_pre_bk.push(per_pre_bk);
+                built_pre_save.push(per_pre_save);
+                built_pre_restore.push(per_pre_restore);
                 built_mqa.push(per_mqa);
             }
             if let Some(mtp) = self.mtp.as_mut() {
@@ -1718,6 +2021,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
             shard.slot_gdp = std::mem::take(&mut built_gdp[i]);
             shard.slot_gdp_backup = std::mem::take(&mut built_bk[i]);
             shard.slot_gdp_restore_tables = std::mem::take(&mut built_tbl[i]);
+            shard.slot_gdp_pre_backup = std::mem::take(&mut built_pre_bk[i]);
+            shard.slot_gdp_pre_save_tables = std::mem::take(&mut built_pre_save[i]);
+            shard.slot_gdp_pre_restore_tables = std::mem::take(&mut built_pre_restore[i]);
             shard.slot_mqa = std::mem::take(&mut built_mqa[i]);
             shard.combined_mqa = built_comb[i].take();
         }
@@ -1779,8 +2085,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
     }
 
-    /// Switch active S1 slot in O(1), flushing any deferred MTP `pending_ingest` on the outgoing
-    /// slot before switching (Design §4.2). No-op when `total_slots == 1` or `slot == active_slot`.
+    /// Switch active S1 slot in O(1) (each slot owns its own MTP `pending_h_buf`, so deferred
+    /// `pending_ingest` stays intact without flushing). No-op when `total_slots == 1` or `slot == active_slot`.
     pub fn select_slot(&mut self, slot: usize) -> Result<()> {
         if self.total_slots <= 1 || slot == self.active_slot {
             return Ok(());
@@ -1791,29 +2097,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if self.combined_single {
             return Err("cannot switch NemoChonk S1 slot while in combined-single mode".into());
         }
-        if self.mtp.as_ref().is_some_and(MtpDrafter::has_pending_ingest) {
-            let pend_toks = self.mtp.as_ref().unwrap().pending_ingest_tokens_clone();
-            let pend_embds = self.decode_embeddings(&pend_toks)?;
-            let ctx = self.active_context_limit();
-            let mtp = self.mtp.as_mut().unwrap();
-            let fres = mtp.flush_pending_ingest(
-                &mut self.shards,
-                self.linked,
-                self.part_linked,
-                &self.hp,
-                ctx,
-                &pend_embds,
-                self.settings.half_gemm,
-            );
-            if let Err(err) = fres {
-                if self.part_linked && self.shards.len() >= 2 {
-                    self.part_dirty = true;
-                }
-                return Err(format!("Straydog engine lost: NemoChonk flush_pending_ingest before slot switch failed: {err}"));
-            }
-        }
         self.last_verify_base = None;
         self.last_verify_tokens.clear();
+        self.last_batch_rows = 0;
+        self.batch_rewinds.clear();
         self.save_active_slot();
         self.active_slot = slot;
         self.load_active_slot();
@@ -1832,6 +2119,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if slot >= self.total_slots {
             return;
         }
+        self.batch_rewinds.retain(|r| r.slot != slot);
         if slot == self.active_slot {
             self.reset();
             return;
@@ -1887,6 +2175,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
         }
         self.combined_single = combined;
+        self.e2_graphs.clear();
+        self.last_batch_rows = 0;
+        self.batch_rewinds.clear();
         self.lineage = NEXT_LINEAGE.fetch_add(1, Ordering::Relaxed);
         if let Some(mtp) = self.mtp.as_mut() {
             mtp.set_combined_single(&mut self.shards, combined);
@@ -1943,6 +2234,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.images.clear();
         self.last_verify_base = None;
         self.last_verify_tokens.clear();
+        // Do NOT clear `last_batch_rows` here: if the active slot fails mid-round and is reset,
+        // sibling slots in the same E2 batch round may still read their FullLogits slice!
+        self.batch_rewinds.retain(|r| r.slot != self.active_slot);
         for shard in &mut self.shards {
             for gdp in shard.gdp.values() {
                 let _ = shard.gpu.zero(&gdp.state);
@@ -2180,6 +2474,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         self.ensure_part_clean()?;
         self.last_used_part = false;
+        self.last_batch_rows = 0;
+        self.batch_rewinds.clear();
 
         let pos0 = self.position;
         let positions: Vec<i32> = (0..n).map(|i| (pos0 + i) as i32).collect();
@@ -2405,6 +2701,646 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.run_head(n, true)
     }
 
+    /// Test hook: force the next `count` E2 batch passes to report a PartLink void pass after
+    /// execution so inline pre-pass GDP restore + retry and exhausted-retry paths can be verified.
+    pub fn void_next_passes(&mut self, count: usize) {
+        self.inject_void_passes = count;
+    }
+
+    /// Test hook: force the next cached E2 graph replay to simulate a partial replay miss (after
+    /// mutating GDP state in place) so pre-pass GDP restore + eager fallback can be verified.
+    pub fn inject_e2_graph_miss_once(&mut self) {
+        self.inject_e2_graph_miss = true;
+    }
+
+    /// Whether this engine supports E2 continuous slot batching (shared GEMM/MoE/Head + per-slot GDP/MQA).
+    pub fn supports_e2_batch(&self) -> bool {
+        self.total_slots > 1
+            && !self.combined_single
+            && self.shards.iter().all(|s| s.resident_experts)
+            && self.shards.first().is_some_and(|s| s.output.is_some())
+            && (self.shards.len() == 1 || self.part_linked)
+            && crate::arch::common::e2_batch_enabled()
+    }
+
+    /// Maximum combined decode/verify rows accepted by [`Engine::forward_batch`].
+    pub fn e2_max_total_rows(&self) -> usize {
+        if self.supports_e2_batch() {
+            DECODE_ROWS.min(self.settings.batch)
+        } else {
+            0
+        }
+    }
+
+    fn slot_pos(&self, slot: usize) -> usize {
+        if self.total_slots <= 1 || slot == self.active_slot {
+            self.position
+        } else {
+            self.slots[slot].position
+        }
+    }
+
+    fn save_gdp_pre_state(&mut self, slot: usize) -> Result<()> {
+        for shard in &mut self.shards {
+            if let (Some(tbl), Some(first_gdp)) = (
+                shard.slot_gdp_pre_save_tables.get(slot),
+                shard.slot_gdp.get(slot).and_then(|m| m.values().next()),
+            ) {
+                shard.gpu.nemo_gdp_restore_all(
+                    tbl,
+                    shard.gdp.len() as u64,
+                    first_gdp.state.bytes,
+                    first_gdp.conv_history.bytes,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_gdp_pre_state(&mut self, slot: usize) -> Result<()> {
+        for shard in &mut self.shards {
+            if let (Some(tbl), Some(first_gdp)) = (
+                shard.slot_gdp_pre_restore_tables.get(slot),
+                shard.slot_gdp.get(slot).and_then(|m| m.values().next()),
+            ) {
+                shard.gpu.nemo_gdp_restore_all(
+                    tbl,
+                    shard.gdp.len() as u64,
+                    first_gdp.state.bytes,
+                    first_gdp.conv_history.bytes,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute one E2 continuous-batched forward pass across 2+ distinct S1 slots, sharing dense
+    /// projections, Shortcut MoE, and output head while keeping per-slot GDP and MQA states isolated.
+    pub fn forward_batch(&mut self, inputs: &[BatchSlotInput<'_>]) -> Result<Vec<BatchSlotOutput>> {
+        if !self.supports_e2_batch() {
+            return Err("NemoChonk E2 batch decode is not supported in this placement".into());
+        }
+        if inputs.len() < 2 {
+            return Err(format!("NemoChonk E2 forward_batch expects >= 2 slots, got {}", inputs.len()));
+        }
+        let ctx_limit = self.active_context_limit();
+        let max_rows = self.e2_max_total_rows();
+        let vocab = self.hp.vocabulary;
+        let has_mtp = self.mtp.is_some();
+
+        let mut seen_slots = BTreeSet::new();
+        let mut total_n = 0usize;
+        let mut specs = Vec::with_capacity(inputs.len());
+        let mut key_slots = Vec::with_capacity(inputs.len());
+        let mut all_tokens = Vec::with_capacity(max_rows);
+        let mut positions = Vec::with_capacity(max_rows);
+        let mut visible = Vec::with_capacity(max_rows);
+
+        for inp in inputs {
+            if inp.slot >= self.total_slots {
+                return Err(format!(
+                    "NemoChonk E2 batch slot {} out of range (total {})",
+                    inp.slot, self.total_slots
+                ));
+            }
+            if !seen_slots.insert(inp.slot) {
+                return Err(format!("NemoChonk E2 batch duplicate slot {}", inp.slot));
+            }
+            let rows = inp.tokens.len();
+            if rows == 0 {
+                return Err(format!("NemoChonk E2 batch slot {} has empty tokens", inp.slot));
+            }
+            for &tok in inp.tokens {
+                if (tok as usize) >= vocab {
+                    return Err(format!("NemoChonk E2 batch token id {tok} out of vocabulary range {vocab}"));
+                }
+            }
+            if let Some((top_k, temp)) = inp.top_k {
+                if top_k == 0 || top_k > 64 {
+                    return Err(format!("NemoChonk E2 batch invalid top_k {top_k} (expected 1..=64)"));
+                }
+                if let Some(t) = temp {
+                    if !(t.is_finite() && t > 0.0) {
+                        return Err(format!("NemoChonk E2 batch invalid temperature {t}"));
+                    }
+                }
+            }
+            let pos0 = self.slot_pos(inp.slot);
+            if has_mtp && pos0 < 1 {
+                return Err(format!(
+                    "NemoChonk E2 batch slot {} has pos0=0 while MTP is attached (prefill required first)",
+                    inp.slot
+                ));
+            }
+            if rows > 1 && self.shards[0].slot_gdp_backup[inp.slot].is_empty() {
+                return Err(format!(
+                    "NemoChonk E2 batch slot {} requested {rows} rows without GDP backup buffers",
+                    inp.slot
+                ));
+            }
+            let n_kv = pos0 + rows;
+            if n_kv > ctx_limit {
+                return Err(format!(
+                    "NemoChonk E2 batch slot {} sequence length {n_kv} exceeds context {ctx_limit}",
+                    inp.slot
+                ));
+            }
+            let row_off = total_n;
+            total_n += rows;
+            if total_n > max_rows {
+                return Err(format!(
+                    "NemoChonk E2 batch total rows {total_n} exceeds max {max_rows}"
+                ));
+            }
+            let use_indexer = n_kv > self.hp.index_top_k;
+            let (idx_bucket, idx_groups) = e2_idx_groups(pos0, rows, self.hp.index_top_k, ctx_limit);
+            specs.push(BatchSlotSpec {
+                slot: inp.slot,
+                row_off,
+                rows,
+                pos0,
+                idx_groups,
+                use_indexer,
+            });
+            key_slots.push((inp.slot, rows, idx_bucket));
+            all_tokens.extend_from_slice(inp.tokens);
+            for r in 0..rows {
+                positions.push((pos0 + r) as i32);
+                visible.push((pos0 + r + 1) as i32);
+            }
+        }
+
+        self.last_verify_base = None;
+        self.last_verify_tokens.clear();
+        self.last_verify_rows = 0;
+        self.last_batch_rows = 0;
+        self.batch_rewinds.clear();
+        self.ensure_part_clean()?;
+        self.last_used_part = false;
+
+        let decoded = self.decode_embeddings(&all_tokens)?;
+        for shard in &mut self.shards {
+            shard.gpu.write_buffer(&shard.work.embed_in, 0, &decoded)?;
+            shard.gpu.write_buffer(&shard.work.positions, 0, &positions)?;
+            shard.gpu.write_buffer(&shard.work.visible, 0, &visible)?;
+        }
+
+        let need_pre_backup = self.need_pre_backup();
+        let can_graph = self.shards[0].resident_experts && (self.shards.len() == 1 || self.part_linked);
+        let graph_key = E2GraphKey { slots: key_slots };
+
+        // Save pre-pass GDP state ONCE outside graph capture so any partial graph-replay miss
+        // or NEMO_VOID_PASS retry can cleanly restore every slot's recurrent state.
+        if need_pre_backup {
+            for spec in &specs {
+                self.save_gdp_pre_state(spec.slot)?;
+            }
+        }
+
+        for attempt in 0..2usize {
+            let use_graph = attempt == 0 && can_graph;
+            self.last_used_part = false;
+
+            if use_graph {
+                if let Some(phys_key) = self.e2_graphs.lookup(&graph_key) {
+                    let run_res = if self.inject_e2_graph_miss {
+                        self.inject_e2_graph_miss = false;
+                        // Mutate GDP state in place via the graph first, then report a partial miss
+                        // so recovery MUST restore pre-pass GDP before re-running eagerly.
+                        let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
+                        let _ = Backend::graph_run_all(&mut gpus, phys_key)?;
+                        Ok(false)
+                    } else {
+                        let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
+                        Backend::graph_run_all(&mut gpus, phys_key)
+                    };
+                    match run_res {
+                        Err(err) => {
+                            if self.part_linked {
+                                self.part_dirty = true;
+                            }
+                            return Err(err);
+                        }
+                        Ok(true) => {
+                            if self.shards.len() >= 2 && self.part_linked {
+                                self.last_used_part = true;
+                            }
+                        }
+                        Ok(false) => {
+                            // Partial replay miss: one GPU may have mutated GDP in place.
+                            // Invalidate, reset PartLink, restore pre-pass GDP, and run eagerly.
+                            self.e2_graphs.invalidate(&graph_key);
+                            if self.part_linked {
+                                self.part_dirty = true;
+                                self.ensure_part_clean()?;
+                            }
+                            if need_pre_backup {
+                                for spec in &specs {
+                                    self.restore_gdp_pre_state(spec.slot)?;
+                                }
+                            }
+                            if let Err(err) = self.run_verify_batch_body(total_n, &specs) {
+                                if self.part_linked {
+                                    self.part_dirty = true;
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+                } else if self.e2_graphs.should_capture(&graph_key) {
+                    let phys_id = self.e2_graphs.reserve_id();
+                    let phys_key = E2GraphCache::phys_key(phys_id);
+                    let mut begun = 0usize;
+                    let mut begin_err: Option<String> = None;
+                    for shard in &mut self.shards {
+                        match shard.gpu.graph_begin() {
+                            Ok(()) => begun += 1,
+                            Err(err) => {
+                                begin_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = begin_err {
+                        for shard in &mut self.shards[..begun] {
+                            let _ = shard.gpu.graph_end(phys_key, false);
+                        }
+                        self.e2_graphs.recycle_id(phys_id);
+                        if self.part_linked {
+                            self.part_dirty = true;
+                        }
+                        return Err(err);
+                    }
+                    let recorded = self.run_verify_batch_body(total_n, &specs);
+                    let keep = recorded.is_ok();
+                    let mut end_err: Option<String> = None;
+                    for shard in &mut self.shards {
+                        if let Err(err) = shard.gpu.graph_end(phys_key, keep) {
+                            if end_err.is_none() {
+                                end_err = Some(err);
+                            }
+                        }
+                    }
+                    if let Err(err) = recorded {
+                        self.e2_graphs.recycle_id(phys_id);
+                        if self.part_linked {
+                            self.part_dirty = true;
+                        }
+                        return Err(err);
+                    }
+                    if let Some(err) = end_err {
+                        self.e2_graphs.recycle_id(phys_id);
+                        if self.part_linked {
+                            self.part_dirty = true;
+                        }
+                        return Err(err);
+                    }
+                    self.e2_graphs.insert(graph_key.clone(), phys_id);
+                    let replay_res = {
+                        let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
+                        Backend::graph_run_all(&mut gpus, phys_key)
+                    };
+                    match replay_res {
+                        Err(err) => {
+                            if self.part_linked {
+                                self.part_dirty = true;
+                            }
+                            return Err(err);
+                        }
+                        Ok(false) => {
+                            self.e2_graphs.invalidate(&graph_key);
+                            if self.part_linked {
+                                self.part_dirty = true;
+                            }
+                            return Err("recorded NemoChonk E2 batch graph went missing".into());
+                        }
+                        Ok(true) => {
+                            if self.shards.len() >= 2 && self.part_linked {
+                                self.last_used_part = true;
+                            }
+                        }
+                    }
+                } else if let Err(err) = self.run_verify_batch_body(total_n, &specs) {
+                    if self.part_linked {
+                        self.part_dirty = true;
+                    }
+                    return Err(err);
+                }
+            } else if let Err(err) = self.run_verify_batch_body(total_n, &specs) {
+                if self.part_linked {
+                    self.part_dirty = true;
+                }
+                return Err(err);
+            }
+
+            // Readback GPU Top-K / Top-K+Z for slots requesting it, and check PartLink status.
+            let check_part = self.shards.len() >= 2 && self.last_used_part;
+            let mut topk_slices = Vec::new();
+            for (inp, spec) in inputs.iter().zip(&specs) {
+                if let Some((top_k, temperature)) = inp.top_k {
+                    topk_slices.push(crate::arch::common::BatchTopkSlice {
+                        row_off: spec.row_off,
+                        rows: spec.rows,
+                        top_k,
+                        temperature,
+                    });
+                }
+            }
+
+            let (topk_results, part_failed) = if !topk_slices.is_empty() {
+                let mut views: Vec<crate::arch::common::TopkShard<'_>> = self
+                    .shards
+                    .iter_mut()
+                    .map(|s| crate::arch::common::TopkShard {
+                        gpu: &mut s.gpu,
+                        logits: &s.work.logits,
+                        topk_scratch: &s.work.topk_scratch,
+                        topk_out: &s.work.topk_out,
+                        topk_host: &mut s.topk_host,
+                        vocab_first: s.vocab_first,
+                        vocab_rows: s.vocab_rows,
+                    })
+                    .collect();
+                match crate::arch::common::read_sharded_topk_batch(&mut views, &topk_slices, check_part, None) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        if self.part_linked {
+                            self.part_dirty = true;
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                let mut failed = false;
+                if check_part {
+                    for shard in &mut self.shards {
+                        match shard.gpu.part_failed() {
+                            Ok(true) => failed = true,
+                            Ok(false) => {}
+                            Err(err) => {
+                                self.part_dirty = true;
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                (Vec::new(), failed)
+            };
+
+            let injected_void = if self.inject_void_passes > 0 {
+                self.inject_void_passes -= 1;
+                true
+            } else {
+                false
+            };
+            if part_failed || injected_void {
+                self.part_dirty = true;
+                if attempt == 0 && need_pre_backup {
+                    self.ensure_part_clean()?;
+                    for spec in &specs {
+                        self.restore_gdp_pre_state(spec.slot)?;
+                    }
+                    continue;
+                }
+                if need_pre_backup {
+                    for spec in &specs {
+                        let _ = self.restore_gdp_pre_state(spec.slot);
+                    }
+                }
+                return Err(NEMO_VOID_PASS.into());
+            }
+
+            self.last_batch_rows = total_n;
+            let mut topk_iter = topk_results.into_iter();
+            let mut outputs = Vec::with_capacity(inputs.len());
+            for (inp, spec) in inputs.iter().zip(&specs) {
+                let read = if inp.top_k.is_some() {
+                    let res = topk_iter.next().expect("topk result count mismatch");
+                    BatchSlotRead::TopK { rows: res.rows, totals: res.totals }
+                } else {
+                    match self.read_batch_logits_slice(spec.row_off, spec.rows) {
+                        Ok(logits) => BatchSlotRead::FullLogits(logits),
+                        Err(err) => {
+                            if self.part_linked {
+                                self.part_dirty = true;
+                            }
+                            return Err(err);
+                        }
+                    }
+                };
+                outputs.push(BatchSlotOutput {
+                    slot: spec.slot,
+                    row_off: spec.row_off,
+                    rows: spec.rows,
+                    pos0: spec.pos0,
+                    read,
+                });
+            }
+            self.batch_rewinds = specs
+                .iter()
+                .map(|s| BatchRewindEntry {
+                    slot: s.slot,
+                    row_off: s.row_off,
+                    rows: s.rows,
+                    pos0: s.pos0,
+                })
+                .collect();
+            return Ok(outputs);
+        }
+
+        Err(NEMO_VOID_PASS.into())
+    }
+
+    /// Read full `[rows * vocab]` logits for rows `[row_off .. row_off + rows)` from the last E2 batch pass.
+    pub fn read_batch_logits_slice(&mut self, row_off: usize, rows: usize) -> Result<Vec<f32>> {
+        if self.shards.first().is_none_or(|s| s.output.is_none()) {
+            return Err("this NemoChonk engine runs only a subrange of layers (no head)".into());
+        }
+        if rows == 0 || row_off.saturating_add(rows) > self.last_batch_rows {
+            return Err(format!(
+                "NemoChonk E2 batch logits slice [{row_off}..+{rows}) out of last_batch_rows={}",
+                self.last_batch_rows
+            ));
+        }
+        let vocab = self.hp.vocabulary;
+        let mut flat = vec![0.0f32; rows * vocab];
+        if self.shards.len() == 1 {
+            let s = &mut self.shards[0];
+            // `read_buffer` takes an element offset (f32 count), NOT a byte offset!
+            let elem_off = row_off * s.vocab_rows;
+            s.gpu.read_buffer(&s.work.logits, elem_off, &mut flat)?;
+        } else {
+            for shard in &mut self.shards {
+                let byte_off = (row_off * shard.vocab_rows * 4) as u64;
+                let bytes = (rows * shard.vocab_rows * 4) as u64;
+                shard.gpu.read_start(&shard.work.logits, byte_off, bytes)?;
+            }
+            let mut buf = Vec::new();
+            for shard in &mut self.shards {
+                buf.resize(rows * shard.vocab_rows, 0.0f32);
+                shard.gpu.read_finish(&mut buf)?;
+                for r in 0..rows {
+                    let src = &buf[r * shard.vocab_rows..(r + 1) * shard.vocab_rows];
+                    let dst_off = r * vocab + shard.vocab_first;
+                    flat[dst_off..dst_off + shard.vocab_rows].copy_from_slice(src);
+                }
+            }
+        }
+        Ok(flat)
+    }
+
+    /// Commit one slot after [`Engine::forward_batch`]: rewind its GDP state if `accepted_tokens.len() < rows_fed`,
+    /// advance its `position`/`history`, update draft statistics, and sync its per-slot MTP state.
+    pub fn commit_batch_slot(
+        &mut self,
+        slot: usize,
+        row_off: usize,
+        rows_fed: usize,
+        pos0: usize,
+        path: &[usize],
+        accepted_tokens: &[u32],
+    ) -> Result<()> {
+        let keep = accepted_tokens.len();
+        if keep == 0 {
+            return Err("NemoChonk E2 commit_batch_slot requires at least 1 accepted token".into());
+        }
+        if path.len() != keep || path.iter().enumerate().any(|(i, &node)| node != i) {
+            return Err(format!("NemoChonk E2 requires linear contiguous path, got {path:?}"));
+        }
+        let idx = self
+            .batch_rewinds
+            .iter()
+            .position(|e| e.slot == slot)
+            .ok_or_else(|| format!("NemoChonk E2 commit_batch_slot: no pending batch record for slot {slot}"))?;
+        let entry = self.batch_rewinds[idx].clone();
+        if entry.row_off != row_off || entry.rows != rows_fed || entry.pos0 != pos0 || keep > rows_fed {
+            return Err(format!(
+                "NemoChonk E2 commit_batch_slot mismatch for slot {slot}: expected ({}, {}, {}), got ({row_off}, {rows_fed}, {pos0}) keep={keep}",
+                entry.row_off, entry.rows, entry.pos0
+            ));
+        }
+        self.batch_rewinds.remove(idx);
+
+        if keep < rows_fed {
+            for shard in &mut self.shards {
+                if let Some(tbl) = shard
+                    .slot_gdp_restore_tables
+                    .get(slot)
+                    .and_then(|tables| tables.get(keep - 1))
+                {
+                    if let Some(first_gdp) = shard.slot_gdp[slot].values().next() {
+                        shard.gpu.nemo_gdp_restore_all(
+                            tbl,
+                            shard.gdp.len() as u64,
+                            first_gdp.state.bytes,
+                            first_gdp.conv_history.bytes,
+                        )?;
+                    }
+                } else {
+                    for (&l, gdp) in &shard.slot_gdp[slot] {
+                        let (b_st, b_cv) = &shard.slot_gdp_backup[slot][&l][keep - 1];
+                        shard.gpu.copy(b_st.base(), gdp.state.base(), gdp.state.bytes)?;
+                        shard.gpu.copy(b_cv.base(), gdp.conv_history.base(), gdp.conv_history.bytes)?;
+                    }
+                }
+            }
+        }
+
+        if self.total_slots <= 1 || slot == self.active_slot {
+            self.position = pos0 + keep;
+            self.history.truncate(pos0);
+            self.history.extend_from_slice(accepted_tokens);
+        } else if let Some(st) = self.slots.get_mut(slot) {
+            st.position = pos0 + keep;
+            st.history.truncate(pos0);
+            st.history.extend_from_slice(accepted_tokens);
+        }
+
+        if rows_fed > 1 {
+            if let Some(stat) = self.draft_accepted.get_mut(keep - 1) {
+                *stat += 1;
+            }
+        }
+
+        if self.mtp.is_some() {
+            let prev_slot = self.active_slot;
+            self.mtp.as_mut().unwrap().select_slot(slot);
+            let ctx_limit = self.active_context_limit();
+            let res: Result<()> = (|| {
+                self.ensure_part_clean()?;
+                let need_flush = {
+                    let m = self.mtp.as_ref().unwrap();
+                    let anchor_ok = pos0
+                        .checked_sub(1)
+                        .is_some_and(|p| m.drafted_anchor_matches(p, accepted_tokens[0]));
+                    !anchor_ok && m.has_pending_ingest()
+                };
+                if need_flush {
+                    let pend_toks = self.mtp.as_ref().unwrap().pending_ingest_tokens_clone();
+                    let pend_embds = self.decode_embeddings(&pend_toks)?;
+                    let mtp = self.mtp.as_mut().unwrap();
+                    mtp.flush_pending_ingest(
+                        &mut self.shards,
+                        self.linked,
+                        self.part_linked,
+                        &self.hp,
+                        ctx_limit,
+                        &pend_embds,
+                        self.settings.half_gemm,
+                    )?;
+                }
+                let kept_embds = self.decode_embeddings(accepted_tokens)?;
+                let mtp = self.mtp.as_mut().unwrap();
+                mtp.ingest_verified_from(
+                    &mut self.shards,
+                    self.linked,
+                    self.part_linked,
+                    &self.hp,
+                    ctx_limit,
+                    row_off,
+                    pos0,
+                    accepted_tokens,
+                    &kept_embds,
+                    self.settings.half_gemm,
+                )?;
+                Ok(())
+            })();
+            if res.is_err() && self.part_linked && self.shards.len() >= 2 {
+                self.part_dirty = true;
+            }
+            self.mtp.as_mut().unwrap().select_slot(prev_slot);
+            res?;
+        }
+        Ok(())
+    }
+
+    /// Re-align MTP active slot with the engine's `active_slot` after an E2 batch round.
+    pub fn sync_batch_slot(&mut self) {
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.select_slot(self.active_slot);
+        }
+    }
+
+    /// Full E2 batched verify body (repeat_rows + all layers + all-row head) — 100% graph-capturable.
+    fn run_verify_batch_body(&mut self, total_n: usize, specs: &[BatchSlotSpec]) -> Result<()> {
+        let w = self.hp.width as u64;
+        for shard in &mut self.shards {
+            shard
+                .gpu
+                .repeat_rows(shard.work.embed_in.base(), total_n as u64, 3, w, shard.work.streams.base())?;
+        }
+        let layer_range = self.settings.layers.clone();
+        let last_layer = layer_range.end;
+        for l in layer_range.clone() {
+            let skip_pre = l > layer_range.start;
+            let next_l = (l + 1 < last_layer).then_some(l + 1);
+            let (prefetched_routes, deferred_route_part) = self.run_layer_pre_attn(l, total_n, skip_pre)?;
+            self.run_layer_token_mixer_batch(l, total_n, specs)?;
+            self.run_layer_post_attn_and_ffn(l, total_n, next_l, prefetched_routes, deferred_route_part)?;
+        }
+        self.run_head(total_n, true)
+    }
+
     /// Rewind after `forward_verify`, keeping the first `keep` tokens (`1..=verified.len()`)
     /// and syncing both GDP states (on-GPU D2D copy) and MTP layer 40 state.
     pub fn rewind_verify(&mut self, keep: usize) -> Result<()> {
@@ -2592,6 +3528,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.ensure_part_clean()?;
         self.last_used_part = false;
         self.last_verify_rows = 1;
+        self.last_batch_rows = 0;
+        self.batch_rewinds.clear();
 
         let w = self.hp.width;
         let pos0 = self.position;
@@ -2981,6 +3919,19 @@ impl<'a, T: Tensors> Engine<'a, T> {
         next_l: Option<usize>,
         save_gdp_backup: bool,
     ) -> Result<()> {
+        let (prefetched_routes, deferred_route_part) = self.run_layer_pre_attn(l, n, skip_pre_attn_read)?;
+        self.run_layer_token_mixer_single(l, n, pos0, idx_groups, save_gdp_backup)?;
+        self.run_layer_post_attn_and_ffn(l, n, next_l, prefetched_routes, deferred_route_part)
+    }
+
+    /// Pre-attention HC read (skipped when fused into the previous layer's HC write) plus
+    /// Shortcut MoE router + `latent_down` (which ALWAYS run every MoE layer).
+    fn run_layer_pre_attn(
+        &mut self,
+        l: usize,
+        n: usize,
+        skip_pre_attn_read: bool,
+    ) -> Result<(Option<Vec<i32>>, Option<u64>)> {
         let hp = &self.hp;
         let w = hp.width as u64;
         let half = self.settings.half_gemm;
@@ -3255,10 +4206,24 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
             }
         }
+        Ok((prefetched_routes, deferred_route_part))
+    }
+
+    fn run_layer_token_mixer_single(
+        &mut self,
+        l: usize,
+        n: usize,
+        pos0: usize,
+        idx_groups: usize,
+        save_gdp_backup: bool,
+    ) -> Result<()> {
+        let hp = &self.hp;
+        let w = hp.width as u64;
+        let half = self.settings.half_gemm;
+        let is_decode = n <= DECODE_ROWS;
 
         // 3. Token mixer: GDP or MQA (+ Lightning Indexer when n_kv > 2048).
         let multi = self.shards.len() > 1;
-        let linked = self.linked;
         let use_part = multi && self.part_linked && is_decode;
         if use_part {
             self.last_used_part = true;
@@ -3580,6 +4545,314 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// E2 continuous-batched token mixer: shares Q/K/V/gate/alpha/beta/indexer/attn_output
+    /// projections across all `total_n` rows, running per-slot GDP recurrence or MQA KV/attention.
+    fn run_layer_token_mixer_batch(&mut self, l: usize, total_n: usize, specs: &[BatchSlotSpec]) -> Result<()> {
+        let hp = &self.hp;
+        let w = hp.width as u64;
+        let half = self.settings.half_gemm;
+        let multi = self.shards.len() > 1;
+        let use_part = multi && self.part_linked;
+        if use_part {
+            self.last_used_part = true;
+        }
+        match hp.layers[l].attention {
+            AttentionKind::Gdp => {
+                for shard in &mut self.shards {
+                    let lw = &shard.layers[&l];
+                    let ch = shard.channels_share as u64;
+                    let q_cols = (shard.h_share * hp.ssm_state_size) as u64;
+                    let k_cols = (hp.ssm_householder * shard.h_share * hp.ssm_state_size) as u64;
+                    let gate = lw.attn_gate.as_ref().unwrap();
+                    let alpha = lw.ssm_alpha.as_ref().unwrap();
+                    let beta = lw.ssm_beta.as_ref().unwrap();
+                    let qkv_items = [
+                        as_linear(&lw.attn_q, shard.work.attn_in.base(), shard.work.gdp_qkv.at(0)),
+                        as_linear(&lw.attn_k, shard.work.attn_in.base(), shard.work.gdp_qkv.at(q_cols as usize)),
+                        as_linear(&lw.attn_v, shard.work.attn_in.base(), shard.work.gdp_qkv.at((q_cols + k_cols) as usize)),
+                    ];
+                    linears_by_kind(&mut shard.gpu, &qkv_items, total_n as u64, w, ch, &shard.work.scratch)?;
+                    if let Some(ab) = &lw.ssm_ab {
+                        let gab_items = [
+                            as_linear(gate, shard.work.attn_in.base(), shard.work.gdp_gate.base()),
+                            as_linear(ab, shard.work.attn_in.base(), shard.work.gdp_ab.base()),
+                        ];
+                        linears_by_kind(&mut shard.gpu, &gab_items, total_n as u64, w, 0, &shard.work.scratch)?;
+                    } else {
+                        let gab_items = [
+                            as_linear(gate, shard.work.attn_in.base(), shard.work.gdp_gate.base()),
+                            as_linear(alpha, shard.work.attn_in.base(), shard.work.gdp_alpha.base()),
+                            as_linear(beta, shard.work.attn_in.base(), shard.work.gdp_beta.base()),
+                        ];
+                        linears_by_kind(&mut shard.gpu, &gab_items, total_n as u64, w, 0, &shard.work.scratch)?;
+                    }
+                }
+                for shard in &mut self.shards {
+                    let lw = &shard.layers[&l];
+                    let gate = lw.attn_gate.as_ref().unwrap();
+                    let alpha = lw.ssm_alpha.as_ref().unwrap();
+                    let beta = lw.ssm_beta.as_ref().unwrap();
+                    for spec in specs {
+                        let gdp = &shard.slot_gdp[spec.slot][&l];
+                        let qkv_ptr = shard.work.gdp_qkv.at(spec.row_off * shard.channels_share);
+                        let gate_ptr = shard.work.gdp_gate.at(spec.row_off * gate.rows as usize);
+                        let (a_ptr, b_ptr) = if let Some(ab) = &lw.ssm_ab {
+                            (shard.work.gdp_ab.at(spec.row_off * ab.rows as usize) as P, std::ptr::null())
+                        } else {
+                            (
+                                shard.work.gdp_alpha.at(spec.row_off * alpha.rows as usize) as P,
+                                shard.work.gdp_beta.at(spec.row_off * beta.rows as usize) as P,
+                            )
+                        };
+                        let out_ptr = shard.work.gdp_out.at(spec.row_off * shard.h_share * hp.ssm_value_dim);
+                        if spec.rows > 1 {
+                            let backups = &shard.slot_gdp_backup[spec.slot][&l];
+                            let mut b_states = [std::ptr::null_mut(); DECODE_ROWS];
+                            let mut b_convs = [std::ptr::null_mut(); DECODE_ROWS];
+                            let b_count = spec.rows - 1;
+                            debug_assert!(b_count <= PRE_BACKUP_IDX);
+                            for r in 0..b_count {
+                                b_states[r] = backups[r].0.base();
+                                b_convs[r] = backups[r].1.base();
+                            }
+                            shard.gpu.nemo_gdp_backup(
+                                qkv_ptr,
+                                gdp.conv_history.base(),
+                                lw.ssm_conv1d.as_ref().unwrap().base(),
+                                gate_ptr,
+                                a_ptr,
+                                b_ptr,
+                                lw.ssm_dt_bias.as_ref().unwrap().base(),
+                                lw.ssm_a.as_ref().unwrap().base(),
+                                lw.ssm_norm.as_ref().unwrap().base(),
+                                gdp.state.base(),
+                                shard.h_share as u64,
+                                spec.rows as u64,
+                                hp.ssm_decay_min,
+                                hp.norm_eps,
+                                hp.rms_eps,
+                                &b_states[..b_count],
+                                &b_convs[..b_count],
+                                out_ptr,
+                            )?;
+                        } else {
+                            shard.gpu.nemo_gdp(
+                                qkv_ptr,
+                                gdp.conv_history.base(),
+                                lw.ssm_conv1d.as_ref().unwrap().base(),
+                                gate_ptr,
+                                a_ptr,
+                                b_ptr,
+                                lw.ssm_dt_bias.as_ref().unwrap().base(),
+                                lw.ssm_a.as_ref().unwrap().base(),
+                                lw.ssm_norm.as_ref().unwrap().base(),
+                                gdp.state.base(),
+                                shard.h_share as u64,
+                                1,
+                                hp.ssm_decay_min,
+                                hp.norm_eps,
+                                hp.rms_eps,
+                                None,
+                                out_ptr,
+                            )?;
+                        }
+                    }
+                    if use_part {
+                        shard.gpu.linear_send(
+                            0,
+                            &lw.attn_output.buffer,
+                            lw.attn_output.kind,
+                            lw.attn_output.rows,
+                            lw.attn_output.cols,
+                            shard.work.gdp_out.base(),
+                            total_n as u64,
+                            shard.work.sub_part.base(),
+                        )?;
+                    } else {
+                        let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
+                        linear_opt(
+                            &mut shard.gpu,
+                            &lw.attn_output,
+                            shard.work.gdp_out.base(),
+                            lw.attn_output.cols,
+                            total_n as u64,
+                            dst,
+                            w,
+                            &shard.work.scratch,
+                            half,
+                        )?;
+                    }
+                }
+            }
+            AttentionKind::Mqa => {
+                let any_indexer = specs.iter().any(|s| s.use_indexer);
+                let idx_scale = 1.0f32 / ((hp.index_heads * hp.index_dim) as f32).sqrt();
+                let attn_scale = 1.0f32 / (hp.head_dim as f32).sqrt();
+                let kv_cap = self.active_context_limit() as u64;
+
+                for shard in &mut self.shards {
+                    let lw = &shard.layers[&l];
+                    let ik = lw.idx_attn_k.as_ref().unwrap();
+                    let items = [
+                        as_linear(&lw.attn_q, shard.work.attn_in.base(), shard.work.mqa_q.base()),
+                        as_linear(&lw.attn_k, shard.work.attn_in.base(), shard.work.mqa_k.base()),
+                        as_linear(&lw.attn_v, shard.work.attn_in.base(), shard.work.mqa_v.base()),
+                        as_linear(ik, shard.work.attn_in.base(), shard.work.idx_k.base()),
+                    ];
+                    linears_by_kind(&mut shard.gpu, &items, total_n as u64, w, 0, &shard.work.scratch)?;
+                    if any_indexer {
+                        let ip = lw.idx_proj.as_ref().unwrap();
+                        linear_opt(
+                            &mut shard.gpu,
+                            ip,
+                            shard.work.attn_in.base(),
+                            w,
+                            total_n as u64,
+                            shard.work.idx_w.base(),
+                            ip.rows,
+                            &shard.work.scratch,
+                            half,
+                        )?;
+                        shard.gpu.nemo_layernorm(
+                            shard.work.attn_in.base(),
+                            Some(lw.idx_q_norm.as_ref().unwrap().base()),
+                            Some(lw.idx_q_norm_b.as_ref().unwrap().base()),
+                            total_n as u64,
+                            w,
+                            hp.norm_eps,
+                            shard.work.idx_q_in.base(),
+                        )?;
+                        let iqb = lw.idx_attn_q_b.as_ref().unwrap();
+                        linear_opt(
+                            &mut shard.gpu,
+                            iqb,
+                            shard.work.idx_q_in.base(),
+                            w,
+                            total_n as u64,
+                            shard.work.idx_q.base(),
+                            iqb.rows,
+                            &shard.work.scratch,
+                            half,
+                        )?;
+                    }
+                    shard.gpu.nemo_layernorm(
+                        shard.work.idx_k.base(),
+                        Some(lw.idx_k_norm.as_ref().unwrap().base()),
+                        Some(lw.idx_k_norm_b.as_ref().unwrap().base()),
+                        total_n as u64,
+                        hp.index_dim as u64,
+                        hp.norm_eps,
+                        shard.work.idx_k.base(),
+                    )?;
+
+                    for spec in specs {
+                        let mqa = &shard.slot_mqa[spec.slot][&l];
+                        shard.gpu.nemo_kv_append(
+                            shard.work.mqa_k.at(spec.row_off * hp.head_dim),
+                            shard.work.mqa_v.at(spec.row_off * hp.head_dim),
+                            Some(shard.work.idx_k.at(spec.row_off * hp.index_dim)),
+                            shard.work.positions.at(spec.row_off),
+                            spec.rows as u64,
+                            hp.head_dim as u64,
+                            hp.index_dim as u64,
+                            mqa.k_cache.base(),
+                            mqa.v_cache.base(),
+                            Some(mqa.idx_k_cache.base()),
+                            kv_cap,
+                        )?;
+                        if spec.use_indexer {
+                            let tagged_ik = (mqa.idx_k_cache.base() as usize | 1) as P;
+                            let score_cap = shard.idx_score_rows * self.settings.context;
+                            let step_rows = (score_cap / spec.idx_groups.max(1)).clamp(1, spec.rows);
+                            let r_end = spec.row_off + spec.rows;
+                            for r0 in (spec.row_off..r_end).step_by(step_rows) {
+                                let rc = (r_end - r0).min(step_rows);
+                                shard.gpu.index_select(
+                                    shard.work.idx_q.at(r0 * hp.index_heads * hp.index_dim),
+                                    tagged_ik,
+                                    shard.work.idx_w.at(r0 * hp.index_heads),
+                                    shard.work.visible.at(r0),
+                                    rc as u64,
+                                    spec.idx_groups as u64,
+                                    hp.index_heads as u64,
+                                    hp.index_dim as u64,
+                                    idx_scale,
+                                    (0, &shard.work.positions, &shard.work.idx_dummy),
+                                    shard.work.idx_scores.base(),
+                                    hp.index_top_k as u64,
+                                    shard.work.idx_selected.at(r0 * hp.index_top_k),
+                                    None,
+                                )?;
+                            }
+                        }
+                        let selected = spec
+                            .use_indexer
+                            .then_some((shard.work.idx_selected.at(spec.row_off * hp.index_top_k) as P, hp.index_top_k as u64));
+                        shard.gpu.nemo_mqa_attention(
+                            shard.work.mqa_q.at(spec.row_off * shard.q_share * hp.head_dim),
+                            mqa.k_cache.base(),
+                            mqa.v_cache.base(),
+                            kv_cap,
+                            shard.work.positions.at(spec.row_off),
+                            selected,
+                            spec.rows as u64,
+                            shard.q_share as u64,
+                            hp.head_dim as u64,
+                            attn_scale,
+                            Some(&shard.work.mqa_scratch),
+                            shard.work.mqa_out.at(spec.row_off * shard.q_share * hp.head_dim),
+                        )?;
+                    }
+                    if use_part {
+                        shard.gpu.linear_send(
+                            0,
+                            &lw.attn_output.buffer,
+                            lw.attn_output.kind,
+                            lw.attn_output.rows,
+                            lw.attn_output.cols,
+                            shard.work.mqa_out.base(),
+                            total_n as u64,
+                            shard.work.sub_part.base(),
+                        )?;
+                    } else {
+                        let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
+                        linear_opt(
+                            &mut shard.gpu,
+                            &lw.attn_output,
+                            shard.work.mqa_out.base(),
+                            lw.attn_output.cols,
+                            total_n as u64,
+                            dst,
+                            w,
+                            &shard.work.scratch,
+                            half,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn run_layer_post_attn_and_ffn(
+        &mut self,
+        l: usize,
+        n: usize,
+        next_l: Option<usize>,
+        prefetched_routes: Option<Vec<i32>>,
+        mut deferred_route_part: Option<u64>,
+    ) -> Result<()> {
+        let hp = &self.hp;
+        let w = hp.width as u64;
+        let half = self.settings.half_gemm;
+        let is_moe = matches!(hp.layers[l].ffn, FfnKind::Moe { .. });
+        let is_decode = n <= DECODE_ROWS;
+        let multi = self.shards.len() > 1;
+        let linked = self.linked;
+        let use_part = multi && self.part_linked && is_decode;
 
         // Selective SDMA overlap for resident TP=2 MoE prefill:
         //   1) attn_out (12.6 MiB) transfers asynchronously on SDMA behind routed_experts (~1,200 us >> ~850 us)
@@ -4308,6 +5581,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.history = snap.history.clone();
         self.last_verify_base = None;
         self.last_verify_tokens.clear();
+        self.last_batch_rows = 0;
+        self.batch_rewinds.clear();
         if let Some(mtp) = self.mtp.as_mut() {
             match &snap.mtp {
                 Some(ms) => mtp.restore(&mut self.shards, ms)?,
@@ -4485,5 +5760,94 @@ mod tests {
         indiv.extend_from_slice(&0u64.to_le_bytes());
         indiv.extend_from_slice(&0u64.to_le_bytes());
         assert!(Snapshot::from_bytes(&indiv).is_err());
+    }
+
+    #[test]
+    fn e2_graph_cache_promotes_at_seen2_evicts_lru_and_isolates_bit63() {
+        let mut cache = E2GraphCache::default();
+        let make_key = |a: usize, b: usize, c: usize, d: usize, bkt: usize| E2GraphKey {
+            slots: vec![(a, 1, bkt), (b, 1, bkt), (c, 1, bkt), (d, 2, bkt)],
+        };
+
+        // 4+ slots unique keys, promoted only after 2 eager runs (3rd pass captures).
+        let k0 = make_key(0, 1, 2, 3, 0);
+        assert!(cache.lookup(&k0).is_none());
+        assert!(!cache.should_capture(&k0)); // eager #1
+        assert!(!cache.should_capture(&k0)); // eager #2
+        assert!(cache.should_capture(&k0));  // ready on 3rd pass
+        let id0 = cache.reserve_id();
+        assert_eq!(id0, 0);
+        assert_ne!(E2GraphCache::phys_key(id0) & E2_GRAPH_KEY_BIT, 0);
+        cache.insert(k0.clone(), id0);
+        assert_eq!(cache.lookup(&k0), Some(E2GraphCache::phys_key(0)));
+
+        // Fill all MAX_E2_GRAPHS entries (k0..k15), then touch k0 so k1 becomes LRU victim.
+        let mut keys = vec![k0.clone()];
+        for i in 1..MAX_E2_GRAPHS {
+            let ki = make_key(0, 1, 2, 3, i);
+            let id = cache.reserve_id();
+            assert_eq!(id, i as u64);
+            cache.insert(ki.clone(), id);
+            keys.push(ki);
+        }
+        assert_eq!(cache.entries.len(), MAX_E2_GRAPHS);
+        assert!(cache.lookup(&keys[0]).is_some()); // touch k0; k1 is now oldest
+
+        // Reserving when full immediately evicts LRU victim k1 (and clears its `seen` entry so
+        // it must earn 2 eager runs before re-capturing, preventing 3+ slot thrashing).
+        let evicted_id = cache.reserve_id();
+        assert_eq!(evicted_id, 1);
+        assert!(cache.lookup(&keys[1]).is_none());
+        assert!(!cache.should_capture(&keys[1])); // eager #1 after eviction
+        assert!(!cache.should_capture(&keys[1])); // eager #2 after eviction
+        assert!(cache.should_capture(&keys[1]));  // ready on 3rd pass
+        // Recycling returns the ID cleanly to the next reserve_id().
+        cache.recycle_id(evicted_id);
+        assert_eq!(cache.reserve_id(), 1);
+        let k_new = make_key(3, 2, 1, 0, 99);
+        cache.insert(k_new.clone(), 1);
+        assert_eq!(cache.lookup(&k_new), Some(E2GraphCache::phys_key(1)));
+
+        // Invalidate removes entry and recycles its physical ID.
+        cache.invalidate(&k_new);
+        assert!(cache.lookup(&k_new).is_none());
+        assert_eq!(cache.reserve_id(), 1);
+
+        // Seen map stays bounded by MAX_SEEN_KEYS.
+        cache.clear();
+        for i in 0..(MAX_SEEN_KEYS + 32) {
+            let k = make_key(0, 1, 2, 3, i);
+            assert!(!cache.should_capture(&k));
+            assert!(cache.seen.len() <= MAX_SEEN_KEYS);
+        }
+    }
+
+    #[test]
+    fn e2_pre_backup_vram_and_fixed_split_idx_groups_clamping() {
+        let gdp_layers = 18usize;
+        let gdp_bytes = 20u64 << 20; // ~20 MiB/GPU on TP=2
+        let tbl_bytes = (gdp_layers * 4 * 8) as u64;
+
+        // TP=1 (no PartLink): zero pre-backup VRAM overhead regardless of MTP.
+        assert_eq!(pre_backup_vram_formula(false, true, gdp_layers, gdp_bytes), 0);
+        assert_eq!(pre_backup_vram_formula(false, false, gdp_layers, gdp_bytes), 0);
+
+        // TP=2 PartLink + MTP present: reuses backup index 4, only adds save table (~576 B/slot).
+        assert_eq!(pre_backup_vram_formula(true, true, gdp_layers, gdp_bytes), tbl_bytes);
+
+        // TP=2 PartLink + MTP absent: allocates 1 GDP backup + save & restore tables per slot (incl. slot 0).
+        assert_eq!(
+            pre_backup_vram_formula(true, false, gdp_layers, gdp_bytes),
+            gdp_bytes + 2 * tbl_bytes
+        );
+
+        // FixedSplit 3-way split of 131072 context => slot_rows = (131072 / 3) & !31 = 43680.
+        // Near the boundary (pos0 = 43678, rows = 2 => n_kv = 43680), bucket = ceil(43680 / 2048) = 22,
+        // bucket * 2048 = 45056 > 43680, so idx_groups MUST clamp to ctx_limit = 43680!
+        let slot_rows = (131_072usize / 3) & !31;
+        assert_eq!(slot_rows, 43_680);
+        assert_eq!(e2_idx_groups(2040, 2, 2048, slot_rows), (0, 2042)); // dense MQA
+        assert_eq!(e2_idx_groups(2048, 2, 2048, slot_rows), (2, 4096)); // sparse bucket 2
+        assert_eq!(e2_idx_groups(slot_rows - 2, 2, 2048, slot_rows), (22, slot_rows)); // clamped!
     }
 }

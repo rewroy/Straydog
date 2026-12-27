@@ -7,8 +7,8 @@ use std::time::Instant;
 use serde_json::json;
 
 use super::engine::{
-    expert_layout, fixed_vram_bytes, snapshot_bytes_at, Engine, Settings as EngineSettings, Snapshot,
-    DEFAULT_SCRATCH_BYTES,
+    expert_layout, fixed_vram_bytes, snapshot_bytes_at, BatchSlotInput, BatchSlotRead, Engine,
+    Settings as EngineSettings, Snapshot, DEFAULT_SCRATCH_BYTES,
 };
 use super::mtp::{
     estimate_mtp_host_bytes, estimate_mtp_host_bytes_from_header, estimate_mtp_vram_bytes,
@@ -60,7 +60,24 @@ pub struct Engines {
     hp: Hparams,
     devices_per_expert: usize,
     half_gemm: bool,
+    e2_warm_failed: bool,
     checkpoints: CheckpointSlots<Vec<Snapshot>>,
+}
+
+impl Engines {
+    /// Test hook: force the next `count` E2 batch passes to trigger a PartLink void pass.
+    pub fn void_next_passes(&mut self, count: usize) {
+        if let Some(eng) = self.engines.first_mut() {
+            eng.void_next_passes(count);
+        }
+    }
+
+    /// Test hook: force the next cached E2 graph replay to simulate a partial replay miss.
+    pub fn inject_e2_graph_miss_once(&mut self) {
+        if let Some(eng) = self.engines.first_mut() {
+            eng.inject_e2_graph_miss_once();
+        }
+    }
 }
 
 impl served::Engines for Engines {
@@ -165,6 +182,112 @@ impl served::Engines for Engines {
         } else {
             Ok(())
         }
+    }
+
+    fn supports_batch_decode(&self) -> bool {
+        self.batch_max_total_rows() >= 2
+    }
+
+    fn batch_max_total_rows(&self) -> usize {
+        if self.engines.len() == 1 && !self.e2_warm_failed {
+            self.engines[0].e2_max_total_rows()
+        } else {
+            0
+        }
+    }
+
+    fn forward_batch(
+        &mut self,
+        inputs: &[served::BatchForwardSlot<'_>],
+    ) -> Result<Vec<served::BatchForwardOutput>, String> {
+        if self.engines.len() != 1 {
+            return Err("layer-split NemoChonk does not support E2 batched decode".into());
+        }
+        let mapped: Vec<BatchSlotInput<'_>> = inputs
+            .iter()
+            .map(|inp| BatchSlotInput {
+                slot: inp.slot,
+                tokens: inp.tokens,
+                top_k: inp.top_k,
+            })
+            .collect();
+        let outs = self.engines[0].forward_batch(&mapped)?;
+        Ok(outs
+            .into_iter()
+            .map(|o| served::BatchForwardOutput {
+                slot: o.slot,
+                row_off: o.row_off,
+                rows: o.rows,
+                pos0: o.pos0,
+                read: match o.read {
+                    BatchSlotRead::TopK { rows, totals } => served::BatchReadPayload::TopK { rows, totals },
+                    BatchSlotRead::FullLogits(v) => served::BatchReadPayload::FullLogits(v),
+                },
+            })
+            .collect())
+    }
+
+    fn read_batch_logits_slice(&mut self, row_off: usize, rows: usize) -> Result<Vec<f32>, String> {
+        if self.engines.len() != 1 {
+            return Err("layer-split NemoChonk does not support E2 batched decode".into());
+        }
+        self.engines[0].read_batch_logits_slice(row_off, rows)
+    }
+
+    fn commit_batch_slot(
+        &mut self,
+        slot: usize,
+        row_off: usize,
+        rows_fed: usize,
+        pos0: usize,
+        path: &[usize],
+        accepted_tokens: &[u32],
+    ) -> Result<(), String> {
+        if self.engines.len() != 1 {
+            return Err("layer-split NemoChonk does not support E2 batched decode".into());
+        }
+        self.engines[0].commit_batch_slot(slot, row_off, rows_fed, pos0, path, accepted_tokens)
+    }
+
+    fn sync_batch_slot(&mut self) {
+        if self.engines.len() == 1 {
+            self.engines[0].sync_batch_slot();
+        }
+    }
+
+    fn warm_all_slots(&mut self, prompt: &[u32]) -> Result<(), String> {
+        if self.engines.len() != 1
+            || !self.supports_batch_decode()
+            || self.engines[0].total_slots() < 2
+            || prompt.is_empty()
+        {
+            return Ok(());
+        }
+        let has_mtp = self.engines[0].has_mtp();
+        let e2_res: Result<(), String> = (|| {
+            if has_mtp {
+                // MTP-attached E2 requires prefilled slots (pos0 >= 1).
+                self.engines[0].select_slot(0)?;
+                let _ = self.engines[0].forward(&prompt[..1])?;
+                self.engines[0].select_slot(1)?;
+                let _ = self.engines[0].forward(&prompt[..1])?;
+            }
+            let batch_probe = [
+                BatchSlotInput { slot: 0, tokens: &prompt[..1], top_k: Some((1, None)) },
+                BatchSlotInput { slot: 1, tokens: &prompt[..1], top_k: Some((1, None)) },
+            ];
+            let _ = self.engines[0].forward_batch(&batch_probe)?;
+            Ok(())
+        })();
+        // Always reset both warmed slots and restore active_slot = 0 even on error so Session and Engine stay aligned.
+        self.engines[0].reset_slot(1);
+        self.engines[0].reset_slot(0);
+        let _ = self.engines[0].select_slot(0);
+        if let Err(err) = e2_res {
+            self.e2_warm_failed = true;
+            eprintln!("WARN Straydog NemoChonk: disabling E2 batch decode after warmup failure ({err})");
+        }
+        Ok(())
     }
 
     fn verify_rows(&self) -> usize {
@@ -1120,7 +1243,9 @@ pub fn place(
             .filter_map(|gpu| gpu.memory().ok().map(|(used, budget)| budget.saturating_sub(used)))
             .min()
             .unwrap_or(0);
-        let spare_vram = min_free.saturating_sub(512 << 20);
+        let spare_vram = min_free
+            .saturating_sub(512 << 20)
+            .saturating_sub(engines[0].slot0_pre_backup_vram_bytes());
         let one_slot_vram = engines[0].one_slot_vram_bytes();
         let split_extra_vram = engines[0].fixed_split_extra_vram_bytes();
         let (planned_slots, planned_layout, planned_slot_rows) = plan_nemo_parallel(
@@ -1193,6 +1318,7 @@ pub fn place(
             hp: hp.clone(),
             devices_per_expert,
             half_gemm: settings.half_gemm,
+            e2_warm_failed: false,
             checkpoints: CheckpointSlots::new(slots, ckpt_budget),
         },
         files,
