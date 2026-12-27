@@ -707,6 +707,142 @@ impl Backend {
         check(unsafe { ffi::sd_verify_commit(self.handle, begin as u64, end as u64, kept) }).map(drop)
     }
 
+    /// Ensure slot 0 PLE buffers (`@ple:`, `@ple-snapshot:`, `@ple-rows:`) exist before configuring VRAM slots.
+    pub fn ensure_ple_slot0_buffers(&mut self, prefix: &str) -> Result<()> {
+        let _ = self.state(&format!("@ple:{prefix}"), 10, self.width() as u64, false)?;
+        let _ = self.state(&format!("@ple-snapshot:{prefix}"), 10, self.width() as u64, false)?;
+        let _ = self.state(&format!("@ple-rows:{prefix}"), VERIFY_MAX as u64, self.width() as u64, false)?;
+        Ok(())
+    }
+
+    /// E2 continuous-batched verification span queue across 2+ ascending VRAM slots.
+    pub fn verify_batch_queue(
+        &mut self,
+        begin: usize,
+        end: usize,
+        slots: &[BatchSlot],
+        values: Option<&[f32]>,
+    ) -> Result<()> {
+        let total_steps: usize = slots.iter().map(|s| s.rows as usize).sum();
+        if begin >= end
+            || end > self.shape.layers
+            || slots.len() < 2
+            || !(2..=VERIFY_MAX).contains(&total_steps)
+            || values.is_some_and(|v| v.len() != total_steps * self.width())
+        {
+            return Err("invalid Straydog E2 batch verification span".into());
+        }
+        let input = values.map_or(std::ptr::null(), <[f32]>::as_ptr);
+        // SAFETY: `slots` and optional `values` match `total_steps`; validated on native side.
+        check(unsafe {
+            ffi::sd_verify_batch_queue(
+                self.handle,
+                begin as u64,
+                end as u64,
+                slots.as_ptr(),
+                slots.len() as u64,
+                input,
+            )
+        })
+        .map(drop)
+    }
+
+    /// E2 continuous-batched PLE front over layer 0's workspace (`@ple-rows:{prefix}` holds pre-PLE rows).
+    pub fn ple_front_batch(
+        &mut self,
+        prefix: &str,
+        layer: usize,
+        slots: &[BatchSlot],
+        embeddings: &[f32],
+        operands: &[Operand],
+    ) -> Result<()> {
+        let total_steps: usize = slots.iter().map(|s| s.rows as usize).sum();
+        if slots.len() < 2 || embeddings.len() != total_steps * self.hidden() {
+            return Err("invalid Straydog E2 batch PLE rows".into());
+        }
+        let kept = self.state_entry(&format!("@ple-rows:{prefix}"))?;
+        let (pointers, kinds) = self.operands(operands)?;
+        // SAFETY: operands, slots, kept buffer, and embeddings all validated.
+        check(unsafe {
+            ffi::sd_ple_front_batch(
+                self.handle,
+                pointers.as_ptr(),
+                kinds.as_ptr(),
+                slots.as_ptr(),
+                slots.len() as u64,
+                kept.pointer,
+                layer as u64,
+                embeddings.as_ptr(),
+            )
+        })
+        .map(drop)
+    }
+
+    /// Offset-aware E2 partial-accept PLE replay for one slot from `@ple-rows:{prefix} + row_off * S`.
+    pub fn ple_replay_batch(
+        &mut self,
+        prefix: &str,
+        slot: usize,
+        row_off: usize,
+        kept_rows: usize,
+        embeddings: &[f32],
+        operands: &[Operand],
+    ) -> Result<()> {
+        if kept_rows == 0 || embeddings.len() != kept_rows * self.hidden() {
+            return Err("invalid Straydog E2 batch PLE replay".into());
+        }
+        let kept = self.state_entry(&format!("@ple-rows:{prefix}"))?;
+        let (pointers, kinds) = self.operands(operands)?;
+        // SAFETY: operands, kept buffer, and embeddings validated.
+        check(unsafe {
+            ffi::sd_ple_replay_batch(
+                self.handle,
+                pointers.as_ptr(),
+                kinds.as_ptr(),
+                slot as u64,
+                row_off as u64,
+                kept_rows as u64,
+                kept.pointer,
+                embeddings.as_ptr(),
+            )
+        })
+        .map(drop)
+    }
+
+    /// Commit one participating slot across the full `(0..L)` layer range after an E2 batch pass.
+    pub fn verify_batch_commit(
+        &mut self,
+        begin: usize,
+        end: usize,
+        slot: usize,
+        row_off: usize,
+        rows_fed: usize,
+        kept: usize,
+    ) -> Result<()> {
+        // SAFETY: live device handle; validated on native side.
+        check(unsafe {
+            ffi::sd_verify_batch_commit(
+                self.handle,
+                begin as u64,
+                end as u64,
+                slot as u64,
+                row_off as u64,
+                rows_fed as u64,
+                kept as u64,
+            )
+        })
+        .map(drop)
+    }
+
+    /// Abort one participating slot from the pending E2 batch mask (non-fatal per-slot or full-batch failure).
+    pub fn verify_batch_abort(&mut self, begin: usize, end: usize, slot: usize) -> Result<()> {
+        // SAFETY: live device handle.
+        check(unsafe {
+            ffi::sd_verify_batch_abort(self.handle, begin as u64, end as u64, slot as u64)
+        })
+        .map(drop)
+    }
+
     /// [`Backend::verify_commit`] that puts the states back to the first `kept` tokens even where every one was kept: a pass
     /// behind this one ran on them and is given up (pipelined verification, [`Backend::set_window`] first).
     pub fn verify_commit_forced(&mut self, begin: usize, end: usize, kept: u64) -> Result<()> {

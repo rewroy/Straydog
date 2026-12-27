@@ -1382,10 +1382,10 @@ void dflash2_ingest_batch_project(Device& d, const Matrix& m, size_t steps, cons
     }
 }
 
-void dflash2_ingest(Device& d, int source_kind, const void* host_tap, size_t base_pos, size_t rows) {
+void dflash2_ingest(Device& d, int source_kind, const void* host_tap, size_t base_pos, size_t rows, size_t verify_row_off = 0) {
     if (!d.dflash2) throw std::runtime_error("DFlash2 is not initialized on this device");
     if (!rows) return;
-    if (source_kind == 0 && (!d.dflash_tap || rows > verify_max))
+    if (source_kind == 0 && (!d.dflash_tap || verify_row_off + rows > verify_max))
         throw std::runtime_error("invalid DFlash2 verify tap ingest");
     if (source_kind == 1 && (!d.dflash_prefill_tap || rows > d.dflash_prefill_cap))
         throw std::runtime_error("invalid DFlash2 prefill tap ingest");
@@ -1410,7 +1410,7 @@ void dflash2_ingest(Device& d, int source_kind, const void* host_tap, size_t bas
         float* q8_xd = reinterpret_cast<float*>(q8_xq + dflash2_block_max * (dflash2_feat_dim / 4));
         const float* tap_ptr = nullptr;
         if (source_kind == 0) {
-            tap_ptr = d.dflash_tap;
+            tap_ptr = d.dflash_tap + verify_row_off * feat;
         } else if (source_kind == 1) {
             const size_t n = rows * feat;
             dflash2_fp16_to_f32_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 4096)), 256, 0, d.stream>>>(
@@ -1941,6 +1941,45 @@ int sd_dflash2_reset(void* handle, uint64_t floor_pos) {
 int sd_dflash2_ingest(void* handle, int source_kind, const void* host_tap, uint64_t base_pos, uint64_t rows) {
     try {
         sdgpu::dflash2_ingest(sdgpu::device(handle), source_kind, host_tap, size_t(base_pos), size_t(rows));
+        return 0;
+    } catch (const std::exception& e) { sdgpu::last_error = e.what(); return -1; }
+}
+
+int sd_dflash2_ingest_verify_slot(void* handle, uint64_t slot, uint64_t row_off, uint64_t base_pos, uint64_t rows) {
+    try {
+        sdgpu::Device& d = sdgpu::device(handle);
+        if (!d.dflash2) throw std::runtime_error("DFlash2 is not initialized on this device");
+        if (!rows) return 0;
+        if (slot >= d.dflash2_slots.size()) throw std::runtime_error("invalid DFlash2 VRAM slot");
+        sdgpu::DFlash2State& s = *d.dflash2;
+        if (d.active_vram_slot < d.dflash2_slots.size()) {
+            d.dflash2_slots[d.active_vram_slot].ring_begin = s.ring_begin;
+            d.dflash2_slots[d.active_vram_slot].ring_end = s.ring_end;
+        }
+        auto& target = d.dflash2_slots[size_t(slot)];
+        const size_t prev_slot = d.active_vram_slot;
+        s.k_ring = target.k_ring;
+        s.v_ring = target.v_ring;
+        s.ring_begin = target.ring_begin;
+        s.ring_end = target.ring_end;
+        struct RestoreGuard {
+            sdgpu::Device& dev;
+            sdgpu::DFlash2State& st;
+            size_t slot_idx;
+            size_t prev_idx;
+            ~RestoreGuard() {
+                dev.dflash2_slots[slot_idx].ring_begin = st.ring_begin;
+                dev.dflash2_slots[slot_idx].ring_end = st.ring_end;
+                if (prev_idx < dev.dflash2_slots.size()) {
+                    const auto& p = dev.dflash2_slots[prev_idx];
+                    st.k_ring = p.k_ring;
+                    st.v_ring = p.v_ring;
+                    st.ring_begin = p.ring_begin;
+                    st.ring_end = p.ring_end;
+                }
+            }
+        } guard{d, s, size_t(slot), prev_slot};
+        sdgpu::dflash2_ingest(d, 0, nullptr, size_t(base_pos), size_t(rows), size_t(row_off));
         return 0;
     } catch (const std::exception& e) { sdgpu::last_error = e.what(); return -1; }
 }

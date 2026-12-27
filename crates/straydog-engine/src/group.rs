@@ -836,6 +836,135 @@ impl Group {
         self.backends[owner].verify_commit(begin, end, kept)
     }
 
+    /// Per-GPU VRAM bytes needed by one additional full-context VRAM slot (max across GPUs).
+    pub fn one_vram_slot_bytes(&self) -> u64 {
+        self.backends.iter().map(Backend::one_vram_slot_bytes).max().unwrap_or(0)
+    }
+
+    /// Configure `total_slots` (`>= 2`) independent VRAM slots across all GPUs with atomic rollback on error.
+    pub fn configure_vram_slots(&mut self, total_slots: usize) -> Result<()> {
+        if total_slots <= 1 {
+            return Ok(());
+        }
+        // Pre-allocate slot 0's DeltaNet snapshots/projections and PLE buffers BEFORE registering slots!
+        self.verify_reserve()?;
+        for index in self.ple_devices("blk.1.") {
+            self.backends[index].ensure_ple_slot0_buffers("blk.1.")?;
+        }
+        let mut configured = 0usize;
+        for backend in &mut self.backends {
+            if let Err(err) = backend.configure_vram_slots(total_slots) {
+                for prev in &mut self.backends[..configured] {
+                    prev.rollback_vram_slots();
+                }
+                return Err(err);
+            }
+            configured += 1;
+        }
+        Ok(())
+    }
+
+    /// Switch all GPUs to VRAM slot `slot` in O(1), rolling back earlier GPUs on peer error.
+    pub fn select_vram_slot(&mut self, slot: usize) -> Result<()> {
+        let prev = self.backends.first().map_or(0, |b| b.active_vram_slot);
+        let mut switched = 0usize;
+        for backend in &mut self.backends {
+            if let Err(err) = backend.select_vram_slot(slot) {
+                for done in &mut self.backends[..switched] {
+                    let _ = done.select_vram_slot(prev);
+                }
+                return Err(err);
+            }
+            switched += 1;
+        }
+        Ok(())
+    }
+
+    /// Reset ONLY VRAM slot `slot`'s recurrent states and DFlash2 ring cursors across all GPUs.
+    pub fn reset_vram_slot(&mut self, slot: usize) -> Result<()> {
+        self.backends.iter_mut().try_for_each(|b| b.reset_vram_slot(slot))
+    }
+
+    /// E2 continuous-batched verification span queue across 1 GPU or 2-GPU `parts`.
+    pub fn verify_batch_queue(
+        &mut self,
+        begin: usize,
+        end: usize,
+        slots: &[crate::gpu::BatchSlot],
+        values: Option<&[f32]>,
+    ) -> Result<()> {
+        if self.in_parts(begin, end) {
+            return self.on_both(
+                |b| b.verify_batch_queue(begin, end, slots, values),
+                |b| b.verify_batch_queue(begin, end, slots, values),
+            );
+        }
+        let owner = self.owner_of_span(begin, end)?;
+        self.backends[owner].verify_batch_queue(begin, end, slots, values)
+    }
+
+    /// E2 continuous-batched PLE front over layer 0's workspace.
+    pub fn ple_front_batch(
+        &mut self,
+        prefix: &str,
+        slots: &[crate::gpu::BatchSlot],
+        embeddings: &[f32],
+        operands: &[Operand],
+    ) -> Result<()> {
+        for index in self.ple_devices(prefix) {
+            self.backends[index].ple_front_batch(prefix, 0, slots, embeddings, operands)?;
+        }
+        Ok(())
+    }
+
+    /// E2 offset-aware partial-accept PLE replay for one slot.
+    pub fn ple_replay_batch(
+        &mut self,
+        prefix: &str,
+        slot: usize,
+        row_off: usize,
+        kept_rows: usize,
+        embeddings: &[f32],
+        operands: &[Operand],
+    ) -> Result<()> {
+        for index in self.ple_devices(prefix) {
+            self.backends[index].ple_replay_batch(prefix, slot, row_off, kept_rows, embeddings, operands)?;
+        }
+        Ok(())
+    }
+
+    /// Commit one slot across `(0..L)` on all GPUs after an E2 batch pass.
+    pub fn verify_batch_commit(
+        &mut self,
+        begin: usize,
+        end: usize,
+        slot: usize,
+        row_off: usize,
+        rows_fed: usize,
+        kept: usize,
+    ) -> Result<()> {
+        if self.in_parts(begin, end) {
+            return self
+                .backends
+                .iter_mut()
+                .try_for_each(|b| b.verify_batch_commit(begin, end, slot, row_off, rows_fed, kept));
+        }
+        let owner = self.owner(begin);
+        self.backends[owner].verify_batch_commit(begin, end, slot, row_off, rows_fed, kept)
+    }
+
+    /// Abort one slot from the pending E2 batch mask across all GPUs.
+    pub fn verify_batch_abort(&mut self, begin: usize, end: usize, slot: usize) -> Result<()> {
+        if self.in_parts(begin, end) {
+            return self
+                .backends
+                .iter_mut()
+                .try_for_each(|b| b.verify_batch_abort(begin, end, slot));
+        }
+        let owner = self.owner(begin);
+        self.backends[owner].verify_batch_abort(begin, end, slot)
+    }
+
     /// A sequence with images: its decode and verification rows' rope positions, on every device ([`Backend::rope_delta`]).
     pub fn rope_delta(&mut self, delta: u32) -> Result<()> {
         self.backends.iter_mut().try_for_each(|backend| backend.rope_delta(delta))
@@ -1666,6 +1795,22 @@ impl Group {
             }
         }
         self.backends[last].dflash2_ingest_verify(base_pos, rows)
+    }
+
+    /// Ingest `rows` (`1..=8`) committed verify-pass target features from verify tap rows
+    /// `[row_off .. row_off + rows)` into VRAM slot `slot`'s DFlash2 sliding KV ring.
+    pub fn dflash2_ingest_verify_slot(&self, slot: usize, row_off: usize, base_pos: u64, rows: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if self.dflash2_parts() {
+            for backend in &self.backends {
+                backend.dflash2_ingest_verify_slot(slot, row_off, base_pos, rows)?;
+            }
+            return Ok(());
+        }
+        let last = self.backends.len() - 1;
+        self.backends[last].dflash2_ingest_verify_slot(slot, row_off, base_pos, rows)
     }
 
     /// For 2-GPU RDNA4 layer-parts prefill: gather each device's half of rows that overlapped

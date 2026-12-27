@@ -161,6 +161,37 @@ impl Model {
         position: u64,
         suppression: Option<Suppression>,
     ) -> Result<(Vec<u32>, Vec<Vec<(f32, u32)>>)> {
+        self.draft_dflash2_inner(anchor, limit, sampling, rng, generated, position, suppression, false)
+    }
+
+    /// Read-only policy variant of [`Model::draft_dflash2`] for E2 batched rounds so
+    /// `self.dflash2_policy` is never mutated by batched passes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draft_dflash2_readonly(
+        &mut self,
+        anchor: u32,
+        limit: usize,
+        sampling: &Sampling,
+        rng: &mut Rng,
+        generated: &Generated,
+        position: u64,
+        suppression: Option<Suppression>,
+    ) -> Result<(Vec<u32>, Vec<Vec<(f32, u32)>>)> {
+        self.draft_dflash2_inner(anchor, limit, sampling, rng, generated, position, suppression, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draft_dflash2_inner(
+        &mut self,
+        anchor: u32,
+        limit: usize,
+        sampling: &Sampling,
+        rng: &mut Rng,
+        generated: &Generated,
+        position: u64,
+        suppression: Option<Suppression>,
+        readonly_policy: bool,
+    ) -> Result<(Vec<u32>, Vec<Vec<(f32, u32)>>)> {
         if limit == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -238,7 +269,11 @@ impl Model {
             step_probs.push(prob);
         }
         if !self.partial && !drafts.is_empty() {
-            let keep = self.dflash2_policy.choose_drafts(&step_probs);
+            let keep = if readonly_policy {
+                self.dflash2_policy.choose_drafts_readonly(&step_probs)
+            } else {
+                self.dflash2_policy.choose_drafts(&step_probs)
+            };
             drafts.truncate(keep);
         }
         proposed.truncate(drafts.len());

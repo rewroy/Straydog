@@ -165,6 +165,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -480,10 +481,25 @@ struct ExpertSlots {
     std::unique_ptr<ExpertCacheLend> lent;
     uint64_t retained_stats[16]{};
 };
+struct DecoderSlotState {
+    void* states[3]{};        // linear: [conv, recurrent, nullptr]; qsa: [kv, index, scratch]
+    float* snapshot = nullptr; // linear only (slots 1..N allocate snapshot ONLY; projections shared)
+};
+struct PleSlotState {
+    void* history = nullptr;
+    void* snapshot = nullptr;
+};
+struct DFlash2SlotState {
+    __half* k_ring = nullptr;
+    __half* v_ring = nullptr;
+    size_t ring_begin = 0;
+    size_t ring_end = 0;
+};
 struct DecoderLayer {
     std::vector<void*> pointers,dependencies;
     std::vector<int> kinds;
     void* states[3]{};
+    std::vector<DecoderSlotState> slot_states;
     void* moe=nullptr;
     // (a layer part with experts on both GPUs: every routed expert and the whole shared expert, a whole layer's plan over the same banks,
     // for a prompt batch's experts of this device's own rows; sd_decoder_moe_rows)
@@ -1132,6 +1148,15 @@ struct Device {
     // A span's DeltaNet replay list (verify_span.hpp's GdnReplay entries) by (begin, end): its host bytes and its device copy.
     std::map<std::pair<size_t,size_t>,std::pair<std::vector<uint8_t>,void*>> gdn_replays;
     std::map<std::pair<size_t,size_t>,std::pair<std::vector<uint8_t>,void*>> gdn_replays_alt;   // the other window's (sd_set_window)
+    // E2 continuous slot batching state (`qwen4exp`, VRAM-resident slots):
+    size_t active_vram_slot = 0;
+    std::vector<PleSlotState> ple_slots;
+    std::vector<DFlash2SlotState> dflash2_slots;
+    uint64_t batch_pending_mask = 0;
+    std::vector<sd_batch_slot> batch_pending_slots;
+    std::unordered_map<std::string, size_t> batch_graph_seen;
+    std::unordered_set<std::string> batch_graph_registered;
+    std::map<std::tuple<size_t,size_t,size_t,size_t>, std::pair<std::vector<uint8_t>, void*>> gdn_batch_replays;
     // The DFlash2 block-diffusion drafter's state and its target-layer taps (gpu/dflash2.hpp): the drafter's shape and the layers
     // tapped (set by sd_dflash2_enable_tap, from the target model).
     std::unique_ptr<DFlash2State> dflash2;

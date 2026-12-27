@@ -497,9 +497,23 @@ impl Model {
     /// `resume`: the request taken over from the pipelined loop where it stands (the token chosen and its pairs for the drafter, the tokens
     /// produced so far), and `stretch`: the produced count at which to hand it back at a pass's end, with its state, instead of ending it.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn generate_speculative(&mut self, logits: &[f32], max_new: usize, sampling: &Sampling, rng: &mut Rng,
                             cancelled: &dyn Fn() -> bool, started: Instant, emit: &mut dyn FnMut(u32), mut held: Option<&mut Constraint>,
                             resume: Option<pipeline::Hand>, stretch: Option<usize>) -> Result<Option<pipeline::Hand>> {
+        let mut local_ngrams: Option<Ngrams> = None;
+        let mut local_policy: Option<Policy> = None;
+        self.generate_speculative_with_state(
+            logits, max_new, sampling, rng, cancelled, started, emit, held.as_deref_mut(),
+            resume, stretch, &mut local_ngrams, &mut local_policy,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn generate_speculative_with_state(&mut self, logits: &[f32], max_new: usize, sampling: &Sampling, rng: &mut Rng,
+                            cancelled: &dyn Fn() -> bool, started: Instant, emit: &mut dyn FnMut(u32), mut held: Option<&mut Constraint>,
+                            resume: Option<pipeline::Hand>, stretch: Option<usize>,
+                            task_ngrams: &mut Option<Ngrams>, task_policy: &mut Option<Policy>) -> Result<Option<pipeline::Hand>> {
         let resumed = resume.is_some();
         let (mut generated, mut token, mut produced, mut mtp_hidden, mut mtp_tokens, mut mtp_position);
         if let Some(hand) = resume {
@@ -528,10 +542,14 @@ impl Model {
         }
         // A long match with the sequence so far is copied rather than drafted (an edit repeats its source): those drafts are
         // accepted nearly always, and the drafter's steps are saved. The MTP layer still takes the kept rows' pairs.
-        let mut ngrams = Ngrams::new();
-        ngrams.extend(&self.history);
+        let ngrams = task_ngrams.get_or_insert_with(|| {
+            let mut ng = Ngrams::new();
+            ng.extend(&self.history);
+            ng
+        });
         // (the copy's drafts are cut to what each pass may take by its copy_limit)
-        let mut policy = Policy::new(self.pass_rows());
+        let pass_rows = self.pass_rows();
+        let policy = task_policy.get_or_insert_with(|| Policy::new(pass_rows));
         if let Some(chooser) = self.width.as_mut().filter(|_| !resumed) {
             chooser.begin_request();
         }
@@ -1414,6 +1432,9 @@ struct QwenPlainDecodeState {
     generated: Generated,
     logits: Vec<f32>,
     next_token: Option<u32>,
+    /// True when `next_token` was already emitted/counted during an E2 batch pre-emit phase
+    /// that fell back to E1 before running forward (Design §4 P1-A); always `false` in `N == 1`.
+    pending_emitted: bool,
     produced: usize,
     pending_assist: Option<Option<f64>>,
 }
@@ -1422,6 +1443,8 @@ enum QwenDecodeInner {
     Speculative {
         logits: Option<Vec<f32>>,
         hand: Option<pipeline::Hand>,
+        ngrams: Option<Ngrams>,
+        copy_policy: Option<Policy>,
     },
     Plain(QwenPlainDecodeState),
 }
@@ -1643,12 +1666,18 @@ impl QwenTask {
                         usize::MAX
                     };
                     self.stage = if model.speculative > 0 {
-                        QwenTaskStage::Decode(QwenDecodeInner::Speculative { logits: Some(logits), hand: None })
+                        QwenTaskStage::Decode(QwenDecodeInner::Speculative {
+                            logits: Some(logits),
+                            hand: None,
+                            ngrams: None,
+                            copy_policy: None,
+                        })
                     } else {
                         QwenTaskStage::Decode(QwenDecodeInner::Plain(QwenPlainDecodeState {
                             generated: Generated::new(VOCABULARY),
                             logits,
                             next_token: None,
+                            pending_emitted: false,
                             produced: 0,
                             pending_assist: None,
                         }))
@@ -1663,13 +1692,13 @@ impl QwenTask {
                         return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Decode });
                     }
                     match inner {
-                        QwenDecodeInner::Speculative { logits, hand } => {
+                        QwenDecodeInner::Speculative { logits, hand, mut ngrams, mut copy_policy } => {
                             let produced_before = hand.as_ref().map_or(0, |h| h.produced);
                             let stretch = token_limit.map(|lim| produced_before.saturating_add(lim));
                             let empty_logits = Vec::new();
                             let logits_ref = logits.as_deref().unwrap_or(&empty_logits);
                             let mut emitted_now = 0usize;
-                            let next_hand = model.generate_speculative(
+                            let next_hand = model.generate_speculative_with_state(
                                 logits_ref,
                                 self.max_new,
                                 &self.sampling,
@@ -1683,12 +1712,16 @@ impl QwenTask {
                                 constraint.as_deref_mut(),
                                 hand,
                                 stretch,
+                                &mut ngrams,
+                                &mut copy_policy,
                             )?;
                             match next_hand {
                                 Some(hand) => {
                                     self.stage = QwenTaskStage::Decode(QwenDecodeInner::Speculative {
                                         logits: None,
                                         hand: Some(hand),
+                                        ngrams,
+                                        copy_policy,
                                     });
                                     return Ok(StepOutcome::Yield {
                                         emitted_tokens: emitted_now,
@@ -1716,22 +1749,30 @@ impl QwenTask {
                                     self.stage = QwenTaskStage::Done;
                                     return Ok(StepOutcome::Done);
                                 }
-                                let token = match st.next_token.take() {
-                                    Some(tok) => tok,
-                                    None => constraint::pick(&st.logits, &self.sampling, &st.generated, &mut self.rng, &mut constraint)?,
+                                let token = if st.pending_emitted {
+                                    // Token was already inserted/counted/emitted before an E2 -> E1 fallback;
+                                    // execute only the forward pass and clear `pending_emitted`.
+                                    st.next_token.take().ok_or("Straydog plain decode missing pre-emitted token")?
+                                } else {
+                                    let token = match st.next_token.take() {
+                                        Some(tok) => tok,
+                                        None => constraint::pick(&st.logits, &self.sampling, &st.generated, &mut self.rng, &mut constraint)?,
+                                    };
+                                    st.generated.insert(token);
+                                    if END_TOKENS.contains(&token) {
+                                        self.stage = QwenTaskStage::Done;
+                                        return Ok(StepOutcome::Done);
+                                    }
+                                    if model.last_metrics["ttft_seconds"].is_null() {
+                                        model.last_metrics.insert("ttft_seconds".into(), json!(self.started.elapsed().as_secs_f64()));
+                                    }
+                                    model.metric_count("generated_tokens", 1);
+                                    st.produced += 1;
+                                    emitted_now += 1;
+                                    emit(token);
+                                    token
                                 };
-                                st.generated.insert(token);
-                                if END_TOKENS.contains(&token) {
-                                    self.stage = QwenTaskStage::Done;
-                                    return Ok(StepOutcome::Done);
-                                }
-                                if model.last_metrics["ttft_seconds"].is_null() {
-                                    model.last_metrics.insert("ttft_seconds".into(), json!(self.started.elapsed().as_secs_f64()));
-                                }
-                                model.metric_count("generated_tokens", 1);
-                                st.produced += 1;
-                                emitted_now += 1;
-                                emit(token);
+                                st.pending_emitted = false;
                                 if cfg!(feature = "cuda") {
                                     if let Some(layers) = st.pending_assist.take() {
                                         let applying = Instant::now();
@@ -1788,5 +1829,928 @@ impl QwenTask {
                 QwenTaskStage::Done => return Ok(StepOutcome::Done),
             }
         }
+    }
+}
+
+/// Development / test hook: force the next E2 batch PLE lookup (after `verify_batch_queue(0, 1)`)
+/// to fail with [`crate::rows::ROW_READ_REFUSED`] so full-batch abort + `batch_pending_mask == 0`
+/// recovery can be exercised deterministically on real GPUs.
+static FAIL_NEXT_E2_PLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[doc(hidden)]
+pub fn fail_next_e2_ple_for_test(arm: bool) {
+    FAIL_NEXT_E2_PLE.store(arm, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Per-task input/callback bundle passed into [`Model::step_batch_tasks`].
+pub struct QwenBatchEntry<'a> {
+    pub task: &'a mut QwenTask,
+    pub constraint: Option<&'a mut Constraint>,
+    pub cancelled: &'a dyn Fn() -> bool,
+    pub on_token: &'a mut dyn FnMut(u32),
+}
+
+/// Per-task outcome returned by [`Model::step_batch_tasks`].
+#[derive(Debug)]
+pub enum QwenBatchTaskOutcome {
+    /// Task was not part of the E2 batch (or batch fell back to E1 before executing).
+    Skipped,
+    /// Task made progress in the E2 batch and remains active.
+    Continue,
+    /// Task completed normally (`END_TOKENS`, `max_new`, or cancelled/loop-stopped).
+    Done,
+    /// Task failed with an error; its VRAM slot was aborted & cleanly reset when participating.
+    Failed(String),
+}
+
+/// Outcome of one [`Model::step_batch_tasks`] invocation.
+pub struct QwenBatchResult {
+    /// Whether an E2 GPU batch pass actually executed (`false` = clean fallback to E1).
+    pub ran_batch: bool,
+    /// Outcomes aligned 1:1 with the input `entries` slice.
+    pub outcomes: Vec<QwenBatchTaskOutcome>,
+}
+
+/// Pure fair round-robin participant selector and row-cap allocator for E2 (`VERIFY_ROWS = 8`).
+/// Rotates `eligible` starting at the first index `>= rr_cursor` (wrapping around), caps to
+/// `VERIFY_ROWS` participants, and distributes `VERIFY_ROWS` fairly (`base + 1` to the first
+/// `rem` participants in round-robin order).
+pub(crate) fn select_e2_participants(eligible: &[usize], rr_cursor: usize) -> Vec<(usize, usize)> {
+    if eligible.len() < 2 {
+        return Vec::new();
+    }
+    let start = eligible.iter().position(|&idx| idx >= rr_cursor).unwrap_or(0);
+    let mut ordered = Vec::with_capacity(eligible.len().min(VERIFY_ROWS));
+    for offset in 0..eligible.len().min(VERIFY_ROWS) {
+        ordered.push(eligible[(start + offset) % eligible.len()]);
+    }
+    let k = ordered.len();
+    let base = VERIFY_ROWS / k;
+    let rem = VERIFY_ROWS % k;
+    ordered
+        .into_iter()
+        .enumerate()
+        .map(|(i, idx)| (idx, base + usize::from(i < rem)))
+        .collect()
+}
+
+/// Decide shared `output_head_chained` read parameters `(needs_logits, top, inv_temp)` across
+/// heterogeneous participating slots (Design §3.2 #5):
+/// - Any constrained slot or unconstrained full-vocab sampler -> `(true, 0, None)` (full logits).
+/// - All greedy -> `(false, 0, None)` (argmax targets only).
+/// - Same-temperature `top_p` mixed with `top_k` / greedy -> `(true, max_k, Some(inv_temp))` (`TopZ`).
+/// - Different temperatures with `top_p` -> `(true, 0, None)` (full logits).
+/// - Otherwise (`top_k` / greedy mix) -> `(true, max_k, None)` (`Top`).
+pub(crate) fn plan_batch_head_read(specs: &[(&Sampling, bool)]) -> (bool, usize, Option<f32>) {
+    let mut need_logits = false;
+    let mut need_full = false;
+    let mut top_k_max = 0usize;
+    let mut top_p_inv: Option<f32> = None;
+    let mut top_p_k_max = 0usize;
+
+    for &(sampling, has_constraint) in specs {
+        if has_constraint {
+            return (true, 0, None);
+        }
+        if !sampling.needs_logits() {
+            continue;
+        }
+        need_logits = true;
+        if let Some(k) = sampling.target_read_top() {
+            top_k_max = top_k_max.max(k);
+        } else if let Some(k) = sampling.target_read_top_p() {
+            let inv = (1.0 / sampling.temperature) as f32;
+            if inv > 0.0 && inv.is_finite() {
+                if let Some(prev_inv) = top_p_inv {
+                    if prev_inv.to_bits() != inv.to_bits() {
+                        need_full = true;
+                    }
+                } else {
+                    top_p_inv = Some(inv);
+                }
+                top_p_k_max = top_p_k_max.max(k);
+            } else {
+                need_full = true;
+            }
+        } else {
+            need_full = true;
+        }
+    }
+    if !need_logits {
+        (false, 0, None)
+    } else if need_full {
+        (true, 0, None)
+    } else if let Some(inv) = top_p_inv {
+        (true, top_p_k_max.max(top_k_max), Some(inv))
+    } else if top_k_max > 0 {
+        (true, top_k_max, None)
+    } else {
+        (true, 0, None)
+    }
+}
+
+impl QwenTask {
+    /// Whether this task is currently in an E2-eligible Decode state (independent of slot images).
+    /// Plain tasks with constraints are excluded (Design §2.2 & §4); Speculative tasks must have
+    /// already selected their first token (`hand.is_some()`).
+    pub fn e2_eligible(&self, has_images: bool, has_constraint: bool) -> bool {
+        if has_images {
+            return false;
+        }
+        match &self.stage {
+            QwenTaskStage::Decode(QwenDecodeInner::Speculative { hand: Some(_), .. }) => true,
+            QwenTaskStage::Decode(QwenDecodeInner::Plain(st)) => !has_constraint && st.next_token.is_some(),
+            _ => false,
+        }
+    }
+}
+
+struct PreparedE2Slot {
+    entry_idx: usize,
+    slot: usize,
+    position: usize,
+    rope_delta: u32,
+    row_off: usize,
+    rows: Vec<u32>,
+    drafts: Vec<u32>,
+    proposed: Vec<Vec<(f32, u32)>>,
+    copied: bool,
+    is_plain: bool,
+    ple_embeddings: Vec<f32>,
+}
+
+impl Model {
+    fn slot_images_empty(&self, slot: usize) -> bool {
+        if slot == self.active_slot {
+            self.images.is_empty()
+        } else {
+            self.slot_meta.get(slot).is_none_or(|m| m.images.is_empty())
+        }
+    }
+
+    fn slot_rope_delta(&self, slot: usize, position: usize) -> u32 {
+        let images = if slot == self.active_slot {
+            &self.images[..]
+        } else {
+            self.slot_meta.get(slot).map_or(&[][..], |m| &m.images[..])
+        };
+        qwen_vision::rope_delta(images, position)
+    }
+
+    /// Execute one E2 Continuous Slot Batching decode round across up to `VERIFY_ROWS` (= 8)
+    /// eligible concurrent `QwenTask`s on VRAM-resident slots (`self.supports_e2_batch()`).
+    ///
+    /// Guarantees:
+    /// - Plain `END_TOKENS` pre-checked BEFORE emitting any token; `< 2` survivors cleanly fall
+    ///   back to E1 (`ran_batch == false`) with zero double-emits and zero dropped tokens.
+    /// - Per-slot `sample_seed`, `last_metrics`, and `mark_at` swapped BEFORE drafting & sampling.
+    /// - Participants sorted canonically by ascending `slot` ID before GPU batch submission.
+    /// - Full-batch abort + clean VRAM slot reset on any failure between `verify_batch_queue(0, 1)`
+    ///   and first commit; single-slot abort + reset on per-slot non-fatal sampling failure without
+    ///   disturbing sibling slots.
+    /// - Never pollutes `self.dflash2_policy` or `self.pass_seconds` (preserves `N == 1` purity).
+    pub fn step_batch_tasks(
+        &mut self,
+        entries: &mut [QwenBatchEntry<'_>],
+        rr_cursor: usize,
+    ) -> Result<QwenBatchResult> {
+        let mut outcomes: Vec<QwenBatchTaskOutcome> = (0..entries.len())
+            .map(|_| QwenBatchTaskOutcome::Skipped)
+            .collect();
+        if !self.supports_e2_batch() || entries.len() < 2 {
+            return Ok(QwenBatchResult { ran_batch: false, outcomes });
+        }
+        if let Some(failure) = &self.recovery_failure {
+            return Err(failure.clone());
+        }
+        if let Some(failure) = &self.bank_failure {
+            return Err(failure.clone());
+        }
+        // Phase 0: Filter eligible tasks and pre-check Plain `END_TOKENS` BEFORE any emit (Design §4 P1-A).
+        let mut eligible = Vec::with_capacity(entries.len());
+        let mut seen_slots = HashSet::with_capacity(entries.len());
+        for (idx, entry) in entries.iter_mut().enumerate() {
+            if (entry.cancelled)() {
+                continue;
+            }
+            let slot = entry.task.slot;
+            if !self.slot_images_empty(slot) || seen_slots.contains(&slot) {
+                continue;
+            }
+            match &mut entry.task.stage {
+                QwenTaskStage::Decode(QwenDecodeInner::Speculative { hand: Some(hand), .. }) => {
+                    if hand.produced >= entry.task.max_new {
+                        entry.task.stage = QwenTaskStage::Done;
+                        outcomes[idx] = QwenBatchTaskOutcome::Done;
+                        continue;
+                    }
+                    seen_slots.insert(slot);
+                    eligible.push(idx);
+                }
+                QwenTaskStage::Decode(QwenDecodeInner::Plain(st)) => {
+                    if entry.constraint.is_some() || st.next_token.is_none() {
+                        continue;
+                    }
+                    if !st.pending_emitted {
+                        let tok = st.next_token.unwrap();
+                        if END_TOKENS.contains(&tok) || st.produced >= entry.task.max_new {
+                            entry.task.stage = QwenTaskStage::Done;
+                            outcomes[idx] = QwenBatchTaskOutcome::Done;
+                            continue;
+                        }
+                    } else if st.produced >= entry.task.max_new {
+                        entry.task.stage = QwenTaskStage::Done;
+                        outcomes[idx] = QwenBatchTaskOutcome::Done;
+                        continue;
+                    }
+                    seen_slots.insert(slot);
+                    eligible.push(idx);
+                }
+                _ => {}
+            }
+        }
+        if eligible.len() < 2 {
+            return Ok(QwenBatchResult { ran_batch: false, outcomes });
+        }
+
+        // Phase 1: Select up to VERIFY_ROWS participants, emit pending Plain tokens, and re-verify `>= 2`.
+        let initial_selected = select_e2_participants(&eligible, rr_cursor);
+        let mut surviving_indices = Vec::with_capacity(initial_selected.len());
+        for &(idx, _) in &initial_selected {
+            let entry = &mut entries[idx];
+            if let QwenTaskStage::Decode(QwenDecodeInner::Plain(st)) = &mut entry.task.stage {
+                if !st.pending_emitted {
+                    let tok = st.next_token.unwrap();
+                    // Claude Note #6: insert into `generated` for presence_penalty parity with Solo.
+                    st.generated.insert(tok);
+                    if entry.task.metrics.get("ttft_seconds").is_none_or(Value::is_null) {
+                        entry.task.metrics.insert(
+                            "ttft_seconds".into(),
+                            json!(entry.task.started.elapsed().as_secs_f64()),
+                        );
+                    }
+                    let gen = entry.task.metrics.get("generated_tokens").and_then(Value::as_u64).unwrap_or(0) + 1;
+                    entry.task.metrics.insert("generated_tokens".into(), json!(gen));
+                    st.produced += 1;
+                    st.pending_emitted = true;
+                    (entry.on_token)(tok);
+                }
+                if st.produced >= entry.task.max_new || (entry.cancelled)() {
+                    entry.task.stage = QwenTaskStage::Done;
+                    outcomes[idx] = QwenBatchTaskOutcome::Done;
+                    continue;
+                }
+            }
+            // Context bound pre-check (before drafting) so Phase 2 cannot drop below 2 mid-draft.
+            let held_len = self.held_slot(entry.task.slot).len();
+            if held_len + 1 > self.context {
+                entry.task.stage = QwenTaskStage::Done;
+                outcomes[idx] = QwenBatchTaskOutcome::Failed(
+                    "Straydog prompt plus output exceeds the allocated context".into(),
+                );
+                continue;
+            }
+            surviving_indices.push(idx);
+        }
+        if surviving_indices.len() < 2 {
+            // Any surviving Plain task keeps `pending_emitted = true` so E1 runs forward without re-emitting.
+            return Ok(QwenBatchResult { ran_batch: false, outcomes });
+        }
+        let selected = select_e2_participants(&surviving_indices, rr_cursor);
+
+        // Start timing BEFORE per-slot drafting so `decode_seconds` matches E1 apples-to-apples.
+        let batch_started = Instant::now();
+
+        // Phase 2: Per-slot drafting (`switch_slot` + swap seed/metrics/mark_at BEFORE drafting).
+        let mut participants: Vec<PreparedE2Slot> = Vec::with_capacity(selected.len());
+        for &(idx, slot_cap) in &selected {
+            let slot = entries[idx].task.slot;
+            self.switch_slot(slot)?;
+            let saved_seed = self.sample_seed;
+            self.sample_seed = entries[idx].task.seed;
+            std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
+            std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
+
+            let draft_res: Result<PreparedE2Slot> = (|| {
+                let entry = &mut entries[idx];
+                let position = self.history.len();
+                let rope_delta = self.slot_rope_delta(slot, position);
+                match &mut entry.task.stage {
+                    QwenTaskStage::Decode(QwenDecodeInner::Plain(st)) => {
+                        let token = st.next_token.ok_or("Straydog plain E2 missing pending token")?;
+                        self.prefetch_ple(&self.history, &[token])?;
+                        Ok(PreparedE2Slot {
+                            entry_idx: idx,
+                            slot,
+                            position,
+                            rope_delta,
+                            row_off: 0,
+                            rows: vec![token],
+                            drafts: Vec::new(),
+                            proposed: Vec::new(),
+                            copied: false,
+                            is_plain: true,
+                            ple_embeddings: Vec::new(),
+                        })
+                    }
+                    QwenTaskStage::Decode(QwenDecodeInner::Speculative {
+                        hand: Some(hand),
+                        ngrams,
+                        copy_policy,
+                        ..
+                    }) => {
+                        let ng = ngrams.get_or_insert_with(|| {
+                            let mut n = Ngrams::new();
+                            n.extend(&self.history);
+                            n
+                        });
+                        let pass_rows = self.pass_rows();
+                        let pol = copy_policy.get_or_insert_with(|| Policy::new(pass_rows));
+                        let token = hand.token;
+                        self.prefetch_ple(&self.history, &[token])?;
+                        ng.push(token);
+
+                        let open = entry.constraint.as_deref().is_none_or(Constraint::takes_drafts);
+                        let rem_gen = entry.task.max_new.saturating_sub(hand.produced + 1);
+                        let rem_ctx = self.context.saturating_sub(position + 1);
+                        let cap_drafts = slot_cap.saturating_sub(1);
+                        let limit = if !open {
+                            0
+                        } else {
+                            self.drafts.min(self.speculative).min(rem_gen).min(rem_ctx).min(cap_drafts)
+                        };
+                        let copy_limit = if !open || self.pipeline.no_copy() {
+                            0
+                        } else {
+                            self.copy_drafts.min(rem_gen).min(rem_ctx).min(cap_drafts)
+                        };
+                        let (copy, matched) = ng.propose(copy_limit);
+                        let width = if matched >= LONG_MATCH { pol.width(matched).min(copy.len()) } else { 0 };
+                        let width = entry.constraint.as_deref().map_or(width, |h| h.allowed_prefix(&copy[..width]));
+                        let copied = width > 0;
+                        let suppression = entry.constraint.as_deref().and_then(Constraint::suppression).cloned();
+
+                        // Claude Note #1: ALWAYS call MTP `draft(limit=0)` when `copied` or `limit == 0`
+                        // so MTP KV stays caught up across rounds.
+                        let (drafts, proposed) = if copied {
+                            if !self.dflash2_active() {
+                                self.draft(
+                                    &hand.mtp_hidden,
+                                    &hand.mtp_tokens,
+                                    hand.mtp_position,
+                                    0,
+                                    &entry.task.sampling,
+                                    &mut entry.task.rng,
+                                    suppression,
+                                )?;
+                            }
+                            (copy[..width].to_vec(), Vec::new())
+                        } else if self.dflash2_active() {
+                            // Read-only policy inspection so E2 batched passes never mutate `N == 1` `dflash2_policy`.
+                            if limit > 0 && self.dflash2_policy.should_draft_readonly() {
+                                self.draft_dflash2_readonly(
+                                    token,
+                                    limit,
+                                    &entry.task.sampling,
+                                    &mut entry.task.rng,
+                                    &hand.generated,
+                                    position as u64,
+                                    suppression,
+                                )?
+                            } else {
+                                (Vec::new(), Vec::new())
+                            }
+                        } else {
+                            self.draft(
+                                &hand.mtp_hidden,
+                                &hand.mtp_tokens,
+                                hand.mtp_position,
+                                limit,
+                                &entry.task.sampling,
+                                &mut entry.task.rng,
+                                suppression,
+                            )?
+                        };
+                        let (drafts, proposed) = match entry.constraint.as_deref().filter(|_| !copied) {
+                            Some(held) => {
+                                let taken = if proposed.is_empty() {
+                                    held.allowed_prefix(&drafts)
+                                } else {
+                                    held.open_prefix(&drafts)
+                                };
+                                (drafts[..taken].to_vec(), proposed[..taken.min(proposed.len())].to_vec())
+                            }
+                            None => (drafts, proposed),
+                        };
+                        let rows: Vec<u32> = std::iter::once(token).chain(drafts.iter().copied()).collect();
+                        self.prefetch_ple(&self.history, &rows)?;
+                        Ok(PreparedE2Slot {
+                            entry_idx: idx,
+                            slot,
+                            position,
+                            rope_delta,
+                            row_off: 0,
+                            rows,
+                            drafts,
+                            proposed,
+                            copied,
+                            is_plain: false,
+                            ple_embeddings: Vec::new(),
+                        })
+                    }
+                    _ => Err("Straydog E2 participant left Decode stage unexpectedly".into()),
+                }
+            })();
+
+            std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
+            std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
+            self.sample_seed = saved_seed;
+            participants.push(draft_res?);
+        }
+
+        // Phase 3: Canonical ascending `slot` sort + shared E2 GPU forward pass (Design §3.2).
+        participants.sort_by_key(|p| p.slot);
+        let mut total_rows = 0usize;
+        let mut batch_slots = Vec::with_capacity(participants.len());
+        let mut all_tokens = Vec::with_capacity(VERIFY_ROWS);
+        for p in &mut participants {
+            p.row_off = total_rows;
+            batch_slots.push(crate::gpu::BatchSlot {
+                slot: p.slot as u32,
+                row_off: p.row_off as u32,
+                rows: p.rows.len() as u32,
+                position: p.position as u32,
+                rope_delta: p.rope_delta,
+            });
+            all_tokens.extend_from_slice(&p.rows);
+            total_rows += p.rows.len();
+        }
+        let head_specs: Vec<(&Sampling, bool)> = participants
+            .iter()
+            .map(|p| (&entries[p.entry_idx].task.sampling, entries[p.entry_idx].constraint.is_some()))
+            .collect();
+        let (head_sampling, head_top, head_inv_temp) = plan_batch_head_read(&head_specs);
+        let hidden_in = tile(&self.token_embeddings(&all_tokens)?, self.weights.shape);
+
+        crate::progress::touch();
+        let layers = self.weights.shape.layers;
+        let last = layers - 1;
+
+        // Any failure from `verify_batch_queue(0, 1)` through `output_head_chained` MUST abort every
+        // participating slot so `d.batch_pending_mask` returns to 0 cleanly even on partial TP=2 failure (Design §3.2 #4).
+        let forward_res: Result<(Vec<i32>, Option<Scores>, Vec<f32>)> = (|| {
+            // Layer 0 (`begin == 0` arms `d.batch_pending_mask` on GPUs).
+            self.group.verify_batch_queue(0, 1, &batch_slots, Some(&hidden_in))?;
+            if FAIL_NEXT_E2_PLE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(format!("injected E2 PLE failure {}", crate::rows::ROW_READ_REFUSED));
+            }
+            let mut all_ple = Vec::with_capacity(total_rows * self.weights.shape.hidden);
+            for p in &mut participants {
+                // Slot-specific trigram PLE embeddings (Design §3.2 #2: never hash across slot boundaries!).
+                let slot_hist = self.held_slot(p.slot).to_vec();
+                let ple_rows = self.ple_embeddings_for(&slot_hist, &p.rows)?;
+                all_ple.extend_from_slice(&ple_rows);
+                p.ple_embeddings = ple_rows;
+            }
+            self.with_operands(Model::ple_operands, |group, operands| {
+                group.ple_front_batch("blk.1.", &batch_slots, &all_ple, operands)
+            })?;
+            self.group.verify_batch_queue(1, layers, &batch_slots, None)?;
+            let ((targets, scores, _), hidden) = self.with_operands(Model::head_operands, |group, operands| {
+                group.output_head_chained(operands, last, total_rows, head_sampling, head_top, false, head_inv_temp)
+            })?;
+            Ok((targets, scores, hidden))
+        })();
+
+        let (targets, mut scores, hidden) = match forward_res {
+            Ok(res) => res,
+            Err(err) => {
+                for p in &participants {
+                    let _ = self.group.verify_batch_abort(0, layers, p.slot);
+                    if let Err(reset_err) = self.reset_vram_slot(p.slot) {
+                        return Err(format!(
+                            "E2 batch reset failed for slot {}: {reset_err} (after: {err})",
+                            p.slot
+                        ));
+                    }
+                    entries[p.entry_idx].task.stage = QwenTaskStage::Done;
+                    outcomes[p.entry_idx] = QwenBatchTaskOutcome::Failed(err.clone());
+                }
+                return Ok(QwenBatchResult { ran_batch: true, outcomes });
+            }
+        };
+        let batch_seconds = batch_started.elapsed().as_secs_f64();
+
+        // Phase 4: Per-slot sampling, commit (or isolated single-slot abort), and state sync.
+        let hc_w = self.weights.shape.hc_width();
+        for p in &participants {
+            let idx = p.entry_idx;
+            let row_off = p.row_off;
+            let rows_fed = p.rows.len();
+            let slot_targets = &targets[row_off..row_off + rows_fed];
+            let slot_hidden = &hidden[row_off * hc_w..(row_off + rows_fed) * hc_w];
+
+            self.switch_slot(p.slot)?;
+            let saved_seed = self.sample_seed;
+            self.sample_seed = entries[idx].task.seed;
+            std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
+            std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
+
+            let sample_res: Result<(usize, u32)> = (|| {
+                let entry = &mut entries[idx];
+                let sampling = &entry.task.sampling;
+                let rng = &mut entry.task.rng;
+                let generated: &mut Generated = match &mut entry.task.stage {
+                    QwenTaskStage::Decode(QwenDecodeInner::Plain(st)) => &mut st.generated,
+                    QwenTaskStage::Decode(QwenDecodeInner::Speculative { hand: Some(hand), .. }) => {
+                        &mut hand.generated
+                    }
+                    _ => return Err("Straydog E2 participant stage mismatch during sampling".into()),
+                };
+                if !sampling.needs_logits() && entry.constraint.is_none() {
+                    return Ok(Self::accept(
+                        &p.drafts,
+                        &p.proposed,
+                        slot_targets,
+                        None,
+                        sampling,
+                        generated,
+                        rng,
+                    ));
+                }
+                if let Some(held) = entry.constraint.as_deref_mut() {
+                    if let Some(Scores::Logits(all_logits)) = scores.as_mut() {
+                        let slice = &mut all_logits[row_off * VOCABULARY..(row_off + rows_fed) * VOCABULARY];
+                        return held.accept_rows(&p.drafts, &p.proposed, slice, VOCABULARY, sampling, generated, rng);
+                    }
+                    let full = self.verified_full_scores(slot_hidden)?;
+                    let Scores::Logits(mut full_logits) = full else {
+                        return Err("Straydog verification head returned no full logits".into());
+                    };
+                    return held.accept_rows(&p.drafts, &p.proposed, &mut full_logits, VOCABULARY, sampling, generated, rng);
+                }
+                // Unconstrained sampling path (`TopZ` / `Top` / `Logits`).
+                if let Some(read_p) = sampling.target_read_top_p() {
+                    if let Some(Scores::TopZ { rows: top_rows, totals }) = scores.as_ref() {
+                        let sliced_rows: Vec<Vec<(f32, u32)>> = top_rows[row_off..row_off + rows_fed]
+                            .iter()
+                            .map(|r| r[..r.len().min(read_p)].to_vec())
+                            .collect();
+                        let sliced_totals = &totals[row_off..row_off + rows_fed];
+                        let certified = if !p.drafts.is_empty() && p.proposed.len() == p.drafts.len() {
+                            p.proposed
+                                .iter()
+                                .map(|pr| sampling::sparse_proposal(pr, sampling))
+                                .collect::<Option<Vec<_>>>()
+                                .and_then(|sparse| {
+                                    sampling::try_accept_top_p_sparse(
+                                        &p.drafts,
+                                        &sparse,
+                                        &sliced_rows,
+                                        sliced_totals,
+                                        VOCABULARY,
+                                        sampling,
+                                        generated,
+                                        rng,
+                                    )
+                                })
+                        } else {
+                            sampling::try_accept_top_p(
+                                &p.drafts,
+                                &sliced_rows,
+                                sliced_totals,
+                                VOCABULARY,
+                                sampling,
+                                generated,
+                                rng,
+                            )
+                        };
+                        if let Some(accepted) = certified {
+                            return Ok(accepted);
+                        }
+                        let full = self.verified_full_scores(slot_hidden)?;
+                        return Ok(Self::accept(
+                            &p.drafts,
+                            &p.proposed,
+                            slot_targets,
+                            Some(&full),
+                            sampling,
+                            generated,
+                            rng,
+                        ));
+                    }
+                }
+                let maybe_top: Option<&[Vec<(f32, u32)>]> = match scores.as_ref() {
+                    Some(Scores::Top(rows)) | Some(Scores::TopZ { rows, .. }) => {
+                        Some(&rows[row_off..row_off + rows_fed])
+                    }
+                    _ => None,
+                };
+                if sampling.presence_penalty != 0.0 {
+                    if let (Some(top_rows), Some(read_k)) = (maybe_top, sampling.target_read_top()) {
+                        let sliced: Vec<Vec<(f32, u32)>> = top_rows
+                            .iter()
+                            .map(|r| r[..r.len().min(read_k)].to_vec())
+                            .collect();
+                        if let Some(accepted) = self.try_penalty_top(
+                            &p.drafts,
+                            &p.proposed,
+                            &sliced,
+                            sampling,
+                            generated,
+                            rng,
+                            p.position as u64,
+                            false,
+                        ) {
+                            return Ok(accepted);
+                        }
+                        let full = self.verified_full_scores(slot_hidden)?;
+                        return Ok(Self::accept(
+                            &p.drafts,
+                            &p.proposed,
+                            slot_targets,
+                            Some(&full),
+                            sampling,
+                            generated,
+                            rng,
+                        ));
+                    }
+                }
+                if let Some(top_rows) = maybe_top {
+                    if p.proposed.len() == p.drafts.len() && !p.drafts.is_empty() {
+                        return Ok(sampling::accept_top_drawn(
+                            &p.drafts,
+                            &p.proposed,
+                            top_rows,
+                            sampling,
+                            generated,
+                            rng,
+                        ));
+                    }
+                    return Ok(sampling::accept_top(&p.drafts, top_rows, sampling, generated, rng));
+                }
+                if let Some(Scores::Logits(all_logits)) = scores.as_ref() {
+                    let slice = &all_logits[row_off * VOCABULARY..(row_off + rows_fed) * VOCABULARY];
+                    if !p.drafts.is_empty() && p.proposed.len() == p.drafts.len() {
+                        if let Some(sparse) = p
+                            .proposed
+                            .iter()
+                            .map(|pr| sampling::sparse_proposal(pr, sampling))
+                            .collect::<Option<Vec<_>>>()
+                        {
+                            return Ok(sampling::accept_sparse(
+                                &p.drafts,
+                                &sparse,
+                                slice,
+                                VOCABULARY,
+                                sampling,
+                                generated,
+                                rng,
+                            ));
+                        }
+                    }
+                    return Ok(sampling::accept(&p.drafts, slice, VOCABULARY, sampling, generated, rng));
+                }
+                Ok(Self::accept(
+                    &p.drafts,
+                    &p.proposed,
+                    slot_targets,
+                    None,
+                    sampling,
+                    generated,
+                    rng,
+                ))
+            })();
+
+            let (accepted, following) = match sample_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    // Isolated single-slot abort + reset (sibling slots continue unaffected!).
+                    std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
+                    std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
+                    self.sample_seed = saved_seed;
+                    self.group.verify_batch_abort(0, layers, p.slot)?;
+                    self.reset_vram_slot(p.slot)?;
+                    entries[idx].task.stage = QwenTaskStage::Done;
+                    outcomes[idx] = QwenBatchTaskOutcome::Failed(err);
+                    continue;
+                }
+            };
+
+            let (kept, emitted, ended) = if p.is_plain {
+                (1usize, Vec::new(), false)
+            } else {
+                let mut em: Vec<u32> = p.drafts[..accepted].iter().copied().chain([following]).collect();
+                let mut k = accepted + 1;
+                if let Some(end_idx) = em.iter().position(|v| END_TOKENS.contains(v)) {
+                    k = k.min(end_idx + 1);
+                    em.truncate(end_idx);
+                }
+                let did_end = em.len() < accepted + 1;
+                (k, em, did_end)
+            };
+
+            // Step 4a: GPU commit (`verify_batch_commit` + PLE replay + DFlash2 ingest).
+            // Failure here means this slot (and any later slots) did not clear `batch_pending_mask`:
+            // abort & reset `rem.slot >= p.slot` before propagating the error.
+            let gpu_commit_res: Result<()> = (|| {
+                self.group.verify_batch_commit(0, layers, p.slot, row_off, rows_fed, kept)?;
+                if kept < rows_fed {
+                    let ple_kept = &p.ple_embeddings[..kept * self.weights.shape.hidden];
+                    self.with_operands(Model::ple_operands, |group, operands| {
+                        group.ple_replay_batch("blk.1.", p.slot, row_off, kept, ple_kept, operands)
+                    })?;
+                }
+                if self.dflash2_active() {
+                    self.group
+                        .dflash2_ingest_verify_slot(p.slot, row_off, self.history.len() as u64, kept)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = gpu_commit_res {
+                std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
+                std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
+                self.sample_seed = saved_seed;
+                for rem in &participants {
+                    if rem.slot >= p.slot {
+                        let _ = self.group.verify_batch_abort(0, layers, rem.slot);
+                        let _ = self.reset_vram_slot(rem.slot);
+                    }
+                }
+                return Err(err);
+            }
+
+            // Step 4b: Authoritative host metadata + post-commit work (`mark_reply`, final MTP catch-up).
+            // GPU commit for `p.slot` already succeeded (`batch_pending_mask` bit cleared), so any non-fatal
+            // post-commit error (e.g. `HOST_NO_MEMORY` in `mark_reply` -> `save_history`) isolates strictly to
+            // `p.slot` without harming sibling or unrelated tasks (Claude P1-2).
+            let post_commit_res: Result<QwenBatchTaskOutcome> = (|| {
+                // Claude Note #4: update authoritative `self.history`, `draft_note`, `self.final_hidden`, `mark_reply`.
+                self.history.extend_from_slice(&p.rows[..kept]);
+                self.draft_note(&p.rows[..kept]);
+                self.final_hidden = Some(slot_hidden[(kept - 1) * hc_w..kept * hc_w].to_vec());
+                self.mark_reply()?;
+
+                let entry = &mut entries[idx];
+                if p.is_plain {
+                    if let QwenTaskStage::Decode(QwenDecodeInner::Plain(st)) = &mut entry.task.stage {
+                        st.next_token = Some(following);
+                        st.pending_emitted = false;
+                    }
+                    self.metric_add("decode_seconds", batch_seconds);
+                    self.metric_count("decode_forward_tokens", 1);
+                    self.update_rate();
+                    return Ok(QwenBatchTaskOutcome::Continue);
+                }
+
+                let (is_done, mtp_catchup) = match &mut entry.task.stage {
+                    QwenTaskStage::Decode(QwenDecodeInner::Speculative {
+                        hand: Some(hand),
+                        ngrams,
+                        copy_policy,
+                        ..
+                    }) => {
+                        hand.generated.insert(following);
+                        if p.copied {
+                            if let Some(pol) = copy_policy.as_mut() {
+                                pol.record(p.drafts.len(), accepted);
+                            }
+                        }
+                        if let Some(ng) = ngrams.as_mut() {
+                            ng.extend(&p.drafts[..accepted]);
+                        }
+                        self.metric_count("speculative_passes", 1);
+                        self.metric_count("drafted_tokens", p.drafts.len() as u64);
+                        self.metric_count("accepted_tokens", accepted as u64);
+                        self.metric_add("decode_seconds", batch_seconds);
+                        for &tok in &emitted {
+                            hand.produced += 1;
+                            self.metric_count("generated_tokens", 1);
+                            self.metric_count("decode_forward_tokens", 1);
+                            self.update_rate();
+                            (entry.on_token)(tok);
+                        }
+                        // Claude Note #2: `emitted.len().min(kept)` rows for MTP `Hand` hidden.
+                        let mtp_rows = emitted.len().min(kept);
+                        hand.token = following;
+                        hand.mtp_hidden = slot_hidden[..mtp_rows * hc_w].to_vec();
+                        hand.mtp_tokens = emitted;
+                        hand.mtp_position = p.position as u64;
+                        let finished = ended || hand.produced >= entry.task.max_new || (entry.cancelled)();
+                        let catchup = if finished && !self.dflash2_active() && !hand.mtp_tokens.is_empty() {
+                            Some((hand.mtp_hidden.clone(), hand.mtp_tokens.clone(), hand.mtp_position))
+                        } else {
+                            None
+                        };
+                        (finished, catchup)
+                    }
+                    _ => return Err("Straydog E2 speculative stage missing on commit".into()),
+                };
+                if let Some((mtp_h, mtp_t, mtp_pos)) = mtp_catchup {
+                    self.draft(
+                        &mtp_h,
+                        &mtp_t,
+                        mtp_pos,
+                        0,
+                        &entry.task.sampling,
+                        &mut entry.task.rng,
+                        None,
+                    )?;
+                }
+                if is_done {
+                    entry.task.stage = QwenTaskStage::Done;
+                    Ok(QwenBatchTaskOutcome::Done)
+                } else {
+                    Ok(QwenBatchTaskOutcome::Continue)
+                }
+            })();
+
+            std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
+            std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
+            self.sample_seed = saved_seed;
+
+            match post_commit_res {
+                Ok(out) => outcomes[idx] = out,
+                Err(err) => {
+                    // Isolate post-commit error to this slot only: reset this slot cleanly and let siblings finish.
+                    self.reset_vram_slot(p.slot)?;
+                    entries[idx].task.stage = QwenTaskStage::Done;
+                    outcomes[idx] = QwenBatchTaskOutcome::Failed(err);
+                }
+            }
+        }
+
+        Ok(QwenBatchResult { ran_batch: true, outcomes })
+    }
+}
+
+#[cfg(test)]
+mod e2_unit_tests {
+    use super::*;
+
+    #[test]
+    fn select_e2_participants_fair_cap_and_rr_rotation() {
+        assert!(select_e2_participants(&[0], 0).is_empty());
+        assert_eq!(select_e2_participants(&[0, 1], 0), vec![(0, 4), (1, 4)]);
+        assert_eq!(select_e2_participants(&[0, 1], 1), vec![(1, 4), (0, 4)]);
+        // 3 participants -> 3 + 3 + 2 = 8, rotating who gets 2.
+        assert_eq!(select_e2_participants(&[0, 1, 2], 0), vec![(0, 3), (1, 3), (2, 2)]);
+        assert_eq!(select_e2_participants(&[0, 1, 2], 1), vec![(1, 3), (2, 3), (0, 2)]);
+        assert_eq!(select_e2_participants(&[0, 1, 2], 2), vec![(2, 3), (0, 3), (1, 2)]);
+        // > 8 participants -> cap at 8, each gets 1, starting from rr_cursor.
+        let ten: Vec<usize> = (0..10).collect();
+        let chosen = select_e2_participants(&ten, 7);
+        assert_eq!(chosen.len(), VERIFY_ROWS);
+        assert_eq!(chosen, vec![(7, 1), (8, 1), (9, 1), (0, 1), (1, 1), (2, 1), (3, 1), (4, 1)]);
+    }
+
+    #[test]
+    fn plan_batch_head_read_handles_heterogeneous_samplers() {
+        let greedy = Sampling { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
+        let topk20 = Sampling { temperature: 0.7, top_k: 20, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
+        let topk50 = Sampling { temperature: 0.7, top_k: 50, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
+        let topp_a = Sampling { temperature: 0.7, top_k: 0, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 };
+        let topp_b = Sampling { temperature: 0.9, top_k: 0, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 };
+
+        // All greedy -> targets only.
+        assert_eq!(plan_batch_head_read(&[(&greedy, false), (&greedy, false)]), (false, 0, None));
+        // Greedy + top_k -> Top(max k).
+        assert_eq!(plan_batch_head_read(&[(&greedy, false), (&topk20, false)]), (true, 20, None));
+        assert_eq!(plan_batch_head_read(&[(&topk20, false), (&topk50, false)]), (true, 50, None));
+        // Same-temp top_p + top_k + greedy -> TopZ(max k, inv_temp).
+        let (need, k, inv) = plan_batch_head_read(&[(&greedy, false), (&topk50, false), (&topp_a, false)]);
+        assert!(need);
+        assert!(k >= 50);
+        assert!(inv.is_some());
+        // Different-temp top_p -> full logits.
+        assert_eq!(plan_batch_head_read(&[(&topp_a, false), (&topp_b, false)]), (true, 0, None));
+        // Any constraint -> full logits.
+        assert_eq!(plan_batch_head_read(&[(&greedy, false), (&greedy, true)]), (true, 0, None));
+    }
+
+    #[test]
+    fn vram_slot_accounting_auto_and_fixed_for_qwen38_and_qwen4() {
+        use crate::gpu::KvFormat;
+        const GIB: u64 = 1 << 30;
+        let q38_tp2_128k = vram_slot_bytes_per_gpu(crate::shape::QWEN38, 131_072, true, KvFormat::F16, false, true);
+        let q4_tp2_128k = vram_slot_bytes_per_gpu(crate::shape::QWEN4, 131_072, true, KvFormat::F16, false, true);
+        // Qwen3.8 TP=2 128K FP16: ~1.84 GiB/GPU (DeltaNet ~118 MiB + QSA ~1.69 GiB + DFlash2 ~20 MiB + pad).
+        assert!(q38_tp2_128k > (15 * GIB) / 10 && q38_tp2_128k < 3 * GIB, "q38_tp2_128k={q38_tp2_128k}");
+        // Qwen4 TP=2 128K FP16: ~1.50 GiB/GPU (DeltaNet ~66 MiB + QSA ~1.41 GiB + DFlash2 ~5 MiB + pad).
+        assert!(q4_tp2_128k > GIB && q4_tp2_128k < 25 * GIB / 10, "q4_tp2_128k={q4_tp2_128k}");
+        // Single GPU doubles KV + DeltaNet compared to TP=2.
+        let q4_1gpu_128k = vram_slot_bytes_per_gpu(crate::shape::QWEN4, 131_072, false, KvFormat::F16, false, true);
+        assert!(q4_1gpu_128k > q4_tp2_128k * 18 / 10);
+        // Planner respects headroom (Fixed vs Auto with Vision+park reserve) and falls back to 1 when < 2 fit.
+        assert_eq!(plan_qwen_vram_slots(4, 5 * GIB, q4_tp2_128k), 3);
+        assert_eq!(plan_qwen_vram_slots(2, 5 * GIB, q4_tp2_128k), 2);
+        assert_eq!(plan_qwen_vram_slots(2, 1 * GIB, q4_tp2_128k), 1);
+        // Under Auto, Vision resident weights + max workspace + PARK_MARGIN (~2.9 GiB) must be preserved:
+        // 5.2 GiB free on Qwen4 TP=2 128K still fits 2 slots; 3.5 GiB free falls back to 1 so Vision never degrades.
+        let auto_hr = vram_slot_headroom(ParallelMode::Auto, crate::shape::QWEN4, 30 * GIB);
+        let fixed_hr = vram_slot_headroom(ParallelMode::Fixed(2), crate::shape::QWEN4, 30 * GIB);
+        assert!(auto_hr > fixed_hr + 2 * GIB, "Auto headroom must protect Vision+park (auto={auto_hr}, fixed={fixed_hr})");
+        assert_eq!(plan_qwen_vram_slots_with_headroom(2, 52 * GIB / 10, q4_tp2_128k, auto_hr), 2);
+        assert_eq!(plan_qwen_vram_slots_with_headroom(2, 35 * GIB / 10, q4_tp2_128k, auto_hr), 1);
     }
 }

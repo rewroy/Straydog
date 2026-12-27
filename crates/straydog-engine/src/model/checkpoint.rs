@@ -485,6 +485,14 @@ impl Model {
         rows
     }
 
+    /// Compute PLE embeddings for `tokens` following an arbitrary slot's `history` (trigram depends on last 2 tokens).
+    pub(super) fn ple_embeddings_for(&mut self, history: &[u32], tokens: &[u32]) -> Result<Vec<f32>> {
+        let started = Instant::now();
+        let rows = self.weights.rows(PLE_TABLE, &self.ple_indices(history, tokens)?);
+        self.ple_wait += started.elapsed().as_secs_f64();
+        rows
+    }
+
     /// Add the time since `clock` to the profile's `name` and restart the clock (with DS41_PROFILE; a partially resident model's
     /// profile without it keeps the [`decode_part`]s alone, but the clock restarts at every phase all the same).
     pub(super) fn phase(&mut self, name: &'static str, clock: &mut Instant) {
@@ -856,12 +864,39 @@ impl Model {
     pub fn held_slot(&self, slot: usize) -> &[u32] {
         if slot == self.active_slot {
             &self.history
+        } else if self.vram_slots >= 2 {
+            self.slot_meta
+                .get(slot)
+                .map_or(&[], |meta| meta.history.as_slice())
         } else {
             self.slots
                 .get(slot)
                 .and_then(|m| m.state.as_ref())
                 .map_or(&[], |st| st.tokens.as_slice())
         }
+    }
+
+    /// Reset ONLY VRAM slot `slot`'s metadata and GPU recurrent/DFlash2 states without disturbing other slots.
+    pub fn reset_vram_slot(&mut self, slot: usize) -> Result<()> {
+        if self.vram_slots < 2 {
+            return if slot == self.active_slot { self.reset() } else { Ok(()) };
+        }
+        if slot >= self.vram_slots {
+            return Err(format!("invalid qwen4exp VRAM slot {slot} (total {})", self.vram_slots));
+        }
+        if let Some(meta) = self.slots.get_mut(slot) {
+            meta.planned_tokens = 0;
+        }
+        if slot == self.active_slot {
+            self.history.clear();
+            self.images.clear();
+            self.final_hidden = None;
+            // Sync GPU RoPE shadow cache (NEVER zero `self.rope_delta` directly).
+            self.sync_rope()?;
+        } else {
+            self.slot_meta[slot] = VramSlotMeta::default();
+        }
+        self.group.reset_vram_slot(slot)
     }
 
     /// Switch the live GPU sequence state to S1 slot `target`, saving the outgoing slot's
@@ -872,6 +907,34 @@ impl Model {
             return Err(format!("invalid qwen4exp S1 slot {target} (total {})", self.slots.len()));
         }
         if target == self.active_slot {
+            return Ok(());
+        }
+        if self.vram_slots >= 2 {
+            let started = Instant::now();
+            if let Some(parked) = self.parked.take() {
+                self.discard(parked)?;
+            }
+            let prev = self.active_slot;
+            self.slot_meta[prev] = VramSlotMeta {
+                history: std::mem::take(&mut self.history),
+                images: std::mem::take(&mut self.images),
+                final_hidden: self.final_hidden.take(),
+            };
+            if let Err(err) = self.group.select_vram_slot(target) {
+                let back = std::mem::take(&mut self.slot_meta[prev]);
+                self.history = back.history;
+                self.images = back.images;
+                self.final_hidden = back.final_hidden;
+                return Err(err);
+            }
+            self.active_slot = target;
+            let next = std::mem::take(&mut self.slot_meta[target]);
+            self.history = next.history;
+            self.images = next.images;
+            self.final_hidden = next.final_hidden;
+            // `self.rope_delta` still holds the GPU's previous slot value; `sync_rope()` diffs and updates GPU.
+            self.sync_rope()?;
+            self.last_switch_seconds = started.elapsed().as_secs_f64();
             return Ok(());
         }
         let started = Instant::now();
@@ -1056,6 +1119,10 @@ impl Model {
         if self.last_kept_slot == Some(slot) {
             self.last_kept_slot = None;
         }
+        if self.vram_slots >= 2 {
+            // Always reset DeltaNet / PLE / DFlash2 on VRAM slot release even if history was empty (Design §3.1).
+            return self.reset_vram_slot(slot);
+        }
         if let Some(mut st) = self.slots[slot].state.take() {
             if let Some(pos) = st.positions.take() {
                 self.group.release_positions(pos)?;
@@ -1076,6 +1143,23 @@ impl Model {
                 effective_parallel: 1,
                 pressure: "none",
                 evict_kept_slot: None,
+            };
+        }
+        if self.vram_slots >= 2 {
+            let avail = crate::host::available_bytes();
+            let ram_low = avail > 0 && avail < crate::host::TEND_FLOOR_BYTES;
+            return if ram_low {
+                AdmissionState {
+                    effective_parallel: 1,
+                    pressure: "ram",
+                    evict_kept_slot: None,
+                }
+            } else {
+                AdmissionState {
+                    effective_parallel: self.vram_slots,
+                    pressure: "none",
+                    evict_kept_slot: None,
+                }
             };
         }
         let avail = crate::host::available_bytes();
@@ -1167,6 +1251,10 @@ impl Model {
         }
         if positions <= self.kv_capacity {
             return Ok(());
+        }
+        if self.vram_slots >= 2 {
+            // Design §2.1: full-context VRAM slots never grow K/V dynamically.
+            return Err("Straydog prompt plus output exceeds the allocated context".into());
         }
         // (the K/V's growth asks memory and commit: kept read-ahead buffers go first where the memory available would not hold them and 2 GiB
         // more, and where the commit left would not hold the growth beside them they go here and now, so that the growth counts the commit they
