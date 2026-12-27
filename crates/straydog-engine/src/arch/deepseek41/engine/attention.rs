@@ -308,7 +308,7 @@ pub(super) fn batch_attention_ops(
         let proj = shard.dense(&name(layer, "indexer.proj"))?;
         items.push(whole(&proj, work.x.base(), work.index_w.base()));
     }
-    shard.gpu.linears(&items, total_n as u64, 0, 0, &scratch)?;
+    shard.gpu.linears(&items, total_n as u64, hp.width as u64, 0, &scratch)?;
     shard.norm(&name(layer, "attn_q_a_norm"), work.qr.base(), total_n, hp.q_rank, hp.norm_eps)?;
     shard.linear(&name(layer, "attn_q_b"), work.qr.base(), total_n, work.q.base())?;
     if any_index_groups {

@@ -1623,40 +1623,202 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let devices = self.shards.len();
         let active_slot = self.active_slot;
         let ring_rows = self.ring as u64;
-        for index in 0..devices {
-            let work = self.shards[index].work.clone();
-            hc_attention(&mut self.shards[index], &work, &hp, layer, total_n, expand, pre_previous, false)?;
-            tap_features(&mut self.shards[index], &work, &hp, layer, 0, total_n, total_n)?;
-            let target = self.target(&work, 0);
-            batch_attention_ops(
-                &mut self.shards[index],
-                &work,
-                &hp,
+        let record = (self.profile.is_none() || !self.profile_sync) && std::env::var_os("DS41_NO_GRAPHS").is_none();
+        let fixed = plan.compressed.is_none_or(|c| c.kv_source != layer && c.index_source != layer);
+        let merged = record && fixed && self.linked;
+        let publish = self.publishes(layer, total_n, false);
+        let slot_sig: Vec<(usize, usize, bool)> = slot_attns
+            .iter()
+            .map(|s| (s.slot, s.rows, s.groups > 0))
+            .collect();
+
+        if record && fixed {
+            if merged && publish {
+                self.shards[0].gpu.route_mailbox_clear()?;
+            }
+            let gkey = E2GraphKey {
                 layer,
-                devices,
-                total_n,
-                active_slot,
-                ring_rows,
-                &slot_attns,
-                target,
-            )?;
-        }
-        for (slot, new_groups, new_tail) in kv_updates {
-            let src = self.slot_sources_mut(slot)?.get_mut(&layer).ok_or("a kv source went missing")?;
-            src.groups = new_groups;
-            src.tail = new_tail;
+                segment: 0,
+                expand,
+                pre_previous,
+                publish: merged && publish,
+                merged,
+                slots: slot_sig.clone(),
+            };
+            let run_fixed_shard = |shard: &mut Shard, index: usize| -> Result<()> {
+                let work = shard.work.clone();
+                let target = if devices == 1 { work.out.base() } else { work.parts[0].base() };
+                hc_attention(shard, &work, &hp, layer, total_n, expand, pre_previous, false)?;
+                tap_features(shard, &work, &hp, layer, 0, total_n, total_n)?;
+                batch_attention_ops(
+                    shard,
+                    &work,
+                    &hp,
+                    layer,
+                    devices,
+                    total_n,
+                    active_slot,
+                    ring_rows,
+                    &slot_attns,
+                    target,
+                )?;
+                if merged {
+                    shard.gpu.link_sum(work.parts[0].base() as P, (total_n * hp.width) as u64, work.out.base(), false)?;
+                    hc_ffn(shard, &work, &hp, layer, total_n, false)?;
+                    router_ops(shard, &work, &hp, layer, total_n, false, publish && index == 0)?;
+                }
+                Ok(())
+            };
+            let (should_capture, existing_id) = self.e2_graphs.lookup(&gkey);
+            if let Some(phys_id) = existing_id {
+                let phys_key = E2GraphCache::phys_key(phys_id);
+                let mut all_replayed = true;
+                for index in 0..devices {
+                    if !self.shards[index].gpu.graph_run(phys_key)? {
+                        all_replayed = false;
+                        run_fixed_shard(&mut self.shards[index], index)?;
+                    }
+                }
+                if !all_replayed {
+                    self.e2_graphs.invalidate(&gkey);
+                }
+            } else if should_capture {
+                let (phys_id, evicted) = self.e2_graphs.reserve_id();
+                let phys_key = E2GraphCache::phys_key(phys_id);
+                let mut capture_ok = true;
+                let mut cap_err: Option<String> = None;
+                for index in 0..devices {
+                    self.shards[index].gpu.graph_begin()?;
+                    let res = run_fixed_shard(&mut self.shards[index], index);
+                    let keep = res.is_ok();
+                    let end_res = self.shards[index].gpu.graph_end(phys_key, keep);
+                    if let Err(e) = res {
+                        capture_ok = false;
+                        cap_err.get_or_insert(e);
+                    } else if let Err(e) = end_res {
+                        capture_ok = false;
+                        cap_err.get_or_insert(e);
+                    }
+                }
+                if let Some(e) = cap_err {
+                    return Err(e);
+                }
+                if capture_ok {
+                    self.e2_graphs.commit(gkey, phys_id, evicted);
+                    for index in 0..devices {
+                        if !self.shards[index].gpu.graph_run(phys_key)? {
+                            return Err("a recorded DS41 E2 graph went missing".into());
+                        }
+                    }
+                }
+            } else {
+                for index in 0..devices {
+                    run_fixed_shard(&mut self.shards[index], index)?;
+                }
+            }
+            if merged {
+                self.flush_peers()?;
+                self.mark("attention+router (e2 graph)")?;
+                self.moe(layer, 0, total_n, false)?;
+                return self.sum_parts(1, 0, total_n);
+            }
+            self.sum_parts(0, 0, total_n)?;
+            self.mark("attention (e2 graph)")?;
+        } else {
+            for index in 0..devices {
+                let work = self.shards[index].work.clone();
+                hc_attention(&mut self.shards[index], &work, &hp, layer, total_n, expand, pre_previous, false)?;
+                tap_features(&mut self.shards[index], &work, &hp, layer, 0, total_n, total_n)?;
+                let target = self.target(&work, 0);
+                batch_attention_ops(
+                    &mut self.shards[index],
+                    &work,
+                    &hp,
+                    layer,
+                    devices,
+                    total_n,
+                    active_slot,
+                    ring_rows,
+                    &slot_attns,
+                    target,
+                )?;
+            }
+            for (slot, new_groups, new_tail) in kv_updates {
+                let src = self.slot_sources_mut(slot)?.get_mut(&layer).ok_or("a kv source went missing")?;
+                src.groups = new_groups;
+                src.tail = new_tail;
+            }
+            self.sum_parts(0, 0, total_n)?;
+            self.mark("attention")?;
         }
 
-        self.sum_parts(0, 0, total_n)?;
-        let publish = self.publishes(layer, total_n, false);
         if publish {
             self.shards[0].gpu.route_mailbox_clear()?;
         }
-        for (index, shard) in self.shards.iter_mut().enumerate() {
-            let work = shard.work.clone();
-            hc_ffn(shard, &work, &hp, layer, total_n, false)?;
-            router_ops(shard, &work, &hp, layer, total_n, false, publish && index == 0)?;
+        if record {
+            let fkey = E2GraphKey {
+                layer,
+                segment: 1,
+                expand: false,
+                pre_previous: None,
+                publish,
+                merged: false,
+                slots: slot_sig,
+            };
+            let run_ffn_shard = |shard: &mut Shard, index: usize| -> Result<()> {
+                let work = shard.work.clone();
+                hc_ffn(shard, &work, &hp, layer, total_n, false)?;
+                router_ops(shard, &work, &hp, layer, total_n, false, publish && index == 0)
+            };
+            let (should_capture, existing_id) = self.e2_graphs.lookup(&fkey);
+            if let Some(phys_id) = existing_id {
+                let phys_key = E2GraphCache::phys_key(phys_id);
+                let mut all_replayed = true;
+                for index in 0..devices {
+                    if !self.shards[index].gpu.graph_run(phys_key)? {
+                        all_replayed = false;
+                        run_ffn_shard(&mut self.shards[index], index)?;
+                    }
+                }
+                if !all_replayed {
+                    self.e2_graphs.invalidate(&fkey);
+                }
+            } else if should_capture {
+                let (phys_id, evicted) = self.e2_graphs.reserve_id();
+                let phys_key = E2GraphCache::phys_key(phys_id);
+                let mut cap_err: Option<String> = None;
+                for index in 0..devices {
+                    self.shards[index].gpu.graph_begin()?;
+                    let res = run_ffn_shard(&mut self.shards[index], index);
+                    let end_res = self.shards[index].gpu.graph_end(phys_key, res.is_ok());
+                    if let Err(e) = res {
+                        cap_err.get_or_insert(e);
+                    } else if let Err(e) = end_res {
+                        cap_err.get_or_insert(e);
+                    }
+                }
+                if let Some(e) = cap_err {
+                    return Err(e);
+                }
+                self.e2_graphs.commit(fkey, phys_id, evicted);
+                for index in 0..devices {
+                    if !self.shards[index].gpu.graph_run(phys_key)? {
+                        return Err("a recorded DS41 E2 ffn graph went missing".into());
+                    }
+                }
+            } else {
+                for index in 0..devices {
+                    run_ffn_shard(&mut self.shards[index], index)?;
+                }
+            }
+        } else {
+            for (index, shard) in self.shards.iter_mut().enumerate() {
+                let work = shard.work.clone();
+                hc_ffn(shard, &work, &hp, layer, total_n, false)?;
+                router_ops(shard, &work, &hp, layer, total_n, false, publish && index == 0)?;
+            }
         }
+        self.mark("router")?;
         self.moe(layer, 0, total_n, false)?;
         self.sum_parts(1, 0, total_n)
     }

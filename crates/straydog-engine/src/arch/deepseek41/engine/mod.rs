@@ -421,6 +421,99 @@ pub struct BatchSlotOutput {
     pub logits: Vec<f32>,
 }
 
+/// Logical key for an E2 batched layer graph (mapped via bounded LRU to `(1u64 << 63) | phys_id`,
+/// disjoint from E1 keys whose bit 63 is 0).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct E2GraphKey {
+    pub(super) layer: usize,
+    pub(super) segment: u8,
+    pub(super) expand: bool,
+    pub(super) pre_previous: Option<usize>,
+    pub(super) publish: bool,
+    pub(super) merged: bool,
+    pub(super) slots: Vec<(usize, usize, bool)>,
+}
+
+/// Bounded LRU table mapping logical [`E2GraphKey`]s to physical graph IDs `(1u64 << 63) | id`.
+pub(super) struct E2GraphCache {
+    seen: HashMap<E2GraphKey, u8>,
+    entries: HashMap<E2GraphKey, (u64, u64)>, // (phys_id, last_used)
+    clock: u64,
+    next_id: u64,
+    max_entries: usize,
+}
+
+impl E2GraphCache {
+    pub(super) fn new(max_entries: usize) -> Self {
+        Self {
+            seen: HashMap::new(),
+            entries: HashMap::new(),
+            clock: 0,
+            next_id: 0,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub(super) fn phys_key(phys_id: u64) -> u64 {
+        (1u64 << 63) | phys_id
+    }
+
+    /// Record a visit to `key`. Returns `(should_capture, existing_phys_id)`:
+    /// - `(false, Some(id))`: already cached; caller should replay `phys_key(id)`.
+    /// - `(true, None)`: warmed (`seen >= 1`); caller should capture and commit via `allocate_and_insert`.
+    /// - `(false, None)`: cold (`seen == 0`); caller runs ungraphed once to warm allocations/state.
+    pub(super) fn lookup(&mut self, key: &E2GraphKey) -> (bool, Option<u64>) {
+        self.clock = self.clock.wrapping_add(1);
+        if let Some((phys_id, last_used)) = self.entries.get_mut(key) {
+            *last_used = self.clock;
+            return (false, Some(*phys_id));
+        }
+        let count = self.seen.entry(key.clone()).or_insert(0);
+        if *count == 0 {
+            *count = 1;
+            (false, None)
+        } else {
+            (true, None)
+        }
+    }
+
+    /// Reserve a physical ID (reusing the LRU slot when full) without inserting yet; call
+    /// [`commit`](Self::commit) only after every shard succeeds `graph_end(phys_key, true)`.
+    pub(super) fn reserve_id(&mut self) -> (u64, Option<E2GraphKey>) {
+        if (self.next_id as usize) < self.max_entries {
+            let id = self.next_id;
+            self.next_id += 1;
+            return (id, None);
+        }
+        let victim = self
+            .entries
+            .iter()
+            .min_by_key(|(_, (_, last_used))| *last_used)
+            .map(|(k, &(id, _))| (k.clone(), id));
+        if let Some((victim_key, id)) = victim {
+            (id, Some(victim_key))
+        } else {
+            (0, None)
+        }
+    }
+
+    pub(super) fn commit(&mut self, key: E2GraphKey, phys_id: u64, evicted: Option<E2GraphKey>) {
+        if let Some(ev) = evicted {
+            self.entries.remove(&ev);
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(key, (phys_id, self.clock));
+    }
+
+    pub(super) fn invalidate(&mut self, key: &E2GraphKey) {
+        self.entries.remove(key);
+    }
+}
+
+/// Bounded number of E2 per-layer GPU graphs kept per shard (covers ~8 distinct batch shapes
+/// across all fixed layers with LRU replacement).
+pub(super) const MAX_E2_GRAPHS: usize = 320;
+
 /// Per-slot rewind record saved by [`Engine::forward_batch`] for [`Engine::commit_batch_slot`].
 pub(super) struct BatchSlotRewind {
     pub(super) slot: usize,
@@ -693,6 +786,8 @@ pub struct Engine<'a, T: Tensors> {
     slots_meta: Vec<Option<EngineSlot>>,
     /// Per-slot rewind snapshots captured by the most recent [`Engine::forward_batch`].
     batch_rewinds: Vec<BatchSlotRewind>,
+    /// Bounded LRU cache of E2 batched per-layer GPU graphs.
+    e2_graphs: E2GraphCache,
     /// Seconds each step of its start took (each device's, the dense weights'), for the load steps
     /// a server reports.
     pub startup: Vec<(String, f64)>,
@@ -970,6 +1065,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             state_slots,
             slots_meta,
             batch_rewinds: Vec::new(),
+            e2_graphs: E2GraphCache::new(MAX_E2_GRAPHS),
             startup,
         };
         if std::env::var("DS41_PROFILE").is_ok_and(|value| value == "host+stamps") {
