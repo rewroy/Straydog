@@ -531,51 +531,95 @@ __global__ void __launch_bounds__(256) slot_down_linked(SlotExperts plan, const 
     slot_down_rows<kind>(plan, bases, product, out, out_stride, link_tail_slot(tail));
     link_tail(tail);
 }
-#if defined(__HIPCC__)
-// ---- Q8 slot gate/up: a decode row's IQ2 experts on RDNA4 ----
+// ---- Q8 slot gate/up: a decode row's IQ2/IQ1/IQ3/MXFP4/Q8_0/Q5_K experts (RDNA4 v_dot4 / CUDA __dp4a) ----
 // The F32 kernel spends five 16-bit loads a unit and three VALU instructions a value. This one loads
 // two units' packed bytes a lane at once, takes each eight values' sign masks from a table in LDS,
-// and forms each four values' products with v_dot4 against the row's activations quantized per 32
+// and forms each four values' products with INT8 dot4 against the row's activations quantized per 32
 // values to INT8 (gemv_q8_stage): a unit's sum is exact in INT32, then scaled in F32. The grid's
 // lookups stay in (cached) global memory: in LDS beside the masks, the lookups held the kernel.
+#if defined(__HIPCC__)
+constexpr size_t slot_q8_lds_limit = 65536;
+using SlotWord4 = moe_word4;
+__device__ __forceinline__ uint32_t slot_u16(const uint8_t* p) { return moe_u16(p); }
+__device__ __forceinline__ uint32_t slot_u32(const uint8_t* p) { return moe_u32(p); }
+__device__ __forceinline__ uint2 slot_u64(const uint8_t* p) { return moe_u64(p); }
+__device__ __forceinline__ SlotWord4 slot_u128(const uint8_t* p) { return moe_u128(p); }
+#else
+constexpr size_t slot_q8_lds_limit = 49152;
+struct SlotWord4 {
+    uint32_t w[4];
+    __device__ __forceinline__ uint32_t operator[](int i) const { return w[i]; }
+};
+// Natural-alignment 2-byte-safe loads on CUDA (all 2B-aligned block formats: 8, 16, 17, 18, 19, 22, 29).
+// Device allocations are 256B-aligned at start and carry `allocation_tail` (64B) at end, so aligned-down
+// 32-bit loads + __funnelshift_r never cross allocation boundaries and never trigger misaligned traps.
+__device__ __forceinline__ uint32_t slot_u16(const uint8_t* p) {
+    return uint32_t(__ldg(reinterpret_cast<const uint16_t*>(p)));
+}
+__device__ __forceinline__ uint32_t slot_u32(const uint8_t* p) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    const uint32_t* base = reinterpret_cast<const uint32_t*>(a & ~uintptr_t(3));
+    const bool odd = (a & 2u) != 0;
+    const uint32_t w0 = __ldg(base);
+    const uint32_t w1 = odd ? __ldg(base + 1) : 0u;
+    return odd ? gemv_realign(w0, w1, 2) : w0;
+}
+__device__ __forceinline__ uint2 slot_u64(const uint8_t* p) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    const uint32_t* base = reinterpret_cast<const uint32_t*>(a & ~uintptr_t(3));
+    const bool odd = (a & 2u) != 0;
+    const uint32_t w0 = __ldg(base), w1 = __ldg(base + 1);
+    const uint32_t w2 = odd ? __ldg(base + 2) : 0u;
+    return odd ? uint2{gemv_realign(w0, w1, 2), gemv_realign(w1, w2, 2)} : uint2{w0, w1};
+}
+__device__ __forceinline__ SlotWord4 slot_u128(const uint8_t* p) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    const uint32_t* base = reinterpret_cast<const uint32_t*>(a & ~uintptr_t(3));
+    const bool odd = (a & 2u) != 0;
+    const uint32_t w0 = __ldg(base), w1 = __ldg(base + 1), w2 = __ldg(base + 2), w3 = __ldg(base + 3);
+    const uint32_t w4 = odd ? __ldg(base + 4) : 0u;
+    return odd ? SlotWord4{{gemv_realign(w0, w1, 2), gemv_realign(w1, w2, 2), gemv_realign(w2, w3, 2), gemv_realign(w3, w4, 2)}}
+               : SlotWord4{{w0, w1, w2, w3}};
+}
+#endif
 // Eight grid bytes `g` against eight INT8 activations, value j negative where mask byte j is set:
 // sum s g x = sum g x - 2 sum (g & m) x (a grid byte is below 128: g and g & m are signed bytes too).
 __device__ __forceinline__ void slot_q8_dot8(uint2 g, uint2 m, uint32_t x0, uint32_t x1, int& pos, int& neg) {
-    pos = __builtin_amdgcn_sudot4(true, int(g.x), true, int(x0), pos, false);
-    neg = __builtin_amdgcn_sudot4(true, int(g.x & m.x), true, int(x0), neg, false);
-    pos = __builtin_amdgcn_sudot4(true, int(g.y), true, int(x1), pos, false);
-    neg = __builtin_amdgcn_sudot4(true, int(g.y & m.y), true, int(x1), neg, false);
+    pos = gemv_dot_s8s8(g.x, x0, pos);
+    neg = gemv_dot_s8s8(g.x & m.x, x0, neg);
+    pos = gemv_dot_s8s8(g.y, x1, pos);
+    neg = gemv_dot_s8s8(g.y & m.y, x1, neg);
 }
 // Two units (64 values) of a row: load() their packed bytes, dot() unit h with its activations
 // (eight words of INT8 values and their scale), as GemvFormat<kind> reads and scales them.
 template<int kind> struct SlotQ8;
 template<> struct SlotQ8<16> {   // IQ2_XXS: 66-byte blocks; a unit's four grid bytes and its sign/scale word
     static constexpr int sign_entries = 128;
-    moe_word4 q;
+    SlotWord4 q;
     uint32_t d;
     __device__ void load(const uint8_t* row, size_t pair) {
         const uint8_t* b = row + (pair / 4) * 66;
-        q = moe_u128(b + 2 + 16 * (pair % 4));
-        d = moe_u16(b);
+        q = slot_u128(b + 2 + 16 * (pair % 4));
+        d = slot_u16(b);
     }
     __device__ float dot(int h, const uint2* masks, const uint32_t* x, float scale) const {
         const uint2* grid = reinterpret_cast<const uint2*>(iq_grid2xxs);
         const uint32_t g = q[2 * h], aux = q[2 * h + 1];
         int pos = 0, neg = 0;
         #pragma unroll
-        for (int l = 0; l < 4; ++l) slot_q8_dot8(grid[(g >> (8 * l)) & 255], masks[(aux >> (7 * l)) & 127], x[2 * l], x[2 * l + 1], pos, neg);
+        for (int l = 0; l < 4; ++l) slot_q8_dot8(gemv_ldg(grid + ((g >> (8 * l)) & 255)), masks[(aux >> (7 * l)) & 127], x[2 * l], x[2 * l + 1], pos, neg);
         return gemv_half(d) * (0.5f + float(aux >> 28)) * 0.25f * scale * float(pos - 2 * neg);
     }
 };
 template<> struct SlotQ8<17> {   // IQ2_XS: 74-byte blocks; a unit's four 9-bit grid and 7-bit sign codes, two scales
     static constexpr int sign_entries = 128;
-    moe_word4 q;
+    SlotWord4 q;
     uint32_t d, scales;
     __device__ void load(const uint8_t* row, size_t pair) {
         const uint8_t* b = row + (pair / 4) * 74;
-        q = moe_u128(b + 2 + 16 * (pair % 4));
-        scales = moe_u16(b + 66 + 2 * (pair % 4));
-        d = moe_u16(b);
+        q = slot_u128(b + 2 + 16 * (pair % 4));
+        scales = slot_u16(b + 66 + 2 * (pair % 4));
+        d = slot_u16(b);
     }
     __device__ float dot(int h, const uint2* masks, const uint32_t* x, float scale) const {
         const uint2* grid = reinterpret_cast<const uint2*>(iq_grid2xs);
@@ -583,7 +627,7 @@ template<> struct SlotQ8<17> {   // IQ2_XS: 74-byte blocks; a unit's four 9-bit 
         #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const unsigned code = (q[2 * h + l / 2] >> (16 * (l & 1))) & 0xffffu;
-            slot_q8_dot8(grid[code & 511], masks[code >> 9], x[2 * l], x[2 * l + 1], pos[l / 2], neg[l / 2]);
+            slot_q8_dot8(gemv_ldg(grid + (code & 511)), masks[code >> 9], x[2 * l], x[2 * l + 1], pos[l / 2], neg[l / 2]);
         }
         const unsigned s = (scales >> (8 * h)) & 255;
         const float d4 = gemv_half(d) * 0.25f * scale;
@@ -597,11 +641,11 @@ template<> struct SlotQ8<22> {   // IQ2_S: 82-byte blocks; a unit's grid bytes, 
     __device__ void load(const uint8_t* row, size_t pair) {
         const uint8_t* b = row + (pair / 4) * 82;
         const unsigned j = unsigned(pair % 4);
-        low = moe_u64(b + 2 + 8 * j);
-        signs = moe_u64(b + 34 + 8 * j);
-        high = moe_u16(b + 66 + 2 * j);
-        scales = moe_u16(b + 74 + 2 * j);
-        d = moe_u16(b);
+        low = slot_u64(b + 2 + 8 * j);
+        signs = slot_u64(b + 34 + 8 * j);
+        high = slot_u16(b + 66 + 2 * j);
+        scales = slot_u16(b + 74 + 2 * j);
+        d = slot_u16(b);
     }
     __device__ float dot(int h, const uint2* masks, const uint32_t* x, float scale) const {
         const uint2* grid = reinterpret_cast<const uint2*>(iq_grid2s);
@@ -610,7 +654,7 @@ template<> struct SlotQ8<22> {   // IQ2_S: 82-byte blocks; a unit's grid bytes, 
         #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const unsigned index = ((g >> (8 * l)) & 255) | ((hi << (8 - 2 * l)) & 0x300);
-            slot_q8_dot8(grid[index], masks[(sg >> (8 * l)) & 255], x[2 * l], x[2 * l + 1], pos[l / 2], neg[l / 2]);
+            slot_q8_dot8(gemv_ldg(grid + index), masks[(sg >> (8 * l)) & 255], x[2 * l], x[2 * l + 1], pos[l / 2], neg[l / 2]);
         }
         const unsigned s = (scales >> (8 * h)) & 255;
         const float d4 = gemv_half(d) * 0.25f * scale;
@@ -624,9 +668,9 @@ template<> struct SlotQ8<29> {   // IQ1_M: 56-byte blocks; a unit's four grid by
     __device__ void load(const uint8_t* row, size_t pair) {
         const uint8_t* b = row + (pair / 4) * 56;
         const unsigned j = unsigned(pair % 4);
-        low = moe_u64(b + 8 * j);
-        high = moe_u32(b + 32 + 4 * j);
-        words = moe_u64(b + 48);
+        low = slot_u64(b + 8 * j);
+        high = slot_u32(b + 32 + 4 * j);
+        words = slot_u64(b + 48);
         scales = (j & 1 ? words.x >> 16 : words.x) & 0xffffu;
         if (j >= 2) scales = (j & 1 ? words.y >> 16 : words.y) & 0xffffu;
     }
@@ -638,11 +682,11 @@ template<> struct SlotQ8<29> {   // IQ1_M: 56-byte blocks; a unit's four grid by
         #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const unsigned nibble = (hi >> (4 * l)) & 15;
-            const uint2 row = grid[((g >> (8 * l)) & 255) | ((nibble & 7) << 8)];
-            int dot = __builtin_amdgcn_sudot4(true, int(row.x), true, int(x[2 * l]), 0, false);
-            dot = __builtin_amdgcn_sudot4(true, int(row.y), true, int(x[2 * l + 1]), dot, false);
-            int sum = __builtin_amdgcn_sudot4(true, 0x01010101, true, int(x[2 * l]), 0, false);
-            sum = __builtin_amdgcn_sudot4(true, 0x01010101, true, int(x[2 * l + 1]), sum, false);
+            const uint2 row = gemv_ldg(grid + (((g >> (8 * l)) & 255) | ((nibble & 7) << 8)));
+            int dot = gemv_dot_s8s8(row.x, x[2 * l], 0);
+            dot = gemv_dot_s8s8(row.y, x[2 * l + 1], dot);
+            int sum = gemv_dot_s8s8(0x01010101u, x[2 * l], 0);
+            sum = gemv_dot_s8s8(0x01010101u, x[2 * l + 1], sum);
             part[l / 2] += 8 * dot - (nibble & 8 ? 9 : 7) * sum;
         }
         const unsigned bits = (words.x & 0xffffu) >> 12 | ((words.x >> 24) & 0xf0) | (((words.y & 0xffffu) >> 4) & 0xf00) | ((words.y >> 16) & 0xf000);
@@ -658,9 +702,9 @@ template<> struct SlotQ8<19> {   // IQ1_S: 50-byte blocks; a unit's four grid by
     __device__ void load(const uint8_t* row, size_t pair) {
         const uint8_t* b = row + (pair / 4) * 50;
         const unsigned j = unsigned(pair % 4);
-        low = moe_u64(b + 2 + 8 * j);
-        high = moe_u32(b + 34 + 4 * j);
-        d = moe_u16(b);
+        low = slot_u64(b + 2 + 8 * j);
+        high = slot_u32(b + 34 + 4 * j);
+        d = slot_u16(b);
     }
     // As IQ1_M's: a grid row stores value + 1, so the group adds (delta - 1) * sum(x), eight times over in INT32. One scale and delta a unit.
     __device__ float dot(int h, const uint2*, const uint32_t* x, float scale) const {
@@ -669,11 +713,11 @@ template<> struct SlotQ8<19> {   // IQ1_S: 50-byte blocks; a unit's four grid by
         int sum = 0;
         #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            const uint2 row = grid[((g >> (8 * l)) & 255) | (((word >> (3 * l)) & 7) << 8)];
-            int dot = __builtin_amdgcn_sudot4(true, int(row.x), true, int(x[2 * l]), 0, false);
-            dot = __builtin_amdgcn_sudot4(true, int(row.y), true, int(x[2 * l + 1]), dot, false);
-            int all = __builtin_amdgcn_sudot4(true, 0x01010101, true, int(x[2 * l]), 0, false);
-            all = __builtin_amdgcn_sudot4(true, 0x01010101, true, int(x[2 * l + 1]), all, false);
+            const uint2 row = gemv_ldg(grid + (((g >> (8 * l)) & 255) | (((word >> (3 * l)) & 7) << 8)));
+            int dot = gemv_dot_s8s8(row.x, x[2 * l], 0);
+            dot = gemv_dot_s8s8(row.y, x[2 * l + 1], dot);
+            int all = gemv_dot_s8s8(0x01010101u, x[2 * l], 0);
+            all = gemv_dot_s8s8(0x01010101u, x[2 * l + 1], all);
             sum += 8 * dot - (word & 0x8000u ? 9 : 7) * all;
         }
         return gemv_half(d) * 0.125f * scale * float(2 * ((word >> 12) & 7) + 1) * float(sum);
@@ -687,16 +731,29 @@ template<> struct SlotQ8<39> {   // MXFP4: two 17-byte blocks (64 values) per pa
     }
     __device__ float dot(int h, const uint2*, const uint32_t* x, float scale) const {
         const uint8_t* b = ptr + h * 17;
+#if defined(__HIPCC__)
         const uint32_t e = b[0];
         const gemv_word4 q = *reinterpret_cast<const gemv_word4_b*>(b + 1);
+#else
+        const uint32_t e = __ldg(b);
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(b + 1);
+        const uint32_t* base = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3));
+        const uint32_t shift = uint32_t(addr & 3u);
+        const uint32_t w0 = __ldg(base), w1 = __ldg(base + 1), w2 = __ldg(base + 2), w3 = __ldg(base + 3);
+        const uint32_t w4 = shift ? __ldg(base + 4) : 0u;
+        const uint32_t q[4] = {
+            gemv_realign(w0, w1, shift), gemv_realign(w1, w2, shift),
+            gemv_realign(w2, w3, shift), gemv_realign(w3, w4, shift)
+        };
+#endif
         int sum = 0;
         #pragma unroll
         for (int m = 0; m < 4; ++m) {
             const uint32_t codes = q[m];
             const uint32_t lo = gemv_fp4_signed(codes & 0x0F0F0F0Fu);
             const uint32_t hi = gemv_fp4_signed((codes >> 4) & 0x0F0F0F0Fu);
-            sum = __builtin_amdgcn_sudot4(true, int(lo), true, int(x[m]), sum, false);
-            sum = __builtin_amdgcn_sudot4(true, int(hi), true, int(x[4 + m]), sum, false);
+            sum = gemv_dot_s8s8(lo, x[m], sum);
+            sum = gemv_dot_s8s8(hi, x[4 + m], sum);
         }
         const float d = __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23);
         return d * scale * float(sum);
@@ -704,15 +761,15 @@ template<> struct SlotQ8<39> {   // MXFP4: two 17-byte blocks (64 values) per pa
 };
 template<> struct SlotQ8<18> {   // IQ3_XXS: 98-byte blocks; a unit's four 8-bit grid pairs and its sign/scale word
     static constexpr int sign_entries = 128;
-    moe_word4 q;
+    SlotWord4 q;
     uint2 aux;
     uint32_t d;
     __device__ void load(const uint8_t* row, size_t pair) {
         const uint8_t* b = row + (pair / 4) * 98;
         const unsigned j = unsigned(pair % 4);
-        q = moe_u128(b + 2 + 16 * j);
-        aux = moe_u64(b + 66 + 8 * j);
-        d = moe_u16(b);
+        q = slot_u128(b + 2 + 16 * j);
+        aux = slot_u64(b + 66 + 8 * j);
+        d = slot_u16(b);
     }
     __device__ float dot(int h, const uint2* masks, const uint32_t* x, float scale) const {
         const uint32_t* grid = reinterpret_cast<const uint32_t*>(iq_grid3xxs);
@@ -721,7 +778,7 @@ template<> struct SlotQ8<18> {   // IQ3_XXS: 98-byte blocks; a unit's four 8-bit
         #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const unsigned pair = (q[2 * h + l / 2] >> (16 * (l & 1))) & 0xffffu;
-            const uint2 g = uint2{grid[pair & 255], grid[(pair >> 8) & 255]};
+            const uint2 g = uint2{gemv_ldg(grid + (pair & 255)), gemv_ldg(grid + ((pair >> 8) & 255))};
             slot_q8_dot8(g, masks[(a >> (7 * l)) & 127], x[2 * l], x[2 * l + 1], pos, neg);
         }
         return gemv_half(d) * (0.5f + float(a >> 28)) * 0.5f * scale * float(pos - 2 * neg);
@@ -735,18 +792,45 @@ template<> struct SlotQ8<8> {    // Q8_0: two 34-byte blocks (64 values) per pai
     }
     __device__ float dot(int h, const uint2*, const uint32_t* x, float scale) const {
         const uint8_t* b = ptr + h * 34;
+#if defined(__HIPCC__)
         const gemv_word4 q0 = *reinterpret_cast<const gemv_word4_u*>(b + 2);
         const gemv_word4 q1 = *reinterpret_cast<const gemv_word4_u*>(b + 18);
         const float d = gemv_half(*reinterpret_cast<const uint16_t*>(b));
         int s = 0;
-        s = __builtin_amdgcn_sudot4(true, int(q0[0]), true, int(x[0]), s, false);
-        s = __builtin_amdgcn_sudot4(true, int(q0[1]), true, int(x[1]), s, false);
-        s = __builtin_amdgcn_sudot4(true, int(q0[2]), true, int(x[2]), s, false);
-        s = __builtin_amdgcn_sudot4(true, int(q0[3]), true, int(x[3]), s, false);
-        s = __builtin_amdgcn_sudot4(true, int(q1[0]), true, int(x[4]), s, false);
-        s = __builtin_amdgcn_sudot4(true, int(q1[1]), true, int(x[5]), s, false);
-        s = __builtin_amdgcn_sudot4(true, int(q1[2]), true, int(x[6]), s, false);
-        s = __builtin_amdgcn_sudot4(true, int(q1[3]), true, int(x[7]), s, false);
+        s = gemv_dot_s8s8(q0[0], x[0], s);
+        s = gemv_dot_s8s8(q0[1], x[1], s);
+        s = gemv_dot_s8s8(q0[2], x[2], s);
+        s = gemv_dot_s8s8(q0[3], x[3], s);
+        s = gemv_dot_s8s8(q1[0], x[4], s);
+        s = gemv_dot_s8s8(q1[1], x[5], s);
+        s = gemv_dot_s8s8(q1[2], x[6], s);
+        s = gemv_dot_s8s8(q1[3], x[7], s);
+#else
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(b + 2);
+        const uint32_t* base = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3));
+        const bool odd = (addr & 2u) != 0;
+        const uint32_t w0 = __ldg(base);
+        const float d = odd ? gemv_half(w0) : gemv_half(__ldg(reinterpret_cast<const uint16_t*>(b)));
+        uint32_t q[8];
+        uint32_t prev = w0;
+        #pragma unroll
+        for (int i = 0; i < 7; ++i) {
+            const uint32_t next = __ldg(base + i + 1);
+            q[i] = odd ? gemv_realign(prev, next, 2) : prev;
+            prev = next;
+        }
+        const uint32_t last = odd ? __ldg(base + 8) : 0u;
+        q[7] = odd ? gemv_realign(prev, last, 2) : prev;
+        int s = 0;
+        s = gemv_dot_s8s8(q[0], x[0], s);
+        s = gemv_dot_s8s8(q[1], x[1], s);
+        s = gemv_dot_s8s8(q[2], x[2], s);
+        s = gemv_dot_s8s8(q[3], x[3], s);
+        s = gemv_dot_s8s8(q[4], x[4], s);
+        s = gemv_dot_s8s8(q[5], x[5], s);
+        s = gemv_dot_s8s8(q[6], x[6], s);
+        s = gemv_dot_s8s8(q[7], x[7], s);
+#endif
         return d * scale * float(s);
     }
 };
@@ -755,8 +839,11 @@ __host__ __device__ constexpr bool slot_q8_kind(int kind) { return kind == 8 || 
 // mins take.
 __host__ __device__ constexpr bool slot_q5k_kind(int kind) { return kind == 13; }
 // LDS bytes of a kind's launch: its sign masks, then the activations of `vectors` rows of `cols` (INT8, a scale every 32; Q5_K's a sum too).
+// Each vector's stride is rounded to 16 bytes so uint4 stores in gemv_q8_group remain 16B-aligned (e.g. MXFP4 with cols % 128 == 64).
 __host__ __device__ constexpr size_t slot_q8_lds(int kind, size_t cols, size_t vectors = 1) {
-    return (kind == 8 || kind == 13 || kind == 29 || kind == 19 || kind == 39 ? 0 : kind == 22 ? 256 : 128) * 8 + vectors * (cols + cols / 32 * (kind == 13 ? 8 : 4));
+    const size_t masks = (kind == 8 || kind == 13 || kind == 29 || kind == 19 || kind == 39 ? 0 : kind == 22 ? 256 : 128) * 8;
+    const size_t per_vec = (cols + cols / 32 * (kind == 13 ? 8 : 4) + 15) & ~size_t(15);
+    return masks + vectors * per_vec;
 }
 // Byte j of mask x (y) is 0xff when sign bit j (4 + j) of a sign index's eight is set.
 __device__ __forceinline__ uint32_t slot_spread4(uint32_t bits) { return ((bits * 0x00204081u) & 0x01010101u) * 0xffu; }
@@ -831,7 +918,7 @@ __global__ void __launch_bounds__(512) slot_gate_up_q8_groups(SlotExperts plan, 
     extern __shared__ __align__(16) uint32_t slot_lds[];
     uint2* masks = reinterpret_cast<uint2*>(slot_lds);
     uint32_t* staged = reinterpret_cast<uint32_t*>(masks + SlotQ8<kind>::sign_entries);
-    const size_t cols = plan.role[0].cols, words = cols / 4, each = words + cols / 32;
+    const size_t cols = plan.role[0].cols, words = cols / 4, each = (words + cols / 32 + 3) & ~size_t(3);
     slot_q8_stage_masks<kind>(masks);
     for (uint32_t token = 0; token < tokens; ++token)
         gemv_q8_stage(staged + token * each, reinterpret_cast<float*>(staged + token * each + words), nullptr, input + size_t(token) * input_stride, cols / 32);
@@ -990,7 +1077,6 @@ __global__ void __launch_bounds__(512) slot_down_q5k(SlotExperts plan, const uin
     });
     if (LINKED) link_tail(tail);
 }
-#endif
 // The stages (1 gate/up, 2 down) for `tokens` rows: product = SwiGLU of every route (tokens x top_k
 // rows), then out. Lanes per row as the GEMV chooses them; a format without units, or gate and up
 // of different formats, takes the reference decoder a row per wave.
@@ -1016,21 +1102,25 @@ bool slot_experts(Device& d, SlotExperts plan, int stages, const uint64_t* bases
     const int gate_kind = paired && gate_lanes && fast(gate.kind) ? gate.kind : -1;
     unsigned down_lanes = gemv_lanes(down, product, 1);
     const int down_kind = down_lanes && fast(down.kind) ? down.kind : -1;
-    // The Q8 kernels (DeepSeek-V4.1's decode: d.q8_decode): gate/up of the IQ2 kinds and Q5_K, down of IQ2_XXS, IQ2_XS and Q5_K
-    // (IQ2_S's down lost nothing: 33.0 us on the F32 kernel, 33.7 on this one).
+    // The Q8 kernels (DeepSeek-V4.1's decode: d.q8_decode on RDNA4, d.slot_q8_cuda on CUDA):
+    // gate/up of the IQ2/IQ1/IQ3/MXFP4 kinds and Q5_K (Q8_0 stays F32 on gate/up), down of all 9 kinds.
     bool q8_gate = false, q8_down = false;
     size_t gate_lds = 0, down_lds = 0;
 #if defined(__HIPCC__)
+    const bool q8_enabled = d.q8_decode;
+#else
+    const bool q8_enabled = d.slot_q8_cuda;
+#endif
     gate_lds = slot_q8_lds(gate_kind, gate.cols);
-    q8_gate = d.q8_decode && gate_kind >= 0 && gate_kind != 8 && (slot_q8_kind(gate_kind) || slot_q5k_kind(gate_kind)) &&
+    q8_gate = q8_enabled && gate_kind >= 0 && gate_kind != 8 && (slot_q8_kind(gate_kind) || slot_q5k_kind(gate_kind)) &&
               (gate_kind == 39 ? gate.cols % 64 == 0 : gate.cols % 256 == 0) &&
-              reinterpret_cast<uintptr_t>(input) % 16 == 0 && input_stride % 4 == 0 && gate_lds <= 65536;
+              reinterpret_cast<uintptr_t>(input) % 16 == 0 && input_stride % 4 == 0 && gate_lds <= slot_q8_lds_limit;
     down_lds = slot_q8_lds(down_kind, down.cols, plan.top_k);
-    q8_down = d.q8_decode && down_kind >= 0 &&
+    q8_down = q8_enabled && down_kind >= 0 &&
               (slot_q8_kind(down_kind) || slot_q5k_kind(down_kind)) &&
               (down_kind == 39 ? down.cols % 64 == 0 : down.cols % 256 == 0) &&
               plan.top_k <= 16 && reinterpret_cast<uintptr_t>(product) % 16 == 0 && plan.product_stride % 4 == 0 &&
-              down_lds <= 65536;
+              down_lds <= slot_q8_lds_limit;
     // An IQ2 row of 4096 to 8191 values (DeepSeek-V4.1's gate and up, 5120) takes at most four lanes on the Q8 kernels: over eight a wave's loads
     // fan out to four rows each and a lane walks ten pairs (IQ2_XXS 44.5 us a layer's gate/up, 40.5 on four lanes; IQ2_XS 53.1 -> 46.5; IQ2_S
     // 53.1 -> 47.8); two lanes or sixteen lose. Decided by the matrix and the device alone (a row's sum is the same whatever shares its launch).
@@ -1038,7 +1128,6 @@ bool slot_experts(Device& d, SlotExperts plan, int stages, const uint64_t* bases
     if (q8_gate && slot_q8_kind(gate_kind) && gate.cols >= 4096 && gate.cols < 8192)
         gate_lanes = std::min(gate_lanes, gate_kind == 8 || gate_kind == 29 || gate_kind == 19 || gate_kind == 39 ? 8u : 4u);
     if (q8_down && down_kind == 39 && down.cols < 2048) down_lanes = std::min(down_lanes, 4u);
-#endif
     plan.lanes[0] = gate_kind < 0 ? 32 : gate_lanes;
     plan.lanes[1] = down_kind < 0 ? 32 : down_lanes;
     plan.waves[0] = uint32_t((gate.rows + 32 / plan.lanes[0] - 1) / (32 / plan.lanes[0]));
@@ -1048,10 +1137,9 @@ bool slot_experts(Device& d, SlotExperts plan, int stages, const uint64_t* bases
     const auto threads = [&](size_t waves) { return tokens * ((waves + 7) / 8) < 2 * size_t(d.compute_units) ? 64u : 256u; };
     const auto blocks_of = [](size_t waves, unsigned threads) { return unsigned((waves + threads / 32 - 1) / (threads / 32)); };
     const unsigned first_threads = threads(size_t(plan.top_k) * plan.waves[0]), second_threads = threads(plan.waves[1]);
-#if defined(__HIPCC__)
     // Each Q8 block stages a token's activations once: as few blocks as fill every CU twice, each covering as many waves.
     const auto gate_q8 = [&](bool sent) {
-        if (!sent && plan.groups && slot_q8_kind(gate_kind) && slot_q8_lds(gate_kind, gate.cols, tokens) <= 65536) {
+        if (!sent && plan.groups && slot_q8_kind(gate_kind) && slot_q8_lds(gate_kind, gate.cols, tokens) <= slot_q8_lds_limit) {
             const size_t waves = size_t(plan.groups) * plan.waves[0], slots = 2 * size_t(d.compute_units);
             const size_t per_block = std::clamp<size_t>((waves + slots - 1) / slots, 2, 16);
             const unsigned blocks = unsigned((waves + per_block - 1) / per_block), threads = unsigned(32 * per_block);
@@ -1110,10 +1198,6 @@ bool slot_experts(Device& d, SlotExperts plan, int stages, const uint64_t* bases
         #undef SD_SLOT_DOWN_Q8
         check(hipGetLastError());
     };
-#else
-    const auto gate_q8 = [](bool) {};
-    const auto down_q8 = [](bool) {};
-#endif
     if (tail && !tail->out && stages == 1) {
         if (q8_gate) {
             gate_q8(true);

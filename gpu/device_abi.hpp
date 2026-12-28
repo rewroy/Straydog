@@ -1425,6 +1425,10 @@ int sd_decode_options(void* handle, int flags) {
         auto& value = device(handle);
         if (flags & ~15) throw std::runtime_error("invalid Straydog decode options");
         value.q8_decode = (flags & 1) && value.rdna4;
+#if !defined(__HIPCC__)
+        // CUDA SlotQ8 (__dp4a, sm_61+): dedicated flag so value.q8_decode (and gemv.hpp) stays untouched.
+        value.slot_q8_cuda = (flags & 1) != 0;
+#endif
 #if defined(__HIPCC__)
         value.q8_wide = (flags & 4) && value.rdna4;
 #else
