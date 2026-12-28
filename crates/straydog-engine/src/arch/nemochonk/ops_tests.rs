@@ -725,6 +725,139 @@ fn nemo_mqa_dense_and_sparse_match_cpu() {
         max_abs_diff(&got_o3, &got_o2)
     );
 
+    // Test 3b: Multi-row prefill MQA (`rows > 1, scratch = None`) exercising BOTH dense causal
+    // and sparse top-k (including `-1` pads, `kpos > pos` causal masking, and non-multiple-of-16
+    // totals) on the RDNA4 WMMA and CUDA sm_80+ mma.sync prefill kernels against CPU F32 reference!
+    {
+        let pf_rows = 4usize;
+        let pf_q = det_vec(29, pf_rows * heads * dim, 0.45);
+        // Non-multiple-of-16 causal lengths: 19, 37, 75, 130 (exercises partial 16-key tiles & multi-warp merge).
+        let pf_pos: [i32; 4] = [18, 36, 74, 129];
+        let d_pf_q = upload_f32(&mut gpu, &pf_q);
+        let d_pf_pos = upload_i32(&mut gpu, &pf_pos);
+        let d_pf_out = gpu.buffer((pf_rows * heads * dim * 4) as u64).unwrap();
+        gpu.nemo_mqa_attention(
+            d_pf_q.base(),
+            d_k_cache.base(),
+            d_v_cache.base(),
+            seq as u64,
+            d_pf_pos.base(),
+            None,
+            pf_rows as u64,
+            heads as u64,
+            dim as u64,
+            scale,
+            None,
+            d_pf_out.base(),
+        )
+        .unwrap();
+        let got_pf_dense = read_f32(&mut gpu, &d_pf_out, pf_rows * heads * dim);
+        for r in 0..pf_rows {
+            let pos = pf_pos[r] as usize;
+            let q_row = &pf_q[r * heads * dim..(r + 1) * heads * dim];
+            let mut cpu_r = vec![0.0f32; heads * dim];
+            for h in 0..heads {
+                let qh = &q_row[h * dim..(h + 1) * dim];
+                let mut scores = Vec::with_capacity(pos + 1);
+                let mut m = f32::NEG_INFINITY;
+                for t in 0..=pos {
+                    let mut s = 0.0f32;
+                    for c in 0..dim {
+                        s += qh[c] * all_k[t * dim + c];
+                    }
+                    s *= scale;
+                    if s > m { m = s; }
+                    scores.push(s);
+                }
+                let mut l = 0.0f32;
+                let mut o = vec![0.0f32; dim];
+                for (t, &s) in scores.iter().enumerate() {
+                    let w = (s - m).exp();
+                    l += w;
+                    for c in 0..dim {
+                        o[c] += w * all_v[t * dim + c];
+                    }
+                }
+                for c in 0..dim {
+                    cpu_r[h * dim + c] = o[c] / l;
+                }
+            }
+            let got_r = &got_pf_dense[r * heads * dim..(r + 1) * heads * dim];
+            let err = max_abs_diff(got_r, &cpu_r);
+            assert!(err < 3e-3, "prefill dense MQA row {r} (pos={pos}) max_abs_err={err}");
+        }
+
+        // Sparse prefill MQA with non-multiple-of-16 `pf_top_k = 37`, `-1` entries, and `kpos > pos` entries.
+        let pf_top_k = 37usize;
+        let mut pf_sel = vec![-1i32; pf_rows * pf_top_k];
+        for r in 0..pf_rows {
+            for j in 0..pf_top_k {
+                pf_sel[r * pf_top_k + j] = if j % 7 == 0 {
+                    -1 // invalid pad
+                } else if j % 11 == 0 {
+                    pf_pos[r] + 5 // future position (> pos), must be masked!
+                } else {
+                    ((j * 5 + r * 3) as i32) % (pf_pos[r] + 1)
+                };
+            }
+        }
+        let d_pf_sel = upload_i32(&mut gpu, &pf_sel);
+        gpu.nemo_mqa_attention(
+            d_pf_q.base(),
+            d_k_cache.base(),
+            d_v_cache.base(),
+            seq as u64,
+            d_pf_pos.base(),
+            Some((d_pf_sel.base(), pf_top_k as u64)),
+            pf_rows as u64,
+            heads as u64,
+            dim as u64,
+            scale,
+            None,
+            d_pf_out.base(),
+        )
+        .unwrap();
+        let got_pf_sparse = read_f32(&mut gpu, &d_pf_out, pf_rows * heads * dim);
+        for r in 0..pf_rows {
+            let pos = pf_pos[r];
+            let q_row = &pf_q[r * heads * dim..(r + 1) * heads * dim];
+            let sel_r = &pf_sel[r * pf_top_k..(r + 1) * pf_top_k];
+            let mut cpu_r = vec![0.0f32; heads * dim];
+            for h in 0..heads {
+                let qh = &q_row[h * dim..(h + 1) * dim];
+                let mut valid_scores = Vec::new();
+                let mut m = f32::NEG_INFINITY;
+                for &kpos in sel_r {
+                    if kpos >= 0 && kpos <= pos {
+                        let t = kpos as usize;
+                        let mut s = 0.0f32;
+                        for c in 0..dim {
+                            s += qh[c] * all_k[t * dim + c];
+                        }
+                        s *= scale;
+                        if s > m { m = s; }
+                        valid_scores.push((t, s));
+                    }
+                }
+                let mut l = 0.0f32;
+                let mut o = vec![0.0f32; dim];
+                for &(t, s) in &valid_scores {
+                    let w = (s - m).exp();
+                    l += w;
+                    for c in 0..dim {
+                        o[c] += w * all_v[t * dim + c];
+                    }
+                }
+                for c in 0..dim {
+                    cpu_r[h * dim + c] = if l > 0.0 { o[c] / l } else { 0.0 };
+                }
+            }
+            let got_r = &got_pf_sparse[r * heads * dim..(r + 1) * heads * dim];
+            let err = max_abs_diff(got_r, &cpu_r);
+            assert!(err < 3e-3, "prefill sparse MQA row {r} (pos={pos}) max_abs_err={err}");
+        }
+    }
+
     // Test 4: Multi-row (prefill) 4-head Lightning Indexer (exercises RDNA4 WMMA h4 path on HIP).
     gpu.configure_gemm(2, true).unwrap();
     let p_rows = 73usize; // crosses 64-row block boundary & non-multiple-of-16 tail
@@ -967,9 +1100,12 @@ fn nemo_experts_2role_and_grouped_mxfp4_match_cpu() {
     .unwrap();
     let got_c = read_f32(&mut gpu, &d_out_c, rows * hidden);
     assert!(l2_rel(&got_c, &cpu_out) < 1.5e-2, "grouped l2_err={}", l2_rel(&got_c, &cpu_out));
-    // On RDNA4, grouped prefill uses FP16 WMMA (more accurate than Q8_1 DP4A decode); on CUDA both use Q8_1.
-    if cfg!(feature = "hip") {
-        assert!(l2_rel(&got_c, &cpu_out) < 3e-3, "grouped wmma l2_err={}", l2_rel(&got_c, &cpu_out));
+    // On RDNA4 or CUDA sm_80+ (`mma_f16`), grouped prefill uses FP16 Tensor Cores (more accurate than
+    // Q8_1 DP4A decode) unless explicitly disabled on CUDA via `STRAYDOG_NEMO_MMA=0`; on sm_75 both use Q8_1.
+    let mma_enabled = gpu.muse_supports_batched_attn()
+        && (cfg!(feature = "hip") || std::env::var("STRAYDOG_NEMO_MMA").as_deref() != Ok("0"));
+    if mma_enabled {
+        assert!(l2_rel(&got_c, &cpu_out) < 3e-3, "grouped wmma/mma l2_err={}", l2_rel(&got_c, &cpu_out));
     } else {
         assert!(max_rel_diff(&got_c, &got_a) < 1e-4, "grouped vs decode rel_err={}", max_rel_diff(&got_c, &got_a));
     }
@@ -1053,7 +1189,7 @@ fn nemo_experts_2role_and_grouped_mxfp4_match_cpu() {
     }
     let got_d1 = read_f32(&mut gpu, &d_out1, d_rows * hidden);
     let got_d2 = read_f32(&mut gpu, &d_out2, d_rows * hidden);
-    if cfg!(feature = "hip") {
+    if mma_enabled {
         assert_eq!(got_d1, got_d2, "device-grouped deterministic reduction must be bit-identical across runs");
     }
     let mut got_samples = Vec::with_capacity(sample_rows.len() * hidden);
@@ -1061,8 +1197,8 @@ fn nemo_experts_2role_and_grouped_mxfp4_match_cpu() {
         got_samples.extend_from_slice(&got_d1[t * hidden..(t + 1) * hidden]);
     }
     assert!(l2_rel(&got_samples, &ref_samples) < 1.5e-2, "device-grouped l2_err={}", l2_rel(&got_samples, &ref_samples));
-    if cfg!(feature = "hip") {
-        assert!(l2_rel(&got_samples, &ref_samples) < 3e-3, "device-grouped wmma l2_err={}", l2_rel(&got_samples, &ref_samples));
+    if mma_enabled {
+        assert!(l2_rel(&got_samples, &ref_samples) < 3e-3, "device-grouped wmma/mma l2_err={}", l2_rel(&got_samples, &ref_samples));
     }
 }
 
@@ -1578,5 +1714,147 @@ fn nemo_vision_rope_pack_attn_and_gelu_match_cpu() {
             let got = read_f32(&mut gpu, &d_tmp, c * width);
             assert!(got.iter().all(|v| v.is_finite()), "nemo_vision_attn_slice produced NaN/Inf on saturated Q/V");
         }
+    }
+}
+
+#[test]
+#[ignore = "empirical A/B timing benchmark for Stage M4 CUDA mma.sync vs scalar/Q8 fallback"]
+fn bench_nemo_m4_prefill_ab() {
+    use std::time::Instant;
+    let mut gpu = Backend::new(0, 2 << 30).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
+    let mode = std::env::var("STRAYDOG_NEMO_MMA").unwrap_or_else(|_| "1".into());
+    let iters = 20usize;
+
+    // 1. GDP chunked prefill (heads=32, steps=512)
+    {
+        let heads = 32usize;
+        let steps = 512usize;
+        let d = 128usize;
+        let v = 64usize;
+        let r = 3usize;
+        let channels = heads * (d + r * (d + v));
+        let d_qkv = upload_f32(&mut gpu, &det_vec(1, steps * channels, 0.2));
+        let d_hist = upload_f32(&mut gpu, &vec![0.0f32; 3 * channels]);
+        let d_taps = upload_f32(&mut gpu, &det_vec(2, channels * 4, 0.2));
+        let d_gate = upload_f32(&mut gpu, &det_vec(3, steps * heads * v, 0.5));
+        let d_alpha = upload_f32(&mut gpu, &det_vec(4, steps * heads, 0.3));
+        let d_beta = upload_f32(&mut gpu, &det_vec(5, steps * r * heads, 0.3));
+        let d_dt = upload_f32(&mut gpu, &vec![0.0f32; heads]);
+        let d_a = upload_f32(&mut gpu, &vec![-0.5f32; heads]);
+        let d_norm = upload_f32(&mut gpu, &vec![1.0f32; heads * v]);
+        let d_state = upload_f32(&mut gpu, &vec![0.0f32; heads * d * v]);
+        let d_out = gpu.buffer((steps * heads * v * 4) as u64).unwrap();
+        let d_scratch = gpu.buffer(Backend::nemo_gdp_scratch_bytes(heads as u64, steps as u64)).unwrap();
+        for _ in 0..3 {
+            gpu.nemo_gdp(
+                d_qkv.base(), d_hist.base(), d_taps.base(), d_gate.base(), d_alpha.base(), d_beta.base(),
+                d_dt.base(), d_a.base(), d_norm.base(), d_state.base(),
+                heads as u64, steps as u64, -5.0, 1e-6, 1e-6, Some(&d_scratch), d_out.base(),
+            ).unwrap();
+        }
+        let _ = read_f32(&mut gpu, &d_out, 1);
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            gpu.nemo_gdp(
+                d_qkv.base(), d_hist.base(), d_taps.base(), d_gate.base(), d_alpha.base(), d_beta.base(),
+                d_dt.base(), d_a.base(), d_norm.base(), d_state.base(),
+                heads as u64, steps as u64, -5.0, 1e-6, 1e-6, Some(&d_scratch), d_out.base(),
+            ).unwrap();
+        }
+        let _ = read_f32(&mut gpu, &d_out, 1);
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!("M4_BENCH mode={mode} gdp_prefill(h=32,s=512): {us:.1} us");
+    }
+
+    // 2. MQA dense prefill (rows=256, seq=2048, heads=16, dim=256)
+    {
+        let heads = 16usize;
+        let dim = 256usize;
+        let seq = 2048usize;
+        let rows = 256usize;
+        let d_k = gpu.buffer((seq * dim * 2) as u64).unwrap();
+        let d_v = gpu.buffer((seq * dim * 2) as u64).unwrap();
+        let d_q = upload_f32(&mut gpu, &det_vec(10, rows * heads * dim, 0.3));
+        let pos: Vec<i32> = (seq - rows..seq).map(|p| p as i32).collect();
+        let d_pos = upload_i32(&mut gpu, &pos);
+        let d_out = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
+        gpu.zero(&d_k).unwrap();
+        gpu.zero(&d_v).unwrap();
+        let scale = 1.0f32 / (dim as f32).sqrt();
+        for _ in 0..3 {
+            gpu.nemo_mqa_attention(
+                d_q.base(), d_k.base(), d_v.base(), seq as u64, d_pos.base(),
+                None, rows as u64, heads as u64, dim as u64, scale, None, d_out.base(),
+            ).unwrap();
+        }
+        let _ = read_f32(&mut gpu, &d_out, 1);
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            gpu.nemo_mqa_attention(
+                d_q.base(), d_k.base(), d_v.base(), seq as u64, d_pos.base(),
+                None, rows as u64, heads as u64, dim as u64, scale, None, d_out.base(),
+            ).unwrap();
+        }
+        let _ = read_f32(&mut gpu, &d_out, 1);
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!("M4_BENCH mode={mode} mqa_prefill(r=256,seq=2048,h=16): {us:.1} us");
+    }
+
+    // 3. Device-grouped MXFP4 MoE at real NemoChonk geometry (rows=256, hidden=768, ffn=2048, experts=16, top_k=10)
+    {
+        let hidden = 768usize;
+        let ffn = 2048usize;
+        let experts = 16usize;
+        let top_k = 10usize;
+        let rows = 256usize;
+        let up_bytes = ffn * (hidden / 32) * 17;
+        let dn_bytes = hidden * (ffn / 32) * 17;
+        let slot_bytes = ((up_bytes + dn_bytes + 255) & !255) as u64;
+        let mut slot_bufs = Vec::with_capacity(experts);
+        for _ in 0..experts {
+            let buf = gpu.buffer(slot_bytes).unwrap();
+            gpu.zero(&buf).unwrap();
+            slot_bufs.push(buf);
+        }
+        let tbl_host: Vec<u64> = slot_bufs.iter().map(|b| b.base() as u64).collect();
+        let d_tbl = gpu.buffer((experts * 8) as u64).unwrap();
+        gpu.write_buffer(&d_tbl, 0, &tbl_host).unwrap();
+        let rids: Vec<i32> = (0..rows * top_k).map(|i| (i % experts) as i32).collect();
+        let d_rids = upload_i32(&mut gpu, &rids);
+        let d_rw = upload_f32(&mut gpu, &vec![0.125f32; rows * top_k]);
+        let d_in = upload_f32(&mut gpu, &det_vec(20, rows * hidden, 0.1));
+        let d_prod = gpu.buffer((rows * top_k * ffn * 4) as u64).unwrap();
+        let d_out = gpu.buffer((rows * hidden * 4) as u64).unwrap();
+        let d_meta = gpu.buffer(65536).unwrap();
+        let d_gtok = gpu.buffer((rows * top_k * 2 * 4) as u64).unwrap();
+        let d_gw = gpu.buffer((rows * top_k * 4) as u64).unwrap();
+        for _ in 0..3 {
+            gpu.nemo_experts_grouped_device(
+                d_tbl.base(), experts as u64, slot_bytes,
+                [0, up_bytes as u64], [39, 39],
+                hidden as u64, ffn as u64, rows as u64, top_k as u64,
+                d_rids.base(), Some(d_rw.base()),
+                d_in.base(), hidden as u64, 10.0,
+                d_prod.base(), d_out.base(), hidden as u64,
+                &d_meta, d_gtok.base(), d_gw.base(),
+            ).unwrap();
+        }
+        let _ = read_f32(&mut gpu, &d_out, 1);
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            gpu.nemo_experts_grouped_device(
+                d_tbl.base(), experts as u64, slot_bytes,
+                [0, up_bytes as u64], [39, 39],
+                hidden as u64, ffn as u64, rows as u64, top_k as u64,
+                d_rids.base(), Some(d_rw.base()),
+                d_in.base(), hidden as u64, 10.0,
+                d_prod.base(), d_out.base(), hidden as u64,
+                &d_meta, d_gtok.base(), d_gw.base(),
+            ).unwrap();
+        }
+        let _ = read_f32(&mut gpu, &d_out, 1);
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!("M4_BENCH mode={mode} moe_grouped(r=256,h=768,f=2048,e=16,k=10): {us:.1} us");
     }
 }
