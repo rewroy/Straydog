@@ -22,9 +22,11 @@ pub use tree::{prepare, ProcessTree};
 /// The engine's allowlisted environment variables passed to the isolated worker on both Linux
 /// (bubblewrap) and Windows (AppContainer). Every variable read by the engine (`crates/straydog-engine/src`
 /// and `gpu/`) or the worker must be listed here (enforced by `every_variable_the_engine_reads_reaches_the_worker`).
-pub const ENGINE_VARIABLES: [&str; 83] = [
+pub const ENGINE_VARIABLES: [&str; 85] = [
     // Configuration, numerics & CLI-linked controls
     "STRAYDOG_E2_BATCH",
+    "STRAYDOG_MUSE_PREFIX_SHARE",
+    "STRAYDOG_NEMO_MMA",
     "STRAYDOG_NEMO_MTP_DRAFTS",
     "STRAYDOG_NEMO_MTP_ADAPTIVE",
     "STRAYDOG_ENGRAM",
@@ -487,7 +489,7 @@ mod engine_variables_tests {
     use std::path::{Path, PathBuf};
 
     /// What the engine's code reads that no worker needs, and why: a test's own paths, set by hand where the test runs in-process.
-    const TEST_ONLY: [(&str, &str); 12] = [
+    const TEST_ONLY: [(&str, &str); 13] = [
         ("STRAYDOG_QWEN4_EARLIER", "the earlier-version test's copy of Qwen4-35B-A3B's 12-04 first shard (bundle.rs)"),
         ("STRAYDOG_UNLISTED_SOURCE", "the unpinned-bundle test's source of Qwen4 files to link (bundle.rs)"),
         ("STRAYDOG_UNLISTED_DS_SOURCE", "the unpinned-bundle test's source of DeepSeek-V4.1 shards to link (bundle.rs)"),
@@ -500,6 +502,7 @@ mod engine_variables_tests {
         ("STRAYDOG_LAYER_DIAGNOSTIC_OUT", "the layer-order diagnostic test's output directory (layer_prefill_diagnostics.rs)"),
         ("STRAYDOG_NEMOCHONK_DIR", "the real-GGUF metadata and template test's NemoChonk model directory (arch/nemochonk/mod.rs)"),
         ("STRAYDOG_MUSE_GLIMMER_DIR", "the real-GGUF metadata test's Muse-Glimmer model directory (arch/muse_glimmer/mod.rs)"),
+        ("MUSE_M3_GGUF", "the Stage M3 real-GGUF CoW/prefix test's Muse-Glimmer model file (arch/muse_glimmer/engine.rs)"),
     ];
 
     /// What the worker's own code reads beside the engine's.
