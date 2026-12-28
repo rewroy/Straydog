@@ -658,22 +658,73 @@ impl<'a> CandidateSelector<'a> {
     }
 
     #[inline]
-    fn bf16_at(bytes: &[u8], index: usize) -> f32 {
-        let bits = u16::from_le_bytes([bytes[index * 2], bytes[index * 2 + 1]]);
-        f32::from_bits(u32::from(bits) << 16)
-    }
-
-    #[inline]
     fn decode_row(bytes: &[u8], kind: u32, row_bytes: usize, row: usize, out: &mut [f32]) {
         if kind == 30 {
-            let base = row * out.len();
-            for (r, slot) in out.iter_mut().enumerate() {
-                *slot = Self::bf16_at(bytes, base + r);
+            let start = row * out.len() * 2;
+            let src = &bytes[start..start + out.len() * 2];
+            for (dst, chunk) in out.iter_mut().zip(src.chunks_exact(2)) {
+                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                *dst = f32::from_bits(u32::from(bits) << 16);
             }
         } else {
             let start = row * row_bytes;
             let _ = crate::formats::decode_slice(kind, &bytes[start..start + row_bytes], out);
         }
+    }
+
+    #[inline]
+    fn dot_bf16_row(weighted: &[f32], bytes: &[u8], row: usize) -> f32 {
+        let rank = weighted.len();
+        let start = row * rank * 2;
+        let src = &bytes[start..start + rank * 2];
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut acc2 = 0.0f32;
+        let mut acc3 = 0.0f32;
+        let w_chunks = weighted.chunks_exact(4);
+        let b_chunks = src.chunks_exact(8);
+        let w_rem = w_chunks.remainder();
+        let b_rem = b_chunks.remainder();
+        for (w, b) in w_chunks.zip(b_chunks) {
+            let s0 = f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16);
+            let s1 = f32::from_bits(u32::from(u16::from_le_bytes([b[2], b[3]])) << 16);
+            let s2 = f32::from_bits(u32::from(u16::from_le_bytes([b[4], b[5]])) << 16);
+            let s3 = f32::from_bits(u32::from(u16::from_le_bytes([b[6], b[7]])) << 16);
+            // Avoid `f32::mul_add` without `+fma`: standard x86-64 builds lower it to libm `fmaf` calls.
+            acc0 += w[0] * s0;
+            acc1 += w[1] * s1;
+            acc2 += w[2] * s2;
+            acc3 += w[3] * s3;
+        }
+        let mut acc = (acc0 + acc1) + (acc2 + acc3);
+        for (&w, b) in w_rem.iter().zip(b_rem.chunks_exact(2)) {
+            let s = f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16);
+            acc += w * s;
+        }
+        acc
+    }
+
+    #[inline]
+    fn dot_f32_slice(a: &[f32], b: &[f32]) -> f32 {
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut acc2 = 0.0f32;
+        let mut acc3 = 0.0f32;
+        let ac = a.chunks_exact(4);
+        let bc = b.chunks_exact(4);
+        let ar = ac.remainder();
+        let br = bc.remainder();
+        for (x, y) in ac.zip(bc) {
+            acc0 += x[0] * y[0];
+            acc1 += x[1] * y[1];
+            acc2 += x[2] * y[2];
+            acc3 += x[3] * y[3];
+        }
+        let mut acc = (acc0 + acc1) + (acc2 + acc3);
+        for (&x, &y) in ar.iter().zip(br) {
+            acc += x * y;
+        }
+        acc
     }
 
     /// Score `candidates` `(unary_logit, token_id)` for one block position given the
@@ -683,28 +734,37 @@ impl<'a> CandidateSelector<'a> {
     pub fn score_candidates(&self, pred_token: u32, h_proj: &[f32], candidates: &[(f32, u32)]) -> Vec<(f32, u32)> {
         debug_assert_eq!(h_proj.len(), self.rank);
         let pred_row = (pred_token as usize).min(self.vocab.saturating_sub(1));
-        let mut weighted = vec![0.0f32; self.rank];
-        Self::decode_row(self.predecessor, self.pred_kind, self.pred_row_bytes, pred_row, &mut weighted);
-        for r in 0..self.rank {
-            weighted[r] *= h_proj[r];
+        let mut stack_weighted = [0.0f32; SELECTOR_RANK];
+        let mut heap_weighted;
+        let weighted: &mut [f32] = if self.rank <= SELECTOR_RANK {
+            &mut stack_weighted[..self.rank]
+        } else {
+            heap_weighted = vec![0.0f32; self.rank];
+            &mut heap_weighted
+        };
+        Self::decode_row(self.predecessor, self.pred_kind, self.pred_row_bytes, pred_row, weighted);
+        for (w, &h) in weighted.iter_mut().zip(h_proj) {
+            *w *= h;
         }
-        let mut succ_buf = if self.succ_kind == 30 { Vec::new() } else { vec![0.0f32; self.rank] };
+        let mut stack_succ = [0.0f32; SELECTOR_RANK];
+        let mut heap_succ;
+        let succ_buf: &mut [f32] = if self.succ_kind == 30 {
+            &mut []
+        } else if self.rank <= SELECTOR_RANK {
+            &mut stack_succ[..self.rank]
+        } else {
+            heap_succ = vec![0.0f32; self.rank];
+            &mut heap_succ
+        };
         let mut scored = Vec::with_capacity(candidates.len());
         for &(unary, token) in candidates {
             let dot = if (token as usize) < self.vocab {
-                let mut acc = 0.0f32;
                 if self.succ_kind == 30 {
-                    let succ_row = (token as usize) * self.rank;
-                    for r in 0..self.rank {
-                        acc += weighted[r] * Self::bf16_at(self.successor, succ_row + r);
-                    }
+                    Self::dot_bf16_row(weighted, self.successor, token as usize)
                 } else {
-                    Self::decode_row(self.successor, self.succ_kind, self.succ_row_bytes, token as usize, &mut succ_buf);
-                    for r in 0..self.rank {
-                        acc += weighted[r] * succ_buf[r];
-                    }
+                    Self::decode_row(self.successor, self.succ_kind, self.succ_row_bytes, token as usize, succ_buf);
+                    Self::dot_f32_slice(weighted, succ_buf)
                 }
-                acc
             } else {
                 0.0
             };
@@ -980,6 +1040,47 @@ mod tests {
         let sel_q8 = CandidateSelector::with_kinds(&pred_q8, 8, &succ_q8, 8, vocab, rank).unwrap();
         for pred in 0..vocab as u32 {
             assert_eq!(sel_q8.score_candidates(pred, &h_proj, &cands), sel_bf16.score_candidates(pred, &h_proj, &cands));
+        }
+    }
+
+    #[test]
+    fn candidate_selector_rank256_unrolled_matches_f64_reference() {
+        let vocab = 24usize;
+        let rank = SELECTOR_RANK;
+        let mut pred_vals = Vec::with_capacity(vocab * rank);
+        let mut succ_vals = Vec::with_capacity(vocab * rank);
+        for i in 0..(vocab * rank) {
+            pred_vals.push((((i * 37 + 13) % 101) as f32 - 50.0) * 0.031);
+            succ_vals.push((((i * 53 + 7) % 97) as f32 - 48.0) * 0.029);
+        }
+        let pred_bytes = f32_to_bf16_bytes(&pred_vals);
+        let succ_bytes = f32_to_bf16_bytes(&succ_vals);
+        let h_proj: Vec<f32> = (0..rank).map(|r| (((r * 19 + 5) % 89) as f32 - 44.0) * 0.025).collect();
+        let cands: Vec<(f32, u32)> = (0..16).map(|k| (1.5 - k as f32 * 0.17, (k + 3) as u32)).collect();
+        let selector = CandidateSelector::with_dims(&pred_bytes, &succ_bytes, vocab, rank).unwrap();
+        let got = selector.score_candidates(5, &h_proj, &cands);
+        let decode_bf16 = |bytes: &[u8], idx: usize| -> f64 {
+            let bits = u16::from_le_bytes([bytes[idx * 2], bytes[idx * 2 + 1]]);
+            f64::from(f32::from_bits(u32::from(bits) << 16))
+        };
+        let mut expected: Vec<(f32, u32)> = cands
+            .iter()
+            .map(|&(unary, tok)| {
+                let mut acc = 0.0f64;
+                for r in 0..rank {
+                    let p = decode_bf16(&pred_bytes, 5 * rank + r);
+                    let s = decode_bf16(&succ_bytes, tok as usize * rank + r);
+                    acc += p * f64::from(h_proj[r]) * s;
+                }
+                ((f64::from(unary) + acc) as f32, tok)
+            })
+            .collect();
+        expected.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        assert_eq!(got.len(), expected.len());
+        for (g, e) in got.iter().zip(&expected) {
+            assert_eq!(g.1, e.1);
+            let denom = e.0.abs().max(1.0);
+            assert!((g.0 - e.0).abs() / denom < 1e-5, "got={} expected={}", g.0, e.0);
         }
     }
 }

@@ -1095,8 +1095,17 @@ int sd_dflash2_create(void* handle, const sd_dflash2_weights* weights);
 int sd_dflash2_create_part(void* handle, const sd_dflash2_weights* weights, uint64_t parts, uint64_t part);
 int sd_dflash2_reset(void* handle, uint64_t floor_pos);
 int sd_dflash2_ingest(void* handle, int source_kind, const void* host_tap, uint64_t base_pos, uint64_t rows);
+typedef struct sd_dflash2_batch_slot {
+    uint64_t slot;
+    uint64_t start_pos;
+    uint64_t block_size;
+} sd_dflash2_batch_slot;
+
 int sd_dflash2_draft(void* handle, uint64_t start_pos, uint64_t block_size, const float* noise_embeddings,
                      float* hidden_proj_out, float* hidden_out);
+int sd_dflash2_validate_batch(void* handle, const sd_dflash2_batch_slot* slots, uint64_t num_slots);
+int sd_dflash2_draft_batch(void* handle, const sd_dflash2_batch_slot* slots, uint64_t num_slots,
+                           const float* noise_embeddings, float* hidden_proj_out, float* hidden_out);
 int sd_dflash2_head(void* handle, const void* head_weight, int head_kind, uint64_t vocabulary, uint64_t split,
                     void* peer_head, uint64_t rows, unsigned int top_count, float* best_out, float* hidden_proj_out);
 int sd_dflash2_ring_info(void* handle, uint64_t* ring_begin, uint64_t* ring_end, uint64_t* bytes_out);

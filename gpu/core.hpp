@@ -853,8 +853,10 @@ struct DFlash2State {
     __half* k_ring = nullptr;
     __half* v_ring = nullptr;
     float* scratch = nullptr;
-    float* draft_hidden = nullptr;   // scratch + hidden (trailing gamma rows of norm(hidden))
-    float* draft_h_proj = nullptr;   // scratch offset holding trailing gamma rows of hidden_proj
+    float* draft_hidden = nullptr;        // scratch + hidden (trailing gamma rows of norm(hidden) for N=1)
+    float* draft_h_proj = nullptr;        // scratch offset holding trailing gamma rows of hidden_proj
+    float* active_draft_hidden = nullptr; // pointer consumed by dflash2_head (draft_hidden for N=1, normed for batch)
+    float* active_draft_h_proj = nullptr; // pointer consumed by dflash2_head (draft_h_proj for N=1, h_proj for batch)
     size_t ring_begin = 0;
     size_t ring_end = 0;
     bool weights_repacked = false;

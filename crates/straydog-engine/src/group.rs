@@ -1890,6 +1890,35 @@ impl Group {
         Ok((h_proj, top_k))
     }
 
+    /// Run one multi-slot E2 batched DFlash2 draft + shared target `lm_head` pass with a single
+    /// GPU-to-host sync, returning packed `(h_proj [total_gamma * 256], top_k [total_gamma][top])`.
+    /// In TP=2 mode, pre-validates both devices before launching either to avoid SumLink timeouts.
+    pub fn dflash2_draft_and_head_batch(
+        &mut self,
+        slots: &[crate::gpu::DFlash2BatchSlot],
+        noise_embeddings: &[f32],
+        head: &Operand,
+        top: usize,
+    ) -> Result<(Vec<f32>, Vec<Vec<(f32, u32)>>)> {
+        if slots.len() < 2 {
+            return Err("invalid Straydog DFlash2 batch slot count".into());
+        }
+        let total_rows: usize = slots.iter().map(|s| s.block_size as usize).sum();
+        let total_gamma = total_rows.saturating_sub(slots.len());
+        let last = self.backends.len() - 1;
+        let split = self.pin_head(head)?;
+        if self.dflash2_parts() {
+            self.backends[0].dflash2_validate_batch(slots)?;
+            self.backends[last].dflash2_validate_batch(slots)?;
+            self.backends[0].dflash2_draft_batch_async(slots, noise_embeddings)?;
+        } else {
+            self.backends[last].dflash2_validate_batch(slots)?;
+        }
+        self.backends[last].dflash2_draft_batch_async(slots, noise_embeddings)?;
+        let (top_k, h_proj) = self.backends[last].dflash2_head_with_proj(head, total_gamma, top, split)?;
+        Ok((h_proj, top_k))
+    }
+
     /// Run one DFlash2 draft pass on the head device (or across both GPUs in TP=2 mode),
     /// returning `hidden_proj` (`(block_size - 1) * 256`).
     pub fn dflash2_draft(&self, start_pos: u64, block_size: usize, noise_embeddings: &[f32]) -> Result<Vec<f32>> {
