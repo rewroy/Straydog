@@ -243,8 +243,52 @@ impl served::Engines for Engines {
         self.engine.reset_slot(slot);
     }
 
+    fn invalidate_rings_for_void(&mut self, slot: usize, valid_len: usize) -> bool {
+        self.captured_pos = None;
+        self.engine.invalidate_rings_for_void(slot, valid_len)
+    }
+
     fn can_admit_paged_pages(&self, required_tokens: usize, active_slots: &[usize]) -> bool {
         self.engine.can_admit_paged_pages(required_tokens, active_slots)
+    }
+
+    fn slot_checkpoint_intact(&self, slot: usize, ckpt_slot: usize) -> bool {
+        let Some(snap) = self.checkpoints.get(ckpt_slot) else {
+            return false;
+        };
+        self.engine.slot_prefix_intact_at(slot, snap)
+    }
+
+    fn can_admit_paged_pages_keeping(
+        &self,
+        slot: usize,
+        required_tokens: usize,
+        active_slots: &[usize],
+        keep_intact_pages: usize,
+    ) -> bool {
+        self.engine
+            .can_admit_paged_pages_keeping(slot, required_tokens, active_slots, keep_intact_pages)
+    }
+
+    fn plan_prefix_share(
+        &self,
+        dst_slot: usize,
+        ckpt_slot: usize,
+        active_slots: &[usize],
+    ) -> Option<(usize, usize)> {
+        let snap = self.checkpoints.get(ckpt_slot)?;
+        self.engine.plan_prefix_share(dst_slot, snap, active_slots)
+    }
+
+    fn can_admit_paged_pages_sharing(
+        &self,
+        required_tokens: usize,
+        active_slots: &[usize],
+        src_slot: usize,
+        shared_full_pages: usize,
+    ) -> bool {
+        self.engine
+            .can_admit_paged_pages_sharing(required_tokens, active_slots, src_slot, shared_full_pages)
     }
 
     fn reserve_slot_pages(
@@ -255,6 +299,48 @@ impl served::Engines for Engines {
         fresh_admit: bool,
     ) -> Result<bool, String> {
         self.engine.reserve_slot_pages(slot, required_tokens, bounded, fresh_admit)
+    }
+
+    fn reserve_slot_pages_keeping(
+        &mut self,
+        slot: usize,
+        required_tokens: usize,
+        keep_intact_pages: usize,
+        bounded: bool,
+        fresh_admit: bool,
+    ) -> Result<bool, String> {
+        self.engine
+            .reserve_slot_pages_keeping(slot, required_tokens, keep_intact_pages, bounded, fresh_admit)
+    }
+
+    fn reserve_slot_pages_for_share(
+        &mut self,
+        slot: usize,
+        required_tokens: usize,
+        src_slot: usize,
+        shared_full_pages: usize,
+        bounded: bool,
+        fresh_admit: bool,
+    ) -> Result<bool, String> {
+        self.engine
+            .reserve_slot_pages_for_share(slot, required_tokens, src_slot, shared_full_pages, bounded, fresh_admit)
+    }
+
+    fn restore_checkpoint_with_shared_prefix(
+        &mut self,
+        ckpt_slot: usize,
+        src_slot: usize,
+        shared_full_pages: usize,
+    ) -> Result<(), String> {
+        if ckpt_slot >= self.checkpoints.len() {
+            return Err("no such Straydog checkpoint".into());
+        }
+        let snap = self
+            .checkpoints
+            .get(ckpt_slot)
+            .ok_or("the Straydog checkpoint was given up")?;
+        self.engine
+            .restore_ring_and_tail_with_shared_full(snap, src_slot, shared_full_pages)
     }
 
     fn release_slot_reservation(&mut self, slot: usize) {

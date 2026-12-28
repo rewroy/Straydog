@@ -851,6 +851,12 @@ impl DFlashDrafter {
         }
     }
 
+    /// Mark `slot`'s DFlash2 ring cursors empty after a recoverable PartLink void pass so the next
+    /// in-place checkpoint restore always reloads the ring from snapshot.
+    pub(super) fn invalidate_slot_ring(&mut self, slot: usize) {
+        self.reset_slot(slot, 0);
+    }
+
     /// Toggle combined-single mode (uses a distinct Graph key tag so combined passes never alias
     /// with split-slot graphs).
     pub fn set_combined_single(&mut self, combined: bool) {

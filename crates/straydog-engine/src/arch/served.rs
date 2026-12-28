@@ -552,6 +552,13 @@ pub trait Engines {
             self.reset();
         }
     }
+    /// Invalidate only volatile rings (SWA / DFlash2) on `slot` after a recoverable PartLink void
+    /// pass, rewinding engine `position`/`history`/pages back to `valid_len` while preserving
+    /// Full-KV pages `[0..valid_len)`, lineage, and `admitted_seq`. Returns `true` if handled
+    /// in-place, or `false` to fall back to a full `reset_slot`.
+    fn invalidate_rings_for_void(&mut self, _slot: usize, _valid_len: usize) -> bool {
+        false
+    }
     /// Release S1 slot `slot` back to `Free`: completes any pending checkpoint copies reading
     /// from `slot` and restores its lent KV regions to the expert store.
     fn release_slot(&mut self, slot: usize) -> Result<(), String> {
@@ -562,6 +569,45 @@ pub trait Engines {
     /// `active_slots` (assuming any `Kept` slots can be freed if needed).
     fn can_admit_paged_pages(&self, _required_tokens: usize, _active_slots: &[usize]) -> bool {
         true
+    }
+    /// True if `slot`'s GPU Full-KV prefix is already intact at checkpoint `ckpt_slot` (same
+    /// lineage and `position >= ckpt.position`), so restoring `ckpt_slot` keeps `slot`'s shared
+    /// pages in-place without clearing or CoW copying them.
+    fn slot_checkpoint_intact(&self, _slot: usize, _ckpt_slot: usize) -> bool {
+        false
+    }
+    /// Non-destructive check whether `required_tokens` can fit on `slot` while keeping
+    /// `keep_intact_pages` of `slot`'s own already-materialized prefix pages intact in-place
+    /// (live continuation or active-slot loop/void retry with shared pages).
+    fn can_admit_paged_pages_keeping(
+        &self,
+        _slot: usize,
+        required_tokens: usize,
+        active_slots: &[usize],
+        _keep_intact_pages: usize,
+    ) -> bool {
+        self.can_admit_paged_pages(required_tokens, active_slots)
+    }
+    /// Plan Snapshot-based CoW Prefix Sharing (`M3b`): find a live/kept source slot whose Full-KV
+    /// pages `[0..floor(P/256))` match `ckpt_slot` bit-for-bit. Returns `Some((src_slot, shared_full_pages))`.
+    fn plan_prefix_share(
+        &self,
+        _dst_slot: usize,
+        _ckpt_slot: usize,
+        _active_slots: &[usize],
+    ) -> Option<(usize, usize)> {
+        None
+    }
+    /// Non-destructive check whether `required_tokens` can fit while pinning `src_slot` and
+    /// zero-copy sharing `shared_full_pages` from `src_slot` (unique physical-page delta accounting).
+    fn can_admit_paged_pages_sharing(
+        &self,
+        _required_tokens: usize,
+        _active_slots: &[usize],
+        _src_slot: usize,
+        _shared_full_pages: usize,
+    ) -> bool {
+        false
     }
     /// Reserve logical KV pages for `slot` on `SlotLayout::SharedPaged` at request admission
     /// (`Ok(true)` if reserved, `Ok(false)` if the shared pool lacks headroom). When `fresh_admit`
@@ -574,6 +620,41 @@ pub trait Engines {
         _fresh_admit: bool,
     ) -> Result<bool, String> {
         Ok(true)
+    }
+    /// Reserve logical KV pages for `slot` while keeping `keep_intact_pages` of `slot`'s own
+    /// already-materialized prefix pages intact in-place (preserving shared-page discounts).
+    fn reserve_slot_pages_keeping(
+        &mut self,
+        slot: usize,
+        required_tokens: usize,
+        _keep_intact_pages: usize,
+        bounded: bool,
+        fresh_admit: bool,
+    ) -> Result<bool, String> {
+        self.reserve_slot_pages(slot, required_tokens, bounded, fresh_admit)
+    }
+    /// Reserve only the physical-page delta (`req_pages - shared_full_pages`) for `slot` prior to
+    /// zero-copy prefix sharing from `src_slot`.
+    fn reserve_slot_pages_for_share(
+        &mut self,
+        _slot: usize,
+        _required_tokens: usize,
+        _src_slot: usize,
+        _shared_full_pages: usize,
+        _bounded: bool,
+        _fresh_admit: bool,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// Restore `ckpt_slot` into the active slot by zero-copy sharing `shared_full_pages` from
+    /// `src_slot` and H2D-restoring only the fractional tail + ring layers (`M3b`).
+    fn restore_checkpoint_with_shared_prefix(
+        &mut self,
+        _ckpt_slot: usize,
+        _src_slot: usize,
+        _shared_full_pages: usize,
+    ) -> Result<(), String> {
+        Err("Straydog prefix sharing is not supported by this architecture".into())
     }
     /// Release `slot`'s logical page reservation & admission sequence (used on rollback or release).
     fn release_slot_reservation(&mut self, _slot: usize) {}
@@ -998,6 +1079,10 @@ struct SlotMeta {
     /// Total prompt tokens committed to an in-flight prefill on this slot (so `enforce_admission`
     /// accounts for remaining un-fed prefill KV across pass-boundary yields, Phase 3 P1-1).
     planned_tokens: usize,
+    /// Set after a recoverable PartLink void pass invalidated SWA/DFlash2 rings while keeping
+    /// Full-KV pages intact: forbids `"live"` / `"step"` resume and forces checkpoint restore (or
+    /// full release if the slot finishes without retrying).
+    void_dirty: bool,
 }
 
 /// A placed model serving one or more concurrent requests across S1 VRAM slots.
@@ -1335,7 +1420,11 @@ impl PrefillState {
             match output {
                 Ok(logits) => self.last_logits = Some(logits),
                 Err(error) => {
-                    session.reset_active_slot();
+                    if error.ends_with(PART_LINK_VOID_SUFFIX) {
+                        session.invalidate_active_slot_for_void();
+                    } else {
+                        session.reset_active_slot();
+                    }
                     return Err(error);
                 }
             }
@@ -1964,6 +2053,7 @@ impl<E: Engines> Session<E> {
                 status: SlotStatus::Free,
                 last_used: now,
                 planned_tokens: 0,
+                void_dirty: false,
             })
             .collect();
         Session {
@@ -2014,12 +2104,14 @@ impl<E: Engines> Session<E> {
                 status: SlotStatus::Free,
                 last_used: Instant::now(),
                 planned_tokens: 0,
+                void_dirty: false,
             });
         }
         self.slots[0].status = SlotStatus::Free;
         self.slots[0].history.clear();
         self.slots[0].marks.clear();
         self.slots[0].planned_tokens = 0;
+        self.slots[0].void_dirty = false;
         self.active_slot = 0;
         self.combined_single = false;
         self.last_kept_slot = None;
@@ -2084,8 +2176,55 @@ impl<E: Engines> Session<E> {
         self.marks.clear();
         if let Some(meta) = self.slots.get_mut(self.active_slot) {
             meta.planned_tokens = 0;
+            meta.void_dirty = false;
         }
         self.engines.reset_slot(self.active_slot);
+    }
+
+    /// Invalidate volatile rings on the active slot after a recoverable PartLink void pass,
+    /// preserving Full-KV pages, lineage, `planned_tokens`, and `admitted_seq` when supported by
+    /// the engine; otherwise falls back to `reset_active_slot()`.
+    pub fn invalidate_active_slot_for_void(&mut self) {
+        let slot = self.active_slot;
+        let valid_len = self.history.len();
+        if self.engines.invalidate_rings_for_void(slot, valid_len) {
+            self.marks.clear();
+            if let Some(meta) = self.slots.get_mut(slot) {
+                meta.void_dirty = true;
+            }
+        } else {
+            self.reset_active_slot();
+        }
+    }
+
+    /// Invalidate volatile rings on `slot` after a recoverable PartLink void pass (used by E2
+    /// batch decode), preserving Full-KV pages, lineage, `Active` status, `planned_tokens`, and
+    /// `admitted_seq` when supported; otherwise falls back to `reset_slot(slot)`.
+    pub fn invalidate_slot_for_void(&mut self, slot: usize) {
+        if slot >= self.slots.len() {
+            return;
+        }
+        let valid_len = self.held_slot(slot).len();
+        if self.engines.invalidate_rings_for_void(slot, valid_len) {
+            if slot == self.active_slot {
+                self.marks.clear();
+            } else {
+                self.slots[slot].marks.clear();
+            }
+            self.slots[slot].void_dirty = true;
+        } else {
+            self.reset_slot(slot);
+        }
+    }
+
+    /// Prepare the active slot for a PartLink void retry: preserves Full-KV pages and `admitted_seq`
+    /// if the engine already invalidated rings in-place (or invalidates them now), falling back to
+    /// `reset_active_slot()` on engines without in-place ring invalidation.
+    pub fn prepare_void_retry_active_slot(&mut self) {
+        if self.slots.get(self.active_slot).is_some_and(|m| m.void_dirty) {
+            return;
+        }
+        self.invalidate_active_slot_for_void();
     }
 
     /// Reset S1 slot `slot` and mark it `Free` without affecting other slots.
@@ -2102,6 +2241,7 @@ impl<E: Engines> Session<E> {
         }
         self.slots[slot].status = SlotStatus::Free;
         self.slots[slot].planned_tokens = 0;
+        self.slots[slot].void_dirty = false;
         if self.last_kept_slot == Some(slot) {
             self.last_kept_slot = None;
         }
@@ -2122,6 +2262,7 @@ impl<E: Engines> Session<E> {
         }
         self.slots[slot].status = SlotStatus::Free;
         self.slots[slot].planned_tokens = 0;
+        self.slots[slot].void_dirty = false;
         if self.last_kept_slot == Some(slot) {
             self.last_kept_slot = None;
         }
@@ -2173,8 +2314,9 @@ impl<E: Engines> Session<E> {
         if slot >= self.slots.len() {
             return Ok(());
         }
+        let void_dirty = self.slots[slot].void_dirty;
         self.slots[slot].planned_tokens = 0;
-        if keep {
+        if keep && !void_dirty {
             self.engines.shrink_slot_reservation(slot);
             self.slots[slot].status = SlotStatus::Kept;
             self.slots[slot].last_used = Instant::now();
@@ -2196,6 +2338,151 @@ impl<E: Engines> Session<E> {
     /// from the other `Active` slots set, e.g. after re-alignment in `prepare_run`).
     pub fn can_admit_paged_for_slot(&self, slot: usize, prompt_len: usize, max_new: usize) -> bool {
         self.can_admit_paged_excluding(Some(slot), prompt_len, max_new)
+    }
+
+    /// Token-aware non-destructive admission check (`M3b`): returns true if either standard
+    /// non-sharing admission OR Snapshot CoW Prefix Sharing fits (strictly `>=` non-sharing).
+    pub fn can_admit_paged_tokens(&self, tokens: &[u32], max_new: usize) -> bool {
+        self.can_admit_paged_tokens_excluding(None, tokens, max_new)
+    }
+
+    /// Slot-scoped token-aware non-destructive admission check (`M3b`).
+    pub fn can_admit_paged_for_slot_tokens(&self, slot: usize, tokens: &[u32], max_new: usize) -> bool {
+        self.can_admit_paged_tokens_excluding(Some(slot), tokens, max_new)
+    }
+
+    /// Number of complete 256-token Full-KV pages on `dst_slot` that `resume_with_share(tokens)`
+    /// will keep intact in-place (via live extension, step mark, or intact-prefix checkpoint restore).
+    fn intact_keep_pages_for_slot(&self, dst_slot: usize, tokens: &[u32]) -> usize {
+        if self.engines.slot_layout() != SlotLayout::SharedPaged || tokens.len() < 2 {
+            return 0;
+        }
+        let void_dirty = self.slots.get(dst_slot).is_some_and(|m| m.void_dirty);
+        let limit = tokens.len() - 1;
+        let held = self.held_slot(dst_slot);
+        if !void_dirty && !held.is_empty() && held.len() <= limit && tokens.starts_with(held) {
+            return held.len() / super::muse_glimmer::paged_kv::MUSE_KV_PAGE_SIZE;
+        }
+        let span = held.len().min(limit);
+        let common = (0..span).find(|&i| held[i] != tokens[i]).unwrap_or(span);
+        let whole = self.engines.whole_checkpoints();
+        let best_cp = self
+            .checkpoints
+            .iter()
+            .filter(|cp| {
+                (whole || cp.tokens.len() <= common)
+                    && cp.tokens.len() <= limit
+                    && tokens.starts_with(&cp.tokens)
+                    && self.engines.holds(cp.slot)
+            })
+            .max_by_key(|cp| cp.tokens.len());
+        let reach = best_cp.map_or(0, |cp| cp.tokens.len());
+        if !void_dirty {
+            let marks = if dst_slot == self.active_slot {
+                self.marks.as_slice()
+            } else {
+                self.slots.get(dst_slot).map_or(&[][..], |m| m.marks.as_slice())
+            };
+            if let Some(mark) = marks.iter().rev().copied().find(|&m| m > reach && m <= common) {
+                return mark / super::muse_glimmer::paged_kv::MUSE_KV_PAGE_SIZE;
+            }
+        }
+        if let Some(cp) = best_cp {
+            if self.engines.slot_checkpoint_intact(dst_slot, cp.slot) {
+                return cp.tokens.len() / super::muse_glimmer::paged_kv::MUSE_KV_PAGE_SIZE;
+            }
+        }
+        0
+    }
+
+    fn plan_prefix_share_for_slot(
+        &self,
+        exclude_slot: Option<usize>,
+        dst_slot: usize,
+        tokens: &[u32],
+    ) -> Option<(usize, usize, usize)> {
+        if self.engines.slot_layout() != SlotLayout::SharedPaged || tokens.len() < 2 {
+            return None;
+        }
+        // Intact in-place reuse on `dst_slot` (live, step, or intact own checkpoint) keeps its
+        // own pages directly without cross-slot sharing.
+        if self.intact_keep_pages_for_slot(dst_slot, tokens) > 0 {
+            return None;
+        }
+        let limit = tokens.len() - 1;
+        let held = self.held_slot(dst_slot);
+        let span = held.len().min(limit);
+        let common = (0..span).find(|&i| held[i] != tokens[i]).unwrap_or(span);
+        let whole = self.engines.whole_checkpoints();
+        let best_cp = self
+            .checkpoints
+            .iter()
+            .filter(|cp| {
+                (whole || cp.tokens.len() <= common)
+                    && cp.tokens.len() <= limit
+                    && tokens.starts_with(&cp.tokens)
+                    && self.engines.holds(cp.slot)
+            })
+            .max_by_key(|cp| cp.tokens.len())?;
+        let active: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|&(i, m)| Some(i) != exclude_slot && m.status == SlotStatus::Active)
+            .map(|(i, _)| i)
+            .collect();
+        let (src_slot, shared_full_pages) = self.engines.plan_prefix_share(dst_slot, best_cp.slot, &active)?;
+        if shared_full_pages == 0 || src_slot == dst_slot {
+            return None;
+        }
+        Some((best_cp.slot, src_slot, shared_full_pages))
+    }
+
+    fn can_admit_paged_tokens_excluding(
+        &self,
+        exclude_slot: Option<usize>,
+        tokens: &[u32],
+        max_new: usize,
+    ) -> bool {
+        if self.can_admit_paged_excluding(exclude_slot, tokens.len(), max_new) {
+            return true;
+        }
+        // P1-2: Match `acquire_slot` exactly via `peek_slot_for_prompt` so pre-admission evaluates
+        // the same destination slot (including live continuations on a Kept slot with shared pages).
+        let Some(dst_slot) = (match exclude_slot {
+            Some(s) => Some(s),
+            None => self
+                .peek_slot_for_prompt(tokens)
+                .filter(|&s| self.slots.get(s).is_some_and(|m| m.status != SlotStatus::Active)),
+        }) else {
+            return false;
+        };
+        let limit = self.slot_context();
+        let need_tokens = tokens
+            .len()
+            .saturating_add(max_new)
+            .saturating_add(self.engines.verify_rows().max(1))
+            .min(limit);
+        let active: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|&(i, m)| i != dst_slot && m.status == SlotStatus::Active)
+            .map(|(i, _)| i)
+            .collect();
+        let keep_pages = self.intact_keep_pages_for_slot(dst_slot, tokens);
+        if keep_pages > 0 {
+            return self
+                .engines
+                .can_admit_paged_pages_keeping(dst_slot, need_tokens, &active, keep_pages);
+        }
+        let Some((_ckpt_slot, src_slot, shared_full_pages)) =
+            self.plan_prefix_share_for_slot(Some(dst_slot), dst_slot, tokens)
+        else {
+            return false;
+        };
+        self.engines
+            .can_admit_paged_pages_sharing(need_tokens, &active, src_slot, shared_full_pages)
     }
 
     fn can_admit_paged_excluding(&self, exclude_slot: Option<usize>, prompt_len: usize, max_new: usize) -> bool {
@@ -2396,6 +2683,8 @@ impl<E: Engines> Session<E> {
             slot.history.clear();
             slot.marks.clear();
             slot.status = SlotStatus::Free;
+            slot.planned_tokens = 0;
+            slot.void_dirty = false;
         }
         self.last_kept_slot = None;
         self.engines.reset();
@@ -2793,7 +3082,11 @@ impl SessionTask {
                             Err(error) => {
                                 drop(session.engines.take_profile());
                                 drop(session.engines.take_draft_stats());
-                                session.reset_active_slot();
+                                if error.ends_with(PART_LINK_VOID_SUFFIX) {
+                                    session.invalidate_active_slot_for_void();
+                                } else {
+                                    session.reset_active_slot();
+                                }
                                 self.stage = TaskStage::Done;
                                 return Err(error);
                             }
@@ -3361,10 +3654,17 @@ impl<E: Engines> Session<E> {
             Ok(out) => out,
             Err(err) => {
                 // Reset ONLY participating slots (never uninvolved Kept slots, P0-3).
+                // On recoverable PartLink void passes, preserve Full-KV pages & admitted_seq so
+                // retries restore their own checkpoints in-place while reloading SWA/DFlash rings.
                 drop(self.engines.take_profile());
                 drop(self.engines.take_draft_stats());
+                let is_void = err.ends_with(PART_LINK_VOID_SUFFIX);
                 for p in &prepared {
-                    self.reset_slot(p.slot);
+                    if is_void {
+                        self.invalidate_slot_for_void(p.slot);
+                    } else {
+                        self.reset_slot(p.slot);
+                    }
                     entries[p.entry_idx].task.stage = TaskStage::Done;
                     outcomes[p.entry_idx] = BatchTaskOutcome::Failed(err.clone());
                 }
@@ -3701,42 +4001,159 @@ impl<E: Engines> Session<E> {
         if tokens.is_empty() || max_new == 0 || tokens.len() + max_new > limit {
             return Err("Straydog prompt plus output exceeds the allocated context".into());
         }
-        // Invariant B (`SharedPaged`): non-destructively verify admission against other `Active`
-        // slots BEFORE freeing any `Kept` slots, then reserve full logical page budget and stamp a
-        // fresh `admitted_seq` before marking `slot` Active.
+        // Invariant B (`SharedPaged`) + Stage M3b CoW Prefix Sharing:
+        // Order: (1) plan share -> (2) pin `src_slot` -> (3) delta reserve with unique physical-page
+        // accounting -> (4) if delta reserve fails while `src_slot` is pinned, unpin and fall back
+        // to standard `Kept` eviction + full reservation (guarantees sharing >= non-sharing admission).
         let mut reserved_paged = false;
         let mut paged_need_tokens = 0usize;
+        let mut planned_share: Option<(usize, usize, usize)> = None;
         if self.engines.slot_layout() == SlotLayout::SharedPaged {
-            if !self.can_admit_paged_excluding(Some(slot), tokens.len(), max_new) {
-                return Err("Straydog SharedPaged KV pool lacks free pages for admission".into());
-            }
             let need_tokens = tokens
                 .len()
                 .saturating_add(max_new)
                 .saturating_add(self.engines.verify_rows().max(1))
                 .min(limit);
             paged_need_tokens = need_tokens;
-            let mut reserved = self.engines.reserve_slot_pages(slot, need_tokens, true, true)?;
-            while !reserved {
-                let mut kept: Vec<(usize, Instant)> = self
-                    .slots
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, m)| i != slot && m.status == SlotStatus::Kept)
-                    .map(|(i, m)| (i, m.last_used))
-                    .collect();
-                kept.sort_by_key(|&(i, ts)| (self.last_kept_slot == Some(i), ts));
-                let Some((victim_kept, _)) = kept.first().copied() else {
-                    break;
-                };
-                self.release_slot(victim_kept)?;
-                reserved = self.engines.reserve_slot_pages(slot, need_tokens, true, true)?;
-            }
-            if !reserved {
-                if let Some(meta) = self.slots.get_mut(slot) {
-                    meta.status = prev_status;
+            let other_active: Vec<usize> = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|&(i, m)| i != slot && m.status == SlotStatus::Active)
+                .map(|(i, _)| i)
+                .collect();
+
+            // P0-2 / P1-2: Check intact in-place reuse on `slot` (live extension, step mark, or
+            // active-slot loop/void retry onto an intact checkpoint sharing pages with other active slots).
+            // Distinguish active-slot re-entry (`planned_tokens > 0`) from fresh acquisition after
+            // `acquire_slot` (which marks `status = Active` with `planned_tokens == 0`).
+            let is_active_reentry = prev_status == SlotStatus::Active
+                && self.slots.get(slot).is_some_and(|m| m.planned_tokens > 0);
+            let fresh_admit = !is_active_reentry;
+            let keep_intact_pages = self.intact_keep_pages_for_slot(slot, tokens);
+            let mut reserved = false;
+            if keep_intact_pages > 0 {
+                if self.engines.can_admit_paged_pages_keeping(
+                    slot,
+                    need_tokens,
+                    &other_active,
+                    keep_intact_pages,
+                ) {
+                    let mut ok = self.engines.reserve_slot_pages_keeping(
+                        slot,
+                        need_tokens,
+                        keep_intact_pages,
+                        true,
+                        fresh_admit,
+                    )?;
+                    while !ok {
+                        let mut kept: Vec<(usize, Instant)> = self
+                            .slots
+                            .iter()
+                            .enumerate()
+                            .filter(|&(i, m)| i != slot && m.status == SlotStatus::Kept)
+                            .map(|(i, m)| (i, m.last_used))
+                            .collect();
+                        kept.sort_by_key(|&(i, ts)| (self.last_kept_slot == Some(i), ts));
+                        let Some((victim_kept, _)) = kept.first().copied() else {
+                            break;
+                        };
+                        self.release_slot(victim_kept)?;
+                        ok = self.engines.reserve_slot_pages_keeping(
+                            slot,
+                            need_tokens,
+                            keep_intact_pages,
+                            true,
+                            fresh_admit,
+                        )?;
+                    }
+                    reserved = ok;
                 }
-                return Err("Straydog SharedPaged KV pool lacks free pages for admission".into());
+            }
+
+            // Step 1-3: Try Snapshot-based CoW Prefix Sharing with `src_slot` pinned.
+            if !reserved {
+                if let Some((ckpt_slot, src_slot, shared_full_pages)) =
+                    self.plan_prefix_share_for_slot(Some(slot), slot, tokens)
+                {
+                    if self.engines.can_admit_paged_pages_sharing(
+                        need_tokens,
+                        &other_active,
+                        src_slot,
+                        shared_full_pages,
+                    ) {
+                        let mut ok = self.engines.reserve_slot_pages_for_share(
+                            slot,
+                            need_tokens,
+                            src_slot,
+                            shared_full_pages,
+                            true,
+                            fresh_admit,
+                        )?;
+                        while !ok {
+                            let mut kept: Vec<(usize, Instant)> = self
+                                .slots
+                                .iter()
+                                .enumerate()
+                                .filter(|&(i, m)| i != slot && i != src_slot && m.status == SlotStatus::Kept)
+                                .map(|(i, m)| (i, m.last_used))
+                                .collect();
+                            kept.sort_by_key(|&(i, ts)| (self.last_kept_slot == Some(i), ts));
+                            let Some((victim_kept, _)) = kept.first().copied() else {
+                                break;
+                            };
+                            self.release_slot(victim_kept)?;
+                            ok = self.engines.reserve_slot_pages_for_share(
+                                slot,
+                                need_tokens,
+                                src_slot,
+                                shared_full_pages,
+                                true,
+                                fresh_admit,
+                            )?;
+                        }
+                        if ok {
+                            reserved = true;
+                            planned_share = Some((ckpt_slot, src_slot, shared_full_pages));
+                        }
+                    }
+                }
+            }
+
+            // Fallback (P1-E): unpin `src_slot` and run standard `Kept` eviction + full reservation.
+            // Use `reserve_slot_pages_keeping(..., 0, true, fresh_admit)` so active re-entries
+            // without an intact checkpoint never discount unkept shared pages while preserving `admitted_seq`.
+            if !reserved {
+                planned_share = None;
+                if !self.can_admit_paged_excluding(Some(slot), tokens.len(), max_new) {
+                    return Err("Straydog SharedPaged KV pool lacks free pages for admission".into());
+                }
+                reserved = self
+                    .engines
+                    .reserve_slot_pages_keeping(slot, need_tokens, 0, true, fresh_admit)?;
+                while !reserved {
+                    let mut kept: Vec<(usize, Instant)> = self
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, m)| i != slot && m.status == SlotStatus::Kept)
+                        .map(|(i, m)| (i, m.last_used))
+                        .collect();
+                    kept.sort_by_key(|&(i, ts)| (self.last_kept_slot == Some(i), ts));
+                    let Some((victim_kept, _)) = kept.first().copied() else {
+                        break;
+                    };
+                    self.release_slot(victim_kept)?;
+                    reserved = self
+                        .engines
+                        .reserve_slot_pages_keeping(slot, need_tokens, 0, true, fresh_admit)?;
+                }
+                if !reserved {
+                    if let Some(meta) = self.slots.get_mut(slot) {
+                        meta.status = prev_status;
+                    }
+                    return Err("Straydog SharedPaged KV pool lacks free pages for admission".into());
+                }
             }
             reserved_paged = true;
         }
@@ -3771,22 +4188,36 @@ impl<E: Engines> Session<E> {
             return Err(err);
         }
         self.agreed = 0;
-        let (reused, resumed_from) = match self.resume(tokens) {
+        let (reused, resumed_from) = match self.resume_with_share(tokens, planned_share) {
             Ok(pair) => pair,
             Err(err) => {
                 rollback_paged(self);
                 return Err(err);
             }
         };
-        // If `resume()` cleared or replaced a longer prior `Kept` slot's materialized pages,
-        // tighten the reservation down to this request's true `paged_need_tokens` (preserving `admitted_seq`).
-        if reserved_paged && resumed_from != "live" {
-            let _ = self.engines.reserve_slot_pages(slot, paged_need_tokens, true, false);
+        // Tighten `future_pages` down to this request's exact post-resume need using floor(`reused/256`)
+        // kept full pages so a mid-page shared boundary ALWAYS retains +1 CoW page (preserving `admitted_seq`).
+        if reserved_paged {
+            let keep_full = reused / super::muse_glimmer::paged_kv::MUSE_KV_PAGE_SIZE;
+            match self
+                .engines
+                .reserve_slot_pages_keeping(slot, paged_need_tokens, keep_full, true, false)
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    rollback_paged(self);
+                    return Err("Straydog SharedPaged KV pool lacks free pages for admission".into());
+                }
+                Err(err) => {
+                    rollback_paged(self);
+                    return Err(err);
+                }
+            }
         }
-        // Set `planned_tokens` AFTER `resume()` because `resume()` calls `reset_active_slot()` on
-        // cold prompts, which clears any previous slot's planned token count (Phase 3 P1-1).
+        // Set `planned_tokens` and clear `void_dirty` AFTER `resume()` and tighten succeed.
         if let Some(meta) = self.slots.get_mut(slot) {
             meta.planned_tokens = tokens.len();
+            meta.void_dirty = false;
         }
         let agreed = self.agreed.max(reused);
         let resume_seconds = started.elapsed().as_secs_f64();
@@ -3900,10 +4331,15 @@ impl<E: Engines> Session<E> {
     /// held sequence matches as far ("turn", the last, "prior", or "root"; its K/V rows are then
     /// the held ones) or, whole, whatever is held, else none (the engines start over). At least one
     /// prompt token is left to run.
-    fn resume(&mut self, tokens: &[u32]) -> Result<(usize, &'static str), String> {
+    fn resume_with_share(
+        &mut self,
+        tokens: &[u32],
+        planned_share: Option<(usize, usize, usize)>,
+    ) -> Result<(usize, &'static str), String> {
+        let void_dirty = self.slots.get(self.active_slot).is_some_and(|m| m.void_dirty);
         let limit = tokens.len() - 1;
         let held = &self.history;
-        if !held.is_empty() && held.len() <= limit && tokens.starts_with(held) {
+        if !void_dirty && !held.is_empty() && held.len() <= limit && tokens.starts_with(held) {
             return Ok((held.len(), "live"));
         }
         let span = held.len().min(limit);
@@ -3919,20 +4355,22 @@ impl<E: Engines> Session<E> {
             .max_by_key(|(_, checkpoint)| checkpoint.tokens.len())
             .map(|(index, _)| index);
         // The last mark of the reply the held sequence ends with that the prompt keeps the sequence as far as, where no
-        // checkpoint reaches further: the sequence goes back to it in place.
+        // checkpoint reaches further: the sequence goes back to it in place (skipped when rings are void-dirty).
         let reach = best.map_or(0, |index| self.checkpoints[index].tokens.len());
-        while let Some(mark) = self.marks.iter().rev().copied().find(|&mark| mark > reach && mark <= common) {
-            match self.engines.mark(Some(mark)) {
-                Ok(true) => {
-                    // (a mark above it is of what the sequence has left)
-                    self.marks.retain(|&kept| kept <= mark);
-                    self.history.truncate(mark);
-                    return Ok((mark, "step"));
-                }
-                Ok(false) => self.marks.retain(|&kept| kept != mark),
-                Err(error) => {
-                    self.reset_active_slot();
-                    return Err(error);
+        if !void_dirty {
+            while let Some(mark) = self.marks.iter().rev().copied().find(|&mark| mark > reach && mark <= common) {
+                match self.engines.mark(Some(mark)) {
+                    Ok(true) => {
+                        // (a mark above it is of what the sequence has left)
+                        self.marks.retain(|&kept| kept <= mark);
+                        self.history.truncate(mark);
+                        return Ok((mark, "step"));
+                    }
+                    Ok(false) => self.marks.retain(|&kept| kept != mark),
+                    Err(error) => {
+                        self.reset_active_slot();
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -3950,7 +4388,14 @@ impl<E: Engines> Session<E> {
             "prior"
         };
         let (slot, saved) = (checkpoint.slot, checkpoint.tokens.clone());
-        if let Err(error) = self.engines.checkpoint(slot, false) {
+        let restore_res = match planned_share {
+            Some((expected_ckpt, src_slot, shared_full_pages)) if expected_ckpt == slot => {
+                self.engines
+                    .restore_checkpoint_with_shared_prefix(slot, src_slot, shared_full_pages)
+            }
+            _ => self.engines.checkpoint(slot, false),
+        };
+        if let Err(error) = restore_res {
             self.reset_active_slot();
             return Err(error);
         }
@@ -6387,7 +6832,8 @@ mod tests {
         impl Engines for S4PagedToy {
             fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
                 let pos0 = self.histories[self.active].len();
-                self.pool.prepare_write_range(self.active, pos0, pos0 + tokens.len())?;
+                let plan = self.pool.prepare_cow_plan(self.active, pos0, pos0 + tokens.len())?;
+                self.pool.commit_cow_plan(plan);
                 self.histories[self.active].extend_from_slice(tokens);
                 let mut l = vec![0.0f32; 16];
                 l[1] = 10.0;
@@ -6415,6 +6861,15 @@ mod tests {
             fn can_admit_paged_pages(&self, req: usize, active: &[usize]) -> bool {
                 self.pool.can_reserve_with_active(req, active)
             }
+            fn can_admit_paged_pages_keeping(
+                &self,
+                slot: usize,
+                req: usize,
+                active: &[usize],
+                keep_intact_pages: usize,
+            ) -> bool {
+                self.pool.can_reserve_keeping_slot_prefix(slot, req, active, keep_intact_pages)
+            }
             fn reserve_slot_pages(
                 &mut self,
                 slot: usize,
@@ -6423,6 +6878,17 @@ mod tests {
                 fresh_admit: bool,
             ) -> Result<bool, String> {
                 self.pool.reserve_slot(slot, req, bounded, fresh_admit)
+            }
+            fn reserve_slot_pages_keeping(
+                &mut self,
+                slot: usize,
+                req: usize,
+                keep_intact_pages: usize,
+                bounded: bool,
+                fresh_admit: bool,
+            ) -> Result<bool, String> {
+                self.pool
+                    .reserve_slot_keeping_prefix(slot, req, keep_intact_pages, bounded, fresh_admit)
             }
             fn release_slot_reservation(&mut self, slot: usize) {
                 self.pool.release_slot_reservation(slot);
@@ -6569,5 +7035,694 @@ mod tests {
         assert_eq!(sess.engines.pool.slot_materialized_pages(0), 2);
         assert!(sess.can_admit_paged(2, 100));
         let _t2 = sess.start_task_on_slot(2, &[5, 6], 100, &Sampling::GREEDY, 3, &mut |_, _| {}).unwrap();
+    }
+
+    #[test]
+    fn shared_paged_prefix_sharing_pin_fallback_and_rollback() {
+        use crate::arch::muse_glimmer::paged_kv::{PagedKvPool, MUSE_KV_PAGE_SIZE};
+
+        struct M3bShareToy {
+            pool: PagedKvPool,
+            active: usize,
+            histories: Vec<Vec<u32>>,
+            lineages: Vec<u64>,
+            ckpts: Vec<Option<(u64, Vec<u32>)>>,
+            share_restore_calls: usize,
+            plain_restore_calls: usize,
+            fail_next_share_restore: bool,
+            fail_next_forward_void: bool,
+            fail_next_batch_void: bool,
+            ring_invalidations: usize,
+            ring_valid: Vec<bool>,
+        }
+        impl M3bShareToy {
+            fn new(slots: usize, max_ctx: usize, total_pages: usize, ckpts: usize) -> Self {
+                Self {
+                    pool: PagedKvPool::new(slots, max_ctx, total_pages).unwrap(),
+                    active: 0,
+                    histories: vec![Vec::new(); slots],
+                    lineages: (1..=slots as u64).map(|i| i * 10).collect(),
+                    ckpts: vec![None; ckpts],
+                    share_restore_calls: 0,
+                    plain_restore_calls: 0,
+                    fail_next_share_restore: false,
+                    fail_next_forward_void: false,
+                    fail_next_batch_void: false,
+                    ring_invalidations: 0,
+                    ring_valid: vec![true; slots],
+                }
+            }
+        }
+        impl Engines for M3bShareToy {
+            fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+                if self.fail_next_forward_void {
+                    self.fail_next_forward_void = false;
+                    return Err(format!("simulated PartLink timeout: {PART_LINK_VOID_SUFFIX}"));
+                }
+                let pos0 = self.histories[self.active].len();
+                let plan = match self.pool.prepare_cow_plan(self.active, pos0, pos0 + tokens.len()) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        self.pool.reclaim_all_synced();
+                        self.pool.prepare_cow_plan(self.active, pos0, pos0 + tokens.len())?
+                    }
+                };
+                self.pool.commit_cow_plan(plan);
+                self.histories[self.active].extend_from_slice(tokens);
+                let mut l = vec![0.0f32; 16];
+                l[1] = 10.0;
+                Ok(l)
+            }
+            fn supports_batch_decode(&self) -> bool { true }
+            fn batch_max_total_rows(&self) -> usize { 16 }
+            fn forward_batch(&mut self, slots: &[BatchForwardSlot<'_>]) -> Result<Vec<BatchForwardOutput>, String> {
+                if self.fail_next_batch_void {
+                    self.fail_next_batch_void = false;
+                    return Err(format!("simulated batch PartLink timeout: {PART_LINK_VOID_SUFFIX}"));
+                }
+                let mut out = Vec::with_capacity(slots.len());
+                for (i, s) in slots.iter().enumerate() {
+                    let pos0 = self.histories[s.slot].len();
+                    let plan = match self.pool.prepare_cow_plan(s.slot, pos0, pos0 + s.tokens.len()) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            self.pool.reclaim_all_synced();
+                            self.pool.prepare_cow_plan(s.slot, pos0, pos0 + s.tokens.len())?
+                        }
+                    };
+                    self.pool.commit_cow_plan(plan);
+                    self.histories[s.slot].extend_from_slice(s.tokens);
+                    let mut l = vec![0.0f32; 16];
+                    l[1] = 10.0;
+                    out.push(BatchForwardOutput {
+                        slot: s.slot,
+                        row_off: i,
+                        rows: s.tokens.len(),
+                        pos0,
+                        read: BatchReadPayload::FullLogits(l),
+                    });
+                }
+                Ok(out)
+            }
+            fn invalidate_rings_for_void(&mut self, slot: usize, valid_len: usize) -> bool {
+                self.ring_invalidations += 1;
+                if let Some(h) = self.histories.get_mut(slot) {
+                    h.truncate(valid_len);
+                }
+                self.pool.truncate_slot(slot, valid_len);
+                if let Some(v) = self.ring_valid.get_mut(slot) {
+                    *v = false;
+                }
+                true
+            }
+            fn reset(&mut self) {
+                self.pool.clear_slot_pages(self.active);
+                self.pool.reclaim_all_synced();
+                self.histories[self.active].clear();
+                self.lineages[self.active] += 100;
+            }
+            fn reset_slot(&mut self, slot: usize) {
+                self.pool.clear_slot_pages(slot);
+                self.pool.reclaim_all_synced();
+                self.histories[slot].clear();
+                self.lineages[slot] += 100;
+            }
+            fn release_slot(&mut self, slot: usize) -> Result<(), String> {
+                self.reset_slot(slot);
+                self.pool.release_slot_reservation(slot);
+                Ok(())
+            }
+            fn total_slots(&self) -> usize { self.histories.len() }
+            fn slot_layout(&self) -> SlotLayout { SlotLayout::SharedPaged }
+            fn slot_context(&self) -> usize { self.pool.max_logical_pages() * MUSE_KV_PAGE_SIZE }
+            fn select_slot(&mut self, slot: usize) -> Result<(), String> { self.active = slot; Ok(()) }
+            fn can_admit_paged_pages(&self, req: usize, active: &[usize]) -> bool {
+                self.pool.can_reserve_with_active(req, active)
+            }
+            fn slot_checkpoint_intact(&self, slot: usize, ckpt_slot: usize) -> bool {
+                let Some((lin, toks)) = self.ckpts.get(ckpt_slot).and_then(Option::as_ref) else {
+                    return false;
+                };
+                self.lineages[slot] == *lin
+                    && self.histories[slot].len() >= toks.len()
+                    && self.histories[slot][..toks.len()] == toks[..]
+            }
+            fn can_admit_paged_pages_keeping(
+                &self,
+                slot: usize,
+                req: usize,
+                active: &[usize],
+                keep_intact_pages: usize,
+            ) -> bool {
+                self.pool.can_reserve_keeping_slot_prefix(slot, req, active, keep_intact_pages)
+            }
+            fn plan_prefix_share(
+                &self,
+                dst_slot: usize,
+                ckpt_slot: usize,
+                active_slots: &[usize],
+            ) -> Option<(usize, usize)> {
+                let (lin, toks) = self.ckpts.get(ckpt_slot)?.as_ref()?;
+                let pages = toks.len() / MUSE_KV_PAGE_SIZE;
+                if pages == 0 {
+                    return None;
+                }
+                let mut best: Option<(bool, usize, usize)> = None;
+                for s in 0..self.histories.len() {
+                    if s != dst_slot
+                        && self.lineages[s] == *lin
+                        && self.histories[s].len() >= toks.len()
+                        && self.histories[s][..toks.len()] == toks[..]
+                        && self.pool.slot_materialized_pages(s) >= pages
+                    {
+                        let key = (!active_slots.contains(&s), self.pool.slot_materialized_pages(s), s);
+                        if best.is_none_or(|cur| key < cur) {
+                            best = Some(key);
+                        }
+                    }
+                }
+                best.map(|(_, _, src)| (src, pages))
+            }
+            fn can_admit_paged_pages_sharing(
+                &self,
+                req: usize,
+                active: &[usize],
+                src_slot: usize,
+                shared_full_pages: usize,
+            ) -> bool {
+                self.pool.can_reserve_with_active_sharing(req, active, src_slot, shared_full_pages)
+            }
+            fn reserve_slot_pages(
+                &mut self,
+                slot: usize,
+                req: usize,
+                bounded: bool,
+                fresh_admit: bool,
+            ) -> Result<bool, String> {
+                self.pool.reserve_slot(slot, req, bounded, fresh_admit)
+            }
+            fn reserve_slot_pages_keeping(
+                &mut self,
+                slot: usize,
+                req: usize,
+                keep_intact_pages: usize,
+                bounded: bool,
+                fresh_admit: bool,
+            ) -> Result<bool, String> {
+                self.pool
+                    .reserve_slot_keeping_prefix(slot, req, keep_intact_pages, bounded, fresh_admit)
+            }
+            fn reserve_slot_pages_for_share(
+                &mut self,
+                slot: usize,
+                req: usize,
+                src_slot: usize,
+                shared_full_pages: usize,
+                bounded: bool,
+                fresh_admit: bool,
+            ) -> Result<bool, String> {
+                self.pool.reserve_slot_for_share(slot, req, src_slot, shared_full_pages, bounded, fresh_admit)
+            }
+            fn release_slot_reservation(&mut self, slot: usize) { self.pool.release_slot_reservation(slot); }
+            fn shrink_slot_reservation(&mut self, slot: usize) { self.pool.shrink_reservation_to_materialized(slot); }
+            fn whole_checkpoints(&self) -> bool { true }
+            fn checkpoints(&self) -> usize { self.ckpts.len() }
+            fn holds(&self, slot: usize) -> bool { self.ckpts.get(slot).is_some_and(Option::is_some) }
+            fn checkpoint(&mut self, slot: usize, save: bool) -> Result<(), String> {
+                if save {
+                    self.ckpts[slot] = Some((self.lineages[self.active], self.histories[self.active].clone()));
+                    return Ok(());
+                }
+                self.plain_restore_calls += 1;
+                let (lin, toks) = self.ckpts[slot].clone().ok_or("missing ckpt")?;
+                let prefix_intact = self.lineages[self.active] == lin
+                    && self.histories[self.active].len() >= toks.len()
+                    && self.histories[self.active][..toks.len()] == toks[..];
+                if !prefix_intact {
+                    // Mirror real Engine::restore_impl (P0-1): clear ONLY when slot holds shared pages,
+                    // then run 2-phase prepare_cow_plan (reclaiming deferred_free if needed).
+                    if self.pool.slot_has_shared_pages(self.active) {
+                        self.pool.clear_slot_pages(self.active);
+                    }
+                    let plan = match self.pool.prepare_cow_plan(self.active, 0, toks.len()) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            self.pool.reclaim_all_synced();
+                            self.pool.prepare_cow_plan(self.active, 0, toks.len())?
+                        }
+                    };
+                    self.pool.commit_cow_plan(plan);
+                }
+                self.pool.truncate_slot(self.active, toks.len());
+                self.lineages[self.active] = lin;
+                self.histories[self.active] = toks;
+                self.ring_valid[self.active] = true;
+                Ok(())
+            }
+            fn restore_checkpoint_with_shared_prefix(
+                &mut self,
+                ckpt_slot: usize,
+                src_slot: usize,
+                shared_full_pages: usize,
+            ) -> Result<(), String> {
+                self.share_restore_calls += 1;
+                if std::mem::take(&mut self.fail_next_share_restore) {
+                    return Err("injected GPU restore failure".into());
+                }
+                let (lin, toks) = self.ckpts[ckpt_slot].clone().ok_or("missing ckpt")?;
+                self.pool.clear_slot_pages(self.active);
+                self.pool.share_prefix_pages(src_slot, self.active, shared_full_pages)?;
+                let shared_rows = shared_full_pages * MUSE_KV_PAGE_SIZE;
+                if toks.len() > shared_rows {
+                    let plan = self.pool.prepare_cow_plan(self.active, shared_rows, toks.len())?;
+                    self.pool.commit_cow_plan(plan);
+                }
+                self.lineages[self.active] = lin;
+                self.histories[self.active] = toks;
+                self.ring_valid[self.active] = true;
+                Ok(())
+            }
+            fn settle(&mut self) -> Result<(), String> { Ok(()) }
+            fn counts(&self) -> (u64, u64, u64) { (0, 0, 0) }
+            fn store_counts(&self) -> Option<crate::experts::Counts> { None }
+            fn contents(&self) -> crate::experts::Contents { (Vec::new(), Vec::new()) }
+            fn warm(&mut self, _: &[(usize, usize)], _: &[(usize, usize)]) -> Result<(usize, usize, usize), String> { Ok((0, 0, 0)) }
+            fn poll(&mut self) -> Result<usize, String> { Ok(0) }
+            fn devices_per_expert(&self) -> usize { 1 }
+            fn gpus(&self) -> Vec<&crate::gpu::Backend> { Vec::new() }
+        }
+
+        // Pool of 6 pages (1536 tok) across 3 slots.
+        let files: &'static Pinned = Box::leak(Box::new(Pinned::empty_for_tests()));
+        let mut sess = Session::new(Placed {
+            engines: M3bShareToy::new(3, 1536, 6, 2),
+            files,
+            vocabulary: 16,
+            layers: 1,
+            experts: 1,
+            context: 1536,
+            batch: 256,
+            end: Vec::new(),
+            turn_start: None,
+            root_end: Vec::new(),
+            card: Sampling::GREEDY,
+            placement: Value::Null,
+            state_bytes: 0,
+            load_seconds: Vec::new(),
+        });
+
+        // 1. Slot 0 prefills a 600-token fractional prefix (2 full pages + 88 tail tokens) and saves checkpoint.
+        let prefix: Vec<u32> = (0..600).map(|i| (i % 10 + 1) as u32).collect();
+        let mut prompt0 = prefix.clone();
+        prompt0.extend_from_slice(&[11, 12, 13, 14]);
+        let mut t0 = sess.start_task_on_slot(0, &prompt0, 10, &Sampling::GREEDY, 1, &mut |_, _| {}).unwrap();
+        let mut out0 = Vec::new();
+        let _ = t0.step(&mut sess, StepBudget::Slice { prefill_passes: 3, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |t| out0.push(t), None).unwrap();
+        // Save checkpoint at exact fractional prefix P=600 (floor(600/256) = 2 shared pages, 88 tail rows).
+        sess.switch_slot(0).unwrap();
+        sess.history = prefix.clone();
+        sess.engines.histories[0] = prefix.clone();
+        sess.save_checkpoint(true).unwrap();
+        // Extend slot 0 to 4 pages (1024 tok) total so slot 0 holds 4 unique pages in the 6-page pool.
+        let extra0 = vec![12u32; 424];
+        sess.engines.forward(&extra0).unwrap();
+        sess.history.extend_from_slice(&extra0);
+        sess.engines.pool.reserve_slot(0, 1024, true, false).unwrap();
+        assert_eq!(sess.engines.pool.unique_materialized_pages(), 4);
+
+        // 2. Request 1 shares prefix P=600 and needs 1000 total tokens (4 pages = 2 shared + 2 delta).
+        //    Plain admission needs 4 + 4 = 8 > 6 (DENIED), but sharing admission needs 4 + 2 = 6 <= 6 (ADMITTED!).
+        let mut prompt1 = prefix.clone();
+        prompt1.extend_from_slice(&vec![13u32; 100]);
+        assert!(!sess.can_admit_paged(prompt1.len(), 200));
+        assert!(sess.can_admit_paged_tokens(&prompt1, 200));
+
+        // 3. Rollback test: inject GPU restore error -> slot 1 returns to Free, reservation released, slot 0 intact!
+        sess.engines.fail_next_share_restore = true;
+        assert!(sess.start_task_on_slot(1, &prompt1, 200, &Sampling::GREEDY, 2, &mut |_, _| {}).is_err());
+        assert_eq!(sess.slots[1].status, SlotStatus::Free);
+        assert_eq!(sess.engines.pool.unique_materialized_pages(), 4);
+        assert_eq!(sess.engines.pool.committed_physical_pages(), 4);
+        sess.engines.pool.verify_invariants().unwrap();
+
+        // 4. Retry succeeds via zero-copy sharing! 2 Full pages shared (refcount=2), 1 fractional tail page allocated.
+        let _t1 = sess.start_task_on_slot(1, &prompt1, 200, &Sampling::GREEDY, 2, &mut |_, _| {}).unwrap();
+        assert_eq!(sess.engines.share_restore_calls, 2);
+        assert_eq!(sess.engines.plain_restore_calls, 0);
+        assert_eq!(sess.engines.pool.unique_materialized_pages(), 5, "4 from slot 0 + 1 fractional tail on slot 1");
+        assert_eq!(sess.engines.pool.committed_physical_pages(), 6);
+        sess.engines.pool.verify_invariants().unwrap();
+
+        // 5. Fallback test (P1-E): finish both slots -> release slot 1, keep slot 0 as Kept with 5 pages (1280 tok).
+        //    Request on slot 1 needs 5 pages (1280 tok) with P=600 (2 shared pages, 3 delta).
+        //    With slot 0 pinned: 5 (slot 0) + 3 (delta) = 8 > 6 -> delta reserve FAILS!
+        //    Must UNPIN slot 0, evict Kept slot 0, and succeed via standard plain full restore (5 <= 6)!
+        sess.release_slot(1).unwrap();
+        sess.switch_slot(0).unwrap();
+        sess.engines.forward(&vec![14u32; 256]).unwrap(); // slot 0 now 5 pages (1280 tok)
+        sess.history.extend_from_slice(&vec![14u32; 256]);
+        sess.finish_slot(0, true).unwrap(); // Kept, 5 pages materialized
+        assert_eq!(sess.slots[0].status, SlotStatus::Kept);
+        assert_eq!(sess.engines.pool.unique_materialized_pages(), 5);
+
+        let mut prompt2 = prefix.clone();
+        prompt2.extend_from_slice(&vec![15u32; 500]); // 1100 + 150 = 1250 -> 5 pages
+        assert!(sess.can_admit_paged_tokens(&prompt2, 150));
+        let _t2 = sess.start_task_on_slot(1, &prompt2, 150, &Sampling::GREEDY, 3, &mut |_, _| {}).unwrap();
+        assert_eq!(sess.slots[0].status, SlotStatus::Free, "Kept src_slot must be unpinned & evicted on delta shortfall!");
+        assert_eq!(sess.engines.plain_restore_calls, 1, "must fall back to standard plain restore");
+        sess.engines.pool.verify_invariants().unwrap();
+
+        // 6. P0-1 regression: plain restore (`!prefix_intact`) onto a Kept slot that holds shared + private
+        //    pages MUST NOT fail with reservation limit exceeded (clears stale shared refs before alloc).
+        //    Scenario: 16-page pool, Active A=8 pages, Kept K=4 shared with A + 2 private; new request on K
+        //    needing 8 pages with unrelated checkpoint P=1536 (6 pages).
+        {
+            let mut s = Session::new(Placed {
+                engines: M3bShareToy::new(3, 4096, 16, 2),
+                files,
+                vocabulary: 16,
+                layers: 1,
+                experts: 1,
+                context: 4096,
+                batch: 256,
+                end: Vec::new(),
+                turn_start: None,
+                root_end: Vec::new(),
+                card: Sampling::GREEDY,
+                placement: Value::Null,
+                state_bytes: 0,
+                load_seconds: Vec::new(),
+            });
+            let shared_pref: Vec<u32> = (0..1024).map(|i| (i % 7 + 1) as u32).collect();
+            let other_pref: Vec<u32> = (0..1536).map(|i| (i % 5 + 8) as u32).collect();
+            // Save unrelated checkpoint `other_pref` (P=1536, lineage 999) in ckpt slot 0.
+            s.engines.ckpts[0] = Some((999, other_pref.clone()));
+            s.checkpoints.push(Checkpoint { slot: 0, tokens: other_pref.clone(), root: true });
+            // Active slot 0 holds 8 pages (2048 tok) starting with `shared_pref`.
+            let mut a_toks = shared_pref.clone();
+            a_toks.extend(vec![2u32; 1024]);
+            s.switch_slot(0).unwrap();
+            s.engines.pool.reserve_slot(0, 2048, true, true).unwrap();
+            s.engines.forward(&a_toks).unwrap();
+            s.history = a_toks;
+            s.slots[0].status = SlotStatus::Active;
+            // Kept slot 1 holds 4 shared pages with slot 0 + 2 private pages (6 pages = 1536 tok).
+            s.switch_slot(1).unwrap();
+            s.engines.pool.share_prefix_pages(0, 1, 4).unwrap();
+            s.engines.histories[1] = shared_pref.clone();
+            s.engines.lineages[1] = s.engines.lineages[0];
+            s.engines.forward(&vec![3u32; 512]).unwrap();
+            s.history = s.engines.histories[1].clone();
+            s.finish_slot(1, true).unwrap();
+            assert_eq!(s.engines.pool.unique_materialized_pages(), 10);
+            // Admit unrelated conversation (needs 8 pages, resumes from `other_pref` P=1536 via plain restore) on slot 1!
+            let mut req_k = other_pref.clone();
+            req_k.extend(vec![14u32; 100]);
+            let _tk = s.start_task_on_slot(1, &req_k, 300, &Sampling::GREEDY, 7, &mut |_, _| {}).unwrap();
+            s.engines.pool.verify_invariants().unwrap();
+            assert_eq!(s.engines.pool.committed_physical_pages(), 16);
+        }
+
+        // 7. P0-2 + P1-2 regression: Active slot re-entry (loop/void retry) AND Kept live-extension
+        //    pre-admission (`can_admit_paged_tokens` via `peek_slot_for_prompt`) when pool is 24/24 full
+        //    thanks to 4 shared pages between A and B!
+        {
+            let mut s = Session::new(Placed {
+                engines: M3bShareToy::new(3, 4096, 24, 2),
+                files,
+                vocabulary: 16,
+                layers: 1,
+                experts: 1,
+                context: 4096,
+                batch: 256,
+                end: Vec::new(),
+                turn_start: None,
+                root_end: Vec::new(),
+                card: Sampling::GREEDY,
+                placement: Value::Null,
+                state_bytes: 0,
+                load_seconds: Vec::new(),
+            });
+            let pref: Vec<u32> = (0..1024).map(|i| (i % 6 + 1) as u32).collect();
+            // Active A (slot 0): 8 pages (2048 tok).
+            let mut a_toks = pref.clone();
+            a_toks.extend(vec![9u32; 1024]);
+            s.switch_slot(0).unwrap();
+            s.engines.pool.reserve_slot(0, 2048, true, true).unwrap();
+            s.engines.forward(&a_toks).unwrap();
+            s.history = a_toks;
+            s.slots[0].status = SlotStatus::Active;
+            // Active B (slot 1): 4 shared pages with A + 8 private pages = 12 pages (3072 tok), turn checkpoint at 2500.
+            s.switch_slot(1).unwrap();
+            s.engines.pool.reserve_slot_for_share(1, 3072, 0, 4, true, true).unwrap();
+            s.engines.pool.share_prefix_pages(0, 1, 4).unwrap();
+            s.engines.histories[1] = pref.clone();
+            s.engines.lineages[1] = s.engines.lineages[0];
+            let b_tail = vec![11u32; 2048];
+            s.engines.forward(&b_tail).unwrap();
+            s.history = s.engines.histories[1].clone();
+            s.slots[1].status = SlotStatus::Active;
+            s.slots[1].planned_tokens = s.history.len();
+            let b_seq_before = s.engines.pool.slot_reservation(1).admitted_seq;
+            let b_ckpt_toks = s.history[..2500].to_vec();
+            s.engines.ckpts[0] = Some((s.engines.lineages[1], b_ckpt_toks.clone()));
+            s.checkpoints.push(Checkpoint { slot: 0, tokens: b_ckpt_toks.clone(), root: false });
+            // Active C (slot 2): 8 private pages (2048 tok). Total unique = 8 + 8 + 8 = 24 / 24!
+            s.switch_slot(2).unwrap();
+            s.engines.pool.reserve_slot(2, 2048, true, true).unwrap();
+            s.engines.forward(&vec![13u32; 2048]).unwrap();
+            s.history = s.engines.histories[2].clone();
+            s.slots[2].status = SlotStatus::Active;
+            assert_eq!(s.engines.pool.committed_physical_pages(), 24);
+
+            // P0-2: Active B loop/void retry re-enters `start_task_on_slot(1, ...)` hitting B's own turn checkpoint!
+            let mut b_retry = b_ckpt_toks.clone();
+            b_retry.extend(vec![12u32; 200]); // 2700 + 300 = 3000 <= 12 pages
+            let _tb = s.start_task_on_slot(1, &b_retry, 300, &Sampling::GREEDY, 9, &mut |_, _| {}).unwrap();
+            assert_eq!(s.engines.pool.slot_reservation(1).admitted_seq, b_seq_before, "active re-entry must preserve admitted_seq!");
+            s.engines.pool.verify_invariants().unwrap();
+            assert_eq!(s.engines.pool.committed_physical_pages(), 24);
+
+            // P1-2: Transition B to Kept -> incoming live extension of B MUST pass `can_admit_paged_tokens`
+            // (because `peek_slot_for_prompt` selects B, which keeps its 4 shared pages with Active A!).
+            s.switch_slot(1).unwrap();
+            s.finish_slot(1, true).unwrap();
+            let mut b_live_ext = s.held_slot(1).to_vec();
+            b_live_ext.extend(vec![15u32; 50]); // live extension of Kept B, total <= 12 pages
+            assert!(!s.can_admit_paged(b_live_ext.len(), 100), "plain check ignores B's 4 shared pages with A");
+            assert!(
+                s.can_admit_paged_tokens(&b_live_ext, 100),
+                "token-aware pre-admission via peek_slot_for_prompt MUST admit Kept B's live extension!"
+            );
+        }
+
+        // 8. P0-2 (Round 2): Real E1 void-pass recovery through `step_task` -> `PART_LINK_VOID_SUFFIX`
+        //    -> `prepare_void_retry_active_slot()` -> `start_task_on_slot()` on a full 24/24 pool
+        //    (A=8, B=12 w/ 4 shared, C=8). Must preserve Full-KV shared pages & `admitted_seq`,
+        //    invalidate volatile rings (forcing checkpoint restore instead of "live"), and succeed!
+        {
+            let mut s = Session::new(Placed {
+                engines: M3bShareToy::new(3, 4096, 24, 3),
+                files,
+                vocabulary: 16,
+                layers: 1,
+                experts: 1,
+                context: 4096,
+                batch: 256,
+                end: Vec::new(),
+                turn_start: None,
+                root_end: Vec::new(),
+                card: Sampling::GREEDY,
+                placement: Value::Null,
+                state_bytes: 0,
+                load_seconds: Vec::new(),
+            });
+            let pref: Vec<u32> = (0..1024).map(|i| (i % 6 + 1) as u32).collect();
+            let mut a_toks = pref.clone();
+            a_toks.extend(vec![9u32; 1024]);
+            s.switch_slot(0).unwrap();
+            s.engines.pool.reserve_slot(0, 2048, true, true).unwrap();
+            s.engines.forward(&a_toks).unwrap();
+            s.history = a_toks.clone();
+            s.slots[0].status = SlotStatus::Active;
+            s.slots[0].planned_tokens = a_toks.len();
+            s.engines.ckpts[1] = Some((s.engines.lineages[0], a_toks[..1800].to_vec()));
+            s.checkpoints.push(Checkpoint { slot: 1, tokens: a_toks[..1800].to_vec(), root: false });
+
+            // Active B (slot 1): 4 shared pages with A + 8 private = 12 pages, checkpoint at 2500.
+            s.switch_slot(1).unwrap();
+            s.engines.pool.reserve_slot_for_share(1, 3072, 0, 4, true, true).unwrap();
+            s.engines.pool.share_prefix_pages(0, 1, 4).unwrap();
+            s.engines.histories[1] = pref.clone();
+            s.engines.lineages[1] = s.engines.lineages[0];
+            s.engines.forward(&vec![11u32; 1500]).unwrap(); // pos=2524
+            s.history = s.engines.histories[1].clone();
+            s.slots[1].status = SlotStatus::Active;
+            s.slots[1].planned_tokens = s.history.len();
+            let b_seq = s.engines.pool.slot_reservation(1).admitted_seq;
+            let b_ckpt = s.history[..2500].to_vec();
+            s.engines.ckpts[0] = Some((s.engines.lineages[1], b_ckpt.clone()));
+            s.checkpoints.push(Checkpoint { slot: 0, tokens: b_ckpt.clone(), root: false });
+
+            // Active C (slot 2): 8 private pages -> total committed = 8 + 12 + 8 - 4 = 24 / 24!
+            let c_toks = vec![13u32; 2000];
+            s.switch_slot(2).unwrap();
+            s.engines.pool.reserve_slot(2, 2048, true, true).unwrap();
+            s.engines.forward(&c_toks).unwrap();
+            s.history = c_toks.clone();
+            s.slots[2].status = SlotStatus::Active;
+            s.slots[2].planned_tokens = c_toks.len();
+            s.engines.ckpts[2] = Some((s.engines.lineages[2], c_toks[..1800].to_vec()));
+            s.checkpoints.push(Checkpoint { slot: 2, tokens: c_toks[..1800].to_vec(), root: false });
+            assert_eq!(s.engines.pool.committed_physical_pages(), 24);
+
+            // 8a. P1 (Round 3): Real E1 PREFILL void-pass recovery (`PrefillState::step_pass` -> void)!
+            let mut b_prompt = s.held_slot(1).to_vec();
+            b_prompt.push(12);
+            let mut task_b_pf = s.start_task_on_slot(1, &b_prompt, 100, &Sampling::GREEDY, 1, &mut |_, _| {}).unwrap();
+            s.engines.fail_next_forward_void = true;
+            let pf_err = task_b_pf.step(&mut s, StepBudget::Slice { prefill_passes: 4, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |_| {}, None).unwrap_err();
+            assert!(pf_err.ends_with(PART_LINK_VOID_SUFFIX));
+            assert!(s.slots[1].void_dirty, "E1 prefill void must mark slot void_dirty instead of hard reset");
+            assert!(!s.engines.ring_valid[1], "E1 prefill void must invalidate volatile rings");
+            assert_eq!(s.engines.pool.slot_reservation(1).admitted_seq, b_seq);
+            s.switch_slot(1).unwrap();
+            s.prepare_void_retry_active_slot();
+            let restores_before_pf = s.engines.plain_restore_calls;
+            let mut task_b = s.start_task_on_slot(1, &b_prompt, 100, &Sampling::GREEDY, 2, &mut |_, _| {}).unwrap();
+            assert_eq!(s.engines.plain_restore_calls, restores_before_pf + 1, "prefill void retry MUST restore checkpoint in-place");
+            assert!(s.engines.ring_valid[1]);
+            assert!(!s.slots[1].void_dirty);
+            assert_eq!(s.engines.pool.slot_reservation(1).admitted_seq, b_seq);
+
+            // 8b. P0-2 (Round 2): Finish prefill -> Decode stage, then inject PartLink void in E1 decode!
+            let out = task_b.step(&mut s, StepBudget::Slice { prefill_passes: 4, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |_| {}, None).unwrap();
+            assert!(matches!(out, StepOutcome::Yield { phase: StepPhase::Prefill, .. }));
+            s.engines.fail_next_forward_void = true;
+            let err = task_b.step(&mut s, StepBudget::Passes(1), &|| false, &mut |_, _| {}, &mut |_| {}, None).unwrap_err();
+            assert!(err.ends_with(PART_LINK_VOID_SUFFIX));
+            assert!(s.slots[1].void_dirty, "E1 void error must mark slot void_dirty instead of hard reset");
+            assert!(!s.engines.ring_valid[1], "E1 void error must invalidate volatile rings");
+            assert_eq!(s.engines.pool.slot_reservation(1).admitted_seq, b_seq);
+
+            // Worker E1 void recovery: `switch_slot` + `prepare_void_retry_active_slot` + `start_task_on_slot`!
+            s.switch_slot(1).unwrap();
+            s.prepare_void_retry_active_slot();
+            let restores_before = s.engines.plain_restore_calls;
+            let _retried_b = s.start_task_on_slot(1, &b_prompt, 100, &Sampling::GREEDY, 2, &mut |_, _| {}).unwrap();
+            assert_eq!(s.engines.plain_restore_calls, restores_before + 1, "void_dirty MUST force checkpoint restore (never live)");
+            assert!(s.engines.ring_valid[1], "checkpoint restore must reload rings");
+            assert!(!s.slots[1].void_dirty);
+            assert_eq!(s.engines.pool.slot_reservation(1).admitted_seq, b_seq);
+            s.engines.pool.verify_invariants().unwrap();
+
+            // 9. P0-2 (Round 2): Real E2 batch void-pass recovery (`step_batch_decode_round` -> void on [A, B, C])!
+            let mut a_p = a_toks.clone();
+            a_p.push(5);
+            let mut ta = s.start_task_on_slot(0, &a_p, 10, &Sampling::GREEDY, 3, &mut |_, _| {}).unwrap();
+            let _ = ta.step(&mut s, StepBudget::Slice { prefill_passes: 4, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |_| {}, None).unwrap();
+            let mut tb = s.start_task_on_slot(1, &b_prompt, 100, &Sampling::GREEDY, 4, &mut |_, _| {}).unwrap();
+            let _ = tb.step(&mut s, StepBudget::Slice { prefill_passes: 4, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |_| {}, None).unwrap();
+            let mut c_p = c_toks.clone();
+            c_p.push(6);
+            let mut tc = s.start_task_on_slot(2, &c_p, 10, &Sampling::GREEDY, 5, &mut |_, _| {}).unwrap();
+            let _ = tc.step(&mut s, StepBudget::Slice { prefill_passes: 4, decode_tokens: 0 }, &|| false, &mut |_, _| {}, &mut |_| {}, None).unwrap();
+
+            s.engines.fail_next_batch_void = true;
+            let never = || false;
+            let mut emit_a = |_: u32| {};
+            let mut emit_b = |_: u32| {};
+            let mut emit_c = |_: u32| {};
+            let mut batch_entries = vec![
+                BatchDecodeEntry { task: &mut ta, cancelled: &never, emit: &mut emit_a, constraint: None },
+                BatchDecodeEntry { task: &mut tb, cancelled: &never, emit: &mut emit_b, constraint: None },
+                BatchDecodeEntry { task: &mut tc, cancelled: &never, emit: &mut emit_c, constraint: None },
+            ];
+            let batch_out = s.step_batch_decode_round(&mut batch_entries).unwrap();
+            assert!(batch_out.iter().all(|o| matches!(o, BatchTaskOutcome::Failed(e) if e.ends_with(PART_LINK_VOID_SUFFIX))));
+            for slot in 0..3 {
+                assert!(s.slots[slot].void_dirty, "E2 batch void must mark slot {slot} void_dirty");
+                assert_eq!(s.slots[slot].status, SlotStatus::Active, "E2 batch void must keep slot {slot} Active");
+                assert!(!s.engines.ring_valid[slot]);
+            }
+            // Recover all 3 slots through the worker's exact E2 void retry sequence!
+            for (slot, prompt, rem) in [(0usize, &a_p, 10usize), (1, &b_prompt, 100), (2, &c_p, 10)] {
+                s.switch_slot(slot).unwrap();
+                s.prepare_void_retry_active_slot();
+                let _ = s.start_task_on_slot(slot, prompt, rem, &Sampling::GREEDY, 9, &mut |_, _| {}).unwrap();
+                assert!(!s.slots[slot].void_dirty);
+                assert!(s.engines.ring_valid[slot]);
+            }
+            assert_eq!(s.engines.pool.slot_reservation(1).admitted_seq, b_seq);
+            s.engines.pool.verify_invariants().unwrap();
+        }
+
+        // 10. P1 (Round 2): Post-resume tighten at a mid-page shared boundary MUST retain +1 CoW page!
+        //     Scenario (24-page pool): Kept A=8 pages (root=1100, turn=1800), Active B shares 7 pages
+        //     from A's turn (need=12). New 8-page request on A branches from root=1100 (4 full pages +
+        //     76 rows on SHARED page 4). Tighten MUST keep `future == 4` (NOT 3), reject a 9-page
+        //     request D, admit an 8-page request D, and let A's first CoW write at 1100 succeed!
+        {
+            let mut s = Session::new(Placed {
+                engines: M3bShareToy::new(3, 4096, 24, 2),
+                files,
+                vocabulary: 16,
+                layers: 1,
+                experts: 1,
+                context: 4096,
+                batch: 256,
+                end: Vec::new(),
+                turn_start: None,
+                root_end: Vec::new(),
+                card: Sampling::GREEDY,
+                placement: Value::Null,
+                state_bytes: 0,
+                load_seconds: Vec::new(),
+            });
+            let root_toks: Vec<u32> = (0..1100).map(|i| (i % 7 + 1) as u32).collect();
+            let mut turn_toks = root_toks.clone();
+            turn_toks.extend(vec![8u32; 700]); // 1800 tok -> 8 pages (0..7 full, page 7 partial)
+            s.switch_slot(0).unwrap();
+            s.engines.pool.reserve_slot(0, 2048, true, true).unwrap();
+            s.engines.forward(&turn_toks).unwrap();
+            s.history = turn_toks.clone();
+            s.engines.ckpts[0] = Some((s.engines.lineages[0], root_toks.clone()));
+            s.checkpoints.push(Checkpoint { slot: 0, tokens: root_toks.clone(), root: true });
+            s.engines.ckpts[1] = Some((s.engines.lineages[0], turn_toks.clone()));
+            s.checkpoints.push(Checkpoint { slot: 1, tokens: turn_toks.clone(), root: false });
+            s.finish_slot(0, true).unwrap(); // Kept A: 8 pages (0..7)
+
+            // Active B (slot 1): shares 7 full pages (0..7) from A, needs 12 pages total (future=5).
+            s.switch_slot(1).unwrap();
+            s.engines.pool.reserve_slot_for_share(1, 3072, 0, 7, true, true).unwrap();
+            s.engines.pool.share_prefix_pages(0, 1, 7).unwrap();
+            s.engines.histories[1] = turn_toks[..1792].to_vec();
+            s.engines.lineages[1] = s.engines.lineages[0];
+            s.history = s.engines.histories[1].clone();
+            s.slots[1].status = SlotStatus::Active;
+            s.slots[1].planned_tokens = 1792;
+
+            // Request on A branching from root=1100 needing 8 pages (2048 tokens).
+            let mut a_branch = root_toks.clone();
+            a_branch.extend(vec![14u32; 100]); // 1200 + 840 + 1 <= 2048 -> 8 pages
+            let _ta = s.start_task_on_slot(0, &a_branch, 840, &Sampling::GREEDY, 1, &mut |_, _| {}).unwrap();
+            // After restore(root=1100): A has 5 shared pages (0..4); page 4 is SHARED with B!
+            // Keep=4 full pages => A MUST reserve `future = 8 - 4 = 4` (for CoW page 4 + fresh 5,6,7),
+            // total committed = 7 (unique) + 5 (B future) + 4 (A future) = 16 / 24!
+            assert_eq!(s.engines.pool.slot_reservation(0).future_pages, 4, "tighten MUST retain +1 CoW page for shared page 4!");
+            assert_eq!(s.engines.pool.committed_physical_pages(), 16);
+            // 9-page request D (16 + 9 = 25 > 24) MUST be rejected!
+            assert!(!s.can_admit_paged_tokens(&vec![15u32; 2200], 100));
+            // 8-page request D (16 + 8 = 24 <= 24) fits on slot 2!
+            let d_toks = vec![15u32; 1900];
+            assert!(s.can_admit_paged_tokens(&d_toks, 100));
+            let _td = s.start_task_on_slot(2, &d_toks, 100, &Sampling::GREEDY, 2, &mut |_, _| {}).unwrap();
+            assert_eq!(s.engines.pool.committed_physical_pages(), 24);
+            // Now A's very first write at pos=1100 triggers CoW on shared page 4 -> MUST succeed (never reservation exceeded)!
+            s.switch_slot(0).unwrap();
+            s.engines.forward(&vec![14u32; 100]).unwrap();
+            s.engines.pool.verify_invariants().unwrap();
+        }
     }
 }
