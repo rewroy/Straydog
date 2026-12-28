@@ -19,13 +19,15 @@
 //! - with the Q8 kernels off, the F32 kernels' results are the unquantized input's within F32
 //!   rounding, as before.
 //!
-//! cargo test --release -p straydog-engine --features hip --test q8_decode_gpu, under the GPU lock.
-// (RDNA4's kernels: kernels.cpp takes them only on an RDNA4 device, and a CUDA build runs these ops in F32, with nothing of theirs to compare)
-#![cfg(feature = "hip")]
+//! cargo test --release -p straydog-engine --features hip --test q8_decode_gpu (or --features cuda), under the GPU lock.
+// (RDNA4 runs both GEMV and SlotQ8 Q8 kernels; CUDA runs SlotQ8 Q8 kernels via d.slot_q8_cuda while keeping gemv.hpp on F32)
+#![cfg(any(feature = "hip", feature = "cuda"))]
 
 use straydog_engine::formats;
 use straydog_engine::gpu::Backend;
-use straydog_engine::ops::{Buffer, ExpertSplit, Linear};
+#[cfg(feature = "hip")]
+use straydog_engine::ops::Linear;
+use straydog_engine::ops::{Buffer, ExpertSplit};
 
 struct Random(u64);
 impl Random {
@@ -135,6 +137,7 @@ fn expected_dots(kind: u32, bytes: &[u8], cols: usize, x: &[f32], q8: bool) -> V
     dots(&zeroed(2), cols, &quantized(x)).iter().zip(dots(&zeroed(0), cols, x)).map(|(&(a, sa), (b, sb))| (a + b, sa + sb)).collect()
 }
 
+#[cfg(feature = "hip")]
 #[test]
 fn q8_gemvs_match_the_quantized_input_on_the_host() {
     straydog_engine::gpu::load_iq_tables().unwrap();
@@ -176,6 +179,7 @@ fn q8_gemvs_match_the_quantized_input_on_the_host() {
     }
 }
 
+#[cfg(feature = "hip")]
 #[test]
 fn a_q8_gemv_of_several_vectors_gives_each_one_alones_bits() {
     // (a verify pass's rows must be those of the tokens fed one at a time)
@@ -207,6 +211,7 @@ fn a_q8_gemv_of_several_vectors_gives_each_one_alones_bits() {
     }
 }
 
+#[cfg(feature = "hip")]
 #[test]
 fn a_list_whose_matrices_read_different_inputs_gives_each_row_the_same_bits_whatever_its_vectors() {
     // (DeepSeek-V4.1's wo_a on a device: four groups, group g's 1024 rows over its own 4096 of a row's 16384 attention outputs)
@@ -270,6 +275,7 @@ fn a_list_whose_matrices_read_different_inputs_gives_each_row_the_same_bits_what
     }
 }
 
+#[cfg(feature = "hip")]
 #[test]
 fn a_q8_gemv_row_is_the_same_whatever_launch_it_is_in() {
     // (q_b's 16384 rows meet the kernel that takes several rows to a wave; a launch of a few of them meets the one that takes one)
@@ -304,7 +310,7 @@ fn q8_expert_gate_up_matches_the_quantized_input_on_the_host() {
     let mut gpu = Backend::new(0, 1 << 30).unwrap();
     let mut random = Random(0x5be0_cd19_137e_2179);
     let (hidden, ffn, routes, clamp) = (2048usize, 512usize, 2usize, 10.0f32);
-    for kind in [16u32, 17, 18, 22, 13, 39] {
+    for kind in [16u32, 17, 18, 19, 22, 29, 13, 39] {
         // two experts, each its gate, up and down (down unused: the gate/up stage alone)
         let gate_bytes = random.blocks(kind, ffn * hidden).len();
         let down_bytes = random.blocks(16, hidden * ffn).len();
@@ -415,4 +421,206 @@ fn q8_expert_down_matches_the_quantized_product_on_the_host() {
         }
         gpu.configure_decode(false).unwrap();
     }
+}
+
+#[test]
+fn q8_expert_unaligned_offsets_and_grouped_tokens_match_reference() {
+    straydog_engine::gpu::load_iq_tables().unwrap();
+    let mut gpu = Backend::new(0, 1 << 30).unwrap();
+    let mut random = Random(0x1f83_d9ab_5be0_cd19);
+    // Test odd-2B-aligned offsets for all 2B-aligned SlotQ8 kinds and 1B-aligned offsets + cols%128==64 for MXFP4 (39),
+    // plus multi-token grouped gate/up (tokens = 3 -> MAX_V=4, tokens = 5 -> MAX_V=6).
+    let cases: &[(u32, usize, usize, usize, usize)] = &[
+        (8, 256, 256, 2, 3),   // Q8_0 down only at +2B offset
+        (16, 256, 256, 2, 3),  // IQ2_XXS at +2B offset
+        (17, 256, 256, 2, 3),  // IQ2_XS at +2B offset
+        (18, 256, 256, 2, 3),  // IQ3_XXS at +2B offset
+        (19, 256, 256, 2, 3),  // IQ1_S at +2B offset
+        (22, 256, 256, 2, 3),  // IQ2_S at +2B offset
+        (29, 256, 256, 2, 5),  // IQ1_M at +2B offset, 5 tokens (MAX_V=6)
+        (39, 64, 64, 1, 3),    // MXFP4 cols%128==64, +1B offset, 3 tokens
+        (39, 192, 64, 3, 5),   // MXFP4 cols%128==64, +3B offset, 5 tokens (MAX_V=6)
+    ];
+    for &(kind, hidden, ffn, lead_pad, tokens) in cases {
+        let routes = 2usize;
+        let experts = 2usize;
+        let clamp = 10.0f32;
+        let gate_bytes = random.blocks(kind, ffn * hidden).len();
+        let down_bytes = random.blocks(kind, hidden * ffn).len();
+        // Place gate/up/down with intentional non-4B-aligned offsets within each 256B-aligned slot.
+        let gate_off = lead_pad;
+        let up_off = gate_off + gate_bytes;
+        let down_off = up_off + gate_bytes;
+        let slot = (down_off + down_bytes).next_multiple_of(256);
+        let mut bank = Vec::new();
+        let mut gates = Vec::new();
+        let mut ups = Vec::new();
+        let mut downs = Vec::new();
+        for _ in 0..experts {
+            let start = bank.len();
+            bank.resize(start + gate_off, 0);
+            let g = random.blocks(kind, ffn * hidden);
+            let u = random.blocks(kind, ffn * hidden);
+            let d = random.blocks(kind, hidden * ffn);
+            bank.extend(&g);
+            bank.extend(&u);
+            bank.extend(&d);
+            gates.push(g);
+            ups.push(u);
+            downs.push(d);
+            bank.resize(start + slot, 0);
+        }
+        let bank = gpu.upload_bytes(&bank).unwrap();
+        let expert_of = |token: usize, route: usize| (token + route) % experts;
+        let bases: Vec<u64> = (0..tokens * routes)
+            .map(|r| bank.base() as u64 + (expert_of(r / routes, r % routes) * slot) as u64)
+            .collect();
+        let x = random.floats(tokens * hidden, 1.5);
+        let route_weights = random.floats(tokens * routes, 1.0);
+        let (input, weights) = (upload(&mut gpu, &x), upload(&mut gpu, &route_weights));
+        let product = gpu.buffer((tokens * routes * ffn * 4) as u64).unwrap();
+        let out = gpu.buffer((tokens * hidden * 4) as u64).unwrap();
+        let offsets = [gate_off as u64, up_off as u64, down_off as u64];
+        gpu.configure_decode(true).unwrap();
+
+        // Stage 1 (gate/up): grouped multi-token launch (kind 8 stays F32 on gate/up)
+        let split_gate = ExpertSplit {
+            ffn_first: 0, ffn_rows: ffn as u64, hidden_first: 0, hidden_rows: hidden as u64,
+            stages: 1, send: 0, more: 0, send_at: 0,
+        };
+        gpu.experts(Some(&bases), slot as u64, offsets, [kind, kind, kind], hidden as u64, ffn as u64,
+                    tokens as u64, routes as u64, input.base(), hidden as u64, Some(weights.base()),
+                    clamp, false, product.base(), out.base(), hidden as u64, Some(split_gate)).unwrap();
+        let got_prod = read(&mut gpu, &product, tokens * routes * ffn);
+        let q8_gate = kind != 8;
+        for token in 0..tokens {
+            let xt = &x[token * hidden..(token + 1) * hidden];
+            for route in 0..routes {
+                let ex = expert_of(token, route);
+                let rw = route_weights[token * routes + route];
+                let (gd, ud) = (expected_dots(kind, &gates[ex], hidden, xt, q8_gate),
+                                expected_dots(kind, &ups[ex], hidden, xt, q8_gate));
+                for (row, (&(g, gs), &(u, us))) in gd.iter().zip(&ud).enumerate() {
+                    let (g, u) = (g.min(f64::from(clamp)), u.clamp(-f64::from(clamp), f64::from(clamp)));
+                    let expected = g / (1.0 + (-g).exp()) * u * f64::from(rw);
+                    let tol = 2e-6 * (gs * (u.abs() * 1.2) + us * g.abs().max(1.0)) * f64::from(rw).abs() + 1e-5;
+                    let value = f64::from(got_prod[(token * routes + route) * ffn + row]);
+                    assert!((value - expected).abs() <= tol,
+                            "unaligned gate/up kind {kind} pad {lead_pad} tok {token} route {route} row {row}: {value} vs {expected}");
+                }
+            }
+            // Grouped multi-token gate/up must match single-token gate/up bit-for-bit (Engine::verify contract).
+            let alone_in = upload(&mut gpu, xt);
+            let alone_w = upload(&mut gpu, &route_weights[token * routes..(token + 1) * routes]);
+            let alone_prod = gpu.buffer((routes * ffn * 4) as u64).unwrap();
+            gpu.experts(Some(&bases[token * routes..(token + 1) * routes]), slot as u64, offsets, [kind, kind, kind],
+                        hidden as u64, ffn as u64, 1, routes as u64, alone_in.base(), hidden as u64, Some(alone_w.base()),
+                        clamp, false, alone_prod.base(), out.base(), hidden as u64, Some(split_gate)).unwrap();
+            let alone_bits: Vec<u32> = read(&mut gpu, &alone_prod, routes * ffn).iter().map(|v| v.to_bits()).collect();
+            let grouped_bits: Vec<u32> = got_prod[token * routes * ffn..(token + 1) * routes * ffn]
+                .iter().map(|v| v.to_bits()).collect();
+            assert_eq!(grouped_bits, alone_bits,
+                       "grouped gate/up kind {kind} pad {lead_pad} tok {token}/{tokens} differs from single-token bits");
+        }
+
+        // Stage 2 (down): unaligned offset verification across all 8 SlotQ8 formats (Q5_K is 16B-aligned, tested above)
+        let split_down = ExpertSplit {
+            ffn_first: 0, ffn_rows: ffn as u64, hidden_first: 0, hidden_rows: hidden as u64,
+            stages: 2, send: 0, more: 0, send_at: 0,
+        };
+        gpu.experts(Some(&bases), slot as u64, offsets, [kind, kind, kind], hidden as u64, ffn as u64,
+                    tokens as u64, routes as u64, input.base(), hidden as u64, None,
+                    clamp, false, product.base(), out.base(), hidden as u64, Some(split_down)).unwrap();
+        let got_out = read(&mut gpu, &out, tokens * hidden);
+        for token in 0..tokens {
+            let mut sums = vec![(0.0f64, 0.0f64); hidden];
+            for route in 0..routes {
+                let prow = &got_prod[(token * routes + route) * ffn..][..ffn];
+                for (sum, (val, size)) in sums.iter_mut().zip(expected_dots(kind, &downs[expert_of(token, route)], ffn, prow, true)) {
+                    *sum = (sum.0 + val, sum.1 + size);
+                }
+            }
+            for (row, (&(sum, size), &val)) in sums.iter().zip(&got_out[token * hidden..(token + 1) * hidden]).enumerate() {
+                assert!((f64::from(val) - sum).abs() <= 2e-6 * size + 1e-5,
+                        "unaligned down kind {kind} pad {lead_pad} tok {token} row {row}: {val} vs {sum} (size {size})");
+            }
+        }
+        gpu.configure_decode(false).unwrap();
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_slot_q8_does_not_alter_linear_gemv() {
+    straydog_engine::gpu::load_iq_tables().unwrap();
+    let mut gpu = Backend::new(0, 1 << 30).unwrap();
+    let mut random = Random(0x428a_2f98_d728_ae22);
+    let scratch = gpu.buffer(1 << 20).unwrap();
+    let (kind, rows, cols) = (13u32, 256usize, 512usize);
+    let bytes = random.blocks(kind, rows * cols);
+    let matrix = gpu.upload_bytes(&bytes).unwrap();
+    let x = random.floats(cols, 2.0);
+    let input = upload(&mut gpu, &x);
+    let out_off = gpu.buffer((rows * 4) as u64).unwrap();
+    let out_on = gpu.buffer((rows * 4) as u64).unwrap();
+    gpu.configure_decode(false).unwrap();
+    gpu.linear(&matrix, kind, rows as u64, cols as u64, 0, input.base(), 0, 1, out_off.base(), 0, &scratch).unwrap();
+    gpu.configure_decode(true).unwrap();
+    gpu.linear(&matrix, kind, rows as u64, cols as u64, 0, input.base(), 0, 1, out_on.base(), 0, &scratch).unwrap();
+    gpu.configure_decode(false).unwrap();
+    let a = read(&mut gpu, &out_off, rows);
+    let b = read(&mut gpu, &out_on, rows);
+    assert_eq!(
+        a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "CUDA configure_decode(true) must only toggle slot_q8_cuda and leave gemv.hpp linear output identical"
+    );
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_slot_q8_groups_falls_back_cleanly_over_48kib_shared_mem() {
+    // IQ2_XXS with hidden=8192 and tokens=6 requires 1024 + 6*(8192 + 1024) = 56,320 B > 49,152 B CUDA default shared mem.
+    // Must fall back cleanly to per-token slot_gate_up_q8 (10,240 B) and match single-token results bit-for-bit.
+    straydog_engine::gpu::load_iq_tables().unwrap();
+    let mut gpu = Backend::new(0, 1 << 30).unwrap();
+    let mut random = Random(0x7137_4491_23ef_65cd);
+    let (kind, hidden, ffn, tokens, routes) = (16u32, 8192usize, 256usize, 6usize, 2usize);
+    let gate_bytes = random.blocks(kind, ffn * hidden).len();
+    let down_bytes = random.blocks(kind, hidden * ffn).len();
+    let slot = (2 * gate_bytes + down_bytes).next_multiple_of(256);
+    let mut bank = Vec::new();
+    for _ in 0..2 {
+        let start = bank.len();
+        bank.extend(random.blocks(kind, 2 * ffn * hidden));
+        bank.extend(random.blocks(kind, hidden * ffn));
+        bank.resize(start + slot, 0);
+    }
+    let bank = gpu.upload_bytes(&bank).unwrap();
+    let bases: Vec<u64> = (0..tokens * routes).map(|r| bank.base() as u64 + ((r % 2) * slot) as u64).collect();
+    let x = random.floats(tokens * hidden, 1.5);
+    let rw = random.floats(tokens * routes, 1.0);
+    let (input, weights) = (upload(&mut gpu, &x), upload(&mut gpu, &rw));
+    let product = gpu.buffer((tokens * routes * ffn * 4) as u64).unwrap();
+    let out = gpu.buffer((tokens * hidden * 4) as u64).unwrap();
+    let split = ExpertSplit { ffn_first: 0, ffn_rows: ffn as u64, hidden_first: 0, hidden_rows: hidden as u64, stages: 1, send: 0, more: 0, send_at: 0 };
+    let offsets = [0, gate_bytes as u64, 2 * gate_bytes as u64];
+    gpu.configure_decode(true).unwrap();
+    gpu.experts(Some(&bases), slot as u64, offsets, [kind, kind, kind], hidden as u64, ffn as u64,
+                tokens as u64, routes as u64, input.base(), hidden as u64, Some(weights.base()),
+                10.0, false, product.base(), out.base(), hidden as u64, Some(split)).unwrap();
+    let got = read(&mut gpu, &product, tokens * routes * ffn);
+    let alone_in = upload(&mut gpu, &x[..hidden]);
+    let alone_w = upload(&mut gpu, &rw[..routes]);
+    let alone_prod = gpu.buffer((routes * ffn * 4) as u64).unwrap();
+    gpu.experts(Some(&bases[..routes]), slot as u64, offsets, [kind, kind, kind], hidden as u64, ffn as u64,
+                1, routes as u64, alone_in.base(), hidden as u64, Some(alone_w.base()),
+                10.0, false, alone_prod.base(), out.base(), hidden as u64, Some(split)).unwrap();
+    let alone = read(&mut gpu, &alone_prod, routes * ffn);
+    gpu.configure_decode(false).unwrap();
+    assert_eq!(
+        got[..routes * ffn].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        alone.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "48KiB+ groups fallback must match single-token bits"
+    );
 }

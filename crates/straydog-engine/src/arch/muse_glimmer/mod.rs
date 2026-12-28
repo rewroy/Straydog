@@ -14,6 +14,7 @@ use crate::arch::Keys;
 pub mod dflash;
 pub mod engine;
 pub mod lora;
+pub mod paged_kv;
 pub mod serve;
 
 #[cfg(test)]

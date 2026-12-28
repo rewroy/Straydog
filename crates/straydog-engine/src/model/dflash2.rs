@@ -161,13 +161,43 @@ impl Model {
         position: u64,
         suppression: Option<Suppression>,
     ) -> Result<(Vec<u32>, Vec<Vec<(f32, u32)>>)> {
+        self.draft_dflash2_inner(anchor, limit, sampling, rng, generated, position, suppression, false)
+    }
+
+    /// Read-only policy variant of [`Model::draft_dflash2`] for E2 batched rounds so
+    /// `self.dflash2_policy` is never mutated by batched passes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draft_dflash2_readonly(
+        &mut self,
+        anchor: u32,
+        limit: usize,
+        sampling: &Sampling,
+        rng: &mut Rng,
+        generated: &Generated,
+        position: u64,
+        suppression: Option<Suppression>,
+    ) -> Result<(Vec<u32>, Vec<Vec<(f32, u32)>>)> {
+        self.draft_dflash2_inner(anchor, limit, sampling, rng, generated, position, suppression, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draft_dflash2_inner(
+        &mut self,
+        anchor: u32,
+        limit: usize,
+        sampling: &Sampling,
+        rng: &mut Rng,
+        generated: &Generated,
+        position: u64,
+        suppression: Option<Suppression>,
+        readonly_policy: bool,
+    ) -> Result<(Vec<u32>, Vec<Vec<(f32, u32)>>)> {
         if limit == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
         let mut clock = Instant::now();
         self.draft_vocabulary_update()?;
         let block_size = (limit + 1).min(dflash2::BLOCK_SIZE);
-        let gamma = block_size - 1;
         let mut block_ids = Vec::with_capacity(block_size);
         block_ids.push(anchor);
         block_ids.resize(block_size, MASK_TOKEN_ID);
@@ -180,6 +210,50 @@ impl Model {
         let (h_proj, top_k) = self.group.dflash2_draft_and_head(position, block_size, &noise, &head, SELECTOR_TOP_K)?;
         self.phase("draft: dflash2", &mut clock);
 
+        let result = self.select_dflash2_drafts(
+            anchor,
+            &h_proj,
+            &top_k,
+            sampling,
+            rng,
+            generated,
+            position,
+            suppression,
+            readonly_policy,
+        )?;
+        self.phase("draft: selector", &mut clock);
+        Ok(result)
+    }
+
+    /// Run one multi-slot E2 batched DFlash2 GPU denoiser + shared target `lm_head` pass
+    /// (`2..=4` slots, `total_rows <= 8`), returning packed `(h_proj, top_k)` across all slots.
+    pub(super) fn draft_dflash2_batch_gpu(
+        &mut self,
+        slots: &[crate::gpu::DFlash2BatchSlot],
+        noise_embeddings: &[f32],
+    ) -> Result<(Vec<f32>, Vec<Vec<(f32, u32)>>)> {
+        self.draft_vocabulary_update()?;
+        // SAFETY: `head` borrows `self.weights` which is untouched by `self.group.dflash2_draft_and_head_batch`.
+        let head: Operand<'static> = unsafe { std::mem::transmute(self.projection("output.weight")?) };
+        self.group
+            .dflash2_draft_and_head_batch(slots, noise_embeddings, &head, SELECTOR_TOP_K)
+    }
+
+    /// Host-side DFlash2 `CandidateSelector` + sampling/suppression/policy path selection for one slot.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn select_dflash2_drafts(
+        &mut self,
+        anchor: u32,
+        h_proj: &[f32],
+        top_k: &[Vec<(f32, u32)>],
+        sampling: &Sampling,
+        rng: &mut Rng,
+        generated: &Generated,
+        position: u64,
+        suppression: Option<Suppression>,
+        readonly_policy: bool,
+    ) -> Result<(Vec<u32>, Vec<Vec<(f32, u32)>>)> {
+        let gamma = top_k.len();
         let (pred_bytes, _) = self.weights.raw("dflash.selector.predecessor_codebook", 0, None)?;
         let (succ_bytes, _) = self.weights.raw("dflash.selector.successor_codebook", 0, None)?;
         let selector = CandidateSelector::new(pred_bytes, succ_bytes)?;
@@ -238,11 +312,14 @@ impl Model {
             step_probs.push(prob);
         }
         if !self.partial && !drafts.is_empty() {
-            let keep = self.dflash2_policy.choose_drafts(&step_probs);
+            let keep = if readonly_policy {
+                self.dflash2_policy.choose_drafts_readonly(&step_probs)
+            } else {
+                self.dflash2_policy.choose_drafts(&step_probs)
+            };
             drafts.truncate(keep);
         }
         proposed.truncate(drafts.len());
-        self.phase("draft: selector", &mut clock);
         Ok((drafts, proposed))
     }
 

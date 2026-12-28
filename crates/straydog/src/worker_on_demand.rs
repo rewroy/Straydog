@@ -1004,7 +1004,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                         let running = Instant::now();
                         let _running_guard = straydog_engine::banks::RequestRunning::begin();
                         rr_cursor %= active_tasks.len();
-                        let idx = rr_cursor;
+                        let mut idx = rr_cursor;
                         let decode_ready_count = active_tasks
                             .iter()
                             .filter(|t| t.session_task.phase() == Some(StepPhase::Decode) && !t.combined_single)
@@ -1013,7 +1013,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                             && decode_ready_count >= 2
                             && active_tasks[idx].session_task.phase() == Some(StepPhase::Decode)
                         {
-                            let (fatal_exit, non_batched_count) = step_batch_decode_tasks(
+                            let (fatal_exit, non_batched_count, made_progress) = step_batch_decode_tasks(
                                 &mut served,
                                 &text,
                                 &model_output,
@@ -1053,8 +1053,15 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                                 model_tracker.set_pressure_str(adm.pressure);
                                 model_tracker.set_effective_parallel(adm.effective_parallel);
                                 last_tend_memory = Instant::now();
+                                continue;
                             }
-                            continue;
+                            if made_progress {
+                                continue;
+                            }
+                            // Zero-progress E2 fallback (e.g. live pass_limit temporarily insufficient):
+                            // refresh `idx` against the reordered `active_tasks` and fall through to E1.
+                            rr_cursor %= active_tasks.len();
+                            idx = rr_cursor;
                         }
                         let budget = task_step_budget(
                             active_tasks[idx].session_task.phase(),
@@ -2018,6 +2025,13 @@ fn start_active_task<'t, E: Engines>(
         }
         0
     } else {
+        // P1-3 (`SharedPaged`): check whether active slots leave enough physical KV pages BEFORE
+        // acquiring or evicting any slot, cleanly requeueing instead of failing when pool is full.
+        if served.model.slot_layout() == SlotLayout::SharedPaged
+            && !served.model.can_admit_paged_tokens(&prepared.ids, prepared.max_new)
+        {
+            return StartTaskOutcome::Requeue(QueuedRun { id, body, prepared, cancel, started, kept_seconds });
+        }
         match served.model.acquire_slot(&prepared.ids) {
             Ok(Some(slot)) => slot,
             Ok(None) => return StartTaskOutcome::Failed(id, refused("no free S1 slot available")),
@@ -2035,6 +2049,23 @@ fn start_active_task<'t, E: Engines>(
                     // split slot and re-queue for exclusive combined-single execution (P1-2).
                     if fresh.needs_combined && !combined_single {
                         let _ = served.model.finish_slot(slot, false);
+                        return StartTaskOutcome::Requeue(QueuedRun {
+                            id,
+                            body,
+                            prepared: fresh,
+                            cancel,
+                            started,
+                            kept_seconds,
+                        });
+                    }
+                    // If re-alignment increased required SharedPaged pages past current headroom,
+                    // preserve any prior held state on `slot` and re-queue instead of failing.
+                    if served.model.slot_layout() == SlotLayout::SharedPaged
+                        && !combined_single
+                        && !served.model.can_admit_paged_for_slot_tokens(slot, &fresh.ids, fresh.max_new)
+                    {
+                        let keep_prior = !served.model.held_slot(slot).is_empty();
+                        let _ = served.model.finish_slot(slot, keep_prior);
                         return StartTaskOutcome::Requeue(QueuedRun {
                             id,
                             body,
@@ -2069,7 +2100,9 @@ fn start_active_task<'t, E: Engines>(
         sampling,
         seed,
         initial_constraint,
-        ..
+        held_len,
+        held_digest,
+        needs_combined,
     } = prepared;
     let image_started = Instant::now();
     let held_prefix = if served.arch.uses_held_prefix_for_images() {
@@ -2102,6 +2135,42 @@ fn start_active_task<'t, E: Engines>(
     let control_tokens = served.arch.control_tokens(text, any_close);
     let places_kind = served.arch.places_kind(text, think_close, any_close);
     let close_ends = if thinking && served.arch.ends_on_second_close() { any_close } else { None };
+    let session_task = match served.model.start_task_on_slot(slot, &ids, max_new, &sampling, seed, &mut |_, _| {}) {
+        Ok(task) => task,
+        Err(err) => {
+            if !combined_single && err.contains("lacks free pages for admission") {
+                let keep_prior = !served.model.held_slot(slot).is_empty();
+                let _ = served.model.finish_slot(slot, keep_prior);
+                return StartTaskOutcome::Requeue(QueuedRun {
+                    id,
+                    body,
+                    prepared: PreparedRun {
+                        ids,
+                        spans,
+                        images,
+                        encode_seconds,
+                        thinking,
+                        max_new,
+                        sampling,
+                        seed,
+                        initial_constraint,
+                        held_len,
+                        held_digest,
+                        needs_combined,
+                    },
+                    cancel,
+                    started,
+                    kept_seconds,
+                });
+            }
+            if combined_single {
+                let _ = served.model.exit_combined_single();
+            } else {
+                let _ = served.model.finish_slot(slot, false);
+            }
+            return StartTaskOutcome::Failed(id, engine_failed(err, "start_task_on_slot"));
+        }
+    };
     let guarded = GuardedState::new(
         &ids,
         max_new,
@@ -2112,17 +2181,6 @@ fn start_active_task<'t, E: Engines>(
         initial_constraint,
     );
     let places = ReplyPlaces::new(places_kind);
-    let session_task = match served.model.start_task_on_slot(slot, &ids, max_new, &sampling, seed, &mut |_, _| {}) {
-        Ok(task) => task,
-        Err(err) => {
-            if combined_single {
-                let _ = served.model.exit_combined_single();
-            } else {
-                let _ = served.model.finish_slot(slot, false);
-            }
-            return StartTaskOutcome::Failed(id, engine_failed(err, "start_task_on_slot"));
-        }
-    };
     StartTaskOutcome::Started(ActiveTask {
         id,
         slot,
@@ -2395,7 +2453,7 @@ fn step_active_task<E: Engines>(
                 .model
                 .switch_slot(task.slot)
                 .map_err(|e| engine_failed(e, "void_pass_switch"))?;
-            served.model.reset_active_slot();
+            served.model.prepare_void_retry_active_slot();
             if task.guarded.reply.len() >= task.guarded.max_new {
                 return finish_active_stream(task, output);
             }
@@ -2434,7 +2492,7 @@ fn step_batch_decode_tasks<E: Engines>(
     queue: &mpsc::Receiver<Job>,
     deferred_jobs: &mut VecDeque<Job>,
     rooming: &mut bool,
-) -> (bool, usize) {
+) -> (bool, usize, bool) {
     let max_batch_slots = served.model.batch_max_total_rows();
     let mut batch_tasks: Vec<ActiveTask> = Vec::with_capacity(active_tasks.len());
     let mut other_tasks: Vec<ActiveTask> = Vec::new();
@@ -2455,17 +2513,35 @@ fn step_batch_decode_tasks<E: Engines>(
         }
     }
     // Count tokens including any held in loop-guard `waiting` buffer so quantum cannot stall (P2-4).
-    let start_counts: Vec<usize> = batch_tasks.iter().map(|t| t.guarded.reply.len()).collect();
+    let mut start_counts: Vec<usize> = batch_tasks.iter().map(|t| t.guarded.reply.len()).collect();
     let mut fatal_exit = false;
+    let mut made_progress = false;
 
     while batch_tasks.len() >= 2 {
-        // Yield promptly whenever a new request or control command arrives.
+        // Re-check live batch capacity every iteration so dynamic shrinking never spins.
+        let cap_now = served.model.batch_max_total_rows();
+        if cap_now < 2 {
+            break;
+        }
+        while batch_tasks.len() > cap_now {
+            if let Some(extra) = batch_tasks.pop() {
+                start_counts.pop();
+                other_tasks.push(extra);
+            }
+        }
+        if batch_tasks.len() < 2 {
+            break;
+        }
+        let pre_round_emitted: usize = batch_tasks.iter().map(|t| t.guarded.reply.len()).sum();
+        // Yield promptly whenever a new request or control command arrives (mark `made_progress` so
+        // the outer loop services `deferred_jobs` immediately instead of running an extra E1 step, P2-3).
         let mut saw_incoming = false;
         while let Ok(pending) = queue.try_recv() {
             deferred_jobs.push_back(pending);
             saw_incoming = true;
         }
         if saw_incoming {
+            made_progress = true;
             break;
         }
         let looped_flags: Vec<AtomicBool> = batch_tasks
@@ -2806,7 +2882,7 @@ fn step_batch_decode_tasks<E: Engines>(
                             .model
                             .switch_slot(task.slot)
                             .and_then(|()| {
-                                served.model.reset_active_slot();
+                                served.model.prepare_void_retry_active_slot();
                                 served.model.start_task_on_slot(
                                     task.slot,
                                     &resume_prompt,
@@ -2854,6 +2930,14 @@ fn step_batch_decode_tasks<E: Engines>(
             }
         }
         batch_tasks = survivors;
+        let post_round_emitted: usize = batch_tasks.iter().map(|t| t.guarded.reply.len()).sum();
+        let round_progress = post_round_emitted > pre_round_emitted || any_transition;
+        if round_progress {
+            made_progress = true;
+        } else {
+            // Zero progress (e.g. E2 capacity fallback to E1): exit E2 loop cleanly so caller runs E1.
+            break;
+        }
         if fatal_exit || any_transition {
             break;
         }
@@ -2873,7 +2957,7 @@ fn step_batch_decode_tasks<E: Engines>(
     let other_count = other_tasks.len();
     active_tasks.extend(other_tasks);
     active_tasks.extend(batch_tasks);
-    (fatal_exit, other_count)
+    (fatal_exit, other_count, made_progress)
 }
 
 fn accumulate_task_metrics(task: &mut ActiveTask, metrics: serde_json::Map<String, Value>) {

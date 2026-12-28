@@ -6,6 +6,13 @@ use crate::dflash2::{LAYERS, SELECTOR_RANK, SLIDING_WINDOW};
 
 use super::{check, top_pairs, Backend, Operand, Result, VERIFY_MAX, VOCABULARY};
 
+pub use straydog_gpu::ffi::sd_dflash2_batch_slot as DFlash2BatchSlot;
+
+/// Maximum participating slots in one batched DFlash2 draft pass (E2 `VERIFY_ROWS = 8`).
+pub const DFLASH2_BATCH_MAX_SLOTS: usize = 4;
+/// Maximum attention row-pairs across participating slots (`(3,3,2)` / `(5,3)` -> 5 pairs).
+pub const DFLASH2_BATCH_MAX_PAIRS: usize = 5;
+
 /// Active DFlash2 sliding KV ring snapshot saved across S1 slot switches.
 pub struct DFlash2RingSnapshot {
     pub ring_begin: u64,
@@ -158,6 +165,9 @@ impl Backend {
         }
         // (its K/V ring and work buffers; its weights are in the table of tensors)
         self.charge_bytes(super::ledger::DRAFTER, self.memory()?.0.saturating_sub(before));
+        // E2: per-slot DFlash2 K or V ring bytes on this GPU (FP16 = 2 bytes, 5 layers * 2048 positions * kv_width).
+        // `operands[4 + 4]` is layer 0 `k_proj` (rows = kv_heads_per_gpu * head_dim).
+        self.dflash2_ring_bytes = (LAYERS as u64) * (SLIDING_WINDOW as u64) * operands[4 + 4].rows * 2;
         self.dflash2_dims = Some(dims);
         Ok(())
     }
@@ -220,6 +230,22 @@ impl Backend {
         }
         // SAFETY: live device handle; `source_kind = 0` reads device-resident verify tap.
         check(unsafe { ffi::sd_dflash2_ingest(self.handle, 0, std::ptr::null(), base_pos, rows as u64) })?;
+        Ok(())
+    }
+
+    /// E2: ingest `rows` committed verify-pass target features starting at `row_off` in the shared
+    /// verify tap directly into `slot`'s DFlash2 sliding KV ring at `[base_pos, base_pos + rows)`.
+    pub fn dflash2_ingest_verify_slot(&self, slot: usize, row_off: usize, base_pos: u64, rows: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if row_off + rows > VERIFY_MAX {
+            return Err("invalid Straydog DFlash2 verify slot ingest rows".into());
+        }
+        // SAFETY: live device handle; slot and row range validated by native code.
+        check(unsafe {
+            ffi::sd_dflash2_ingest_verify_slot(self.handle, slot as u64, row_off as u64, base_pos, rows as u64)
+        })?;
         Ok(())
     }
 
@@ -304,6 +330,101 @@ impl Backend {
                 self.handle,
                 start_pos,
                 block_size as u64,
+                noise_embeddings.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        })?;
+        Ok(())
+    }
+
+    fn validate_dflash2_batch_inputs(
+        &self,
+        slots: &[DFlash2BatchSlot],
+        noise_embeddings: Option<&[f32]>,
+    ) -> Result<(usize, usize, usize)> {
+        let (hidden_width, _) = self.dflash2_dims()?;
+        if !(2..=DFLASH2_BATCH_MAX_SLOTS).contains(&slots.len()) {
+            return Err("invalid Straydog DFlash2 batch slot count".into());
+        }
+        let mut total_rows = 0usize;
+        let mut total_pairs = 0usize;
+        for s in slots {
+            let bs = s.block_size as usize;
+            if !(2..=VERIFY_MAX).contains(&bs) {
+                return Err("invalid Straydog DFlash2 batch block_size".into());
+            }
+            total_rows += bs;
+            total_pairs += bs.div_ceil(2);
+        }
+        if total_rows > VERIFY_MAX || total_pairs > DFLASH2_BATCH_MAX_PAIRS {
+            return Err("invalid Straydog DFlash2 batch total rows/pairs".into());
+        }
+        let total_gamma = total_rows - slots.len();
+        if total_gamma == 0 || total_gamma >= VERIFY_MAX {
+            return Err("invalid Straydog DFlash2 batch gamma count".into());
+        }
+        if let Some(noise) = noise_embeddings {
+            if noise.len() != total_rows * hidden_width {
+                return Err("invalid Straydog DFlash2 batch noise embedding length".into());
+            }
+        }
+        Ok((hidden_width, total_rows, total_gamma))
+    }
+
+    /// Pre-validate a batched DFlash2 draft descriptor against this GPU's VRAM slots and SumLink
+    /// capacity without launching any kernels (called on both devices before TP=2 launch).
+    pub fn dflash2_validate_batch(&self, slots: &[DFlash2BatchSlot]) -> Result<()> {
+        self.validate_dflash2_batch_inputs(slots, None)?;
+        // SAFETY: live device handle and valid slice of `sd_dflash2_batch_slot`.
+        check(unsafe {
+            ffi::sd_dflash2_validate_batch(self.handle, slots.as_ptr(), slots.len() as u64)
+        })?;
+        Ok(())
+    }
+
+    /// Run one multi-slot E2 batched DFlash2 draft pass (`2..=4` slots, `total_rows <= 8`) with
+    /// zero extra VRAM, returning packed `(hidden_proj [total_gamma * 256], optional_normed_hidden)`
+    /// and leaving packed normalized hidden vectors active on device for [`Backend::dflash2_head`].
+    pub fn dflash2_draft_batch(
+        &self,
+        slots: &[DFlash2BatchSlot],
+        noise_embeddings: &[f32],
+        return_hidden: bool,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
+        let (hidden_width, _total_rows, total_gamma) =
+            self.validate_dflash2_batch_inputs(slots, Some(noise_embeddings))?;
+        let mut h_proj = vec![0.0f32; total_gamma * SELECTOR_RANK];
+        let mut hidden = return_hidden.then(|| vec![0.0f32; total_gamma * hidden_width]);
+        let hidden_ptr = hidden.as_mut().map_or(std::ptr::null_mut(), Vec::as_mut_ptr);
+        // SAFETY: sized buffers, validated batch slots, and live device handle.
+        check(unsafe {
+            ffi::sd_dflash2_draft_batch(
+                self.handle,
+                slots.as_ptr(),
+                slots.len() as u64,
+                noise_embeddings.as_ptr(),
+                h_proj.as_mut_ptr(),
+                hidden_ptr,
+            )
+        })?;
+        Ok((h_proj, hidden))
+    }
+
+    /// Queue one multi-slot E2 batched DFlash2 draft pass without synchronizing or downloading `h_proj`.
+    /// Call [`Backend::dflash2_head_with_proj`] immediately after with `rows = total_gamma`.
+    pub fn dflash2_draft_batch_async(
+        &self,
+        slots: &[DFlash2BatchSlot],
+        noise_embeddings: &[f32],
+    ) -> Result<()> {
+        self.validate_dflash2_batch_inputs(slots, Some(noise_embeddings))?;
+        // SAFETY: validated batch slots and live device handle; null outputs retain results on device.
+        check(unsafe {
+            ffi::sd_dflash2_draft_batch(
+                self.handle,
+                slots.as_ptr(),
+                slots.len() as u64,
                 noise_embeddings.as_ptr(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),

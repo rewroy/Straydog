@@ -12,14 +12,14 @@ use super::dflash::{
 use super::lora;
 use super::engine::{
     estimate_vram_bytes, kv_int8_enabled, tree_enabled, Engine, Settings as EngineSettings, Snapshot,
-    DEFAULT_SCRATCH_BYTES, KV_Q8_HEAD_BYTES, MAX_VERIFY_ROWS,
+    DEFAULT_SCRATCH_BYTES, KV_Q8_HEAD_BYTES,
 };
 use super::{Hparams, EOS, EOT, START};
 use crate::arch::checkpoints::{checkpoint_gib_env, checkpoint_slots, CheckpointSlots};
 pub use crate::arch::checkpoints::{CHECKPOINTS, CHECKPOINT_BYTES};
 use crate::arch::served::{
     self, DraftTree, Draw, ParallelMode, Placed, Proposal, Session, Settings, SlotLayout,
-    MAX_AUTO_PARALLEL, MIN_SPLIT_CTX, RESERVE,
+    MAX_AUTO_PARALLEL, RESERVE,
 };
 use crate::bundle;
 use crate::experts::{Contents, Counts};
@@ -30,19 +30,36 @@ use crate::pinned::Pinned;
 /// Served Muse-Glimmer session.
 pub type Model = Session<Engines>;
 
-fn snapshot_bytes_at(hp: &Hparams, _batch: usize, pos: usize, kv_q8: bool) -> u64 {
+fn snapshot_bytes_at(
+    hp: &Hparams,
+    _batch: usize,
+    pos: usize,
+    kv_q8: bool,
+    dflash_shape: Option<(usize, usize, usize, usize)>,
+) -> u64 {
     let swa_active = pos.min(hp.sliding_window) as u64;
     let swa = hp.swa_layers() as u64 * 2 * swa_active * hp.kv_heads as u64 * hp.head_dim as u64 * 2;
     let full_head_bytes = if kv_q8 { KV_Q8_HEAD_BYTES as u64 } else { hp.head_dim as u64 * 2 };
     let full = hp.full_layers() as u64 * 2 * pos as u64 * hp.kv_heads as u64 * full_head_bytes;
-    swa + full
+    let dflash = dflash_shape.map_or(0u64, |(layers, win, kv_heads, head_dim)| {
+        let active = pos.min(win) as u64;
+        layers as u64 * 2 * active * kv_heads as u64 * head_dim as u64 * 2
+    });
+    swa + full + dflash
 }
 
-fn checkpoint_budget(hp: &Hparams, batch: usize, context: usize, host_memory_bytes: u64, kv_q8: bool) -> u64 {
+fn checkpoint_budget(
+    hp: &Hparams,
+    batch: usize,
+    context: usize,
+    host_memory_bytes: u64,
+    kv_q8: bool,
+    dflash_shape: Option<(usize, usize, usize, usize)>,
+) -> u64 {
     if let Some(bytes) = checkpoint_gib_env() {
         return bytes;
     }
-    let full = snapshot_bytes_at(hp, batch, context, kv_q8);
+    let full = snapshot_bytes_at(hp, batch, context, kv_q8, dflash_shape);
     let cap = if host_memory_bytes > 0 {
         (host_memory_bytes / 4).max(512 << 20)
     } else {
@@ -65,16 +82,22 @@ pub struct Engines {
 impl Engines {
     /// Save a checkpoint at `pos` into `slot`, reusing pages from existing snapshots (including
     /// the previous occupant of `slot` and any slots scheduled for eviction) before evicting.
-    fn save_at(&mut self, slot: usize, pos: usize) -> Result<(), String> {
+    /// Non-fatal on host budget skip (`CheckpointSaved::SkippedBudget`), restoring any prior
+    /// occupant intact so `Session::save_checkpoint_of` never binds new tokens to the old snapshot.
+    fn save_at(&mut self, slot: usize, pos: usize) -> Result<served::CheckpointSaved, String> {
         if slot >= self.checkpoints.len() {
             return Err("no such Straydog checkpoint".into());
         }
         // Take the existing slot snapshot (instead of dropping immediately) so an in-place
-        // conversation extension can incrementally reuse its Arc pages & SWA window rows.
+        // conversation extension can incrementally reuse its Arc pages & SWA window rows,
+        // and restore it if budget refuses or snapshot fails (Invariant C).
         let prev_slot = self.checkpoints.take(slot);
-        let required = snapshot_bytes_at(&self.hp, self.batch, pos, self.kv_q8);
+        let required = snapshot_bytes_at(&self.hp, self.batch, pos, self.kv_q8, self.engine.dflash_snapshot_shape());
         let Some(given_up) = self.checkpoints.plan_evictions(slot, required, Snapshot::bytes) else {
-            return Ok(());
+            if let Some(prev) = prev_slot {
+                self.checkpoints.insert(slot, prev);
+            }
+            return Ok(served::CheckpointSaved::SkippedBudget);
         };
         let lineage = self.engine.lineage();
         let target = self.engine.history().get(..pos);
@@ -85,11 +108,88 @@ impl Engines {
                 .filter(|s| s.lineage() == lineage && s.position() <= pos && hist.starts_with(s.history()))
                 .max_by_key(|s| s.position())
         });
-        let snap = self.engine.snapshot_at_with_base(pos, base_snap)?;
+        let snap = match self.engine.snapshot_at_with_base(pos, base_snap) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(prev) = prev_slot {
+                    self.checkpoints.insert(slot, prev);
+                }
+                return Err(err);
+            }
+        };
         drop(prev_slot);
         self.checkpoints.evict(&given_up);
         self.checkpoints.insert(slot, snap);
-        Ok(())
+        Ok(served::CheckpointSaved::Saved)
+    }
+
+    /// Dedicated non-destructive SharedPaged preemption eviction API (Invariant C):
+    /// checks host memory admission & checkpoint budget first, saves `slot`'s full state into
+    /// `ckpt_slot`, and ONLY releases `slot`'s GPU pages after the host snapshot succeeds.
+    fn evict_slot_to_host_impl(&mut self, slot: usize, ckpt_slot: usize) -> Result<bool, String> {
+        if slot >= self.engine.total_slots() || ckpt_slot >= self.checkpoints.len() {
+            return Ok(false);
+        }
+        let saved_active = self.engine.active_slot();
+        if saved_active != slot {
+            self.engine.select_slot(slot)?;
+        }
+        let pos = self.engine.position();
+        if pos == 0 {
+            self.engine.release_slot(slot);
+            if saved_active != slot {
+                let _ = self.engine.select_slot(saved_active);
+            }
+            return Ok(true);
+        }
+        let required = snapshot_bytes_at(&self.hp, self.batch, pos, self.kv_q8, self.engine.dflash_snapshot_shape());
+        if !<Self as served::Engines>::can_accept_s2(self, required) {
+            if saved_active != slot {
+                let _ = self.engine.select_slot(saved_active);
+            }
+            return Ok(false);
+        }
+        let prev_ckpt = self.checkpoints.take(ckpt_slot);
+        let Some(given_up) = self.checkpoints.plan_evictions(ckpt_slot, required, Snapshot::bytes) else {
+            if let Some(prev) = prev_ckpt {
+                self.checkpoints.insert(ckpt_slot, prev);
+            }
+            if saved_active != slot {
+                let _ = self.engine.select_slot(saved_active);
+            }
+            return Ok(false);
+        };
+        let lineage = self.engine.lineage();
+        let target = self.engine.history().get(..pos);
+        let base_snap = target.and_then(|hist| {
+            self.checkpoints
+                .iter()
+                .chain(prev_ckpt.iter())
+                .filter(|s| s.lineage() == lineage && s.position() <= pos && hist.starts_with(s.history()))
+                .max_by_key(|s| s.position())
+        });
+        let snap = match self.engine.snapshot_at_with_base(pos, base_snap) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(prev) = prev_ckpt {
+                    self.checkpoints.insert(ckpt_slot, prev);
+                }
+                if saved_active != slot {
+                    let _ = self.engine.select_slot(saved_active);
+                }
+                return Err(err);
+            }
+        };
+        drop(prev_ckpt);
+        self.checkpoints.evict(&given_up);
+        self.checkpoints.insert(ckpt_slot, snap);
+        // Host snapshot is now safely stored: release `slot`'s GPU pages and reservation,
+        // and restore previous active slot.
+        self.engine.release_slot(slot);
+        if saved_active != slot {
+            self.engine.select_slot(saved_active)?;
+        }
+        Ok(true)
     }
 }
 
@@ -143,9 +243,125 @@ impl served::Engines for Engines {
         self.engine.reset_slot(slot);
     }
 
+    fn invalidate_rings_for_void(&mut self, slot: usize, valid_len: usize) -> bool {
+        self.captured_pos = None;
+        self.engine.invalidate_rings_for_void(slot, valid_len)
+    }
+
+    fn can_admit_paged_pages(&self, required_tokens: usize, active_slots: &[usize]) -> bool {
+        self.engine.can_admit_paged_pages(required_tokens, active_slots)
+    }
+
+    fn slot_checkpoint_intact(&self, slot: usize, ckpt_slot: usize) -> bool {
+        let Some(snap) = self.checkpoints.get(ckpt_slot) else {
+            return false;
+        };
+        self.engine.slot_prefix_intact_at(slot, snap)
+    }
+
+    fn can_admit_paged_pages_keeping(
+        &self,
+        slot: usize,
+        required_tokens: usize,
+        active_slots: &[usize],
+        keep_intact_pages: usize,
+    ) -> bool {
+        self.engine
+            .can_admit_paged_pages_keeping(slot, required_tokens, active_slots, keep_intact_pages)
+    }
+
+    fn plan_prefix_share(
+        &self,
+        dst_slot: usize,
+        ckpt_slot: usize,
+        active_slots: &[usize],
+    ) -> Option<(usize, usize)> {
+        let snap = self.checkpoints.get(ckpt_slot)?;
+        self.engine.plan_prefix_share(dst_slot, snap, active_slots)
+    }
+
+    fn can_admit_paged_pages_sharing(
+        &self,
+        required_tokens: usize,
+        active_slots: &[usize],
+        src_slot: usize,
+        shared_full_pages: usize,
+    ) -> bool {
+        self.engine
+            .can_admit_paged_pages_sharing(required_tokens, active_slots, src_slot, shared_full_pages)
+    }
+
+    fn reserve_slot_pages(
+        &mut self,
+        slot: usize,
+        required_tokens: usize,
+        bounded: bool,
+        fresh_admit: bool,
+    ) -> Result<bool, String> {
+        self.engine.reserve_slot_pages(slot, required_tokens, bounded, fresh_admit)
+    }
+
+    fn reserve_slot_pages_keeping(
+        &mut self,
+        slot: usize,
+        required_tokens: usize,
+        keep_intact_pages: usize,
+        bounded: bool,
+        fresh_admit: bool,
+    ) -> Result<bool, String> {
+        self.engine
+            .reserve_slot_pages_keeping(slot, required_tokens, keep_intact_pages, bounded, fresh_admit)
+    }
+
+    fn reserve_slot_pages_for_share(
+        &mut self,
+        slot: usize,
+        required_tokens: usize,
+        src_slot: usize,
+        shared_full_pages: usize,
+        bounded: bool,
+        fresh_admit: bool,
+    ) -> Result<bool, String> {
+        self.engine
+            .reserve_slot_pages_for_share(slot, required_tokens, src_slot, shared_full_pages, bounded, fresh_admit)
+    }
+
+    fn restore_checkpoint_with_shared_prefix(
+        &mut self,
+        ckpt_slot: usize,
+        src_slot: usize,
+        shared_full_pages: usize,
+    ) -> Result<(), String> {
+        if ckpt_slot >= self.checkpoints.len() {
+            return Err("no such Straydog checkpoint".into());
+        }
+        let snap = self
+            .checkpoints
+            .get(ckpt_slot)
+            .ok_or("the Straydog checkpoint was given up")?;
+        self.engine
+            .restore_ring_and_tail_with_shared_full(snap, src_slot, shared_full_pages)
+    }
+
+    fn release_slot_reservation(&mut self, slot: usize) {
+        self.engine.release_slot_reservation(slot);
+    }
+
+    fn shrink_slot_reservation(&mut self, slot: usize) {
+        self.engine.shrink_slot_reservation(slot);
+    }
+
+    fn select_preemption_victim(&self, requester_slot: usize, active_slots: &[usize]) -> Option<usize> {
+        self.engine.select_preemption_victim(requester_slot, active_slots)
+    }
+
+    fn evict_slot_to_host(&mut self, slot: usize, ckpt_slot: usize) -> Result<bool, String> {
+        self.evict_slot_to_host_impl(slot, ckpt_slot)
+    }
+
     fn release_slot(&mut self, slot: usize) -> Result<(), String> {
         self.captured_pos = None;
-        self.engine.reset_slot(slot);
+        self.engine.release_slot(slot);
         Ok(())
     }
 
@@ -267,6 +483,16 @@ impl served::Engines for Engines {
         self.engine.e2_max_total_rows()
     }
 
+    fn draft_trees_batch(
+        &mut self,
+        requests: &[served::BatchDraftSlot],
+    ) -> Result<Option<Vec<Option<DraftTree>>>, String> {
+        if !tree_enabled() || !self.engine.has_dflash() {
+            return Ok(None);
+        }
+        self.engine.draft_trees_batch(requests)
+    }
+
     fn forward_batch(
         &mut self,
         inputs: &[served::BatchForwardSlot<'_>],
@@ -313,6 +539,10 @@ impl served::Engines for Engines {
     ) -> Result<(), String> {
         self.engine
             .commit_batch_slot(slot, row_off, rows_fed, pos0, path, accepted_tokens)
+    }
+
+    fn commit_batch_slots(&mut self, items: &[served::BatchCommitSlot<'_>]) -> Vec<Result<(), String>> {
+        self.engine.commit_batch_slots(items)
     }
 
     fn sync_batch_slot(&mut self) {
@@ -406,9 +636,10 @@ impl served::Engines for Engines {
                     .join(",")
             })
             .unwrap_or_default();
+        let dflash_key = placement["dflash2"]["id"].as_str().unwrap_or("");
         format!(
-            "muse-glimmer checkpoint 2 mode {} devices {} kv_q8 {} lora [{}]",
-            placement["mode"], placement["devices"], placement["kv_q8"], lora_key
+            "muse-glimmer checkpoint 3 mode {} devices {} kv_q8 {} dflash [{}] lora [{}]",
+            placement["mode"], placement["devices"], placement["kv_q8"], dflash_key, lora_key
         )
     }
 
@@ -449,7 +680,7 @@ impl served::Engines for Engines {
     }
 
     fn state_bytes(&self, tokens: usize) -> u64 {
-        snapshot_bytes_at(&self.hp, self.batch, tokens, self.kv_q8)
+        snapshot_bytes_at(&self.hp, self.batch, tokens, self.kv_q8, self.engine.dflash_snapshot_shape())
     }
 
     fn checkpoint_bytes(&self, slot: usize) -> u64 {
@@ -464,6 +695,10 @@ impl served::Engines for Engines {
     }
 
     fn checkpoint_captured(&mut self, slot: usize) -> Result<(), String> {
+        self.checkpoint_captured_save(slot).map(|_| ())
+    }
+
+    fn checkpoint_captured_save(&mut self, slot: usize) -> Result<served::CheckpointSaved, String> {
         let pos = self.captured_pos.take().ok_or("no captured Muse-Glimmer checkpoint position")?;
         self.save_at(slot, pos)
     }
@@ -476,6 +711,10 @@ impl served::Engines for Engines {
             let snap = self.checkpoints.get(slot).ok_or("the Straydog checkpoint was given up")?;
             return self.engine.restore(snap);
         }
+        self.checkpoint_save(slot).map(|_| ())
+    }
+
+    fn checkpoint_save(&mut self, slot: usize) -> Result<served::CheckpointSaved, String> {
         let pos = self.engine.position();
         self.save_at(slot, pos)
     }
@@ -504,11 +743,12 @@ impl served::Engines for Engines {
     }
 }
 
-/// Pure Muse-Glimmer S1 slot planner (Design §3.2 & §3.3 (B)):
-/// - `Auto` ONLY permits Tier H1 (`IndependentFull`) up to `MAX_AUTO_PARALLEL` and NEVER selects `FixedSplit`.
-/// - Explicit `--parallel N` prefers H1 (`IndependentFull`), falling back to `FixedSplit` only when
-///   H1 does not fit, the model is full-resident (`!host_kv`), `slot_rows >= MIN_SPLIT_CTX`, and
-///   per-slot SWA/DFlash/Graph headroom fits in `spare_vram`.
+/// Pure Muse-Glimmer S1/S4 slot planner (Design §3.2, §3.3 (B), & Stage S4):
+/// - `Auto` ONLY permits Tier H1 (`IndependentFull`) up to `MAX_AUTO_PARALLEL` and NEVER selects
+///   `FixedSplit` (preserving full per-slot context).
+/// - Explicit `--parallel N` prefers H1 (`IndependentFull`), falling back to **`SharedPaged`**
+///   (full `context` per slot up to 1M tokens via a dynamically sized 256-tok page pool!) when H1
+///   does not fit all `N` slots and per-slot SWA/DFlash/page-table overhead fits in `spare_vram`.
 /// - All host-KV or host-FFN-spill configurations stay `Single`.
 pub(crate) fn plan_muse_parallel(
     mode: ParallelMode,
@@ -528,31 +768,67 @@ pub(crate) fn plan_muse_parallel(
         ParallelMode::Fixed(n) if n <= 1 => return (1, SlotLayout::Single, context),
         ParallelMode::Fixed(n) => n,
     };
+    let mut full_best: Option<(usize, SlotLayout, usize)> = None;
     if one_slot_vram > 0 && spare_vram >= one_slot_vram {
         let extra = (spare_vram / one_slot_vram) as usize;
         let n = 1usize.saturating_add(extra).min(cap);
         if n >= 2 {
-            return (n, SlotLayout::IndependentFull, context);
+            if matches!(mode, ParallelMode::Auto) || n == cap {
+                return (n, SlotLayout::IndependentFull, context);
+            }
+            full_best = Some((n, SlotLayout::IndependentFull, context));
         }
     }
     // `Auto` MUST NEVER choose `FixedSplit` (Design §3.2 P0-1).
     if matches!(mode, ParallelMode::Auto) {
         return (1, SlotLayout::Single, context);
     }
-    let max_by_ctx = context / MIN_SPLIT_CTX;
     let max_by_vram = if split_extra_vram > 0 {
         1usize.saturating_add((spare_vram / split_extra_vram) as usize)
     } else {
         cap
     };
-    let n = cap.min(max_by_ctx).min(max_by_vram);
-    if n >= 2 {
-        let slot_rows = (context / n) & !31;
-        if slot_rows >= MIN_SPLIT_CTX {
-            return (n, SlotLayout::FixedSplit, slot_rows);
-        }
+    let n = cap.min(max_by_vram);
+    if n >= 2 && full_best.is_none_or(|(nf, _, _)| n > nf) {
+        // S4 SharedPaged: keeps FULL `context` (up to 1M!) across all `n` slots using a dynamic
+        // physical 256-token page pool (base `context.div_ceil(256)` pages + extra spare VRAM pages).
+        return (n, SlotLayout::SharedPaged, context);
+    }
+    if let Some(best) = full_best {
+        return best;
     }
     (1, SlotLayout::Single, context)
+}
+
+/// Additional per-GPU VRAM headroom to preserve before allocating the optional FP16 prefill
+/// expansion cache so explicit `--parallel N` (`ParallelMode::Fixed(n)`, `n >= 2`) receives all
+/// `n` requested slots. `Single` and `Auto` always return 0 so `N=1` residency is untouched.
+pub(crate) fn expansion_cache_parallel_reserve(
+    mode: ParallelMode,
+    _context: usize,
+    is_resident: bool,
+    host_kv: bool,
+    min_free: u64,
+    one_slot_vram: u64,
+    split_extra_vram: u64,
+) -> u64 {
+    if !is_resident || host_kv {
+        return 0;
+    }
+    let ParallelMode::Fixed(n) = mode else {
+        return 0;
+    };
+    if n <= 1 {
+        return 0;
+    }
+    let extra = (n - 1) as u64;
+    let full_reserve = extra.saturating_mul(one_slot_vram).saturating_add(640 << 20);
+    // Prefer full-context `IndependentFull` slots whenever at least 4 GiB still remains for the
+    // expansion cache; otherwise reserve `SharedPaged` per-slot SWA/DFlash + page-table headroom.
+    if min_free >= full_reserve.saturating_add(4 << 30) {
+        return full_reserve;
+    }
+    extra.saturating_mul(split_extra_vram).saturating_add(640 << 20)
 }
 
 fn pick_batch(settings: &Settings, min_budget: u64, context: usize) -> usize {
@@ -621,7 +897,7 @@ pub fn place(
     let mut batch = requested_batch;
     let parts = settings.devices.len();
     enum DflashOpened {
-        Pinned { pinned: Pinned, name: String },
+        Pinned { pinned: Pinned, name: String, sha256: String },
         Local(std::path::PathBuf),
     }
     let dflash_opened = if !settings.drafts {
@@ -637,7 +913,7 @@ pub fn place(
                 let dir = path.parent().ok_or("Muse-Glimmer DFlash2 drafter has no directory")?;
                 let pinned = Pinned::open(dir, data_dir, &source.pins())
                     .map_err(|e| format!("Muse-Glimmer DFlash2 drafter: {e}"))?;
-                Some(DflashOpened::Pinned { pinned, name: source.asset.name })
+                Some(DflashOpened::Pinned { pinned, name: source.asset.name, sha256: source.asset.sha256 })
             }
             None => None,
         }
@@ -652,7 +928,7 @@ pub fn place(
         .collect::<Result<Vec<_>, String>>()?;
     let lora_vram: u64 = adapters.iter().map(|adapter| lora::device_bytes(adapter, parts)).sum();
     let usable_for = |b: usize| -> u64 {
-        let tap_cap = b.min(1024).max(MAX_VERIFY_ROWS);
+        let tap_cap = super::dflash::tap_cap_for_batch(b);
         let dflash_vram = match &dflash_opened {
             Some(DflashOpened::Pinned { pinned, .. }) => {
                 estimate_dflash_vram_bytes_from_header(&pinned.header, parts, tap_cap).unwrap_or(0)
@@ -767,15 +1043,25 @@ pub fn place(
     engine.charge(ledger::WEIGHTS);
     let emit_override = (settings.draft_max > 0).then_some(settings.draft_max);
     let dflash_info = if let Some(opened) = &dflash_opened {
-        let (label, attach_res) = match opened {
-            DflashOpened::Pinned { pinned, name } => (
+        let (label, id_prefix, attach_res) = match opened {
+            DflashOpened::Pinned { pinned, name, sha256 } => (
                 name.as_str(),
+                if sha256.is_empty() {
+                    format!("{name}:{}", pinned.header.file_bytes)
+                } else {
+                    format!("{name}:{sha256}")
+                },
                 engine.attach_dflash_pinned_with(pinned, emit_override),
             ),
-            DflashOpened::Local(path) => (
-                path.file_name().and_then(|n| n.to_str()).unwrap_or("dflash.gguf"),
-                engine.attach_dflash_with(path, emit_override),
-            ),
+            DflashOpened::Local(path) => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("dflash.gguf");
+                let fp = local_file_fingerprint(path);
+                (
+                    name,
+                    format!("{name}:{fp}"),
+                    engine.attach_dflash_with(path, emit_override),
+                )
+            }
         };
         match attach_res {
             Ok((bs, max_drafts)) => {
@@ -783,7 +1069,11 @@ pub fn place(
                     "Straydog Muse-Glimmer: DFlash2 drafter attached from {} (block {}, max {} draft tokens)",
                     label, bs, max_drafts
                 );
-                Some((bs, max_drafts))
+                let shape_tag = engine
+                    .dflash_snapshot_shape()
+                    .map(|(l, w, kv, hd)| format!("{l}L-{kv}kv-{hd}d-{w}w"))
+                    .unwrap_or_default();
+                Some((bs, max_drafts, format!("{id_prefix}:{shape_tag}")))
             }
             Err(e) => {
                 if settings.drafter.is_some() || matches!(opened, DflashOpened::Pinned { .. }) {
@@ -858,7 +1148,18 @@ pub fn place(
             .filter_map(|gpu| gpu.memory().ok().map(|(used, budget)| budget.saturating_sub(used)))
             .min()
             .unwrap_or(0);
-        let margin = if vision.is_some() { 3u64 << 30 } else { 2u64 << 30 };
+        let base_margin = if vision.is_some() { 3u64 << 30 } else { 2u64 << 30 };
+        let vision_extra = if vision.is_some() { 1u64 << 30 } else { 0 };
+        let parallel_reserve = expansion_cache_parallel_reserve(
+            settings.parallel,
+            settings.context,
+            eng_settings.host_ffn_layers == 0,
+            eng_settings.host_kv,
+            min_free,
+            engine.one_slot_vram_bytes(),
+            engine.fixed_split_extra_vram_bytes(),
+        );
+        let margin = base_margin.max(parallel_reserve.saturating_add(vision_extra));
         let cap = engine.full_fp16_expansion_bytes().saturating_add(64 << 20);
         let avail = min_free.saturating_sub(margin).min(cap) & !((256u64 << 20) - 1);
         if avail >= (512 << 20) {
@@ -906,14 +1207,49 @@ pub fn place(
             split_extra_vram,
         );
         if planned_slots >= 2 {
-            match engine.configure_slots(planned_slots, planned_layout, planned_slot_rows) {
-                Ok(()) => {
+            let base_pages = settings.context.div_ceil(super::paged_kv::MUSE_KV_PAGE_SIZE).max(1);
+            let config_rows = if planned_layout == SlotLayout::SharedPaged {
+                // Compute dynamic physical page pool size accounting for transition peak VRAM
+                // (expanding past `base_pages` allocates the new `(base + extra)` pool BEFORE
+                // freeing the superseded `base_pages` Full-KV buffers, P1-2).
+                let swa_need = (planned_slots.saturating_sub(1) as u64).saturating_mul(split_extra_vram);
+                let page_bytes = engine.paged_pool_page_bundle_bytes().max(1);
+                let base_full_bytes = (base_pages as u64).saturating_mul(page_bytes);
+                let transition_headroom = spare_vram.saturating_sub(swa_need.saturating_add(base_full_bytes));
+                let extra_pages = (transition_headroom / page_bytes) as usize;
+                base_pages.saturating_add(extra_pages).min(planned_slots.saturating_mul(base_pages))
+            } else {
+                planned_slot_rows
+            };
+            let cfg_res = match engine.configure_slots(planned_slots, planned_layout, config_rows) {
+                Ok(()) => Ok(()),
+                Err(first_err) if planned_layout == SlotLayout::SharedPaged && config_rows > base_pages => {
                     eprintln!(
-                        "Straydog Muse-Glimmer: S1 parallel {} slots ({}, slot_ctx={})",
-                        engine.total_slots(),
-                        engine.slot_layout().as_str(),
-                        engine.slot_context(),
+                        "WARN Straydog Muse-Glimmer: expanded SharedPaged pool ({config_rows} pages) failed ({first_err}); retrying in-place with base {base_pages} pages"
                     );
+                    engine.configure_slots(planned_slots, planned_layout, base_pages)
+                }
+                Err(err) => Err(err),
+            };
+            match cfg_res {
+                Ok(()) => {
+                    if let Some((tot_p, _, _, _)) = engine.paged_pool_stats() {
+                        eprintln!(
+                            "Straydog Muse-Glimmer: S4 parallel {} slots ({}, slot_ctx={}, pool_pages={} [{} tok])",
+                            engine.total_slots(),
+                            engine.slot_layout().as_str(),
+                            engine.slot_context(),
+                            tot_p,
+                            tot_p * super::paged_kv::MUSE_KV_PAGE_SIZE,
+                        );
+                    } else {
+                        eprintln!(
+                            "Straydog Muse-Glimmer: S1 parallel {} slots ({}, slot_ctx={})",
+                            engine.total_slots(),
+                            engine.slot_layout().as_str(),
+                            engine.slot_context(),
+                        );
+                    }
                 }
                 Err(err) => {
                     eprintln!(
@@ -933,8 +1269,9 @@ pub fn place(
     };
 
     let slots = checkpoint_slots();
-    let ckpt_budget = checkpoint_budget(&hp, batch, settings.context, settings.host_memory_bytes, kv_q8);
-    let state_bytes = snapshot_bytes_at(&hp, batch, settings.context, kv_q8);
+    let dflash_shape = engine.dflash_snapshot_shape();
+    let ckpt_budget = checkpoint_budget(&hp, batch, settings.context, settings.host_memory_bytes, kv_q8, dflash_shape);
+    let state_bytes = snapshot_bytes_at(&hp, batch, settings.context, kv_q8, dflash_shape);
     let card = served::card(&files.header)?;
 
     let mut placement = json!({
@@ -956,8 +1293,8 @@ pub fn place(
         "slot_layout": engine.slot_layout().as_str(),
         "slot_context": engine.slot_context(),
     });
-    if let Some((bs, max_drafts)) = dflash_info {
-        placement["dflash2"] = json!({"block_size": bs, "max_drafts": max_drafts});
+    if let Some((bs, max_drafts, df_id)) = dflash_info {
+        placement["dflash2"] = json!({"block_size": bs, "max_drafts": max_drafts, "id": df_id});
     }
     if vision.is_some() {
         placement["vision"] = json!(true);
@@ -998,6 +1335,31 @@ pub fn place(
         ],
     };
     Ok(Session::new(placed))
+}
+
+/// Fast content fingerprint for local (unpinned) DFlash2 GGUFs: hashes file length plus up to
+/// three 64 KiB windows (head, middle, tail) with SHA-256 so retrained weights of equal size
+/// produce distinct checkpoint layout keys without adding startup I/O latency.
+fn local_file_fingerprint(path: &Path) -> String {
+    use sha2::Digest;
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return "0".to_string();
+    };
+    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(size.to_le_bytes());
+    let mut buf = vec![0u8; 64 << 10];
+    let offsets = [0u64, size / 2, size.saturating_sub(buf.len() as u64)];
+    for off in offsets {
+        if f.seek(SeekFrom::Start(off)).is_ok() {
+            if let Ok(n) = f.read(&mut buf) {
+                hasher.update(&buf[..n]);
+            }
+        }
+    }
+    let hex: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("{size}:{}", &hex[..16])
 }
 
 /// Token sequence that opens the first user message in Muse-Glimmer's chat template
@@ -1124,20 +1486,78 @@ mod tests {
             plan_muse_parallel(ParallelMode::Auto, ctx, true, false, 1 << 30, one_slot, split_extra),
             (1, SlotLayout::Single, ctx)
         );
-        // Explicit --parallel 2 chooses FixedSplit when H1 doesn't fit but context/2 >= 32,768.
+        // Explicit --parallel 2 chooses SharedPaged (preserving full context!) when H1 doesn't fit.
         assert_eq!(
             plan_muse_parallel(ParallelMode::Fixed(2), ctx, true, false, 1 << 30, one_slot, split_extra),
-            (2, SlotLayout::FixedSplit, 131_072)
+            (2, SlotLayout::SharedPaged, ctx)
         );
-        // Explicit --parallel 4 with 65,536 context clamps to 2 (MIN_SPLIT_CTX = 32,768).
+        // Explicit --parallel 4 with 65,536 context keeps all 4 slots at FULL 65,536 context via SharedPaged!
         assert_eq!(
             plan_muse_parallel(ParallelMode::Fixed(4), 65_536, true, false, 1 << 30, one_slot, split_extra),
-            (2, SlotLayout::FixedSplit, 32_768)
+            (4, SlotLayout::SharedPaged, 65_536)
         );
-        // Explicit --parallel 2 with 32,768 context cannot split (32,768 / 2 < MIN_SPLIT_CTX).
+        // Explicit --parallel 2 with 32,768 context keeps FULL 32,768 context via SharedPaged!
         assert_eq!(
             plan_muse_parallel(ParallelMode::Fixed(2), 32_768, true, false, 1 << 30, one_slot, split_extra),
-            (1, SlotLayout::Single, 32_768)
+            (2, SlotLayout::SharedPaged, 32_768)
         );
+        // Explicit --parallel 4 with 1M context preserves 1M per-slot context via SharedPaged!
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Fixed(4), 1_048_576, true, false, 1 << 30, 5 << 30, split_extra),
+            (4, SlotLayout::SharedPaged, 1_048_576)
+        );
+        // Explicit --parallel 4 when IndependentFull only fits 3 prefers SharedPaged 4 to honor `--parallel 4`.
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Fixed(4), ctx, true, false, 4 << 30, one_slot, split_extra),
+            (4, SlotLayout::SharedPaged, ctx)
+        );
+        // Expansion-cache parallel reserve is 0 for Single/Auto and reserves H1 when >= 4 GiB remains, else SharedPaged.
+        assert_eq!(expansion_cache_parallel_reserve(ParallelMode::Single, ctx, true, false, 18 << 30, one_slot, split_extra), 0);
+        assert_eq!(expansion_cache_parallel_reserve(ParallelMode::Auto, ctx, true, false, 18 << 30, one_slot, split_extra), 0);
+        assert_eq!(
+            expansion_cache_parallel_reserve(ParallelMode::Fixed(4), ctx, true, false, 18 << 30, one_slot, split_extra),
+            3 * one_slot + (640 << 20)
+        );
+        assert_eq!(
+            expansion_cache_parallel_reserve(ParallelMode::Fixed(4), ctx, true, false, 6 << 30, one_slot, split_extra),
+            3 * split_extra + (640 << 20)
+        );
+        assert_eq!(
+            expansion_cache_parallel_reserve(ParallelMode::Fixed(2), 32_768, true, false, 6 << 30, one_slot, split_extra),
+            split_extra + (640 << 20)
+        );
+    }
+
+    #[test]
+    fn tap_cap_and_snapshot_bytes_account_for_dflash_window() {
+        assert_eq!(super::super::dflash::tap_cap_for_batch(4096), 2048);
+        assert_eq!(super::super::dflash::tap_cap_for_batch(1024), 1024);
+        assert_eq!(super::super::dflash::tap_cap_for_batch(8), super::super::engine::MAX_VERIFY_ROWS);
+
+        let hp = Hparams {
+            layers: 4,
+            width: 6656,
+            ffn: 19968,
+            heads: 32,
+            kv_heads: 2,
+            head_dim: 128,
+            vocabulary: 202048,
+            context_length: 262144,
+            sliding_window: 2048,
+            swa: vec![true, true, true, false],
+            rope_base: 500000.0,
+            rms_eps: 1e-5,
+            post_norm_eps: 1e-8,
+            logit_scale: 0.196,
+            final_logit_softcap: 20.0,
+        };
+        let without_df = snapshot_bytes_at(&hp, 4096, 4096, true, None);
+        let with_df = snapshot_bytes_at(&hp, 4096, 4096, true, Some((5, 2048, 8, 128)));
+        // 5 layers * 2 (K,V) * 2048 rows * 8 kv_heads * 128 head_dim * 2 bytes = 41,943,040 B (40 MiB).
+        assert_eq!(with_df - without_df, 5 * 2 * 2048 * 8 * 128 * 2);
+        // Below window: scales linearly with pos.
+        let with_df_short = snapshot_bytes_at(&hp, 4096, 512, true, Some((5, 2048, 8, 128)));
+        let without_df_short = snapshot_bytes_at(&hp, 4096, 512, true, None);
+        assert_eq!(with_df_short - without_df_short, 5 * 2 * 512 * 8 * 128 * 2);
     }
 }

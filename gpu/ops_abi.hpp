@@ -57,6 +57,13 @@ int sd_buffer_read(void* handle, const void* buffer, uint64_t offset, void* outp
         if (!output || offset > UINT64_MAX - bytes) throw std::runtime_error("invalid Straydog buffer read");
         op_span(value, static_cast<const uint8_t*>(buffer) + offset, size_t(bytes), "a read buffer");
         download(value, output, static_cast<const uint8_t*>(buffer) + offset, size_t(bytes));
+        if (!value.retired_graphs.empty()) {
+            for (auto& g : value.retired_graphs) {
+                if (g.executable) cleanup(hipGraphExecDestroy(g.executable));
+                if (g.graph) cleanup(hipGraphDestroy(g.graph));
+            }
+            value.retired_graphs.clear();
+        }
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
@@ -95,6 +102,13 @@ int sd_buffer_read_finish(void* handle, void* output, uint64_t bytes) {
         check(hipEventSynchronize(value.readback_done));
         std::memcpy(output, value.readback, size_t(bytes));
         value.readback_bytes = 0;
+        if (!value.retired_graphs.empty()) {
+            for (auto& g : value.retired_graphs) {
+                if (g.executable) cleanup(hipGraphExecDestroy(g.executable));
+                if (g.graph) cleanup(hipGraphDestroy(g.graph));
+            }
+            value.retired_graphs.clear();
+        }
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
@@ -291,8 +305,12 @@ int sd_graph_end(void* handle, uint64_t key, int keep) {
             check(instantiated);
         }
         auto& slot = value.graphs[op_graph_key(key)];
-        if (slot.executable) cleanup(hipGraphExecDestroy(slot.executable));
-        if (slot.graph) cleanup(hipGraphDestroy(slot.graph));
+        // Defer destroying replaced graphs until the next completed readback sync: another TP GPU's
+        // stream on this thread may still be inside `hipStreamBeginCapture(ThreadLocal)` when GPU 0
+        // finishes `sd_graph_end`, where calling `hipStreamSynchronize` fails with error 900.
+        if (slot.executable || slot.graph) {
+            value.retired_graphs.push_back(std::move(slot));
+        }
         slot = std::move(made);
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }

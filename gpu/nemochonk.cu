@@ -73,6 +73,39 @@ __device__ __forceinline__ uint32_t nemo_realign(uint32_t low, uint32_t high, ui
 __device__ __forceinline__ int nemo_dot_s8s8(uint32_t weights, uint32_t x, int acc) {
     return __dp4a(int(weights), int(x), acc);
 }
+__device__ __forceinline__ void nemo_cuda_hmma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    (void)d; (void)a; (void)b0; (void)b1; __trap();
+#endif
+}
+__device__ __forceinline__ void nemo_cuda_ldsm4(uint32_t (&r)[4], const void* p) {
+#if __CUDA_ARCH__ >= 800
+    const unsigned at = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(at));
+#else
+    (void)r; (void)p; __trap();
+#endif
+}
+__device__ __forceinline__ void nemo_cuda_pack_split(float v0, float v1, uint32_t& hi, uint32_t& lo) {
+    const __half2 h = floats_to_half2_rn_sat(v0, v1);
+    memcpy(&hi, &h, 4);
+    const float2 back = __half22float2(h);
+    const __half2 l = floats_to_half2_rn_sat(v0 - back.x, v1 - back.y);
+    memcpy(&lo, &l, 4);
+}
+bool nemo_cuda_mma_enabled(const Device& d) {
+    if (!d.mma_f16) return false;
+    static const bool enabled = []() {
+        const char* env = std::getenv("STRAYDOG_NEMO_MMA");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    return enabled;
+}
 #endif
 
 // Decode 4 MXFP4 nibbles (in low nibbles of each byte) into 4 signed doubled E2M1 INT8s.
@@ -2060,6 +2093,446 @@ __global__ void __launch_bounds__(256) nemo_gdp_chunk_scan_wmma_rdna4_kernel(
     (void)scratch; (void)state; (void)heads; (void)steps; (void)raw_out;
 #endif
 }
+#else
+// CUDA sm_80+ 8-warp Tensor Core (mma.sync.aligned.m16n8k16) chunk_prep for CT = 16 with
+// 3-term FP16 split (hi*hi + hi*lo + lo*hi) preserving ~1e-6 F32 accuracy (< 1e-4 test gate).
+__global__ void __launch_bounds__(256) nemo_gdp_chunk_prep_mma_cuda_kernel(
+    const float* __restrict__ qkv, const float* __restrict__ alpha, const float* __restrict__ beta,
+    const float* __restrict__ dt_bias, const float* __restrict__ ssm_a,
+    size_t heads, size_t steps, float decay_min, float l2_eps, float* __restrict__ scratch) {
+#if __CUDA_ARCH__ >= 800
+    SD_KERNEL_ACQUIRE;
+    const NemoGdpLayout lay(heads, steps);
+    const size_t chunk = blockIdx.x, h = blockIdx.y;
+    const size_t ch_idx = chunk * heads + h;
+    const size_t n_virt = steps * nemo_gdp_r;
+    const size_t channels = heads * (nemo_gdp_d + nemo_gdp_r * (nemo_gdp_d + nemo_gdp_v));
+    const size_t k_base_ch = heads * nemo_gdp_d;
+    const size_t v_base_ch = heads * nemo_gdp_d * (1 + nemo_gdp_r);
+    const unsigned tid = threadIdx.x;
+    const unsigned wave = tid >> 5, lane = tid & 31u;
+    const unsigned gid = lane >> 2, tig = lane & 3u;
+    const unsigned q_first = (2u + 3u - unsigned((chunk * 16) % 3)) % 3u;
+
+    constexpr unsigned LD = 136;
+    __shared__ union {
+        struct {
+            __align__(16) __half sk_hi[16][LD];
+            __align__(16) __half sk_lo[16][LD];
+            __align__(16) __half sq_hi[16][LD];
+            __align__(16) __half sq_lo[16][LD];
+        } g; // 17,408 B
+        struct {
+            float sv[16][68];
+            float sW[16][17];
+        } solve; // 5,440 B
+    } u;
+    __shared__ float sPart[8][16][17]; // 8,704 B
+    __shared__ float sL[16][17];
+    __shared__ float sf[16], sb[16], sg[16], se[16];
+
+    float* k_out = scratch + lay.k_off + ch_idx * 16 * 128;
+    float* q_out = scratch + lay.q_off + ch_idx * 6 * 128;
+
+    for (unsigned s = wave; s < 16; s += 8) {
+        const size_t uv = chunk * 16 + s;
+        float kv[4] = {0, 0, 0, 0};
+        if (uv < n_virt) {
+            const size_t tok = uv / 3, r = uv % 3;
+            const float* row = qkv + tok * channels + k_base_ch + (r * heads + h) * nemo_gdp_d;
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) kv[m] = row[lane + 32 * m];
+        }
+        float k_ss = kv[0]*kv[0] + kv[1]*kv[1] + kv[2]*kv[2] + kv[3]*kv[3];
+        for (unsigned off = 16; off; off /= 2) k_ss += __shfl_xor_sync(0xFFFFFFFFu, k_ss, off);
+        const float k_inv = (uv < n_virt) ? rsqrtf(k_ss + l2_eps) : 0.0f;
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const unsigned d = lane + 32 * m;
+            const float val = kv[m] * k_inv;
+            k_out[s * 128 + d] = val;
+            const __half hi = float_to_half_rn_sat(val);
+            u.g.sk_hi[s][d] = hi;
+            u.g.sk_lo[s][d] = float_to_half_rn_sat(val - __half2float(hi));
+        }
+    }
+
+    for (unsigned qi = wave; qi < 16; qi += 8) {
+        const unsigned s = q_first + 3 * qi;
+        const size_t uv = chunk * 16 + s;
+        const bool valid = (qi < 6u) && (s < 16u) && (uv < n_virt);
+        float qv[4] = {0, 0, 0, 0};
+        if (valid) {
+            const size_t tok = uv / 3;
+            const float* row = qkv + tok * channels + h * nemo_gdp_d;
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) qv[m] = row[lane + 32 * m];
+        }
+        float q_ss = qv[0]*qv[0] + qv[1]*qv[1] + qv[2]*qv[2] + qv[3]*qv[3];
+        for (unsigned off = 16; off; off /= 2) q_ss += __shfl_xor_sync(0xFFFFFFFFu, q_ss, off);
+        const float q_inv = valid ? (rsqrtf(q_ss + l2_eps) * (1.0f / sqrtf(float(nemo_gdp_d)))) : 0.0f;
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const unsigned d = lane + 32 * m;
+            const float val = qv[m] * q_inv;
+            if (qi < 6u) q_out[qi * 128 + d] = val;
+            const __half hi = float_to_half_rn_sat(val);
+            u.g.sq_hi[qi][d] = hi;
+            u.g.sq_lo[qi][d] = float_to_half_rn_sat(val - __half2float(hi));
+        }
+    }
+
+    if (tid < 16u) {
+        const size_t uv = chunk * 16 + tid;
+        float f = 1.0f, b = 0.0f;
+        if (uv < n_virt) {
+            const size_t tok = uv / 3, r = uv % 3;
+            b = nemo_sigmoid(beta[(tok * 3 + r) * heads + h]);
+            if (r == 0) {
+                float g = nemo_softplus(alpha[tok * heads + h] + dt_bias[h]) * ssm_a[h];
+                if (decay_min < 0.0f) g = fminf(fmaxf(g, decay_min), 0.0f);
+                f = expf(g);
+            }
+        }
+        sf[tid] = f;
+        sb[tid] = b;
+    }
+    __syncthreads();
+
+    // All 8 warps run 3-term mma.sync in parallel: warps 0..3 => K@K^T, warps 4..7 => Q_out@K^T.
+    {
+        const bool is_q = (wave >= 4u);
+        const unsigned k_slice = (wave & 3u) * 32u;
+        float acc_lo[4] = {}, acc_hi[4] = {};
+        const unsigned a_row = lane & 15u, a_col_off = (lane >> 4) * 8u;
+        const unsigned b_row = (lane >> 4) * 8u + (lane & 7u), b_col_off = ((lane >> 3) & 1u) * 8u;
+        #pragma unroll
+        for (unsigned kt = 0; kt < 2; ++kt) {
+            const unsigned k0 = k_slice + kt * 16u;
+            uint32_t a_hi[4], a_lo[4], b_hi[4], b_lo[4];
+            nemo_cuda_ldsm4(a_hi, is_q ? &u.g.sq_hi[a_row][k0 + a_col_off] : &u.g.sk_hi[a_row][k0 + a_col_off]);
+            nemo_cuda_ldsm4(a_lo, is_q ? &u.g.sq_lo[a_row][k0 + a_col_off] : &u.g.sk_lo[a_row][k0 + a_col_off]);
+            nemo_cuda_ldsm4(b_hi, &u.g.sk_hi[b_row][k0 + b_col_off]);
+            nemo_cuda_ldsm4(b_lo, &u.g.sk_lo[b_row][k0 + b_col_off]);
+            nemo_cuda_hmma(acc_lo, a_hi, b_hi[0], b_hi[1]);
+            nemo_cuda_hmma(acc_lo, a_hi, b_lo[0], b_lo[1]);
+            nemo_cuda_hmma(acc_lo, a_lo, b_hi[0], b_hi[1]);
+            nemo_cuda_hmma(acc_hi, a_hi, b_hi[2], b_hi[3]);
+            nemo_cuda_hmma(acc_hi, a_hi, b_lo[2], b_lo[3]);
+            nemo_cuda_hmma(acc_hi, a_lo, b_hi[2], b_hi[3]);
+        }
+        sPart[wave][gid    ][2u * tig + 0u] = acc_lo[0];
+        sPart[wave][gid    ][2u * tig + 1u] = acc_lo[1];
+        sPart[wave][gid + 8][2u * tig + 0u] = acc_lo[2];
+        sPart[wave][gid + 8][2u * tig + 1u] = acc_lo[3];
+        sPart[wave][gid    ][8u + 2u * tig + 0u] = acc_hi[0];
+        sPart[wave][gid    ][8u + 2u * tig + 1u] = acc_hi[1];
+        sPart[wave][gid + 8][8u + 2u * tig + 0u] = acc_hi[2];
+        sPart[wave][gid + 8][8u + 2u * tig + 1u] = acc_hi[3];
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        double g = 1.0;
+        for (int t = 0; t < 16; ++t) {
+            g *= double(sf[t]);
+            sg[t] = float(g);
+        }
+        for (unsigned qi = 0; qi < 6; ++qi) {
+            const unsigned s = q_first + 3 * qi;
+            scratch[lay.g_off + ch_idx * 6 + qi] = (s < 16) ? sg[s] : 0.0f;
+        }
+        const float g_hi = float(g);
+        const float g_lo = float(g - double(g_hi));
+        scratch[lay.ge_off + ch_idx * 2 + 0] = g_hi;
+        scratch[lay.ge_off + ch_idx * 2 + 1] = g_lo;
+        double e = 1.0;
+        for (int s = 15; s >= 0; --s) {
+            se[s] = float(e);
+            scratch[lay.e_off + ch_idx * 16 + s] = float(e);
+            e *= double(sf[s]);
+        }
+    }
+
+    const unsigned t = tid >> 4, s = tid & 15u;
+    if (s < t) {
+        double r_ts = 1.0;
+        for (unsigned j = s + 1; j <= t; ++j) r_ts *= double(sf[j]);
+        const float gk = (sPart[0][t][s] + sPart[1][t][s]) + (sPart[2][t][s] + sPart[3][t][s]);
+        sL[t][s] = sb[t] * float(r_ts) * gk;
+    } else {
+        sL[t][s] = 0.0f;
+    }
+    if (tid < 6u * 16u) {
+        const unsigned qi = tid >> 4, sc = tid & 15u;
+        const unsigned tr = q_first + 3 * qi;
+        float val = 0.0f;
+        if (tr < 16 && sc <= tr) {
+            double r_ts = 1.0;
+            for (unsigned j = sc + 1; j <= tr; ++j) r_ts *= double(sf[j]);
+            const float gq = (sPart[4][qi][sc] + sPart[5][qi][sc]) + (sPart[6][qi][sc] + sPart[7][qi][sc]);
+            val = float(r_ts) * gq;
+        }
+        scratch[lay.b_off + ch_idx * 6 * 16 + tid] = val;
+    }
+    for (unsigned i = tid; i < 16 * 64; i += 256) {
+        const unsigned sr = i >> 6, c = i & 63u;
+        const size_t uv = chunk * 16 + sr;
+        if (uv < n_virt) {
+            const size_t tok = uv / 3, r = uv % 3;
+            u.solve.sv[sr][c] = qkv[tok * channels + v_base_ch + (r * heads + h) * nemo_gdp_v + c];
+        } else {
+            u.solve.sv[sr][c] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    if (tid < 64u) {
+        const unsigned c = tid;
+        float u_col[16];
+        for (unsigned row = 0; row < 16; ++row) {
+            float val = sb[row] * u.solve.sv[row][c];
+            for (unsigned m = 0; m < row; ++m) val -= sL[row][m] * u_col[m];
+            u_col[row] = val;
+            scratch[lay.u_off + ch_idx * 16 * 64 + row * 64 + c] = val;
+        }
+    } else if (tid < 80u) {
+        const unsigned col = tid - 64u;
+        for (unsigned row = 0; row < 16; ++row) {
+            if (row < col) {
+                u.solve.sW[row][col] = 0.0f;
+            } else if (row == col) {
+                u.solve.sW[row][col] = sb[row] * sg[row];
+            } else {
+                float acc = 0.0f;
+                for (unsigned m = col; m < row; ++m) acc = fmaf(sL[row][m], u.solve.sW[m][col], acc);
+                u.solve.sW[row][col] = -acc;
+            }
+        }
+    }
+    __syncthreads();
+    scratch[lay.w_off + ch_idx * 256 + tid] = u.solve.sW[t][s];
+#else
+    (void)qkv; (void)alpha; (void)beta; (void)dt_bias; (void)ssm_a;
+    (void)heads; (void)steps; (void)decay_min; (void)l2_eps; (void)scratch;
+    __trap();
+#endif
+}
+
+// CUDA sm_80+ 8-warp Tensor Core chunked GDP scan for CT = 16 (grid = (heads, 4 col_tiles of 16), Block = 256).
+// Holds S transposed (`S_T[16 cols x 16 keys]`) in two m16n8 fragments so Step 1 packs `S_T` directly into
+// mma.sync A with zero shuffles/smem and Step 4 accumulates `(e*C)^T @ K` straight back into `S_T` (~41.6 KiB smem).
+__global__ void __launch_bounds__(256) nemo_gdp_chunk_scan_mma_cuda_kernel(
+    const float* __restrict__ scratch, float* __restrict__ state,
+    size_t heads, size_t steps, float* __restrict__ raw_out) {
+#if __CUDA_ARCH__ >= 800
+    SD_KERNEL_ACQUIRE;
+    const NemoGdpLayout lay(heads, steps);
+    const size_t h = blockIdx.x;
+    const unsigned col_tile = blockIdx.y;
+    const unsigned tid = threadIdx.x;
+    const unsigned wave = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const unsigned gid = lane >> 2;
+    const unsigned tig = lane & 3u;
+    const size_t n_virt = steps * nemo_gdp_r;
+
+    float* h_state = state + h * nemo_gdp_d * nemo_gdp_v;
+    const unsigned k_base = wave * 16u;
+    const unsigned c_base = col_tile * 16u;
+    float sT_lo[4], sT_hi[4];
+    sT_lo[0] = h_state[(k_base + 2u * tig + 0u) * nemo_gdp_v + c_base + gid];
+    sT_lo[1] = h_state[(k_base + 2u * tig + 1u) * nemo_gdp_v + c_base + gid];
+    sT_lo[2] = h_state[(k_base + 2u * tig + 0u) * nemo_gdp_v + c_base + gid + 8u];
+    sT_lo[3] = h_state[(k_base + 2u * tig + 1u) * nemo_gdp_v + c_base + gid + 8u];
+    sT_hi[0] = h_state[(k_base + 8u + 2u * tig + 0u) * nemo_gdp_v + c_base + gid];
+    sT_hi[1] = h_state[(k_base + 8u + 2u * tig + 1u) * nemo_gdp_v + c_base + gid];
+    sT_hi[2] = h_state[(k_base + 8u + 2u * tig + 0u) * nemo_gdp_v + c_base + gid + 8u];
+    sT_hi[3] = h_state[(k_base + 8u + 2u * tig + 1u) * nemo_gdp_v + c_base + gid + 8u];
+
+    constexpr unsigned LD = 136;
+    __shared__ __align__(16) __half sK_hi[16][LD];      // 4,352 B
+    __shared__ __align__(16) __half sK_lo[16][LD];      // 4,352 B
+    __shared__ __align__(16) __half sK_T_hi[128][24];   // 6,144 B
+    __shared__ __align__(16) __half sK_T_lo[128][24];   // 6,144 B
+    __shared__ __align__(16) __half sQ_hi[8][LD];       // 2,176 B (rows 0..5 live, 6..7 zeroed)
+    __shared__ __align__(16) __half sQ_lo[8][LD];       // 2,176 B
+    __shared__ float sPartP[8][16][17];                 // 8,704 B
+    __shared__ float sPartQ[8][6][17];                  // 3,264 B
+    __shared__ float sP[16][17], sW[16][17], sC[16][17];// 3,264 B
+    __shared__ float sB[6][17];                         //   408 B
+    __shared__ __align__(16) __half sC_hi[16][24];      //   768 B
+    __shared__ __align__(16) __half sC_lo[16][24];      //   768 B
+    __shared__ float sg_out[6], se[16], s_ghi, s_glo;   //    96 B -> total ~42.6 KiB (< 48 KiB)
+
+    // Zero rows 6..7 of sQ_hi/lo once (only rows 0..5 are written per chunk).
+    for (unsigned i = tid; i < 2 * 32; i += 256) {
+        const unsigned r = 6u + (i >> 5), d4 = (i & 31u) * 4u;
+        *reinterpret_cast<uint2*>(&sQ_hi[r][d4]) = make_uint2(0u, 0u);
+        *reinterpret_cast<uint2*>(&sQ_lo[r][d4]) = make_uint2(0u, 0u);
+    }
+
+    const unsigned b_row = (lane >> 4) * 8u + (lane & 7u), b_col_off = ((lane >> 3) & 1u) * 8u;
+    const unsigned qb_row = lane & 7u, qb_col_off = ((lane >> 3) & 1u) * 8u;
+    const unsigned a_row = lane & 15u, a_col_off = (lane >> 4) * 8u;
+
+    for (size_t chunk = 0; chunk < lay.chunks; ++chunk) {
+        const size_t ch_idx = chunk * heads + h;
+        const unsigned q_first = (2u + 3u - unsigned((chunk * 16) % 3)) % 3u;
+        const float4* k_in4 = reinterpret_cast<const float4*>(scratch + lay.k_off + ch_idx * 16 * 128);
+        const float4* q_in4 = reinterpret_cast<const float4*>(scratch + lay.q_off + ch_idx * 6 * 128);
+        const float* u_in = scratch + lay.u_off + ch_idx * 16 * 64;
+        const float* w_in = scratch + lay.w_off + ch_idx * 256;
+        const float* b_in = scratch + lay.b_off + ch_idx * 6 * 16;
+
+        const float u_reg = u_in[(tid >> 4) * 64 + c_base + (tid & 15u)];
+
+        for (unsigned i = tid; i < 512; i += 256) {
+            const unsigned s = i >> 5, d4 = (i & 31u) * 4u;
+            const float4 kv = k_in4[i];
+            uint32_t kh01, kl01, kh23, kl23;
+            nemo_cuda_pack_split(kv.x, kv.y, kh01, kl01);
+            nemo_cuda_pack_split(kv.z, kv.w, kh23, kl23);
+            *reinterpret_cast<uint2*>(&sK_hi[s][d4]) = make_uint2(kh01, kh23);
+            *reinterpret_cast<uint2*>(&sK_lo[s][d4]) = make_uint2(kl01, kl23);
+            __half kh[4], kl[4];
+            memcpy(kh, &kh01, 4); memcpy(kh + 2, &kh23, 4);
+            memcpy(kl, &kl01, 4); memcpy(kl + 2, &kl23, 4);
+            sK_T_hi[d4 + 0][s] = kh[0]; sK_T_hi[d4 + 1][s] = kh[1];
+            sK_T_hi[d4 + 2][s] = kh[2]; sK_T_hi[d4 + 3][s] = kh[3];
+            sK_T_lo[d4 + 0][s] = kl[0]; sK_T_lo[d4 + 1][s] = kl[1];
+            sK_T_lo[d4 + 2][s] = kl[2]; sK_T_lo[d4 + 3][s] = kl[3];
+        }
+        if (tid < 6u * 32u) {
+            const unsigned r = tid >> 5, d4 = (tid & 31u) * 4u;
+            const float4 qv = q_in4[tid];
+            uint32_t qh01, ql01, qh23, ql23;
+            nemo_cuda_pack_split(qv.x, qv.y, qh01, ql01);
+            nemo_cuda_pack_split(qv.z, qv.w, qh23, ql23);
+            *reinterpret_cast<uint2*>(&sQ_hi[r][d4]) = make_uint2(qh01, qh23);
+            *reinterpret_cast<uint2*>(&sQ_lo[r][d4]) = make_uint2(ql01, ql23);
+        }
+        sW[tid >> 4][tid & 15u] = w_in[tid];
+        if (tid < 6u * 16u) sB[tid >> 4][tid & 15u] = b_in[tid];
+        if (tid < 16u) se[tid] = scratch[lay.e_off + ch_idx * 16 + tid];
+        if (tid < 6u) sg_out[tid] = scratch[lay.g_off + ch_idx * 6 + tid];
+        if (tid == 0u) {
+            s_ghi = scratch[lay.ge_off + ch_idx * 2 + 0];
+            s_glo = scratch[lay.ge_off + ch_idx * 2 + 1];
+        }
+
+        uint32_t sa_hi[4], sa_lo[4];
+        nemo_cuda_pack_split(sT_lo[0], sT_lo[1], sa_hi[0], sa_lo[0]);
+        nemo_cuda_pack_split(sT_lo[2], sT_lo[3], sa_hi[1], sa_lo[1]);
+        nemo_cuda_pack_split(sT_hi[0], sT_hi[1], sa_hi[2], sa_lo[2]);
+        nemo_cuda_pack_split(sT_hi[2], sT_hi[3], sa_hi[3], sa_lo[3]);
+        __syncthreads();
+
+        // Step 1a: P^T = S_T @ K^T (16 cols x 16 tokens).
+        uint32_t kb_hi[4], kb_lo[4];
+        nemo_cuda_ldsm4(kb_hi, &sK_hi[b_row][k_base + b_col_off]);
+        nemo_cuda_ldsm4(kb_lo, &sK_lo[b_row][k_base + b_col_off]);
+        float pT_lo[4] = {}, pT_hi[4] = {};
+        nemo_cuda_hmma(pT_lo, sa_hi, kb_hi[0], kb_hi[1]);
+        nemo_cuda_hmma(pT_lo, sa_hi, kb_lo[0], kb_lo[1]);
+        nemo_cuda_hmma(pT_lo, sa_lo, kb_hi[0], kb_hi[1]);
+        nemo_cuda_hmma(pT_hi, sa_hi, kb_hi[2], kb_hi[3]);
+        nemo_cuda_hmma(pT_hi, sa_hi, kb_lo[2], kb_lo[3]);
+        nemo_cuda_hmma(pT_hi, sa_lo, kb_hi[2], kb_hi[3]);
+
+        // Step 1b: Q_out^T = S_T @ Q^T (only <= 6 Q tokens -> single N=0..7 tile!).
+        uint32_t qb_hi[4], qb_lo[4];
+        nemo_cuda_ldsm4(qb_hi, &sQ_hi[qb_row][k_base + qb_col_off]);
+        nemo_cuda_ldsm4(qb_lo, &sQ_lo[qb_row][k_base + qb_col_off]);
+        float qT_lo[4] = {};
+        nemo_cuda_hmma(qT_lo, sa_hi, qb_hi[0], qb_hi[1]);
+        nemo_cuda_hmma(qT_lo, sa_hi, qb_lo[0], qb_lo[1]);
+        nemo_cuda_hmma(qT_lo, sa_lo, qb_hi[0], qb_hi[1]);
+
+        sPartP[wave][2u * tig + 0u][gid     ] = pT_lo[0];
+        sPartP[wave][2u * tig + 1u][gid     ] = pT_lo[1];
+        sPartP[wave][2u * tig + 0u][gid + 8u] = pT_lo[2];
+        sPartP[wave][2u * tig + 1u][gid + 8u] = pT_lo[3];
+        sPartP[wave][8u + 2u * tig + 0u][gid     ] = pT_hi[0];
+        sPartP[wave][8u + 2u * tig + 1u][gid     ] = pT_hi[1];
+        sPartP[wave][8u + 2u * tig + 0u][gid + 8u] = pT_hi[2];
+        sPartP[wave][8u + 2u * tig + 1u][gid + 8u] = pT_hi[3];
+        if (2u * tig < 6u) {
+            sPartQ[wave][2u * tig + 0u][gid     ] = qT_lo[0];
+            sPartQ[wave][2u * tig + 1u][gid     ] = qT_lo[1];
+            sPartQ[wave][2u * tig + 0u][gid + 8u] = qT_lo[2];
+            sPartQ[wave][2u * tig + 1u][gid + 8u] = qT_lo[3];
+        }
+        __syncthreads();
+
+        {
+            const unsigned s = tid >> 4, c = tid & 15u;
+            sP[s][c] = ((sPartP[0][s][c] + sPartP[1][s][c]) + (sPartP[2][s][c] + sPartP[3][s][c]))
+                     + ((sPartP[4][s][c] + sPartP[5][s][c]) + (sPartP[6][s][c] + sPartP[7][s][c]));
+        }
+        __syncthreads();
+
+        {
+            const unsigned s = tid >> 4, vc = tid & 15u;
+            float acc = u_reg;
+            for (unsigned m = 0; m <= s; ++m) acc -= sW[s][m] * sP[m][vc];
+            sC[s][vc] = acc;
+            const float ec = se[s] * acc;
+            const __half eh = float_to_half_rn_sat(ec);
+            sC_hi[vc][s] = eh;
+            sC_lo[vc][s] = float_to_half_rn_sat(ec - __half2float(eh));
+        }
+        __syncthreads();
+
+        if (tid < 6u * 16u) {
+            const unsigned qi = tid >> 4, vc = tid & 15u;
+            const unsigned s = q_first + 3 * qi;
+            const size_t uv = chunk * 16 + s;
+            if (s < 16 && uv < n_virt) {
+                const float qdot = ((sPartQ[0][qi][vc] + sPartQ[1][qi][vc]) + (sPartQ[2][qi][vc] + sPartQ[3][qi][vc]))
+                                 + ((sPartQ[4][qi][vc] + sPartQ[5][qi][vc]) + (sPartQ[6][qi][vc] + sPartQ[7][qi][vc]));
+                float out_val = sg_out[qi] * qdot;
+                for (unsigned m = 0; m <= s; ++m) out_val = fmaf(sB[qi][m], sC[m][vc], out_val);
+                const size_t tok = uv / 3;
+                raw_out[(tok * heads + h) * nemo_gdp_v + c_base + vc] = out_val;
+            }
+        }
+
+        // Step 4: S_T = g_end * S_T + (e*C)^T @ K (16 cols x 16 keys).
+        const float ghi = s_ghi, glo = s_glo;
+        uint32_t ca_hi[4], ca_lo[4], kt_hi[4], kt_lo[4];
+        nemo_cuda_ldsm4(ca_hi, &sC_hi[a_row][a_col_off]);
+        nemo_cuda_ldsm4(ca_lo, &sC_lo[a_row][a_col_off]);
+        nemo_cuda_ldsm4(kt_hi, &sK_T_hi[k_base + b_row][b_col_off]);
+        nemo_cuda_ldsm4(kt_lo, &sK_T_lo[k_base + b_row][b_col_off]);
+        float d_lo[4] = {}, d_hi[4] = {};
+        nemo_cuda_hmma(d_lo, ca_hi, kt_hi[0], kt_hi[1]);
+        nemo_cuda_hmma(d_lo, ca_hi, kt_lo[0], kt_lo[1]);
+        nemo_cuda_hmma(d_lo, ca_lo, kt_hi[0], kt_hi[1]);
+        nemo_cuda_hmma(d_hi, ca_hi, kt_hi[2], kt_hi[3]);
+        nemo_cuda_hmma(d_hi, ca_hi, kt_lo[2], kt_lo[3]);
+        nemo_cuda_hmma(d_hi, ca_lo, kt_hi[2], kt_hi[3]);
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            sT_lo[i] = fmaf(ghi, sT_lo[i], fmaf(glo, sT_lo[i], d_lo[i]));
+            sT_hi[i] = fmaf(ghi, sT_hi[i], fmaf(glo, sT_hi[i], d_hi[i]));
+        }
+        __syncthreads();
+    }
+
+    h_state[(k_base + 2u * tig + 0u) * nemo_gdp_v + c_base + gid] = sT_lo[0];
+    h_state[(k_base + 2u * tig + 1u) * nemo_gdp_v + c_base + gid] = sT_lo[1];
+    h_state[(k_base + 2u * tig + 0u) * nemo_gdp_v + c_base + gid + 8u] = sT_lo[2];
+    h_state[(k_base + 2u * tig + 1u) * nemo_gdp_v + c_base + gid + 8u] = sT_lo[3];
+    h_state[(k_base + 8u + 2u * tig + 0u) * nemo_gdp_v + c_base + gid] = sT_hi[0];
+    h_state[(k_base + 8u + 2u * tig + 1u) * nemo_gdp_v + c_base + gid] = sT_hi[1];
+    h_state[(k_base + 8u + 2u * tig + 0u) * nemo_gdp_v + c_base + gid + 8u] = sT_hi[2];
+    h_state[(k_base + 8u + 2u * tig + 1u) * nemo_gdp_v + c_base + gid + 8u] = sT_hi[3];
+#else
+    (void)scratch; (void)state; (void)heads; (void)steps; (void)raw_out;
+    __trap();
+#endif
+}
 #endif
 
 // Scalar F32 fallback chunk_scan (CUDA / non-RDNA4) for CT = 16 with packed 6-row Q.
@@ -2418,16 +2891,23 @@ __global__ void __launch_bounds__(256) nemo_mqa_shared_kv_fast_kernel(
         const __half2 vh3 = *reinterpret_cast<const __half2*>(&vr.w);
         const float2 vf0 = __half22float2(vh0), vf1 = __half22float2(vh1), vf2 = __half22float2(vh2), vf3 = __half22float2(vh3);
 
+        float dots[HPW];
+        #pragma unroll
+        for (int hi = 0; hi < HPW; ++hi) {
+            const size_t h = size_t(wave) * size_t(HPW) + size_t(hi);
+            dots[hi] = (h < heads)
+                ? fmaf(qv[hi][0], kf0.x, fmaf(qv[hi][1], kf0.y,
+                  fmaf(qv[hi][2], kf1.x, fmaf(qv[hi][3], kf1.y,
+                  fmaf(qv[hi][4], kf2.x, fmaf(qv[hi][5], kf2.y,
+                  fmaf(qv[hi][6], kf3.x, qv[hi][7] * kf3.y)))))))
+                : 0.0f;
+        }
+        wave_sums(dots);
         #pragma unroll
         for (int hi = 0; hi < HPW; ++hi) {
             const size_t h = size_t(wave) * size_t(HPW) + size_t(hi);
             if (h < heads) {
-                float dot = fmaf(qv[hi][0], kf0.x, fmaf(qv[hi][1], kf0.y,
-                            fmaf(qv[hi][2], kf1.x, fmaf(qv[hi][3], kf1.y,
-                            fmaf(qv[hi][4], kf2.x, fmaf(qv[hi][5], kf2.y,
-                            fmaf(qv[hi][6], kf3.x, qv[hi][7] * kf3.y)))))));
-                #pragma unroll
-                for (unsigned off = 16; off; off >>= 1) dot += __shfl_xor(dot, off, 32);
+                const float dot = dots[hi];
                 const float new_m = fmaxf(m[hi], dot);
                 const float alpha = (m[hi] == -INFINITY) ? 0.0f : expf(m[hi] - new_m);
                 const float p = expf(dot - new_m);
@@ -2663,6 +3143,235 @@ __global__ void __launch_bounds__(128) nemo_mqa_prefill_wmma_rdna4_kernel(
 #else
     (void)q; (void)k_cache; (void)v_cache; (void)positions; (void)selected;
     (void)top_k; (void)heads; (void)scale; (void)out;
+#endif
+}
+#else
+// CUDA sm_80+ FP16 Tensor Core (mma.sync.aligned.m16n8k16) prefill MQA attention (dim == 256, heads <= 16).
+// Grid = (rows), Block = 128 (4 warps). Zero __syncthreads() in KV loop, ~14.8 KiB smem.
+__global__ void __launch_bounds__(128) nemo_mqa_prefill_mma_cuda_kernel(
+    const float* __restrict__ q, const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
+    const int32_t* __restrict__ positions, const int32_t* __restrict__ selected, size_t top_k,
+    size_t heads, float scale, float* __restrict__ out) {
+#if __CUDA_ARCH__ >= 800
+    SD_KERNEL_ACQUIRE;
+    constexpr unsigned W = 4;
+    constexpr unsigned Q_STRIDE = 264;
+    constexpr unsigned V_STRIDE = 24;
+    const size_t row = blockIdx.x;
+    const unsigned tid = threadIdx.x;
+    const unsigned wave = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const unsigned gid = lane >> 2;
+    const unsigned tig = lane & 3u;
+
+    const int32_t pos = positions[row];
+    const size_t total = selected ? top_k : size_t(pos + 1);
+    const int32_t* row_sel = selected ? (selected + row * top_k) : nullptr;
+
+    __shared__ __align__(16) uint32_t shared_q_merge[16 * Q_STRIDE / 2]; // 8,448 B (Q FP16 -> merge F32)
+    __shared__ __align__(16) __half v_tile[W][32][V_STRIDE];             // 6,144 B (wave-private V^T)
+    __shared__ float sm[W][16];
+    __shared__ float sl[W][16];
+    __shared__ float s_m_all[16];
+    __shared__ float s_inv_l[16];
+
+    __half* sq = reinterpret_cast<__half*>(shared_q_merge);
+    {
+        const float4* src = reinterpret_cast<const float4*>(q + row * heads * 256);
+        for (unsigned i = tid; i < 16 * 64; i += 128) {
+            const unsigned h = i >> 6;
+            const unsigned c4 = i & 63u;
+            const float4 x = (h < heads) ? src[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const __half2 h01 = floats_to_half2_rn_sat(x.x, x.y);
+            const __half2 h23 = floats_to_half2_rn_sat(x.z, x.w);
+            uint2 packed;
+            memcpy(&packed.x, &h01, 4);
+            memcpy(&packed.y, &h23, 4);
+            *reinterpret_cast<uint2*>(sq + h * Q_STRIDE + c4 * 4) = packed;
+        }
+    }
+    __syncthreads();
+
+    const unsigned qa_row = lane & 15u, qa_col_off = (lane >> 4) * 8u;
+    const unsigned vb_row = (lane >> 4) * 8u + (lane & 7u), vb_col_off = ((lane >> 3) & 1u) * 8u;
+    __half (*tile)[V_STRIDE] = v_tile[wave];
+    float o[32][4] = {};
+    float max0 = -INFINITY, l0 = 0.0f;
+    float max1 = -INFINITY, l1 = 0.0f;
+    const float scale_log2 = scale * 1.4426950408889634f;
+
+    for (size_t k0 = size_t(wave) * 16; k0 < total; k0 += size_t(W) * 16) {
+        const size_t slot16 = k0 + (lane & 15u);
+        const int32_t kpos16 = (slot16 < total) ? (row_sel ? row_sel[slot16] : int32_t(slot16)) : -1;
+        const bool live16 = (kpos16 >= 0 && kpos16 <= pos);
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, (lane < 16u) && live16);
+        if (!mask) continue;
+
+        const int32_t kpos_lo = __shfl_sync(0xFFFFFFFFu, kpos16, gid);
+        const int32_t kpos_hi = __shfl_sync(0xFFFFFFFFu, kpos16, 8u + gid);
+        const bool live_lo = ((mask >> gid) & 1u) != 0u;
+        const bool live_hi = ((mask >> (8u + gid)) & 1u) != 0u;
+
+        const __half* kptr_lo = live_lo ? (k_cache + size_t(kpos_lo) * 256) : nullptr;
+        const __half* kptr_hi = live_hi ? (k_cache + size_t(kpos_hi) * 256) : nullptr;
+        float s_lo[4] = {}, s_hi[4] = {};
+        #pragma unroll
+        for (unsigned j = 0; j < 16; ++j) {
+            const unsigned d0 = j * 16u;
+            uint32_t qa[4];
+            nemo_cuda_ldsm4(qa, sq + qa_row * Q_STRIDE + d0 + qa_col_off);
+            const uint32_t b0 = live_lo ? *reinterpret_cast<const uint32_t*>(kptr_lo + d0 + 2u * tig) : 0u;
+            const uint32_t b1 = live_lo ? *reinterpret_cast<const uint32_t*>(kptr_lo + d0 + 2u * tig + 8u) : 0u;
+            const uint32_t b2 = live_hi ? *reinterpret_cast<const uint32_t*>(kptr_hi + d0 + 2u * tig) : 0u;
+            const uint32_t b3 = live_hi ? *reinterpret_cast<const uint32_t*>(kptr_hi + d0 + 2u * tig + 8u) : 0u;
+            nemo_cuda_hmma(s_lo, qa, b0, b1);
+            nemo_cuda_hmma(s_hi, qa, b2, b3);
+        }
+
+        const bool v0 = ((mask >> (2u * tig + 0u)) & 1u) != 0u;
+        const bool v1 = ((mask >> (2u * tig + 1u)) & 1u) != 0u;
+        const bool v2 = ((mask >> (8u + 2u * tig + 0u)) & 1u) != 0u;
+        const bool v3 = ((mask >> (8u + 2u * tig + 1u)) & 1u) != 0u;
+
+        // Head h0 = gid
+        const float p0_0 = v0 ? (s_lo[0] * scale_log2) : -INFINITY;
+        const float p0_1 = v1 ? (s_lo[1] * scale_log2) : -INFINITY;
+        const float p0_2 = v2 ? (s_hi[0] * scale_log2) : -INFINITY;
+        const float p0_3 = v3 ? (s_hi[1] * scale_log2) : -INFINITY;
+        float hi0 = fmaxf(fmaxf(p0_0, p0_1), fmaxf(p0_2, p0_3));
+        hi0 = fmaxf(hi0, __shfl_xor_sync(0xFFFFFFFFu, hi0, 1));
+        hi0 = fmaxf(hi0, __shfl_xor_sync(0xFFFFFFFFu, hi0, 2));
+        const float upd0 = fmaxf(max0, hi0);
+        const float off0 = (upd0 == -INFINITY) ? 0.0f : upd0;
+        const float w0_0 = (p0_0 == -INFINITY) ? 0.0f : exp2f(p0_0 - off0);
+        const float w0_1 = (p0_1 == -INFINITY) ? 0.0f : exp2f(p0_1 - off0);
+        const float w0_2 = (p0_2 == -INFINITY) ? 0.0f : exp2f(p0_2 - off0);
+        const float w0_3 = (p0_3 == -INFINITY) ? 0.0f : exp2f(p0_3 - off0);
+        float sum0 = (w0_0 + w0_1) + (w0_2 + w0_3);
+        sum0 += __shfl_xor_sync(0xFFFFFFFFu, sum0, 1);
+        sum0 += __shfl_xor_sync(0xFFFFFFFFu, sum0, 2);
+        const float res0 = (max0 == -INFINITY) ? 0.0f : exp2f(max0 - off0);
+        l0 = l0 * res0 + sum0;
+        max0 = upd0;
+
+        // Head h1 = gid + 8
+        const float p1_0 = v0 ? (s_lo[2] * scale_log2) : -INFINITY;
+        const float p1_1 = v1 ? (s_lo[3] * scale_log2) : -INFINITY;
+        const float p1_2 = v2 ? (s_hi[2] * scale_log2) : -INFINITY;
+        const float p1_3 = v3 ? (s_hi[3] * scale_log2) : -INFINITY;
+        float hi1 = fmaxf(fmaxf(p1_0, p1_1), fmaxf(p1_2, p1_3));
+        hi1 = fmaxf(hi1, __shfl_xor_sync(0xFFFFFFFFu, hi1, 1));
+        hi1 = fmaxf(hi1, __shfl_xor_sync(0xFFFFFFFFu, hi1, 2));
+        const float upd1 = fmaxf(max1, hi1);
+        const float off1 = (upd1 == -INFINITY) ? 0.0f : upd1;
+        const float w1_0 = (p1_0 == -INFINITY) ? 0.0f : exp2f(p1_0 - off1);
+        const float w1_1 = (p1_1 == -INFINITY) ? 0.0f : exp2f(p1_1 - off1);
+        const float w1_2 = (p1_2 == -INFINITY) ? 0.0f : exp2f(p1_2 - off1);
+        const float w1_3 = (p1_3 == -INFINITY) ? 0.0f : exp2f(p1_3 - off1);
+        float sum1 = (w1_0 + w1_1) + (w1_2 + w1_3);
+        sum1 += __shfl_xor_sync(0xFFFFFFFFu, sum1, 1);
+        sum1 += __shfl_xor_sync(0xFFFFFFFFu, sum1, 2);
+        const float res1 = (max1 == -INFINITY) ? 0.0f : exp2f(max1 - off1);
+        l1 = l1 * res1 + sum1;
+        max1 = upd1;
+
+        if (res0 != 1.0f || res1 != 1.0f) {
+            #pragma unroll
+            for (unsigned dt = 0; dt < 32; ++dt) {
+                o[dt][0] *= res0; o[dt][1] *= res0;
+                o[dt][2] *= res1; o[dt][3] *= res1;
+            }
+        }
+
+        // Pack probabilities directly into mma.sync A fragment (zero smem, zero shuffles!).
+        uint32_t prob_a[4];
+        const __half2 pa0 = floats_to_half2_rn_sat(w0_0, w0_1);
+        const __half2 pa1 = floats_to_half2_rn_sat(w1_0, w1_1);
+        const __half2 pa2 = floats_to_half2_rn_sat(w0_2, w0_3);
+        const __half2 pa3 = floats_to_half2_rn_sat(w1_2, w1_3);
+        memcpy(&prob_a[0], &pa0, 4);
+        memcpy(&prob_a[1], &pa1, 4);
+        memcpy(&prob_a[2], &pa2, 4);
+        memcpy(&prob_a[3], &pa3, 4);
+
+        const __half* vptr_lo = live_lo ? (v_cache + size_t(kpos_lo) * 256) : nullptr;
+        const __half* vptr_hi = live_hi ? (v_cache + size_t(kpos_hi) * 256) : nullptr;
+        #pragma unroll
+        for (unsigned b = 0; b < 8; ++b) {
+            const unsigned d0 = b * 32u + tig * 8u;
+            uint4 r_lo = live_lo ? *reinterpret_cast<const uint4*>(vptr_lo + d0) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 r_hi = live_hi ? *reinterpret_cast<const uint4*>(vptr_hi + d0) : make_uint4(0u, 0u, 0u, 0u);
+            __half v_lo[8], v_hi[8];
+            memcpy(v_lo, &r_lo, 16);
+            memcpy(v_hi, &r_hi, 16);
+            #pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                tile[tig * 8u + i][gid     ] = v_lo[i];
+                tile[tig * 8u + i][gid + 8u] = v_hi[i];
+            }
+            __syncwarp();
+            uint32_t vb0[4], vb1[4];
+            nemo_cuda_ldsm4(vb0, &tile[vb_row][vb_col_off]);
+            nemo_cuda_ldsm4(vb1, &tile[16u + vb_row][vb_col_off]);
+            nemo_cuda_hmma(o[4u * b + 0u], prob_a, vb0[0], vb0[1]);
+            nemo_cuda_hmma(o[4u * b + 1u], prob_a, vb0[2], vb0[3]);
+            nemo_cuda_hmma(o[4u * b + 2u], prob_a, vb1[0], vb1[1]);
+            nemo_cuda_hmma(o[4u * b + 3u], prob_a, vb1[2], vb1[3]);
+            __syncwarp();
+        }
+    }
+
+    if (tig == 0u) {
+        sm[wave][gid     ] = max0; sl[wave][gid     ] = l0;
+        sm[wave][gid + 8u] = max1; sl[wave][gid + 8u] = l1;
+    }
+    __syncthreads();
+
+    if (tid < 16u) {
+        float m_all = -INFINITY;
+        #pragma unroll
+        for (unsigned w = 0; w < W; ++w) m_all = fmaxf(m_all, sm[w][tid]);
+        float l_all = 0.0f;
+        if (m_all != -INFINITY) {
+            #pragma unroll
+            for (unsigned w = 0; w < W; ++w) {
+                if (sl[w][tid] > 0.0f) l_all += sl[w][tid] * exp2f(sm[w][tid] - m_all);
+            }
+        }
+        s_m_all[tid] = m_all;
+        s_inv_l[tid] = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    }
+    __syncthreads();
+
+    const float w_scale0 = (l0 > 0.0f && s_m_all[gid] != -INFINITY)
+        ? (exp2f(max0 - s_m_all[gid]) * s_inv_l[gid]) : 0.0f;
+    const float w_scale1 = (l1 > 0.0f && s_m_all[gid + 8u] != -INFINITY)
+        ? (exp2f(max1 - s_m_all[gid + 8u]) * s_inv_l[gid + 8u]) : 0.0f;
+    float* merge_o = reinterpret_cast<float*>(shared_q_merge);
+    for (unsigned b = 0; b < 8; ++b) {
+        float* dst0 = merge_o + (wave * 16u + gid) * 32u;
+        float* dst1 = merge_o + (wave * 16u + gid + 8u) * 32u;
+        #pragma unroll
+        for (unsigned q = 0; q < 4; ++q) {
+            dst0[8u * q + 2u * tig + 0u] = o[4u * b + q][0] * w_scale0;
+            dst0[8u * q + 2u * tig + 1u] = o[4u * b + q][1] * w_scale0;
+            dst1[8u * q + 2u * tig + 0u] = o[4u * b + q][2] * w_scale1;
+            dst1[8u * q + 2u * tig + 1u] = o[4u * b + q][3] * w_scale1;
+        }
+        __syncthreads();
+        for (unsigned idx = tid; idx < heads * 32u; idx += 128u) {
+            const unsigned h = idx >> 5;
+            const unsigned d32 = idx & 31u;
+            const float v = (merge_o[(0 * 16 + h) * 32 + d32] + merge_o[(1 * 16 + h) * 32 + d32])
+                          + (merge_o[(2 * 16 + h) * 32 + d32] + merge_o[(3 * 16 + h) * 32 + d32]);
+            out[(row * heads + h) * 256 + b * 32 + d32] = v;
+        }
+        if (b < 7) __syncthreads();
+    }
+#else
+    (void)q; (void)k_cache; (void)v_cache; (void)positions; (void)selected;
+    (void)top_k; (void)heads; (void)scale; (void)out;
+    __trap();
 #endif
 }
 #endif
@@ -3788,6 +4497,377 @@ __global__ void __launch_bounds__(512) nemo_moe_grouped_down_wmma_rdna4_kernel(
     (void)route_tokens; (void)route_slots; (void)route_weights; (void)product; (void)out; (void)out_stride;
 #endif
 }
+#else
+// Branchless CUDA MXFP4 E2M1 -> 2 packed __half2 (uint32_t) decoder (matches RDNA4 bit-for-bit).
+__device__ __forceinline__ void nemo_cuda_mxfp4_decode4_fp16(
+    uint32_t nibbles, uint32_t exp_byte, uint32_t& pair0, uint32_t& pair1) {
+#if __CUDA_ARCH__ >= 530
+    const uint32_t s = nemo_fp4_signed(nibbles) ^ 0x80808080u;
+    const uint32_t h16 = (exp_byte >= 114u)
+        ? ((exp_byte <= 142u) ? ((exp_byte - 113u) << 10) : 0x7BFFu)
+        : ((exp_byte >= 104u) ? (1u << (exp_byte - 104u)) : 0u);
+    const uint32_t scale_u = h16 | (h16 << 16);
+    constexpr uint32_t bias_u = 0xE480E480u; // -1152.0f16
+    __half2 scale_h, bias_h, raw0, raw1;
+    memcpy(&scale_h, &scale_u, 4);
+    memcpy(&bias_h, &bias_u, 4);
+    const uint32_t bp0 = __byte_perm(s, 0x64646464u, 0x4140u);
+    const uint32_t bp1 = __byte_perm(s, 0x64646464u, 0x4342u);
+    memcpy(&raw0, &bp0, 4);
+    memcpy(&raw1, &bp1, 4);
+    const __half2 out0 = __hmul2(__hadd2(raw0, bias_h), scale_h);
+    const __half2 out1 = __hmul2(__hadd2(raw1, bias_h), scale_h);
+    memcpy(&pair0, &out0, 4);
+    memcpy(&pair1, &out1, 4);
+#else
+    (void)nibbles; (void)exp_byte; pair0 = 0u; pair1 = 0u;
+#endif
+}
+
+// Extract the 4 MXFP4 code bytes needed by `tig` (bytes [2*tig, 2*tig+1, 2*tig+8, 2*tig+9])
+// from warp lane `src_lane` holding `q[0..3]` and `exp_b`.
+__device__ __forceinline__ void nemo_cuda_mxfp4_shfl_row(
+    uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3, uint32_t exp_b,
+    unsigned src_lane, unsigned tig, uint32_t& raw_out, uint32_t& exp_out) {
+    const uint32_t w0 = __shfl_sync(0xFFFFFFFFu, q0, src_lane);
+    const uint32_t w1 = __shfl_sync(0xFFFFFFFFu, q1, src_lane);
+    const uint32_t w2 = __shfl_sync(0xFFFFFFFFu, q2, src_lane);
+    const uint32_t w3 = __shfl_sync(0xFFFFFFFFu, q3, src_lane);
+    exp_out = __shfl_sync(0xFFFFFFFFu, exp_b, src_lane);
+    const uint32_t ab = (tig & 2u) ? w1 : w0;
+    const uint32_t cd = (tig & 2u) ? w3 : w2;
+    raw_out = (tig & 1u)
+        ? ((ab >> 16) | (cd & 0xFFFF0000u))
+        : ((ab & 0xFFFFu) | (cd << 16));
+}
+
+// CUDA sm_80+ FP16 Tensor Core grouped prefill Stage 1 (MXFP4 kind 39):
+// Grid = (ceil(ffn_rows / 128), tiles_or_experts), Block = 256 (8 warps x 16 rows = 128 rows/block).
+// 9.5 KiB smem (`sx[64][72]`), zero weight smem (register shuffle + branchless FP16 decode), parallel M-tiles.
+template<bool OUT_FP16>
+__global__ void __launch_bounds__(256) nemo_moe_grouped_up_mma_cuda_kernel(
+    const uint64_t* __restrict__ bases, const uint32_t* __restrict__ firsts, const uint32_t* __restrict__ counts,
+    const uint32_t* __restrict__ tile_meta, const uint32_t* __restrict__ total_tiles,
+    uint64_t up_offset, size_t up_row_bytes,
+    size_t hidden, size_t ffn, size_t ffn_first, size_t ffn_rows,
+    const int32_t* __restrict__ route_tokens, const float* __restrict__ input, size_t input_stride,
+    float clamp, void* __restrict__ product) {
+#if __CUDA_ARCH__ >= 800
+    SD_KERNEL_ACQUIRE;
+    size_t e = blockIdx.y;
+    uint32_t off_begin = 0u, off_end = 0u;
+    if (tile_meta && total_tiles) {
+        const uint32_t tid_blk = blockIdx.y;
+        if (tid_blk >= total_tiles[0]) return;
+        e = tile_meta[tid_blk * 2u + 0u];
+        off_begin = tile_meta[tid_blk * 2u + 1u];
+        off_end = min(counts[e], off_begin + 64u);
+    } else {
+        off_end = counts[e];
+    }
+    const uint64_t base = bases[e];
+    const uint32_t first = firsts[e];
+    if (!base || off_begin >= off_end) return;
+
+    const unsigned tid = threadIdx.x;
+    const unsigned wave = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const unsigned half = lane >> 4;
+    const unsigned n = lane & 15u;
+    const unsigned gid = lane >> 2;
+    const unsigned tig = lane & 3u;
+    const size_t warp_row0 = size_t(blockIdx.x) * 128 + size_t(wave) * 16;
+    const size_t local_row = warp_row0 + n;
+    const uint8_t* row_ptr = (local_row < ffn_rows)
+        ? (reinterpret_cast<const uint8_t*>(base) + up_offset + local_row * up_row_bytes)
+        : nullptr;
+
+    constexpr unsigned TM = 64;
+    constexpr unsigned BK = 64;
+    constexpr unsigned LDS_K = 72;
+    __shared__ __align__(16) __half sx[TM][LDS_K]; // 9,216 B
+    __shared__ int32_t s_tok[TM];
+
+    const size_t k_steps = hidden / BK;
+    const unsigned a_row = lane & 15u, a_col_off = (lane >> 4) * 8u;
+    for (uint32_t offset = off_begin; offset < off_end; offset += TM) {
+        const unsigned tile = min(TM, off_end - offset);
+        const unsigned n_mt = (tile + 15u) >> 4;
+        const unsigned padded_rows = n_mt * 16u;
+        if (tid < tile) s_tok[tid] = route_tokens[first + offset + tid];
+        __syncthreads();
+
+        float acc_lo[4][4] = {}, acc_hi[4][4] = {};
+        for (size_t ks = 0; ks < k_steps; ++ks) {
+            const size_t k_base = ks * BK;
+            uint32_t exp_byte = 0u, q[4] = {};
+            const uint8_t* blk = row_ptr ? (row_ptr + (2 * ks + half) * 17) : nullptr;
+            if (blk) {
+                exp_byte = blk[0];
+                nemo_mxfp4_load_words(blk + 1, q);
+            }
+            const unsigned total_q = padded_rows * 16u;
+            for (unsigned i = tid; i < total_q; i += 256u) {
+                const unsigned m = i >> 4;
+                const unsigned c4 = i & 15u;
+                if (m < tile) {
+                    const float4 x = *reinterpret_cast<const float4*>(input + size_t(s_tok[m]) * input_stride + k_base + c4 * 4);
+                    const __half2 h01 = floats_to_half2_rn_sat(x.x, x.y);
+                    const __half2 h23 = floats_to_half2_rn_sat(x.z, x.w);
+                    uint2 packed;
+                    memcpy(&packed.x, &h01, 4);
+                    memcpy(&packed.y, &h23, 4);
+                    *reinterpret_cast<uint2*>(&sx[m][c4 * 4]) = packed;
+                } else {
+                    *reinterpret_cast<uint2*>(&sx[m][c4 * 4]) = make_uint2(0u, 0u);
+                }
+            }
+            __syncthreads();
+
+            #pragma unroll
+            for (unsigned sub = 0; sub < 2; ++sub) {
+                uint32_t raw_lo, exp_lo, raw_hi, exp_hi;
+                nemo_cuda_mxfp4_shfl_row(q[0], q[1], q[2], q[3], exp_byte, sub * 16u + gid, tig, raw_lo, exp_lo);
+                nemo_cuda_mxfp4_shfl_row(q[0], q[1], q[2], q[3], exp_byte, sub * 16u + 8u + gid, tig, raw_hi, exp_hi);
+                #pragma unroll
+                for (unsigned p = 0; p < 2; ++p) {
+                    const unsigned k_off = sub * 32u + p * 16u;
+                    const uint32_t nib_lo = (p == 0u) ? (raw_lo & 0x0F0F0F0Fu) : ((raw_lo >> 4) & 0x0F0F0F0Fu);
+                    const uint32_t nib_hi = (p == 0u) ? (raw_hi & 0x0F0F0F0Fu) : ((raw_hi >> 4) & 0x0F0F0F0Fu);
+                    uint32_t b_lo0, b_lo1, b_hi0, b_hi1;
+                    nemo_cuda_mxfp4_decode4_fp16(nib_lo, exp_lo, b_lo0, b_lo1);
+                    nemo_cuda_mxfp4_decode4_fp16(nib_hi, exp_hi, b_hi0, b_hi1);
+                    uint32_t a0[4];
+                    nemo_cuda_ldsm4(a0, &sx[a_row][k_off + a_col_off]);
+                    nemo_cuda_hmma(acc_lo[0], a0, b_lo0, b_lo1);
+                    nemo_cuda_hmma(acc_hi[0], a0, b_hi0, b_hi1);
+                    if (n_mt > 1u) {
+                        uint32_t a1[4];
+                        nemo_cuda_ldsm4(a1, &sx[16u + a_row][k_off + a_col_off]);
+                        nemo_cuda_hmma(acc_lo[1], a1, b_lo0, b_lo1);
+                        nemo_cuda_hmma(acc_hi[1], a1, b_hi0, b_hi1);
+                    }
+                    if (n_mt > 2u) {
+                        uint32_t a2[4];
+                        nemo_cuda_ldsm4(a2, &sx[32u + a_row][k_off + a_col_off]);
+                        nemo_cuda_hmma(acc_lo[2], a2, b_lo0, b_lo1);
+                        nemo_cuda_hmma(acc_hi[2], a2, b_hi0, b_hi1);
+                    }
+                    if (n_mt > 3u) {
+                        uint32_t a3[4];
+                        nemo_cuda_ldsm4(a3, &sx[48u + a_row][k_off + a_col_off]);
+                        nemo_cuda_hmma(acc_lo[3], a3, b_lo0, b_lo1);
+                        nemo_cuda_hmma(acc_hi[3], a3, b_hi0, b_hi1);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        auto store_val = [&](unsigned m, size_t col, float raw) {
+            if (m < tile && col < ffn_rows) {
+                const float v = nemo_clamped_relu2_val(raw, clamp);
+                const size_t dst_idx = size_t(first + offset + m) * ffn + ffn_first + col;
+                if (OUT_FP16) static_cast<__half*>(product)[dst_idx] = float_to_half_rn_sat(v);
+                else static_cast<float*>(product)[dst_idx] = v;
+            }
+        };
+        const size_t c_lo0 = warp_row0 + 2u * tig;
+        const size_t c_lo1 = c_lo0 + 1u;
+        const size_t c_hi0 = warp_row0 + 8u + 2u * tig;
+        const size_t c_hi1 = c_hi0 + 1u;
+        #pragma unroll
+        for (unsigned mt = 0; mt < 4; ++mt) {
+            if (mt >= n_mt) break;
+            const unsigned m0 = mt * 16u + gid;
+            const unsigned m1 = m0 + 8u;
+            store_val(m0, c_lo0, acc_lo[mt][0]);
+            store_val(m0, c_lo1, acc_lo[mt][1]);
+            store_val(m1, c_lo0, acc_lo[mt][2]);
+            store_val(m1, c_lo1, acc_lo[mt][3]);
+            store_val(m0, c_hi0, acc_hi[mt][0]);
+            store_val(m0, c_hi1, acc_hi[mt][1]);
+            store_val(m1, c_hi0, acc_hi[mt][2]);
+            store_val(m1, c_hi1, acc_hi[mt][3]);
+        }
+        if (offset + TM < off_end) __syncthreads();
+    }
+#else
+    (void)bases; (void)firsts; (void)counts; (void)tile_meta; (void)total_tiles;
+    (void)up_offset; (void)up_row_bytes; (void)hidden; (void)ffn; (void)ffn_first; (void)ffn_rows;
+    (void)route_tokens; (void)input; (void)input_stride; (void)clamp; (void)product;
+    __trap();
+#endif
+}
+
+// CUDA sm_80+ FP16 Tensor Core grouped prefill Stage 2 (MXFP4 kind 39):
+// Grid = (ceil(hidden_rows / 128), tiles_or_experts), Block = 256 (8 warps x 16 rows = 128 rows/block).
+template<bool IN_FP16, bool DET_OUT>
+__global__ void __launch_bounds__(256) nemo_moe_grouped_down_mma_cuda_kernel(
+    const uint64_t* __restrict__ bases, const uint32_t* __restrict__ firsts, const uint32_t* __restrict__ counts,
+    const uint32_t* __restrict__ tile_meta, const uint32_t* __restrict__ total_tiles,
+    uint64_t down_offset, size_t down_row_bytes,
+    size_t hidden_first, size_t hidden_rows, size_t ffn,
+    const int32_t* __restrict__ route_tokens, const uint32_t* __restrict__ route_slots,
+    const float* __restrict__ route_weights,
+    const void* __restrict__ product, float* __restrict__ out, size_t out_stride) {
+#if __CUDA_ARCH__ >= 800
+    SD_KERNEL_ACQUIRE;
+    size_t e = blockIdx.y;
+    uint32_t off_begin = 0u, off_end = 0u;
+    if (tile_meta && total_tiles) {
+        const uint32_t tid_blk = blockIdx.y;
+        if (tid_blk >= total_tiles[0]) return;
+        e = tile_meta[tid_blk * 2u + 0u];
+        off_begin = tile_meta[tid_blk * 2u + 1u];
+        off_end = min(counts[e], off_begin + 64u);
+    } else {
+        off_end = counts[e];
+    }
+    const uint64_t base = bases[e];
+    const uint32_t first = firsts[e];
+    if (!base || off_begin >= off_end) return;
+
+    const unsigned tid = threadIdx.x;
+    const unsigned wave = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const unsigned half = lane >> 4;
+    const unsigned n = lane & 15u;
+    const unsigned gid = lane >> 2;
+    const unsigned tig = lane & 3u;
+    const size_t warp_row0 = size_t(blockIdx.x) * 128 + size_t(wave) * 16;
+    const size_t local_row = warp_row0 + n;
+    const uint8_t* row_ptr = (local_row < hidden_rows)
+        ? (reinterpret_cast<const uint8_t*>(base) + down_offset + local_row * down_row_bytes)
+        : nullptr;
+
+    constexpr unsigned TM = 64;
+    constexpr unsigned BK = 64;
+    constexpr unsigned LDS_K = 72;
+    __shared__ __align__(16) __half sp[TM][LDS_K]; // 9,216 B
+    __shared__ uint32_t s_dst[TM];
+    __shared__ float s_w[TM];
+
+    const size_t k_steps = ffn / BK;
+    const unsigned a_row = lane & 15u, a_col_off = (lane >> 4) * 8u;
+    for (uint32_t offset = off_begin; offset < off_end; offset += TM) {
+        const unsigned tile = min(TM, off_end - offset);
+        const unsigned n_mt = (tile + 15u) >> 4;
+        const unsigned padded_rows = n_mt * 16u;
+        if (tid < tile) {
+            s_dst[tid] = DET_OUT ? route_slots[first + offset + tid] : uint32_t(route_tokens[first + offset + tid]);
+            s_w[tid] = route_weights ? route_weights[first + offset + tid] : 1.0f;
+        }
+        __syncthreads();
+
+        float acc_lo[4][4] = {}, acc_hi[4][4] = {};
+        for (size_t ks = 0; ks < k_steps; ++ks) {
+            const size_t k_base = ks * BK;
+            uint32_t exp_byte = 0u, q[4] = {};
+            const uint8_t* blk = row_ptr ? (row_ptr + (2 * ks + half) * 17) : nullptr;
+            if (blk) {
+                exp_byte = blk[0];
+                nemo_mxfp4_load_words(blk + 1, q);
+            }
+            const unsigned total_q = padded_rows * 16u;
+            for (unsigned i = tid; i < total_q; i += 256u) {
+                const unsigned m = i >> 4;
+                const unsigned c4 = i & 15u;
+                if (m < tile) {
+                    const size_t src_off = size_t(first + offset + m) * ffn + k_base + c4 * 4;
+                    if (IN_FP16) {
+                        *reinterpret_cast<uint2*>(&sp[m][c4 * 4]) =
+                            *reinterpret_cast<const uint2*>(static_cast<const __half*>(product) + src_off);
+                    } else {
+                        const float4 x = *reinterpret_cast<const float4*>(static_cast<const float*>(product) + src_off);
+                        const __half2 h01 = floats_to_half2_rn_sat(x.x, x.y);
+                        const __half2 h23 = floats_to_half2_rn_sat(x.z, x.w);
+                        uint2 packed;
+                        memcpy(&packed.x, &h01, 4);
+                        memcpy(&packed.y, &h23, 4);
+                        *reinterpret_cast<uint2*>(&sp[m][c4 * 4]) = packed;
+                    }
+                } else {
+                    *reinterpret_cast<uint2*>(&sp[m][c4 * 4]) = make_uint2(0u, 0u);
+                }
+            }
+            __syncthreads();
+
+            #pragma unroll
+            for (unsigned sub = 0; sub < 2; ++sub) {
+                uint32_t raw_lo, exp_lo, raw_hi, exp_hi;
+                nemo_cuda_mxfp4_shfl_row(q[0], q[1], q[2], q[3], exp_byte, sub * 16u + gid, tig, raw_lo, exp_lo);
+                nemo_cuda_mxfp4_shfl_row(q[0], q[1], q[2], q[3], exp_byte, sub * 16u + 8u + gid, tig, raw_hi, exp_hi);
+                #pragma unroll
+                for (unsigned p = 0; p < 2; ++p) {
+                    const unsigned k_off = sub * 32u + p * 16u;
+                    const uint32_t nib_lo = (p == 0u) ? (raw_lo & 0x0F0F0F0Fu) : ((raw_lo >> 4) & 0x0F0F0F0Fu);
+                    const uint32_t nib_hi = (p == 0u) ? (raw_hi & 0x0F0F0F0Fu) : ((raw_hi >> 4) & 0x0F0F0F0Fu);
+                    uint32_t b_lo0, b_lo1, b_hi0, b_hi1;
+                    nemo_cuda_mxfp4_decode4_fp16(nib_lo, exp_lo, b_lo0, b_lo1);
+                    nemo_cuda_mxfp4_decode4_fp16(nib_hi, exp_hi, b_hi0, b_hi1);
+                    uint32_t a0[4];
+                    nemo_cuda_ldsm4(a0, &sp[a_row][k_off + a_col_off]);
+                    nemo_cuda_hmma(acc_lo[0], a0, b_lo0, b_lo1);
+                    nemo_cuda_hmma(acc_hi[0], a0, b_hi0, b_hi1);
+                    if (n_mt > 1u) {
+                        uint32_t a1[4];
+                        nemo_cuda_ldsm4(a1, &sp[16u + a_row][k_off + a_col_off]);
+                        nemo_cuda_hmma(acc_lo[1], a1, b_lo0, b_lo1);
+                        nemo_cuda_hmma(acc_hi[1], a1, b_hi0, b_hi1);
+                    }
+                    if (n_mt > 2u) {
+                        uint32_t a2[4];
+                        nemo_cuda_ldsm4(a2, &sp[32u + a_row][k_off + a_col_off]);
+                        nemo_cuda_hmma(acc_lo[2], a2, b_lo0, b_lo1);
+                        nemo_cuda_hmma(acc_hi[2], a2, b_hi0, b_hi1);
+                    }
+                    if (n_mt > 3u) {
+                        uint32_t a3[4];
+                        nemo_cuda_ldsm4(a3, &sp[48u + a_row][k_off + a_col_off]);
+                        nemo_cuda_hmma(acc_lo[3], a3, b_lo0, b_lo1);
+                        nemo_cuda_hmma(acc_hi[3], a3, b_hi0, b_hi1);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        auto emit_val = [&](unsigned m, size_t col, float raw) {
+            if (m < tile && col < hidden_rows) {
+                const float val = raw * s_w[m];
+                float* dst = out + size_t(s_dst[m]) * out_stride + hidden_first + col;
+                if (DET_OUT) *dst = val;
+                else atomicAdd(dst, val);
+            }
+        };
+        const size_t c_lo0 = warp_row0 + 2u * tig;
+        const size_t c_lo1 = c_lo0 + 1u;
+        const size_t c_hi0 = warp_row0 + 8u + 2u * tig;
+        const size_t c_hi1 = c_hi0 + 1u;
+        #pragma unroll
+        for (unsigned mt = 0; mt < 4; ++mt) {
+            if (mt >= n_mt) break;
+            const unsigned m0 = mt * 16u + gid;
+            const unsigned m1 = m0 + 8u;
+            emit_val(m0, c_lo0, acc_lo[mt][0]);
+            emit_val(m0, c_lo1, acc_lo[mt][1]);
+            emit_val(m1, c_lo0, acc_lo[mt][2]);
+            emit_val(m1, c_lo1, acc_lo[mt][3]);
+            emit_val(m0, c_hi0, acc_hi[mt][0]);
+            emit_val(m0, c_hi1, acc_hi[mt][1]);
+            emit_val(m1, c_hi0, acc_hi[mt][2]);
+            emit_val(m1, c_hi1, acc_hi[mt][3]);
+        }
+        if (offset + TM < off_end) __syncthreads();
+    }
+#else
+    (void)bases; (void)firsts; (void)counts; (void)tile_meta; (void)total_tiles;
+    (void)down_offset; (void)down_row_bytes; (void)hidden_first; (void)hidden_rows; (void)ffn;
+    (void)route_tokens; (void)route_slots; (void)route_weights; (void)product; (void)out; (void)out_stride;
+    __trap();
+#endif
+}
 #endif
 
 __global__ void __launch_bounds__(256) nemo_p2p_copy_u4_kernel(
@@ -4050,6 +5130,14 @@ int sd_op_nemo_gdp(void* handle, float* qkv, float* conv_history, const float* c
             nemo_gdp_chunk_scan_wmma_rdna4_kernel<<<scan_grid, 256, 0, d.stream>>>(
                 scratch, state, size_t(heads), size_t(steps), raw_out);
         } else
+#else
+        if (nemo_cuda_mma_enabled(d)) {
+            nemo_gdp_chunk_prep_mma_cuda_kernel<<<prep_grid, 256, 0, d.stream>>>(
+                qkv, alpha, beta, dt_bias, ssm_a, size_t(heads), size_t(steps), decay_min, l2_eps, scratch);
+            check(hipGetLastError());
+            nemo_gdp_chunk_scan_mma_cuda_kernel<<<scan_grid, 256, 0, d.stream>>>(
+                scratch, state, size_t(heads), size_t(steps), raw_out);
+        } else
 #endif
         {
             nemo_gdp_chunk_prep_kernel<<<prep_grid, 256, 0, d.stream>>>(
@@ -4168,6 +5256,17 @@ int sd_op_nemo_mqa_attention(void* handle, const float* q, const void* k_cache, 
 #if defined(__HIPCC__)
         if (d.rdna4 && d.half_gemm && !scratch && rows > 1 && heads <= 16 && dim == 256) {
             nemo_mqa_prefill_wmma_rdna4_kernel<<<checked_dim(rows, INT32_MAX), 128, 0, d.stream>>>(
+                q, static_cast<const __half*>(k_cache), static_cast<const __half*>(v_cache),
+                positions, selected, size_t(top_k), size_t(heads), scale, out);
+            check(hipGetLastError());
+            return 0;
+        }
+#else
+        if (nemo_cuda_mma_enabled(d) && d.half_gemm && !scratch && rows > 1 && heads <= 16 && dim == 256
+            && (reinterpret_cast<uintptr_t>(q) % 16 == 0)
+            && (reinterpret_cast<uintptr_t>(k_cache) % 16 == 0)
+            && (reinterpret_cast<uintptr_t>(v_cache) % 16 == 0)) {
+            nemo_mqa_prefill_mma_cuda_kernel<<<checked_dim(rows, INT32_MAX), 128, 0, d.stream>>>(
                 q, static_cast<const __half*>(k_cache), static_cast<const __half*>(v_cache),
                 positions, selected, size_t(top_k), size_t(heads), scale, out);
             check(hipGetLastError());
@@ -4435,6 +5534,12 @@ int sd_op_nemo_experts_grouped(void* handle, const uint64_t* bases, const uint32
         const bool use_wmma_down = d.rdna4 && d.half_gemm && kinds[1] == 39 && (ffn % 64 == 0)
             && (reinterpret_cast<uintptr_t>(product) % 16 == 0);
         const bool fp16_prod = (stages == 3) && use_wmma_up && use_wmma_down && ffn_first == 0 && ffn_rows == ffn;
+#else
+        const bool use_wmma_up = nemo_cuda_mma_enabled(d) && d.half_gemm && kinds[0] == 39 && (hidden % 64 == 0)
+            && (in_stride % 4 == 0) && (reinterpret_cast<uintptr_t>(input) % 16 == 0);
+        const bool use_wmma_down = nemo_cuda_mma_enabled(d) && d.half_gemm && kinds[1] == 39 && (ffn % 64 == 0)
+            && (reinterpret_cast<uintptr_t>(product) % 16 == 0);
+        const bool fp16_prod = (stages == 3) && use_wmma_up && use_wmma_down && ffn_first == 0 && ffn_rows == ffn;
 #endif
 
         if (stages & 1) {
@@ -4449,6 +5554,21 @@ int sd_op_nemo_experts_grouped(void* handle, const uint64_t* bases, const uint32
                         route_tokens, input, size_t(in_stride), clamp, product);
                 } else {
                     nemo_moe_grouped_up_wmma_rdna4_kernel<false><<<grid, 512, 0, d.stream>>>(
+                        d_bases, d_firsts, d_counts, nullptr, nullptr, offsets[0], up_rb,
+                        size_t(hidden), size_t(ffn), size_t(ffn_first), size_t(ffn_rows),
+                        route_tokens, input, size_t(in_stride), clamp, product);
+                }
+            } else
+#else
+            if (use_wmma_up) {
+                const dim3 grid(checked_dim((ffn_rows + 127) / 128, INT32_MAX), checked_dim(num_experts));
+                if (fp16_prod) {
+                    nemo_moe_grouped_up_mma_cuda_kernel<true><<<grid, 256, 0, d.stream>>>(
+                        d_bases, d_firsts, d_counts, nullptr, nullptr, offsets[0], up_rb,
+                        size_t(hidden), size_t(ffn), size_t(ffn_first), size_t(ffn_rows),
+                        route_tokens, input, size_t(in_stride), clamp, product);
+                } else {
+                    nemo_moe_grouped_up_mma_cuda_kernel<false><<<grid, 256, 0, d.stream>>>(
                         d_bases, d_firsts, d_counts, nullptr, nullptr, offsets[0], up_rb,
                         size_t(hidden), size_t(ffn), size_t(ffn_first), size_t(ffn_rows),
                         route_tokens, input, size_t(in_stride), clamp, product);
@@ -4488,6 +5608,21 @@ int sd_op_nemo_experts_grouped(void* handle, const uint64_t* bases, const uint32
                         route_tokens, nullptr, route_weights, product, out, size_t(o_stride));
                 } else {
                     nemo_moe_grouped_down_wmma_rdna4_kernel<false, false><<<grid, 512, 0, d.stream>>>(
+                        d_bases, d_firsts, d_counts, nullptr, nullptr, offsets[1], down_rb,
+                        size_t(hidden_first), size_t(hidden_rows), size_t(ffn),
+                        route_tokens, nullptr, route_weights, product, out, size_t(o_stride));
+                }
+            } else
+#else
+            if (use_wmma_down) {
+                const dim3 grid(checked_dim((hidden_rows + 127) / 128, INT32_MAX), checked_dim(num_experts));
+                if (fp16_prod) {
+                    nemo_moe_grouped_down_mma_cuda_kernel<true, false><<<grid, 256, 0, d.stream>>>(
+                        d_bases, d_firsts, d_counts, nullptr, nullptr, offsets[1], down_rb,
+                        size_t(hidden_first), size_t(hidden_rows), size_t(ffn),
+                        route_tokens, nullptr, route_weights, product, out, size_t(o_stride));
+                } else {
+                    nemo_moe_grouped_down_mma_cuda_kernel<false, false><<<grid, 256, 0, d.stream>>>(
                         d_bases, d_firsts, d_counts, nullptr, nullptr, offsets[1], down_rb,
                         size_t(hidden_first), size_t(hidden_rows), size_t(ffn),
                         route_tokens, nullptr, route_weights, product, out, size_t(o_stride));
@@ -4615,6 +5750,45 @@ int sd_op_nemo_experts_grouped_device(void* handle, const uint64_t* expert_table
             } else {
                 check(hipMemsetAsync(out, 0, checked_floats({rows, o_stride}), d.stream));
                 nemo_moe_grouped_down_wmma_rdna4_kernel<true, false><<<dn_grid, 512, 0, d.stream>>>(
+                    expert_table, d_firsts, d_counts, d_tile_meta, d_total_tiles, offsets[1], down_rb,
+                    0, size_t(hidden), size_t(ffn),
+                    g_toks, nullptr, g_weights, product, out, size_t(o_stride));
+            }
+            check(hipGetLastError());
+            (void)slot_bytes;
+            return 0;
+        }
+#else
+        const bool use_wmma_up = nemo_cuda_mma_enabled(d) && d.half_gemm && kinds[0] == 39 && (hidden % 64 == 0)
+            && (in_stride % 4 == 0) && (reinterpret_cast<uintptr_t>(input) % 16 == 0);
+        const bool use_wmma_down = nemo_cuda_mma_enabled(d) && d.half_gemm && kinds[1] == 39 && (ffn % 64 == 0)
+            && (reinterpret_cast<uintptr_t>(product) % 16 == 0);
+        if (use_wmma_up && use_wmma_down) {
+            const size_t prod_bytes = checked_product({uint64_t(total_routes), ffn, sizeof(float)});
+            const size_t half_bytes = (checked_product({uint64_t(total_routes), ffn, uint64_t(2)}) + 255u) & ~size_t(255u);
+            const size_t route_out_bytes = checked_product({uint64_t(total_routes), hidden, sizeof(float)});
+            const bool det_reduce = (half_bytes + route_out_bytes <= prod_bytes);
+            const size_t grid_y = use_tile_queue ? max_tiles : size_t(num_experts);
+
+            const dim3 up_grid(checked_dim((ffn + 127) / 128, INT32_MAX), checked_dim(grid_y));
+            nemo_moe_grouped_up_mma_cuda_kernel<true><<<up_grid, 256, 0, d.stream>>>(
+                expert_table, d_firsts, d_counts, d_tile_meta, d_total_tiles, offsets[0], up_rb,
+                size_t(hidden), size_t(ffn), 0, size_t(ffn),
+                g_toks, input, size_t(in_stride), clamp, product);
+
+            const dim3 dn_grid(checked_dim((hidden + 127) / 128, INT32_MAX), checked_dim(grid_y));
+            if (det_reduce) {
+                float* route_out = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(product) + half_bytes);
+                nemo_moe_grouped_down_mma_cuda_kernel<true, true><<<dn_grid, 256, 0, d.stream>>>(
+                    expert_table, d_firsts, d_counts, d_tile_meta, d_total_tiles, offsets[1], down_rb,
+                    0, size_t(hidden), size_t(ffn),
+                    g_toks, g_slots, g_weights, product, route_out, size_t(hidden));
+                const dim3 red_grid(checked_blocks(size_t(hidden)), checked_dim(rows));
+                nemo_moe_reduce_routes_kernel<<<red_grid, 256, 0, d.stream>>>(
+                    route_out, size_t(rows), size_t(top_k), size_t(hidden), out, size_t(o_stride));
+            } else {
+                check(hipMemsetAsync(out, 0, checked_floats({rows, o_stride}), d.stream));
+                nemo_moe_grouped_down_mma_cuda_kernel<true, false><<<dn_grid, 256, 0, d.stream>>>(
                     expert_table, d_firsts, d_counts, d_tile_meta, d_total_tiles, offsets[1], down_rb,
                     0, size_t(hidden), size_t(ffn),
                     g_toks, nullptr, g_weights, product, out, size_t(o_stride));

@@ -579,6 +579,24 @@ impl DeviceExperts {
             .min().unwrap_or(0)
     }
 
+    /// Per-class [`Self::pass_limit`] assuming any currently reclaimed (`out`) slots belonging to
+    /// `regions` (e.g. prefill `arena`, `expansions`, `scratch` tail) are restored to the store.
+    pub fn pass_limit_with_restored_regions(&self, regions: &[usize]) -> usize {
+        let mut restored = vec![0usize; self.classes.len()];
+        if !regions.is_empty() {
+            for lent in &self.lent {
+                if lent.out && regions.contains(&lent.region) {
+                    let class = self.slots[lent.slot].class;
+                    restored[class] += 1;
+                }
+            }
+        }
+        (0..self.classes.len())
+            .map(|class| (self.active_slots(class) + restored[class]).saturating_sub(self.classes[class].reserve))
+            .min()
+            .unwrap_or(0)
+    }
+
     /// When each of `layer`'s `experts` is in a VRAM slot with no fill pending: their slots'
     /// addresses in that order and the slots' bytes (else None). For a caller that then reads them
     /// without acquiring: it must keep them from eviction (slots for every expert and their

@@ -13,6 +13,11 @@ use crate::ops::{Buffer, Linear};
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// Whether E2 continuous slot batching is enabled (`STRAYDOG_E2_BATCH=0` disables across all engines).
+pub(crate) fn e2_batch_enabled() -> bool {
+    std::env::var("STRAYDOG_E2_BATCH").map_or(true, |v| v.trim() != "0")
+}
+
 type P = *const c_void;
 type M = *mut c_void;
 
@@ -635,6 +640,10 @@ impl<'a> BinReader<'a> {
     pub fn read_len_prefixed(&mut self) -> Result<Vec<u8>> {
         let len = self.read_usize()?;
         Ok(self.read_bytes(len)?.to_vec())
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
     }
 
     pub fn finish(&self) -> Result<()> {

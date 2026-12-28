@@ -778,6 +778,18 @@ int sd_release(void* handle, void* pointer) {
             const auto& dependencies=entry.second.dependencies;
             if (std::find(dependencies.begin(),dependencies.end(),pointer)!=dependencies.end())
                 throw std::runtime_error("cannot release a Straydog decoder dependency");
+            for (const auto& st : entry.second.slot_states) {
+                if (st.states[0]==pointer || st.states[1]==pointer || st.states[2]==pointer || st.snapshot==pointer)
+                    throw std::runtime_error("cannot release a Straydog decoder slot state");
+            }
+        }
+        for (const auto& ps : value.ple_slots) {
+            if (ps.history==pointer || ps.snapshot==pointer)
+                throw std::runtime_error("cannot release a Straydog PLE slot state");
+        }
+        for (const auto& ds : value.dflash2_slots) {
+            if (ds.k_ring==pointer || ds.v_ring==pointer)
+                throw std::runtime_error("cannot release a Straydog DFlash2 slot ring");
         }
         written(value, pointer);
         if (value.kv_prefetching && (pointer == value.kv_stage || pointer == value.kv_stage_owner)) {
@@ -1413,6 +1425,10 @@ int sd_decode_options(void* handle, int flags) {
         auto& value = device(handle);
         if (flags & ~15) throw std::runtime_error("invalid Straydog decode options");
         value.q8_decode = (flags & 1) && value.rdna4;
+#if !defined(__HIPCC__)
+        // CUDA SlotQ8 (__dp4a, sm_61+): dedicated flag so value.q8_decode (and gemv.hpp) stays untouched.
+        value.slot_q8_cuda = (flags & 1) != 0;
+#endif
 #if defined(__HIPCC__)
         value.q8_wide = (flags & 4) && value.rdna4;
 #else

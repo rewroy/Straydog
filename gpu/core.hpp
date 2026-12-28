@@ -165,6 +165,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -480,10 +481,25 @@ struct ExpertSlots {
     std::unique_ptr<ExpertCacheLend> lent;
     uint64_t retained_stats[16]{};
 };
+struct DecoderSlotState {
+    void* states[3]{};        // linear: [conv, recurrent, nullptr]; qsa: [kv, index, scratch]
+    float* snapshot = nullptr; // linear only (slots 1..N allocate snapshot ONLY; projections shared)
+};
+struct PleSlotState {
+    void* history = nullptr;
+    void* snapshot = nullptr;
+};
+struct DFlash2SlotState {
+    __half* k_ring = nullptr;
+    __half* v_ring = nullptr;
+    size_t ring_begin = 0;
+    size_t ring_end = 0;
+};
 struct DecoderLayer {
     std::vector<void*> pointers,dependencies;
     std::vector<int> kinds;
     void* states[3]{};
+    std::vector<DecoderSlotState> slot_states;
     void* moe=nullptr;
     // (a layer part with experts on both GPUs: every routed expert and the whole shared expert, a whole layer's plan over the same banks,
     // for a prompt batch's experts of this device's own rows; sd_decoder_moe_rows)
@@ -837,8 +853,10 @@ struct DFlash2State {
     __half* k_ring = nullptr;
     __half* v_ring = nullptr;
     float* scratch = nullptr;
-    float* draft_hidden = nullptr;   // scratch + hidden (trailing gamma rows of norm(hidden))
-    float* draft_h_proj = nullptr;   // scratch offset holding trailing gamma rows of hidden_proj
+    float* draft_hidden = nullptr;        // scratch + hidden (trailing gamma rows of norm(hidden) for N=1)
+    float* draft_h_proj = nullptr;        // scratch offset holding trailing gamma rows of hidden_proj
+    float* active_draft_hidden = nullptr; // pointer consumed by dflash2_head (draft_hidden for N=1, normed for batch)
+    float* active_draft_h_proj = nullptr; // pointer consumed by dflash2_head (draft_h_proj for N=1, h_proj for batch)
     size_t ring_begin = 0;
     size_t ring_end = 0;
     bool weights_repacked = false;
@@ -864,6 +882,7 @@ struct Device {
     bool half_decode = false;   // a decode or verify pass's index and attention scores through WMMA, FP16 operands (RDNA4: the FP16 prompt pass's)
     bool q8_wide = false;   // a decode row's Q4_K, Q5_K, Q6_K, IQ4_XS and Q8_0 GEMVs on the Q8 kernels, mixed lists with BF16 rows in one launch (RDNA4 and CUDA: Qwen3.8)
     bool q8_decode = false;   // a decode row's Q5_K GEMVs, IQ2 experts' gate/up and down (IQ2_S's down excepted) and Q5_K shared expert on the Q8 kernels (RDNA4)
+    bool slot_q8_cuda = false; // CUDA SlotQ8 experts (__dp4a, sm_61+), isolated from q8_decode/gemv.hpp
     uint64_t* gemm_checks = nullptr;   // optional quality-only cast counters, enabled before graphs
     bool rdna4 = false;
     unsigned compute_units = 0;   // the device's CUs (SMs on CUDA)
@@ -1124,11 +1143,23 @@ struct Device {
     size_t kv_mirror_rows = 0;
     std::unordered_map<void*,KvMirror> kv_mirrors;
     std::unordered_map<std::string,CachedGraph> graphs;
+    // Replaced op-graphs retired out of `sd_graph_end` (cannot sync while a peer GPU stream on the
+    // same thread is still capturing); destroyed on the next completed readback sync or ~Device().
+    std::vector<CachedGraph> retired_graphs;
     std::unordered_map<void*,std::unique_ptr<ResidentMoe>> resident;
     std::unordered_map<size_t,DecoderLayer> decoder;
     // A span's DeltaNet replay list (verify_span.hpp's GdnReplay entries) by (begin, end): its host bytes and its device copy.
     std::map<std::pair<size_t,size_t>,std::pair<std::vector<uint8_t>,void*>> gdn_replays;
     std::map<std::pair<size_t,size_t>,std::pair<std::vector<uint8_t>,void*>> gdn_replays_alt;   // the other window's (sd_set_window)
+    // E2 continuous slot batching state (`qwen4exp`, VRAM-resident slots):
+    size_t active_vram_slot = 0;
+    std::vector<PleSlotState> ple_slots;
+    std::vector<DFlash2SlotState> dflash2_slots;
+    uint64_t batch_pending_mask = 0;
+    std::vector<sd_batch_slot> batch_pending_slots;
+    std::unordered_map<std::string, size_t> batch_graph_seen;
+    std::unordered_set<std::string> batch_graph_registered;
+    std::map<std::tuple<size_t,size_t,size_t,size_t>, std::pair<std::vector<uint8_t>, void*>> gdn_batch_replays;
     // The DFlash2 block-diffusion drafter's state and its target-layer taps (gpu/dflash2.hpp): the drafter's shape and the layers
     // tapped (set by sd_dflash2_enable_tap, from the target model).
     std::unique_ptr<DFlash2State> dflash2;
@@ -1315,6 +1346,11 @@ struct Device {
             cleanup(hipGraphExecDestroy(entry.second.executable));
             cleanup(hipGraphDestroy(entry.second.graph));
         }
+        for (auto& g : retired_graphs) {
+            if (g.executable) cleanup(hipGraphExecDestroy(g.executable));
+            if (g.graph) cleanup(hipGraphDestroy(g.graph));
+        }
+        retired_graphs.clear();
         decoder.clear(); resident.clear();
         for (const auto& chunk : slots.chunks) if (chunk.base) cleanup(hipFree(chunk.base));
         if (slots.scratch) cleanup(hipFree(slots.scratch));
@@ -1854,5 +1890,110 @@ typedef uint2 moe_word2_u __attribute__((aligned(2)));
 typedef moe_word4 moe_word4_u __attribute__((aligned(2)));
 typedef moe_word4 moe_word4_b __attribute__((aligned(1)));   // MXFP4: 17-byte blocks at any byte
 #endif
+// ---- 0-LDS Wave32 butterfly exchange & reduction helpers (promoted from ops.hpp to all TUs) ----
+// Contract: callers MUST invoke these under wave-uniform control flow (all 32 lanes active, matching
+// CUDA __shfl_xor_sync(0xffffffffu, ...)). On RDNA4 (gfx1200/gfx1201), OFFSET 1..15 use 1-cycle
+// VALU DPP row_xmask (0x160 | OFFSET) and OFFSET 16 uses v_permlanex16_b32 — eliminating the
+// ~50-cycle LDS ds_bpermute_b32 round-trip while preserving 0-ULP bitwise parity.
+template<unsigned OFFSET, class T>
+__device__ __forceinline__ T wave_xor_value(T v) {
+    static_assert(sizeof(T) == 4, "wave_xor_value: 32-bit values only");
+    static_assert((OFFSET >= 1 && OFFSET <= 15) || OFFSET == 16, "wave_xor_value: OFFSET must be 1..15 or 16");
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    int bits;
+    std::memcpy(&bits, &v, 4);
+    int out_bits;
+    if constexpr (OFFSET == 16) {
+        out_bits = __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false);
+    } else {
+        out_bits = __builtin_amdgcn_update_dpp(bits, bits, 0x160 | OFFSET, 0xf, 0xf, false);
+    }
+    T out;
+    std::memcpy(&out, &out_bits, 4);
+    return out;
+#else
+    return __shfl_xor(v, int(OFFSET), 32);
+#endif
+}
+template<unsigned OFFSET>
+__device__ __forceinline__ float wave_xor_add(float v) {
+    return v + wave_xor_value<OFFSET>(v);
+}
+template<unsigned OFFSET>
+__device__ __forceinline__ float wave_xor_max(float v) {
+    return fmaxf(v, wave_xor_value<OFFSET>(v));
+}
+template<unsigned WIDTH>
+__device__ __forceinline__ float wave_reduce_add(float v) {
+    static_assert(WIDTH == 1 || WIDTH == 2 || WIDTH == 4 || WIDTH == 8 || WIDTH == 16 || WIDTH == 32,
+                  "wave_reduce_add: WIDTH must be a power of 2 in 1..32");
+    if constexpr (WIDTH >= 32) v = wave_xor_add<16>(v);
+    if constexpr (WIDTH >= 16) v = wave_xor_add<8>(v);
+    if constexpr (WIDTH >= 8) v = wave_xor_add<4>(v);
+    if constexpr (WIDTH >= 4) v = wave_xor_add<2>(v);
+    if constexpr (WIDTH >= 2) v = wave_xor_add<1>(v);
+    return v;
+}
+template<unsigned WIDTH>
+__device__ __forceinline__ float wave_reduce_max(float v) {
+    static_assert(WIDTH == 1 || WIDTH == 2 || WIDTH == 4 || WIDTH == 8 || WIDTH == 16 || WIDTH == 32,
+                  "wave_reduce_max: WIDTH must be a power of 2 in 1..32");
+    if constexpr (WIDTH >= 32) v = wave_xor_max<16>(v);
+    if constexpr (WIDTH >= 16) v = wave_xor_max<8>(v);
+    if constexpr (WIDTH >= 8) v = wave_xor_max<4>(v);
+    if constexpr (WIDTH >= 4) v = wave_xor_max<2>(v);
+    if constexpr (WIDTH >= 2) v = wave_xor_max<1>(v);
+    return v;
+}
+__device__ __forceinline__ float wave_reduce_add_dyn(float v, unsigned lanes) {
+    switch (lanes) {
+        case 32: return wave_reduce_add<32>(v);
+        case 16: return wave_reduce_add<16>(v);
+        case 8:  return wave_reduce_add<8>(v);
+        case 4:  return wave_reduce_add<4>(v);
+        case 2:  return wave_reduce_add<2>(v);
+        case 1:  return v;
+        default:
+            for (unsigned offset = lanes / 2; offset; offset /= 2) v += __shfl_xor(v, int(offset), 32);
+            return v;
+    }
+}
+// Interleaved butterfly sum of N values across all 32 lanes (same reduction tree & 0-ULP result as wave_reduce_add<32>).
+template<int N>
+__device__ __forceinline__ void wave_sums(float (&v)[N]) {
+    #pragma unroll
+    for (int m = 0; m < N; ++m) v[m] = wave_xor_add<16>(v[m]);
+    #pragma unroll
+    for (int m = 0; m < N; ++m) v[m] = wave_xor_add<8>(v[m]);
+    #pragma unroll
+    for (int m = 0; m < N; ++m) v[m] = wave_xor_add<4>(v[m]);
+    #pragma unroll
+    for (int m = 0; m < N; ++m) v[m] = wave_xor_add<2>(v[m]);
+    #pragma unroll
+    for (int m = 0; m < N; ++m) v[m] = wave_xor_add<1>(v[m]);
+}
+template<unsigned OFFSET, int HALF>
+__device__ __forceinline__ void wave_scatter_step(const float (&v)[2 * HALF], float (&kept)[HALF]) {
+    const bool upper = (threadIdx.x & OFFSET) != 0;
+    #pragma unroll
+    for (int i = 0; i < HALF; ++i) {
+        const float keep = upper ? v[HALF + i] : v[i], send = upper ? v[i] : v[HALF + i];
+        kept[i] = keep + wave_xor_value<OFFSET>(send);
+    }
+}
+// Reduce up to 32 independent values across a 32-lane wave, placing sum(v[m]) in lane m using 31 exchanges instead of 5*N.
+template<int N>
+__device__ __forceinline__ float wave_scatter_sums(const float (&v)[N]) {
+    static_assert(N <= 32, "wave_scatter_sums: at most 32 values");
+    float all[32], a[16], b[8], c[4], d[2], e[1];
+    #pragma unroll
+    for (int m = 0; m < 32; ++m) all[m] = m < N ? v[m] : 0.0f;
+    wave_scatter_step<16, 16>(all, a);
+    wave_scatter_step<8, 8>(a, b);
+    wave_scatter_step<4, 4>(b, c);
+    wave_scatter_step<2, 2>(c, d);
+    wave_scatter_step<1, 1>(d, e);
+    return e[0];
+}
 #include "peer_common.hpp"
 } // namespace sdgpu

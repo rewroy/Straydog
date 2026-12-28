@@ -1892,9 +1892,13 @@ layer (§6.2).
   projections 14.6 and 19.3 where they took 31 and 39. A Q8 row's sum does not depend on what
   shares its launch, so a verification pass still equals token-by-token decode, but it is the
   quantized input's sum, not the F32 kernels': KL mean 1.1e-3, p99 1.2e-2 against them (UD-IQ1_S,
-  356 decode steps). DeepSeek-V4.1's dense GEMVs stay on the F32 kernels on CUDA (its Q8 switch,
-  `DS41_Q8`, has no CUDA kernels behind it yet: the dense kernels take its formats, but turning
-  them on there is a change to `sd_decode_options` and a quality run on a DeepSeek bundle).
+  356 decode steps). DeepSeek-V4.1's dense GEMVs stay on the F32 kernels on CUDA (`d.q8_decode`
+  stays HIP-only so `gemv.hpp` is untouched), while `DS41_Q8` (default on) activates CUDA
+  `SlotQ8` experts via the isolated `Device::slot_q8_cuda` flag (`__dp4a`, `sm_61+`, 48 KiB
+  shared-memory cap, natural-alignment loads for `Q8_0` [down], `IQ2_XXS/XS/S`, `IQ3_XXS`,
+  `IQ1_S/M`, `MXFP4`, and `Q5_K` via `GemvQ8<13>`; on an RTX 5070 Ti `IQ2_XXS/IQ2_XXS` drops
+  from 162.6 to 71.9 us/step and `Q5_K` shared from 49.6 to 30.4 us/step, verified within F32
+  rounding of the host quantized reference and bit-exact between single-token and grouped passes).
 - **Routers as BF16.** Unsloth's bundles store Qwen3.8's routers (and shared-expert mixes) in F32,
   but every value is a BF16 value, the model's own weights widened. Such a router goes up as BF16
   (`Weights::narrowed`, `Data::Narrow`): the same values in half the bytes, 251.7 of the MB a decode

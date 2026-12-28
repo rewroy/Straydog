@@ -269,6 +269,7 @@ pub(super) struct MtpShard {
     combined_mqa: Option<MqaState>,
     /// Staged trunk hidden states for deferred fused ingest+draft (`[DECODE_ROWS, width]`).
     pending_h_buf: Buffer,
+    slot_pending_h_buf: Vec<Buffer>,
     /// Optional compact Q4_0 SoA shadow copy of trunk `output.weight` for 2x faster MTP drafting.
     q4_head: Option<Buffer>,
     // Work buffers (reused across ingest and draft; sized for cap)
@@ -728,6 +729,7 @@ impl MtpDrafter {
                 slot_pending_h: Vec::new(),
                 combined_mqa: None,
                 pending_h_buf,
+                slot_pending_h_buf: Vec::new(),
                 q4_head,
                 e_in: floats(gpu, cap_n * w)?,
                 h_in: floats(gpu, cap_n * w)?,
@@ -787,11 +789,14 @@ impl MtpDrafter {
             ms0.mqa.k_cache.bytes() + ms0.mqa.v_cache.bytes() + ms0.mqa.idx_k_cache.bytes()
         };
         kv.saturating_add(ms0.pending_h.bytes)
+            .saturating_add(ms0.pending_h_buf.bytes)
     }
 
-    /// Per-GPU VRAM bytes needed by one additional `FixedSplit` MTP S1 slot (`pending_h` only).
+    /// Per-GPU VRAM bytes needed by one additional `FixedSplit` MTP S1 slot (`pending_h` + `pending_h_buf`).
     pub fn fixed_split_extra_vram_bytes(&self) -> u64 {
-        self.shards.first().map_or(0, |ms0| ms0.pending_h.bytes)
+        self.shards
+            .first()
+            .map_or(0, |ms0| ms0.pending_h.bytes.saturating_add(ms0.pending_h_buf.bytes))
     }
 
     /// Configure `total_slots` S1 slots for the MTP drafter (`IndependentFull` or `FixedSplit`).
@@ -812,17 +817,23 @@ impl MtpDrafter {
         let mut newly_alloc: Vec<Vec<Buffer>> = vec![Vec::new(); shards.len()];
         let mut built_mqa: Vec<Vec<MqaState>> = Vec::with_capacity(shards.len());
         let mut built_ph: Vec<Vec<Buffer>> = Vec::with_capacity(shards.len());
+        let mut built_ph_buf: Vec<Vec<Buffer>> = Vec::with_capacity(shards.len());
         let mut built_combined: Vec<Option<MqaState>> = Vec::with_capacity(shards.len());
 
         let build_res: Result<()> = (|| {
             for ((shard, ms), tracked) in shards.iter_mut().zip(&self.shards).zip(&mut newly_alloc) {
                 let mut per_mqa = Vec::with_capacity(total_slots);
                 let mut per_ph = Vec::with_capacity(total_slots);
+                let mut per_ph_buf = Vec::with_capacity(total_slots);
                 per_ph.push(ms.pending_h);
+                per_ph_buf.push(ms.pending_h_buf);
                 for _ in 1..total_slots {
                     let ph = shard.gpu.buffer(ms.pending_h.bytes)?;
                     tracked.push(ph);
                     per_ph.push(ph);
+                    let ph_buf = shard.gpu.buffer(ms.pending_h_buf.bytes)?;
+                    tracked.push(ph_buf);
+                    per_ph_buf.push(ph_buf);
                 }
                 match layout {
                     SlotLayout::IndependentFull => {
@@ -856,6 +867,7 @@ impl MtpDrafter {
                 }
                 built_mqa.push(per_mqa);
                 built_ph.push(per_ph);
+                built_ph_buf.push(per_ph_buf);
             }
             Ok(())
         })();
@@ -869,16 +881,19 @@ impl MtpDrafter {
             return Err(err);
         }
 
-        for ((ms, mqas), (phs, comb)) in self
+        for (((ms, mqas), (phs, ph_bufs)), comb) in self
             .shards
             .iter_mut()
             .zip(built_mqa)
-            .zip(built_ph.into_iter().zip(built_combined))
+            .zip(built_ph.into_iter().zip(built_ph_buf))
+            .zip(built_combined)
         {
             ms.mqa = mqas[0];
             ms.pending_h = phs[0];
+            ms.pending_h_buf = ph_bufs[0];
             ms.slot_mqa = mqas;
             ms.slot_pending_h = phs;
+            ms.slot_pending_h_buf = ph_bufs;
             ms.combined_mqa = comb;
         }
         self.slots = vec![MtpSlotState::default(); total_slots];
@@ -927,10 +942,14 @@ impl MtpDrafter {
             if let Some(&ph) = ms.slot_pending_h.get(self.active_slot) {
                 ms.pending_h = ph;
             }
+            if let Some(&ph_buf) = ms.slot_pending_h_buf.get(self.active_slot) {
+                ms.pending_h_buf = ph_buf;
+            }
         }
     }
 
-    /// Switch active MTP S1 slot in O(1). Caller must flush `pending_ingest` on the outgoing slot first.
+    /// Switch active MTP S1 slot in O(1) (each slot owns its own `pending_h_buf`, so deferred
+    /// `pending_ingest` stays intact across switches without flushing).
     pub fn select_slot(&mut self, slot: usize) {
         if self.slots.is_empty() || slot == self.active_slot {
             return;
@@ -1746,15 +1765,17 @@ impl MtpDrafter {
         Ok(())
     }
 
-    /// Rewind/sync MTP state after a verified trunk pass `[base .. base + keep]`.
+    /// Rewind/sync MTP state after a verified trunk pass `[base .. base + keep]`, reading trunk
+    /// hidden states starting at row `row_off` of `shard.work.head_in`.
     #[allow(clippy::too_many_arguments)]
-    pub fn ingest_verified(
+    pub fn ingest_verified_from(
         &mut self,
         shards: &mut [Shard],
         linked: bool,
         part_linked: bool,
         hp: &Hparams,
         context: usize,
+        row_off: usize,
         base: usize,
         kept_tokens: &[u32],
         kept_embds: &[f32],
@@ -1771,8 +1792,16 @@ impl MtpDrafter {
                 // Defer the `keep - 1` MTP ingest rows and fuse them with the next `draft()` step
                 // into a single Layer 40 pass (saves a full Layer 40 weight read + host sync on every accept!).
                 for (shard, ms) in shards.iter_mut().zip(&self.shards) {
-                    shard.gpu.copy(shard.work.head_in.base(), ms.pending_h_buf.base(), keep as u64 * row_bytes_w)?;
-                    shard.gpu.copy(shard.work.head_in.at((keep - 1) * w), ms.pending_h.base(), row_bytes_w)?;
+                    shard.gpu.copy(
+                        shard.work.head_in.at(row_off * w),
+                        ms.pending_h_buf.base(),
+                        keep as u64 * row_bytes_w,
+                    )?;
+                    shard.gpu.copy(
+                        shard.work.head_in.at((row_off + keep - 1) * w),
+                        ms.pending_h.base(),
+                        row_bytes_w,
+                    )?;
                 }
                 self.pending_ingest_base = base;
                 self.pending_ingest_tokens.clear();
@@ -1786,12 +1815,23 @@ impl MtpDrafter {
                 let e_slice = &kept_embds[w..keep * w];
                 for (shard, ms) in shards.iter_mut().zip(&self.shards) {
                     shard.gpu.write_buffer(&ms.e_in, 0, e_slice)?;
-                    shard.gpu.copy(shard.work.head_in.base(), ms.h_in.base(), count as u64 * row_bytes_w)?;
+                    shard.gpu.copy(
+                        shard.work.head_in.at(row_off * w),
+                        ms.h_in.base(),
+                        count as u64 * row_bytes_w,
+                    )?;
                 }
                 self.step_layer_graphed(shards, linked, part_linked, hp, context, base, count, half)?;
             }
         } else {
-            // Caller (`rewind_verify`) must flush any deferred ingest before a non-MTP verify pass.
+            if !self.has_pending_h || self.mtp_pos != base - 1 {
+                // Legacy snapshot without MTP state or out-of-sync MTP position: disable MTP cleanly.
+                self.has_pending_h = false;
+                self.drafted_anchor = None;
+                self.pending_ingest_tokens.clear();
+                return Ok(());
+            }
+            // Caller (`rewind_verify` / `commit_batch_slot`) must flush any deferred ingest before a non-MTP verify pass.
             if !self.pending_ingest_tokens.is_empty() {
                 return Err("NemoChonk MTP deferred ingest was not flushed before non-MTP verify".into());
             }
@@ -1801,7 +1841,7 @@ impl MtpDrafter {
                 shard.gpu.copy(ms.pending_h.base(), ms.h_in.base(), row_bytes_w)?;
                 if keep > 1 {
                     shard.gpu.copy(
-                        shard.work.head_in.base(),
+                        shard.work.head_in.at(row_off * w),
                         ms.h_in.at(w),
                         (keep - 1) as u64 * row_bytes_w,
                     )?;
@@ -1813,10 +1853,31 @@ impl MtpDrafter {
         self.mtp_pos = base + keep - 1;
         self.drafted_anchor = None;
         for (shard, ms) in shards.iter_mut().zip(&self.shards) {
-            shard.gpu.copy(shard.work.head_in.at((keep - 1) * w), ms.pending_h.base(), row_bytes_w)?;
+            shard.gpu.copy(
+                shard.work.head_in.at((row_off + keep - 1) * w),
+                ms.pending_h.base(),
+                row_bytes_w,
+            )?;
         }
         self.has_pending_h = true;
         Ok(())
+    }
+
+    /// Rewind/sync MTP state after a verified trunk pass `[base .. base + keep]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_verified(
+        &mut self,
+        shards: &mut [Shard],
+        linked: bool,
+        part_linked: bool,
+        hp: &Hparams,
+        context: usize,
+        base: usize,
+        kept_tokens: &[u32],
+        kept_embds: &[f32],
+        half: bool,
+    ) -> Result<()> {
+        self.ingest_verified_from(shards, linked, part_linked, hp, context, 0, base, kept_tokens, kept_embds, half)
     }
 
     /// Autoregressively draft up to `max` speculative tokens after `anchor` using layer 40 + trunk `lm_head`.

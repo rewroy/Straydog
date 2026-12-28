@@ -40,7 +40,10 @@ use budget::*;
 pub use cpu_experts::{
     cpu_error, expert_bytes, load_iq_tables, CpuExperts, SpanAbort, SPAN_ABORTED,
 };
-pub use dflash2::{dflash2_copy_tap, DFlash2RingSnapshot, DFLASH2_GPU_OPERANDS};
+pub use dflash2::{
+    dflash2_copy_tap, DFlash2BatchSlot, DFlash2RingSnapshot, DFLASH2_BATCH_MAX_PAIRS,
+    DFLASH2_BATCH_MAX_SLOTS, DFLASH2_GPU_OPERANDS,
+};
 #[allow(unused_imports)]
 use cpu_experts::*;
 
@@ -54,6 +57,19 @@ pub use host_rows::{
 use host_rows::*;
 
 pub use ledger::{Held, Parts};
+pub use straydog_gpu::ffi::sd_batch_slot as BatchSlot;
+
+/// Per-VRAM-slot device state buffers owned by [`Backend`] when `vram_slots >= 2` (Design §3.1).
+/// Slot 1+ buffers are NOT inserted into `Backend.states` under `@delta:`/`@conv:`/`@ple:` keys
+/// so `reset_state()` can never wipe inactive slots.
+#[derive(Default)]
+struct BackendSlotState {
+    states: HashMap<String, Entry>,
+    #[allow(dead_code)]
+    snapshots: HashMap<usize, *mut c_void>,
+    #[allow(dead_code)]
+    dflash2_rings: Option<(*mut c_void, *mut c_void)>,
+}
 
 /// What a drafter's head says of its row: its most likely token and that token's probability, or, asked for its `top`, those
 /// logits and tokens, most likely first (the probability then 1: the host draws the draft from them).
@@ -355,6 +371,13 @@ pub struct Backend {
     slot_margin: u64,
     /// The DFlash2 drafter's hidden width and target feature width, once it is created here (Qwen3.8's 2560 and 12800, Qwen4's 2048 and 10240).
     dflash2_dims: Option<(usize, usize)>,
+    /// Bytes of ONE DFlash2 KV ring buffer (`k_ring` or `v_ring`) on this GPU.
+    dflash2_ring_bytes: u64,
+    /// Per-slot VRAM states for E2 continuous slot batching (`IndependentFull`, slots `0..N`).
+    vram_slots: Vec<BackendSlotState>,
+    /// Device pointers allocated specifically for slots `1..N` (for atomic rollback via `sd_release`).
+    vram_slot_allocs: Vec<*mut c_void>,
+    pub(crate) active_vram_slot: usize,
     /// A prompt batch's experts are CUDA's grouped FP16 and INT8 ones (configure_gemm): its workspace rows are MOE_GROUPED_ROW.
     grouped_prompt: std::sync::atomic::AtomicBool,
     slot_size: u64,
@@ -484,6 +507,10 @@ impl Backend {
             slots_absent: false,
             slot_margin: 0,
             dflash2_dims: None,
+            dflash2_ring_bytes: 0,
+            vram_slots: Vec::new(),
+            vram_slot_allocs: Vec::new(),
+            active_vram_slot: 0,
             grouped_prompt: std::sync::atomic::AtomicBool::new(false),
             long_prefill: None,
             slots_lent: false,
@@ -539,6 +566,10 @@ impl Backend {
             slots_absent: false,
             slot_margin: 0,
             dflash2_dims: None,
+            dflash2_ring_bytes: 0,
+            vram_slots: Vec::new(),
+            vram_slot_allocs: Vec::new(),
+            active_vram_slot: 0,
             grouped_prompt: std::sync::atomic::AtomicBool::new(false),
             long_prefill: None,
             slots_lent: false,

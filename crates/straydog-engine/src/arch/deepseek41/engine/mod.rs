@@ -223,6 +223,7 @@ struct Source {
 /// A device's copy of a kv source layer's compressed rows and index keys (BF16: the readers take
 /// them through tagged pointers, [`state_tagged`]), and of the rows of its incomplete group (at most
 /// one: the ratio is 1 or 2).
+#[derive(Clone, Copy)]
 struct SourceRows {
     rows: Buffer,
     keys: Buffer,
@@ -404,6 +405,142 @@ const SLOT_ROWS: usize = 6;
 pub const VERIFY_ROWS: usize = SLOT_ROWS;
 /// Rows the fused router (the router's GEMV and its routes in one launch) takes at once, and publishes to the route mailbox.
 const ROUTER_ROWS: usize = SLOT_ROWS;
+
+/// Per-slot input to [`Engine::forward_batch`].
+pub struct BatchSlotInput<'a> {
+    pub slot: usize,
+    pub tokens: &'a [u32],
+}
+
+/// Per-slot output returned by [`Engine::forward_batch`].
+pub struct BatchSlotOutput {
+    pub slot: usize,
+    pub row_off: usize,
+    pub rows: usize,
+    pub pos0: usize,
+    pub logits: Vec<f32>,
+}
+
+/// Logical key for an E2 batched layer graph (mapped via bounded LRU to `(1u64 << 63) | phys_id`,
+/// disjoint from E1 keys whose bit 63 is 0).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct E2GraphKey {
+    pub(super) layer: usize,
+    pub(super) segment: u8,
+    pub(super) expand: bool,
+    pub(super) pre_previous: Option<usize>,
+    pub(super) publish: bool,
+    pub(super) merged: bool,
+    pub(super) slots: Vec<(usize, usize, bool)>,
+}
+
+/// Bounded LRU table mapping logical [`E2GraphKey`]s to physical graph IDs `(1u64 << 63) | id`.
+pub(super) struct E2GraphCache {
+    seen: HashMap<E2GraphKey, u8>,
+    entries: HashMap<E2GraphKey, (u64, u64)>, // (phys_id, last_used)
+    free_ids: Vec<u64>,
+    clock: u64,
+    next_id: u64,
+    max_entries: usize,
+}
+
+/// Maximum number of logical keys tracked in `seen` before unpromoted entries are pruned.
+const MAX_E2_SEEN: usize = 1024;
+
+impl E2GraphCache {
+    pub(super) fn new(max_entries: usize) -> Self {
+        Self {
+            seen: HashMap::new(),
+            entries: HashMap::new(),
+            free_ids: Vec::new(),
+            clock: 0,
+            next_id: 0,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub(super) fn phys_key(phys_id: u64) -> u64 {
+        (1u64 << 63) | phys_id
+    }
+
+    /// Record a visit to `key`. Returns `(should_capture, existing_phys_id)`:
+    /// - `(false, Some(id))`: already cached; caller should replay `phys_key(id)`.
+    /// - `(true, None)`: warmed (`seen >= 1`); caller should capture and commit via `commit`.
+    /// - `(false, None)`: cold (`seen == 0`); caller runs ungraphed once to warm allocations/state.
+    pub(super) fn lookup(&mut self, key: &E2GraphKey) -> (bool, Option<u64>) {
+        self.clock = self.clock.wrapping_add(1);
+        if let Some((phys_id, last_used)) = self.entries.get_mut(key) {
+            *last_used = self.clock;
+            return (false, Some(*phys_id));
+        }
+        if !self.seen.contains_key(key) && self.seen.len() >= MAX_E2_SEEN {
+            self.seen.retain(|k, _| self.entries.contains_key(k));
+        }
+        let count = self.seen.entry(key.clone()).or_insert(0);
+        if *count == 0 {
+            *count = 1;
+            (false, None)
+        } else {
+            (true, None)
+        }
+    }
+
+    /// Reserve a physical ID (reusing freed IDs first, then bumping up to `max_entries`, then
+    /// evicting the LRU entry immediately so a failed partial capture on shard 0 can never leave
+    /// a stale host mapping pointing at an overwritten GPU graph).
+    pub(super) fn reserve_id(&mut self) -> u64 {
+        if let Some(id) = self.free_ids.pop() {
+            return id;
+        }
+        if (self.next_id as usize) < self.max_entries {
+            let id = self.next_id;
+            self.next_id += 1;
+            return id;
+        }
+        let victim = self
+            .entries
+            .iter()
+            .min_by_key(|(_, (_, last_used))| *last_used)
+            .map(|(k, &(id, _))| (k.clone(), id));
+        if let Some((victim_key, id)) = victim {
+            self.entries.remove(&victim_key);
+            id
+        } else {
+            0
+        }
+    }
+
+    /// Return a reserved physical ID back to the free list when capture fails before `commit`.
+    pub(super) fn recycle_id(&mut self, phys_id: u64) {
+        if !self.free_ids.contains(&phys_id) {
+            self.free_ids.push(phys_id);
+        }
+    }
+
+    pub(super) fn commit(&mut self, key: E2GraphKey, phys_id: u64) {
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(key, (phys_id, self.clock));
+    }
+
+    pub(super) fn invalidate(&mut self, key: &E2GraphKey) {
+        if let Some((id, _)) = self.entries.remove(key) {
+            self.recycle_id(id);
+        }
+    }
+}
+
+/// Bounded number of E2 per-layer GPU graphs kept per shard (covers all 12 two-slot row shapes
+/// across all 40 layers with headroom and LRU replacement).
+pub(super) const MAX_E2_GRAPHS: usize = 512;
+
+/// Per-slot rewind record saved by [`Engine::forward_batch`] for [`Engine::commit_batch_slot`].
+pub(super) struct BatchSlotRewind {
+    pub(super) slot: usize,
+    pub(super) row_off: usize,
+    pub(super) start: usize,
+    pub(super) rows: usize,
+    pub(super) sources: BTreeMap<usize, (usize, usize)>,
+}
 
 /// Per-S1-slot device-side KV buffers parked when inactive (swapped into `Shard` in O(1) on switch).
 struct ShardSlot {
@@ -602,6 +739,8 @@ pub struct Engine<'a, T: Tensors> {
     captured: Option<(Rewind, usize)>,
     /// Tests only: passes left before one is made void as a part link's timeout makes it ([`Engine::void_pass_in`]).
     void_in: Option<usize>,
+    /// Tests only: consecutive logit-reading passes forced to end void ([`Engine::void_next_passes`]).
+    void_streak: usize,
     /// How many of a decode row's predicted next-layer experts are prefetched (DS41_PREDICT, up to
     /// [`PREDICTED`]; 0, the default, predicts nothing).
     prefetches: usize,
@@ -664,6 +803,10 @@ pub struct Engine<'a, T: Tensors> {
     state_slots: usize,
     /// Parked engine-side slot state (`slots_meta[active_slot]` is always `None`).
     slots_meta: Vec<Option<EngineSlot>>,
+    /// Per-slot rewind snapshots captured by the most recent [`Engine::forward_batch`].
+    batch_rewinds: Vec<BatchSlotRewind>,
+    /// Bounded LRU cache of E2 batched per-layer GPU graphs.
+    e2_graphs: E2GraphCache,
     /// Seconds each step of its start took (each device's, the dense weights'), for the load steps
     /// a server reports.
     pub startup: Vec<(String, f64)>,
@@ -908,6 +1051,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             pass_keep: None,
             captured: None,
             void_in: None,
+            void_streak: 0,
             hp: std::rc::Rc::new(hp),
             tensors,
             settings,
@@ -939,6 +1083,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
             active_slot: 0,
             state_slots,
             slots_meta,
+            batch_rewinds: Vec::new(),
+            e2_graphs: E2GraphCache::new(MAX_E2_GRAPHS),
             startup,
         };
         if std::env::var("DS41_PROFILE").is_ok_and(|value| value == "host+stamps") {
@@ -1333,6 +1479,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let prev = self.active_slot;
         // Clear transient per-pass scratch/schedule state before switching slots (Design §4.2).
         self.rewind = None;
+        self.batch_rewinds.clear();
         self.capture = None;
         self.pass_keep = None;
         self.captured = None;
@@ -1587,9 +1734,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     /// Forget the active slot's sequence (the caches' contents stay, as warm experts do).
     pub fn reset(&mut self) {
+        let active = self.active_slot;
         self.position = 0;
         self.history.clear();
         self.rewind = None;
+        self.batch_rewinds.retain(|r| r.slot != active);
         self.captured = None;
         self.primed = None;
         for source in self.sources.values_mut() {
@@ -1600,6 +1749,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     /// Forget only S1 slot `slot`'s sequence without disturbing other slots.
     pub fn reset_slot(&mut self, slot: usize) {
+        self.batch_rewinds.retain(|r| r.slot != slot);
         if slot == self.active_slot {
             self.reset();
         } else if let Some(Some(meta)) = self.slots_meta.get_mut(slot) {
@@ -1738,5 +1888,58 @@ mod tests {
                      "blk.2.attn_q_b.bias", "token_embd.weight"] {
             assert!(!divided(name), "{name}");
         }
+    }
+
+    #[test]
+    fn e2_graph_cache_lru_evicts_immediately_and_isolates_bit63() {
+        let mk = |layer: usize, slots: Vec<(usize, usize, bool)>| super::E2GraphKey {
+            layer,
+            segment: 0,
+            expand: true,
+            pre_previous: Some(0),
+            publish: true,
+            merged: true,
+            slots,
+        };
+        let mut cache = super::E2GraphCache::new(2);
+        let k0 = mk(1, vec![(0, 2, true), (1, 2, true)]);
+        let k1 = mk(1, vec![(0, 3, true), (1, 2, true)]);
+        let k2 = mk(1, vec![(0, 1, true), (1, 1, true), (2, 1, false), (3, 1, false)]);
+        assert_eq!(cache.lookup(&k0), (false, None));
+        assert_eq!(cache.lookup(&k0), (true, None));
+        let id0 = cache.reserve_id();
+        assert_eq!(super::E2GraphCache::phys_key(id0) >> 63, 1);
+        cache.commit(k0.clone(), id0);
+        assert_eq!(cache.lookup(&k0), (false, Some(id0)));
+
+        assert_eq!(cache.lookup(&k1), (false, None));
+        assert_eq!(cache.lookup(&k1), (true, None));
+        let id1 = cache.reserve_id();
+        assert_ne!(id0, id1);
+        cache.commit(k1.clone(), id1);
+
+        // Touch k0 so k1 becomes LRU victim.
+        assert_eq!(cache.lookup(&k0), (false, Some(id0)));
+
+        // Reserve for k2 immediately evicts k1 even before commit; recycling returns the ID cleanly.
+        assert_eq!(cache.lookup(&k2), (false, None));
+        assert_eq!(cache.lookup(&k2), (true, None));
+        let id2 = cache.reserve_id();
+        assert_eq!(id2, id1);
+        assert_eq!(cache.lookup(&k1), (true, None), "evicted victim must not stay mapped before commit");
+        // Simulate failed capture: recycle ID and verify it is immediately reused without leaking.
+        cache.recycle_id(id2);
+        let id2_retry = cache.reserve_id();
+        assert_eq!(id2_retry, id1);
+        cache.commit(k2.clone(), id2_retry);
+        assert_eq!(cache.lookup(&k2), (false, Some(id2_retry)));
+        assert_eq!(cache.lookup(&k0), (false, Some(id0)));
+
+        // Invalidate both entries and confirm both physical IDs are reclaimed without collapsing capacity.
+        cache.invalidate(&k0);
+        cache.invalidate(&k2);
+        let r0 = cache.reserve_id();
+        let r1 = cache.reserve_id();
+        assert_ne!(r0, r1, "invalidated IDs must both return to the free list");
     }
 }

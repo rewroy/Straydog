@@ -112,6 +112,8 @@ void gdn_verify(Device& d, const DecoderLayer& plan, size_t steps, bool replay, 
 
 // A layer's part on a device of two (qwen_parts.hpp).
 template<class M> void verify_layer_part(Device& d, DecoderLayer& plan, size_t steps, const VerifyLayout& v, const DecoderLayer* next = nullptr);
+template<class M> void verify_layer_part_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slots, size_t num_slots,
+                                               size_t total_steps, const VerifyLayout& v, const DecoderLayer* next = nullptr);
 
 // The layout's rows from `first` on (an interleaved verification's second group): the same buffers, `first` rows in.
 template<class M>
@@ -173,6 +175,68 @@ void verify_layer(Device& d, DecoderLayer& plan, size_t steps, const VerifyLayou
     verify_layer_front<M>(d, plan, steps, v);
     moe_tokens<M>(d, plan.moe, steps, v.mixed, M::hidden + 4, v.hidden);
     dflash2_tap_verify<M>(d, plan.index, v.hidden, 0, steps);
+}
+
+// Single-GPU E2 continuous-batched counterpart of `verify_layer`.
+template<class M>
+void verify_layer_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slots, size_t num_slots,
+                        size_t total_steps, const VerifyLayout& v) {
+    using L = QwenLayer<M>;
+    constexpr size_t H = M::hidden;
+    void* const* pointers = plan.pointers.data(); const int* kinds = plan.kinds.data();
+    const bool linear = decoder_linear<M>(plan.index);
+    const size_t attention = linear ? 9 : 10;
+    Matrix hc[4];
+    hc_operands<M>(pointers, kinds, hc);
+    hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, H + 4, HcCopy{});
+    dflash2_tap_input_verify<M>(d, plan.index, v.mixed, H + 4, 0, total_steps);
+    const GemvResidual residual{v.hidden, v.mixed, 4 * H, H + 4};
+    if (linear) {
+        const size_t rows[5] = {L::channels, L::gate, L::value, L::value, H}, cols[5] = {H, H, H, H, L::gate};
+        Matrix m[5];
+        size_t offset = 0;
+        for (size_t i = 0; i < 5; ++i) {
+            m[i] = {static_cast<const uint8_t*>(pointers[4 + i]), matrix_row_bytes(kinds[4 + i], cols[i]),
+                    rows[i], cols[i], 0, 0, 0, kinds[4 + i]};
+            if (i < 4) { m[i].output_offset = offset; offset += rows[i]; }
+        }
+        gemv(d, m, 4, v.mixed, plan.projections, total_steps, H + 4, verify_projection<M>);
+        void* const* p = pointers + 4;
+        for (size_t s = 0; s < num_slots; ++s) {
+            const DecoderSlotState& st = plan.slot_states[slots[s].slot];
+            const size_t off = slots[s].row_off;
+            const size_t n_i = slots[s].rows;
+            auto* conv = static_cast<float*>(st.states[0]);
+            auto* recurrent = static_cast<float*>(st.states[1]);
+            const float* history_in = gdn_history_snapshot_kernel<M>(d, conv, 1);
+            gdn_tokens<L><<<unsigned(L::value), gdn_threads, 0, d.stream>>>(
+                recurrent, history_in, recurrent, conv,
+                static_cast<const float*>(p[5]), static_cast<const float*>(p[6]), static_cast<const float*>(p[7]),
+                static_cast<const float*>(p[8]), plan.projections + off * verify_projection<M>, verify_projection<M>,
+                n_i, st.snapshot, v.post + off * L::gate);
+        }
+        gemv(d, &m[4], 1, v.post, nullptr, total_steps, L::gate, 0, residual);
+    } else {
+        Matrix m[6];
+        qsa_operands<M>(pointers + 4, kinds + 4, m);
+        size_t offset = 0;
+        for (size_t i = 0; i < 5; ++i) { m[i].output_offset = offset; offset += m[i].rows; }
+        gemv(d, m, 5, v.mixed, v.qsa, total_steps, H + 4, verify_qsa<M>);
+        for (size_t s = 0; s < num_slots; ++s) {
+            const DecoderSlotState& st = plan.slot_states[slots[s].slot];
+            const size_t off = slots[s].row_off;
+            const size_t n_i = slots[s].rows;
+            qsa_decode_attend_rows<L>(d, pointers + 4, st.states[0], st.states[1], st.states[2], plan.context,
+                                      v.positions + off, v.positions + verify_ropes + off,
+                                      v.qsa + off * verify_qsa<M>, verify_qsa<M>,
+                                      v.attended + off * L::query * 256, n_i);
+        }
+        gemv(d, &m[5], 1, v.attended, nullptr, total_steps, L::query * 256, 0, residual);
+    }
+    hc_operands<M>(pointers + 4 + attention, kinds + 4 + attention, hc);
+    hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, H + 4);
+    moe_tokens<M>(d, plan.moe, total_steps, v.mixed, M::hidden + 4, v.hidden);
+    dflash2_tap_verify<M>(d, plan.index, v.hidden, 0, total_steps);
 }
 
 // A verification through partially resident layers runs its rows as two interleaved groups (hybrid_verify_span) where the engine asks
@@ -626,6 +690,246 @@ void verify_commit(Device& d, size_t begin, size_t end, size_t kept, bool force 
         check(hipGetLastError());
     }
     for (size_t layer = begin; layer < end; ++layer) d.decoder.find(layer)->second.verified = 0;
+}
+
+constexpr size_t max_batch_graph_patterns = 32;
+
+inline bool batch_slots_equal(const std::vector<sd_batch_slot>& a, const sd_batch_slot* b, size_t n) {
+    if (a.size() != n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (a[i].slot != b[i].slot || a[i].row_off != b[i].row_off || a[i].rows != b[i].rows ||
+            a[i].position != b[i].position || a[i].rope_delta != b[i].rope_delta)
+            return false;
+    }
+    return true;
+}
+
+// E2 continuous-batched verification span queue across 2..=verify_max canonically sorted (ascending slot)
+// VRAM slots. Supports both single-GPU (`parts == 1`) and 2-GPU TP (`parts == 2`) fully resident placements.
+template<class M>
+void verify_batch_queue(Device& d, size_t begin, size_t end, const sd_batch_slot* slots, size_t num_slots,
+                        const float* input) {
+    constexpr size_t S = 4 * M::hidden;
+    if (!slots || num_slots < 2 || num_slots > verify_max || begin >= end || end > M::layers)
+        throw std::runtime_error("invalid E2 batch verification span");
+    size_t total_steps = 0;
+    uint64_t mask = 0;
+    for (size_t s = 0; s < num_slots; ++s) {
+        if (slots[s].slot >= 64 || !slots[s].rows || slots[s].row_off != total_steps)
+            throw std::runtime_error("invalid E2 batch slot layout");
+        if (s > 0 && slots[s].slot <= slots[s - 1].slot)
+            throw std::runtime_error("E2 batch slots must be strictly ascending");
+        mask |= (uint64_t(1) << slots[s].slot);
+        total_steps += slots[s].rows;
+    }
+    if (!total_steps || total_steps > verify_max)
+        throw std::runtime_error("invalid E2 batch total rows");
+
+    if (begin == 0) {
+        if (d.batch_pending_mask != 0)
+            throw std::runtime_error("E2 batch started while previous batch slots remain uncommitted");
+    } else {
+        if (d.batch_pending_mask == 0 || !batch_slots_equal(d.batch_pending_slots, slots, num_slots))
+            throw std::runtime_error("E2 batch continuation does not match active pending batch");
+    }
+
+    float* workspace = nullptr;
+    size_t layer_parts = 0;
+    for (size_t layer = begin; layer < end; ++layer) {
+        auto found = d.decoder.find(layer);
+        if (found == d.decoder.end() || (workspace && workspace != found->second.workspace) ||
+            d.resident.find(found->second.moe)->second->hybrid)
+            throw std::runtime_error("E2 batch span has no compatible resident layer");
+        DecoderLayer& plan = found->second;
+        if (layer_parts && plan.parts != layer_parts)
+            throw std::runtime_error("E2 batch span mixes whole and partial layers");
+        layer_parts = plan.parts;
+        workspace = plan.workspace;
+        for (size_t s = 0; s < num_slots; ++s) {
+            if (slots[s].slot >= plan.slot_states.size())
+                throw std::runtime_error("E2 batch slot not registered in decoder layer");
+            if (size_t(slots[s].position) + size_t(slots[s].rows) > plan.context)
+                throw std::runtime_error("E2 batch slot exceeds allocated context");
+            if (decoder_linear<M>(layer) && (!plan.projections || !plan.slot_states[slots[s].slot].snapshot))
+                throw std::runtime_error("E2 batch DeltaNet slot missing snapshot or projections");
+        }
+    }
+    if (span_has_parts(d, begin, end))
+        throw std::runtime_error("E2 batch does not support helper-thread expert parallelism");
+    if (d.allocations.find(workspace)->second / 4 < verify_extent)
+        throw std::runtime_error("E2 batch needs a larger decoder workspace");
+
+    const VerifyLayout v = verify_layout<M>(workspace);
+    if (input) upload(d, v.hidden, input, total_steps * S * 4);
+    uint32_t positions[verify_max + verify_ropes]{};
+    for (size_t s = 0; s < num_slots; ++s) {
+        for (size_t k = 0; k < slots[s].rows; ++k) {
+            const size_t r = slots[s].row_off + k;
+            positions[r] = uint32_t(slots[s].position + k);
+            positions[verify_ropes + r] = positions[r] - slots[s].rope_delta;
+        }
+    }
+    upload(d, v.positions, positions, sizeof(positions));
+
+    // Build canonical ascending `(slot:rows,...)` pattern key; capture after 1 eager run up to 32 unique patterns.
+    std::string pat;
+    for (size_t s = 0; s < num_slots; ++s) {
+        if (s > 0) pat.push_back(',');
+        pat += std::to_string(slots[s].slot);
+        pat.push_back(':');
+        pat += std::to_string(slots[s].rows);
+    }
+    bool use_graph = false;
+    if (d.batch_graph_registered.count(pat)) {
+        use_graph = true;
+    } else if (begin == 0) {
+        size_t& seen = d.batch_graph_seen[pat];
+        if (seen >= 1 && d.batch_graph_registered.size() < max_batch_graph_patterns) {
+            d.batch_graph_registered.insert(pat);
+            use_graph = true;
+        } else {
+            ++seen;
+        }
+    }
+
+    // Build batch-specific dependencies strictly from static layer pointers + participating slots only
+    // (never copy `plan.dependencies`, which embeds whichever single slot is currently selected).
+    auto build_chunk_deps = [&](size_t first, size_t last) {
+        std::vector<void*> deps;
+        deps.push_back(d.input);
+        deps.push_back(d.output);
+        if (d.dflash_tap) deps.push_back(d.dflash_tap);
+        for (size_t layer = first; layer < last; ++layer) {
+            const DecoderLayer& plan = d.decoder.find(layer)->second;
+            deps.push_back(plan.workspace);
+            deps.push_back(plan.moe);
+            if (plan.projections) deps.push_back(plan.projections);
+            for (void* p : plan.pointers) if (p) deps.push_back(p);
+            for (size_t s = 0; s < num_slots; ++s) {
+                const DecoderSlotState& st = plan.slot_states[slots[s].slot];
+                for (int k = 0; k < 3; ++k) if (st.states[k]) deps.push_back(st.states[k]);
+                if (st.snapshot) deps.push_back(st.snapshot);
+            }
+        }
+        return deps;
+    };
+
+    if (layer_parts == 2) {
+        for (size_t first = begin; first < end;) {
+            const size_t last = std::min(end, first + (first == begin ? 2 : 20));
+            auto run_chunk = [&]() {
+                for (size_t layer = first; layer < last; ++layer) {
+                    const DecoderLayer* next = layer + 1 < last ? &d.decoder.find(layer + 1)->second : nullptr;
+                    verify_layer_part_batch<M>(d, d.decoder.find(layer)->second, slots, num_slots, total_steps, v,
+                                               next && next->parts == 2 ? next : nullptr);
+                }
+                check(hipGetLastError());
+            };
+            if (use_graph) {
+                std::vector<void*> deps = build_chunk_deps(first, last);
+                const std::string tag = "verify-batch:" + std::to_string(first) + "-" + std::to_string(last) + ":" + pat;
+                run_graph(d, tag.c_str(), deps.data(), deps.size(), total_steps, run_chunk);
+            } else {
+                run_chunk();
+            }
+            first = last;
+        }
+    } else {
+        auto run_span = [&]() {
+            for (size_t layer = begin; layer < end; ++layer) {
+                verify_layer_batch<M>(d, d.decoder.find(layer)->second, slots, num_slots, total_steps, v);
+            }
+            check(hipGetLastError());
+        };
+        if (use_graph) {
+            std::vector<void*> deps = build_chunk_deps(begin, end);
+            const std::string tag = "verify-batch:" + std::to_string(begin) + "-" + std::to_string(end) + ":" + pat;
+            run_graph(d, tag.c_str(), deps.data(), deps.size(), total_steps, run_span);
+        } else {
+            run_span();
+        }
+    }
+
+    if (begin == 0) {
+        d.batch_pending_slots.assign(slots, slots + num_slots);
+        d.batch_pending_mask = mask;
+    }
+    for (size_t layer = begin; layer < end; ++layer) d.decoder.find(layer)->second.verified = total_steps;
+}
+
+template<class M>
+void gdn_replay_batch_span(Device& d, size_t begin, size_t end, size_t slot, size_t row_off, size_t kept) {
+    std::vector<GdnReplay> layers;
+    size_t parts = 0;
+    for (size_t layer = begin; layer < end; ++layer) {
+        if (!decoder_linear<M>(layer)) continue;
+        const DecoderLayer& plan = d.decoder.find(layer)->second;
+        if (parts && plan.parts != parts) throw std::runtime_error("a batch replay span mixes whole and partial layers");
+        parts = plan.parts;
+        const DecoderSlotState& st = plan.slot_states.at(slot);
+        const size_t proj_stride = verify_projection_floats<M>(plan);
+        void* const* p = plan.pointers.data() + 4;
+        layers.push_back({st.snapshot, static_cast<float*>(st.states[1]), static_cast<float*>(st.states[0]),
+                          static_cast<const float*>(p[5]), static_cast<const float*>(p[6]), static_cast<const float*>(p[7]),
+                          static_cast<const float*>(p[8]), plan.projections + row_off * proj_stride});
+    }
+    if (layers.empty()) return;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(layers.data());
+    const std::vector<uint8_t> host(bytes, bytes + layers.size() * sizeof(GdnReplay));
+    auto& cached = d.gdn_batch_replays[{begin, end, slot, row_off}];
+    if (cached.first != host) {
+        if (cached.second && cached.first.size() < host.size()) cached.second = nullptr;
+        if (!cached.second) cached.second = allocate(d, host.size());
+        upload(d, cached.second, host.data(), host.size());
+        cached.first = host;
+    }
+    if (parts == 2)
+        gdn_replay_layers<QwenHeads<M, 2>><<<dim3(unsigned(QwenHeads<M, 2>::value), unsigned(layers.size())), gdn_threads, 0, d.stream>>>(
+            static_cast<const GdnReplay*>(cached.second), kept);
+    else
+        gdn_replay_layers<QwenLayer<M>><<<dim3(unsigned(QwenLayer<M>::value), unsigned(layers.size())), gdn_threads, 0, d.stream>>>(
+            static_cast<const GdnReplay*>(cached.second), kept);
+}
+
+void verify_batch_commit(Device& d, size_t begin, size_t end, size_t slot, size_t row_off, size_t rows_fed, size_t kept) {
+    if (begin >= end || slot >= 64 || !kept || kept > rows_fed)
+        throw std::runtime_error("invalid E2 batch commit");
+    if ((d.batch_pending_mask & (uint64_t(1) << slot)) == 0)
+        throw std::runtime_error("E2 batch commit for non-pending slot");
+    bool matched = false;
+    for (const auto& s : d.batch_pending_slots) {
+        if (s.slot == slot && s.row_off == row_off && s.rows == rows_fed) {
+            matched = true;
+            break;
+        }
+    }
+    if (!matched) throw std::runtime_error("E2 batch commit slot metadata mismatch");
+    if (kept < rows_fed) {
+        with_qwen_model(d.qwen_model, [&](auto m) {
+            gdn_replay_batch_span<decltype(m)>(d, begin, end, slot, row_off, kept);
+        });
+        check(hipGetLastError());
+    }
+    d.batch_pending_mask &= ~(uint64_t(1) << slot);
+    if (d.batch_pending_mask == 0) {
+        for (size_t layer = begin; layer < end; ++layer) {
+            auto found = d.decoder.find(layer);
+            if (found != d.decoder.end()) found->second.verified = 0;
+        }
+        d.batch_pending_slots.clear();
+    }
+}
+
+void verify_batch_abort(Device& d, size_t begin, size_t end, size_t slot) {
+    if (slot >= 64) return;
+    d.batch_pending_mask &= ~(uint64_t(1) << slot);
+    if (d.batch_pending_mask == 0) {
+        for (size_t layer = begin; layer < end; ++layer) {
+            auto found = d.decoder.find(layer);
+            if (found != d.decoder.end()) found->second.verified = 0;
+        }
+        d.batch_pending_slots.clear();
+    }
 }
 
 // Restore only graphs issued in this front. Validate the whole set before copying any state.
@@ -2240,5 +2544,80 @@ void ple_replay(Device& d, void* const* pointers, const int* kinds, void* histor
         ple_state_check<M>(d, history, snapshot, kept);
         check(hipMemcpyAsync(history, snapshot, 10 * 4 * M::hidden * 4, hipMemcpyDeviceToDevice, d.stream));
         ple<M>(d, pointers, kinds, history, steps, embeddings, nullptr, nullptr, static_cast<float*>(kept), true, false);
+    });
+}
+
+// E2 continuous-batched PLE front: copies layer 0 output (`v.hidden[0..total_steps*S]`) into `kept`
+// (`@ple-rows:blk.1.`) BEFORE in-place update, shares key/value/gate/normalize across all rows, and
+// runs per-slot snapshot (when n_i > 1) + `ple_convolve`.
+void ple_front_batch(Device& d, void* const* pointers, const int* kinds, const sd_batch_slot* slots, size_t num_slots,
+                     void* kept, size_t layer, const float* embeddings) {
+    with_qwen_model(d.qwen_model, [&](auto m) {
+        using M = decltype(m);
+        constexpr size_t H = M::hidden, S = 4 * M::hidden;
+        if (!pointers || !kinds || !slots || !embeddings || num_slots < 2 || num_slots > verify_max)
+            throw std::runtime_error("invalid E2 batch PLE rows");
+        size_t total_steps = 0;
+        for (size_t s = 0; s < num_slots; ++s) {
+            if (slots[s].slot >= d.ple_slots.size() || !slots[s].rows || slots[s].row_off != total_steps)
+                throw std::runtime_error("invalid E2 batch PLE slot");
+            total_steps += slots[s].rows;
+        }
+        if (!total_steps || total_steps > verify_max || total_steps * (3 * S + H) > d.output_capacity || total_steps * S > d.input_capacity)
+            throw std::runtime_error("invalid E2 batch PLE geometry");
+        const size_t op_rows[6] = {S, H, 1, 1, 1, S}, op_cols[6] = {H, H, S, S, S, 4};
+        Matrix matrices[6]{};
+        for (size_t i = 0; i < 6; ++i) {
+            const size_t bytes = matrix_row_bytes(kinds[i], op_cols[i]);
+            auto found = d.allocations.find(pointers[i]);
+            if (found == d.allocations.end() || found->second != op_rows[i] * bytes || (i >= 2 && kinds[i] != 0))
+                throw std::runtime_error("invalid PLE operand");
+            matrices[i] = {static_cast<const uint8_t*>(pointers[i]), bytes, op_rows[i], op_cols[i], 0, 0, 0, kinds[i]};
+        }
+        float* rows = verified_rows<M>(d, layer, total_steps);
+        for (size_t s = 0; s < num_slots; ++s) {
+            const PleSlotState& ps = d.ple_slots[slots[s].slot];
+            ple_state_check<M>(d, ps.history, ps.snapshot, kept);
+        }
+        // Save layer-0 output BEFORE in-place PLE mutation so partial-accept replay has exact inputs!
+        check(hipMemcpyAsync(kept, rows, total_steps * S * 4, hipMemcpyDeviceToDevice, d.stream));
+        upload(d, d.input, embeddings, total_steps * H * 4);
+        float* key = d.output;
+        float* value = key + total_steps * S;
+        float* gated = value + total_steps * H + total_steps * S;
+        gemv(d, &matrices[0], 1, d.input, key, total_steps, H, S);
+        gemv(d, &matrices[1], 1, d.input, value, total_steps, H, H);
+        ple_gate<M><<<unsigned(total_steps * 4), 256, 0, d.stream>>>(
+            rows, key, value, static_cast<float*>(pointers[2]), static_cast<float*>(pointers[3]), gated);
+        hc_normalize<M><<<unsigned(total_steps * 4), 256, 0, d.stream>>>(
+            gated, static_cast<float*>(pointers[4]), d.input);
+        for (size_t s = 0; s < num_slots; ++s) {
+            const PleSlotState& ps = d.ple_slots[slots[s].slot];
+            const size_t off = slots[s].row_off;
+            const size_t n_i = slots[s].rows;
+            if (n_i > 1) {
+                check(hipMemcpyAsync(ps.snapshot, ps.history, 10 * S * 4, hipMemcpyDeviceToDevice, d.stream));
+            }
+            ple_convolve<M><<<unsigned((S + 255) / 256), 256, 0, d.stream>>>(
+                rows + off * S, gated + off * S, d.input + off * S,
+                static_cast<float*>(ps.history), static_cast<const float*>(pointers[5]), n_i);
+        }
+        check(hipGetLastError());
+    });
+}
+
+// Offset-aware E2 partial-accept PLE replay for one slot from `kept + row_off * S`.
+void ple_replay_batch(Device& d, void* const* pointers, const int* kinds, size_t slot, size_t row_off,
+                      size_t kept_rows, void* kept, const float* embeddings) {
+    with_qwen_model(d.qwen_model, [&](auto m) {
+        using M = decltype(m);
+        constexpr size_t S = 4 * M::hidden;
+        if (!pointers || !kinds || !embeddings || slot >= d.ple_slots.size() || !kept_rows || row_off + kept_rows > verify_max)
+            throw std::runtime_error("invalid E2 batch PLE replay");
+        const PleSlotState& ps = d.ple_slots[slot];
+        ple_state_check<M>(d, ps.history, ps.snapshot, kept);
+        check(hipMemcpyAsync(ps.history, ps.snapshot, 10 * S * 4, hipMemcpyDeviceToDevice, d.stream));
+        ple<M>(d, pointers, kinds, ps.history, kept_rows, embeddings, nullptr, nullptr,
+               static_cast<float*>(kept) + row_off * S, true, false);
     });
 }

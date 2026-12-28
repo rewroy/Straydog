@@ -2512,7 +2512,7 @@ fn muse_gqa_tree_attention_and_kv_compact_match_sequential() {
     }
 
     // Compact winning non-contiguous path [0, 2, 7, 12, 15] across BOTH layers in ONE launch!
-    let table = gpu.buffer(2 * 32).unwrap();
+    let table = gpu.buffer(2 * Backend::MUSE_KV_LAYER_DESC_BYTES).unwrap();
     let k_ptrs = [d_k_swa.base() as *const std::ffi::c_void, d_k_full.base() as *const std::ffi::c_void];
     let v_ptrs = [d_v_swa.base() as *const std::ffi::c_void, d_v_full.base() as *const std::ffi::c_void];
     gpu.muse_kv_table_init(
@@ -3797,4 +3797,534 @@ fn non_muse_q4k_wmma_preserves_row_major_and_captured_graph() {
     let mut got_bytes = vec![0u8; w_bytes.len()];
     gpu.read_buffer(&d_w, 0, &mut got_bytes).unwrap();
     assert_eq!(got_bytes, w_bytes, "Q4_K weights were mutated without muse_q8_soa enabled");
+}
+
+#[test]
+fn muse_wmma_multi_tile_and_linear_send_over16_match_reference() {
+    let mut g0 = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    g0.configure_gemm(2, true).unwrap();
+    let rows = 64usize;
+    let cols = 512usize;
+    let scratch0 = g0.buffer(16 << 20).unwrap();
+
+    // Build deterministic weights for Q4_K (12), F16 (1), and BF16 (30 — unsupported by WMMA,
+    // forcing the >16-row fallback path).
+    let make_w = |kind: u32, salt: u64| -> Vec<u8> {
+        let rb = crate::formats::matrix_bytes(kind, 1, cols).unwrap();
+        let mut bytes = vec![0u8; rows * rb];
+        let mut st = 0x9e3779b97f4a7c15u64 ^ salt ^ (u64::from(kind) << 16);
+        let mut next = || -> u8 {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (st >> 33) as u8
+        };
+        for r in 0..rows {
+            let row = &mut bytes[r * rb..(r + 1) * rb];
+            if kind == 1 {
+                for c in 0..cols {
+                    let v = (((r * 19 + c * 7 + salt as usize) % 251) as f32 - 125.0) * 0.004;
+                    row[2 * c..2 * c + 2].copy_from_slice(&crate::formats::f32_to_f16(v).to_le_bytes());
+                }
+            } else if kind == 30 {
+                for c in 0..cols {
+                    let v = (((r * 23 + c * 11 + salt as usize) % 251) as f32 - 125.0) * 0.004;
+                    let bf = (v.to_bits() >> 16) as u16;
+                    row[2 * c..2 * c + 2].copy_from_slice(&bf.to_le_bytes());
+                }
+            } else {
+                for b in row.iter_mut() {
+                    *b = next();
+                }
+                for blk in 0..(cols / 256) {
+                    let d = (0x2600u16 + (((r + blk) & 3) as u16) * 0x100).to_le_bytes();
+                    let dmin = 0x2200u16.to_le_bytes();
+                    row[blk * 144..blk * 144 + 2].copy_from_slice(&d);
+                    row[blk * 144 + 2..blk * 144 + 4].copy_from_slice(&dmin);
+                }
+            }
+        }
+        bytes
+    };
+
+    let steps = 20usize;
+    let x: Vec<f32> = (0..steps * cols)
+        .map(|i| (((i * 37 + 13) % 257) as f32 - 128.0) * 0.01)
+        .collect();
+    let d_x0 = upload_f32(&mut g0, &x);
+    let d_out0 = g0.buffer((steps * rows * 4) as u64).unwrap();
+    let d_ref0 = g0.buffer((steps * rows * 4) as u64).unwrap();
+
+    for &kind in &[12u32, 1u32, 30u32] {
+        let w = make_w(kind, 1);
+        let d_w = g0.buffer(w.len() as u64).unwrap();
+        g0.write_buffer(&d_w, 0, &w).unwrap();
+        // Reference via row-major `linear` with scratch.
+        g0.linear(&d_w, kind, rows as u64, cols as u64, 0, d_x0.base(), cols as u64, steps as u64, d_ref0.base(), rows as u64, &scratch0).unwrap();
+        let ref_y = read_f32(&mut g0, &d_ref0, steps * rows);
+        let item = [crate::ops::Linear {
+            weights: d_w,
+            kind,
+            rows: rows as u64,
+            cols: cols as u64,
+            first_row: 0,
+            input: d_x0.base(),
+            output: d_out0.base(),
+        }];
+        g0.muse_wmma_linears(&item, steps as u64, cols as u64, rows as u64, &scratch0).unwrap();
+        let got_y = read_f32(&mut g0, &d_out0, steps * rows);
+        let max_err = got_y.iter().zip(&ref_y).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_ref = ref_y.iter().map(|v| v.abs()).fold(1e-6f32, f32::max);
+        assert!(max_err / max_ref < 2e-2, "muse_wmma_linears >16 mismatch kind={kind}: max_err={max_err} max_ref={max_ref}");
+    }
+
+    // On 2+ GPU hosts (e.g. doggybox 2xR9700), directly test `muse_wmma_linear_send` with steps=20
+    // on both Q4_K (multi-tile WMMA linked send) and BF16 (>16 zero-scratch 6-row fallback).
+    if let Ok(mut g1) = Backend::new(1, 512 << 20) {
+        g1.configure_gemm(2, true).unwrap();
+        if Backend::link_parts(&mut g0, &mut g1, (64 * rows) as u64).is_ok() {
+            let d_x1 = upload_f32(&mut g1, &x);
+            let d_part0 = g0.buffer((steps * rows * 4) as u64).unwrap();
+            let d_part1 = g1.buffer((steps * rows * 4) as u64).unwrap();
+            let d_sum0 = g0.buffer((steps * rows * 4) as u64).unwrap();
+            let d_sum1 = g1.buffer((steps * rows * 4) as u64).unwrap();
+            let d_ref1 = g1.buffer((steps * rows * 4) as u64).unwrap();
+            let scratch1 = g1.buffer(16 << 20).unwrap();
+            for &kind in &[12u32, 30u32] {
+                let w0 = make_w(kind, 10);
+                let w1 = make_w(kind, 20);
+                let d_w0 = g0.buffer(w0.len() as u64).unwrap();
+                let d_w1 = g1.buffer(w1.len() as u64).unwrap();
+                g0.write_buffer(&d_w0, 0, &w0).unwrap();
+                g1.write_buffer(&d_w1, 0, &w1).unwrap();
+                g0.linear(&d_w0, kind, rows as u64, cols as u64, 0, d_x0.base(), cols as u64, steps as u64, d_ref0.base(), rows as u64, &scratch0).unwrap();
+                g1.linear(&d_w1, kind, rows as u64, cols as u64, 0, d_x1.base(), cols as u64, steps as u64, d_ref1.base(), rows as u64, &scratch1).unwrap();
+                let ref0 = read_f32(&mut g0, &d_ref0, steps * rows);
+                let ref1 = read_f32(&mut g1, &d_ref1, steps * rows);
+                let expected: Vec<f32> = ref0.iter().zip(&ref1).map(|(a, b)| a + b).collect();
+
+                g0.muse_wmma_linear_send(0, &d_w0, kind, rows as u64, cols as u64, d_x0.base(), steps as u64, d_part0.base()).unwrap();
+                g1.muse_wmma_linear_send(0, &d_w1, kind, rows as u64, cols as u64, d_x1.base(), steps as u64, d_part1.base()).unwrap();
+                g0.part_receive(0, d_part0.base(), (steps * rows) as u64, d_sum0.base()).unwrap();
+                g1.part_receive(0, d_part1.base(), (steps * rows) as u64, d_sum1.base()).unwrap();
+                let got0 = read_f32(&mut g0, &d_sum0, steps * rows);
+                let got1 = read_f32(&mut g1, &d_sum1, steps * rows);
+                for (dev, got) in [(0, &got0), (1, &got1)] {
+                    let max_err = got.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    let max_ref = expected.iter().map(|v| v.abs()).fold(1e-6f32, f32::max);
+                    assert!(
+                        max_err / max_ref < 2e-2,
+                        "muse_wmma_linear_send >16 mismatch dev={dev} kind={kind}: max_err={max_err} max_ref={max_ref}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn muse_gqa_shared_paged_prefill_decode_tree_compact_cow_match_contiguous() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
+    let heads = 16usize;
+    let kv_heads = 1usize;
+    let dim = 128usize;
+    let page_size = 256usize;
+    let total_pages = 4usize;
+    let pool_rows = total_pages * page_size;
+    let prefill_n = 300usize; // Crosses 256-token page boundary!
+    let scale = 1.0f32 / (dim as f32).sqrt();
+
+    let norm_w = vec![1.0f32; dim];
+    let d_qw = upload_f32(&mut gpu, &norm_w);
+    let d_kw = upload_f32(&mut gpu, &norm_w);
+    let scratch = gpu.buffer(32 << 20).unwrap();
+    let attn_scratch = gpu.buffer((16 * heads * 64 * (dim + 2) * 4) as u64).unwrap();
+
+    // Scrambled logical->physical page table for slot 0: logical 0 -> phys 3, logical 1 -> phys 1.
+    let pt_slot0: [i32; 4] = [3, 1, -1, -1];
+    let pt_slot1: [i32; 4] = [2, 0, -1, -1];
+    let d_pt0 = gpu.buffer((pt_slot0.len() * 4) as u64).unwrap();
+    let d_pt1 = gpu.buffer((pt_slot1.len() * 4) as u64).unwrap();
+    gpu.write_buffer(&d_pt0, 0, &pt_slot0).unwrap();
+    gpu.write_buffer(&d_pt1, 0, &pt_slot1).unwrap();
+
+    for &kv_q8 in &[true, false] {
+        let head_b = if kv_q8 { 144usize } else { dim * 2 };
+        let kv_bytes = (pool_rows * kv_heads * head_b) as u64;
+        let d_kc_contig = gpu.buffer(kv_bytes).unwrap();
+        let d_vc_contig = gpu.buffer(kv_bytes).unwrap();
+        let d_kc_paged = gpu.buffer(kv_bytes).unwrap();
+        let d_vc_paged = gpu.buffer(kv_bytes).unwrap();
+        gpu.zero(&d_kc_contig).unwrap();
+        gpu.zero(&d_vc_contig).unwrap();
+        gpu.zero(&d_kc_paged).unwrap();
+        gpu.zero(&d_vc_paged).unwrap();
+
+        // 1. Prefill 300 rows (crossing page 0 -> page 1): contiguous vs scrambled SharedPaged.
+        let q_pre: Vec<f32> = (0..prefill_n * heads * dim).map(|i| (((i * 29 + 7) % 251) as f32 - 125.0) * 0.01).collect();
+        let k_pre: Vec<f32> = (0..prefill_n * kv_heads * dim).map(|i| (((i * 17 + 13) % 241) as f32 - 120.0) * 0.01).collect();
+        let v_pre: Vec<f32> = (0..prefill_n * kv_heads * dim).map(|i| (((i * 19 + 3) % 239) as f32 - 119.0) * 0.01).collect();
+        let g_pre: Vec<f32> = (0..prefill_n * heads * dim).map(|i| (((i * 11 + 5) % 199) as f32 - 99.0) * 0.01).collect();
+        let pos_pre: Vec<i32> = (0..prefill_n as i32).collect();
+
+        let d_q_c = upload_f32(&mut gpu, &q_pre);
+        let d_q_p = upload_f32(&mut gpu, &q_pre);
+        let d_k = upload_f32(&mut gpu, &k_pre);
+        let d_v = upload_f32(&mut gpu, &v_pre);
+        let d_g = upload_f32(&mut gpu, &g_pre);
+        let d_pos = gpu.buffer((prefill_n * 4) as u64).unwrap();
+        gpu.write_buffer(&d_pos, 0, &pos_pre).unwrap();
+        let d_out_c = gpu.buffer((prefill_n * heads * dim * 4) as u64).unwrap();
+        let d_out_p = gpu.buffer((prefill_n * heads * dim * 4) as u64).unwrap();
+
+        gpu.muse_qk_norm_rope_kv(
+            d_q_c.base(), d_k.base(), d_v.base(), &d_qw, &d_kw, d_pos.base(), None,
+            prefill_n as u64, heads as u64, kv_heads as u64, dim as u64, 1e-5,
+            d_kc_contig.base(), d_vc_contig.base(), pool_rows as u64, false, kv_q8,
+        ).unwrap();
+        gpu.muse_gqa_attention_prefill(
+            d_q_c.base(), d_kc_contig.base(), d_vc_contig.base(), pool_rows as u64, d_pos.base(),
+            0, 0, Some(d_g.base()), prefill_n as u64, heads as u64, kv_heads as u64, dim as u64,
+            scale, kv_q8, Some(&scratch), d_out_c.base(),
+        ).unwrap();
+
+        gpu.muse_qk_norm_rope_kv_paged(
+            d_q_p.base(), d_k.base(), d_v.base(), &d_qw, &d_kw, d_pos.base(), None, None,
+            prefill_n as u64, heads as u64, kv_heads as u64, dim as u64, 1e-5,
+            d_kc_paged.base(), d_vc_paged.base(), pool_rows as u64, false, kv_q8,
+            Some(d_pt0.base()), pt_slot0.len() as u64, page_size as u64,
+        ).unwrap();
+        gpu.muse_gqa_attention_paged(
+            d_q_p.base(), d_kc_paged.base(), d_vc_paged.base(), pool_rows as u64, d_pos.base(),
+            None, None, 0, 0, Some(d_g.base()), prefill_n as u64, heads as u64, kv_heads as u64, dim as u64,
+            scale, kv_q8, Some(&scratch), d_out_p.base(),
+            Some(d_pt0.base()), pt_slot0.len() as u64, page_size as u64, None, 0, None,
+        ).unwrap();
+
+        let out_c = read_f32(&mut gpu, &d_out_c, prefill_n * heads * dim);
+        let out_p = read_f32(&mut gpu, &d_out_p, prefill_n * heads * dim);
+        assert_eq!(
+            out_c.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            out_p.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "SharedPaged prefill diverged from contiguous (kv_q8={kv_q8})"
+        );
+
+        // 2. Single-row decode at pos=300: contiguous vs SharedPaged (0-ULP bitwise match).
+        let q1: Vec<f32> = (0..heads * dim).map(|i| (((i * 31 + 11) % 233) as f32 - 116.0) * 0.01).collect();
+        let k1: Vec<f32> = (0..kv_heads * dim).map(|i| (((i * 13 + 5) % 229) as f32 - 114.0) * 0.01).collect();
+        let v1: Vec<f32> = (0..kv_heads * dim).map(|i| (((i * 23 + 9) % 227) as f32 - 113.0) * 0.01).collect();
+        let g1: Vec<f32> = (0..heads * dim).map(|i| (((i * 7 + 3) % 197) as f32 - 98.0) * 0.01).collect();
+        let pos1 = [prefill_n as i32];
+        let d_q1c = upload_f32(&mut gpu, &q1);
+        let d_q1p = upload_f32(&mut gpu, &q1);
+        let d_k1 = upload_f32(&mut gpu, &k1);
+        let d_v1 = upload_f32(&mut gpu, &v1);
+        let d_g1 = upload_f32(&mut gpu, &g1);
+        let d_pos1 = gpu.buffer(4).unwrap();
+        gpu.write_buffer(&d_pos1, 0, &pos1[0].to_le_bytes()).unwrap();
+        let d_o1c = gpu.buffer((heads * dim * 4) as u64).unwrap();
+        let d_o1p = gpu.buffer((heads * dim * 4) as u64).unwrap();
+
+        gpu.muse_qk_norm_rope_kv(
+            d_q1c.base(), d_k1.base(), d_v1.base(), &d_qw, &d_kw, d_pos1.base(), None,
+            1, heads as u64, kv_heads as u64, dim as u64, 1e-5,
+            d_kc_contig.base(), d_vc_contig.base(), pool_rows as u64, false, kv_q8,
+        ).unwrap();
+        gpu.muse_gqa_attention(
+            d_q1c.base(), d_kc_contig.base(), d_vc_contig.base(), pool_rows as u64, d_pos1.base(),
+            0, Some(d_g1.base()), 1, heads as u64, kv_heads as u64, dim as u64,
+            scale, kv_q8, Some(&attn_scratch), d_o1c.base(),
+        ).unwrap();
+
+        gpu.muse_qk_norm_rope_kv_paged(
+            d_q1p.base(), d_k1.base(), d_v1.base(), &d_qw, &d_kw, d_pos1.base(), None, None,
+            1, heads as u64, kv_heads as u64, dim as u64, 1e-5,
+            d_kc_paged.base(), d_vc_paged.base(), pool_rows as u64, false, kv_q8,
+            Some(d_pt0.base()), pt_slot0.len() as u64, page_size as u64,
+        ).unwrap();
+        gpu.muse_gqa_attention_paged(
+            d_q1p.base(), d_kc_paged.base(), d_vc_paged.base(), pool_rows as u64, d_pos1.base(),
+            None, None, -1, 0, Some(d_g1.base()), 1, heads as u64, kv_heads as u64, dim as u64,
+            scale, kv_q8, Some(&attn_scratch), d_o1p.base(),
+            Some(d_pt0.base()), pt_slot0.len() as u64, page_size as u64, None, 0, None,
+        ).unwrap();
+
+        let o1c = read_f32(&mut gpu, &d_o1c, heads * dim);
+        let o1p = read_f32(&mut gpu, &d_o1p, heads * dim);
+        assert_eq!(
+            o1c.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            o1p.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "SharedPaged decode diverged from contiguous (kv_q8={kv_q8})"
+        );
+
+        // 3. CoW page copy (`muse_kv_copy_page`: phys 3 -> phys 2, phys 1 -> phys 0) + paged compact!
+        let tbl = gpu.buffer(Backend::MUSE_KV_LAYER_DESC_BYTES).unwrap();
+        gpu.muse_kv_table_init_paged(
+            &tbl,
+            &[d_kc_paged.base() as *const std::ffi::c_void],
+            &[d_vc_paged.base() as *const std::ffi::c_void],
+            &[pool_rows as u64],
+            &[0],
+            &[std::ffi::c_int::from(kv_q8)],
+            kv_heads as u64,
+            Some(d_pt1.base()),
+            pt_slot1.len() as u64,
+            page_size as u64,
+        ).unwrap();
+        gpu.muse_kv_copy_page(&tbl, 1, kv_heads as u64, 3, 2, page_size as u64).unwrap();
+        gpu.muse_kv_copy_page(&tbl, 1, kv_heads as u64, 1, 0, page_size as u64).unwrap();
+
+        // Decode on slot 1 using its CoW-copied pages [2, 0] must match slot 0 / contiguous 0-ULP!
+        let d_o1_cow = gpu.buffer((heads * dim * 4) as u64).unwrap();
+        gpu.muse_gqa_attention_paged(
+            d_q1p.base(), d_kc_paged.base(), d_vc_paged.base(), pool_rows as u64, d_pos1.base(),
+            None, None, -1, 0, Some(d_g1.base()), 1, heads as u64, kv_heads as u64, dim as u64,
+            scale, kv_q8, Some(&attn_scratch), d_o1_cow.base(),
+            Some(d_pt1.base()), pt_slot1.len() as u64, page_size as u64, None, 0, None,
+        ).unwrap();
+        let o1_cow = read_f32(&mut gpu, &d_o1_cow, heads * dim);
+        assert_eq!(
+            o1c.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            o1_cow.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "SharedPaged CoW-copied pages diverged from contiguous (kv_q8={kv_q8})"
+        );
+
+        // 4. Batched 2-slot `sd_muse_slot_attn_desc` with DIFFERENT page tables (`pt_slot0` vs `pt_slot1`)!
+        if gpu.muse_supports_batched_attn() {
+            let mut q2 = q1.clone();
+            q2.extend_from_slice(&q1);
+            let mut k2 = k1.clone();
+            k2.extend_from_slice(&k1);
+            let mut v2 = v1.clone();
+            v2.extend_from_slice(&v1);
+            let mut g2 = g1.clone();
+            g2.extend_from_slice(&g1);
+            let d_q2 = upload_f32(&mut gpu, &q2);
+            let d_k2 = upload_f32(&mut gpu, &k2);
+            let d_v2 = upload_f32(&mut gpu, &v2);
+            let d_g2 = upload_f32(&mut gpu, &g2);
+            let pos2 = [(prefill_n + 1) as i32, (prefill_n + 1) as i32];
+            let d_pos2 = gpu.buffer(8).unwrap();
+            gpu.write_buffer(&d_pos2, 0, &pos2).unwrap();
+            let hb = head_b as u32;
+            let flags = u32::from(kv_q8) << 2;
+            let descs = [
+                straydog_gpu::ffi::sd_muse_slot_attn_desc {
+                    k_cache: d_kc_paged.base(),
+                    v_cache: d_vc_paged.base(),
+                    page_table: d_pt0.base() as *const i32,
+                    cache_rows: pool_rows as u64,
+                    k_head_bytes: hb,
+                    v_head_bytes: hb,
+                    row_off: 0,
+                    rows: 1,
+                    flags,
+                    page_size: page_size as u32,
+                    page_table_len: pt_slot0.len() as u32,
+                    reserved: 0,
+                },
+                straydog_gpu::ffi::sd_muse_slot_attn_desc {
+                    k_cache: d_kc_paged.base(),
+                    v_cache: d_vc_paged.base(),
+                    page_table: d_pt1.base() as *const i32,
+                    cache_rows: pool_rows as u64,
+                    k_head_bytes: hb,
+                    v_head_bytes: hb,
+                    row_off: 1,
+                    rows: 1,
+                    flags,
+                    page_size: page_size as u32,
+                    page_table_len: pt_slot1.len() as u32,
+                    reserved: 0,
+                },
+            ];
+            let d_descs = gpu.buffer((2 * std::mem::size_of::<straydog_gpu::ffi::sd_muse_slot_attn_desc>()) as u64).unwrap();
+            gpu.write_buffer(&d_descs, 0, unsafe {
+                std::slice::from_raw_parts(
+                    descs.as_ptr().cast::<u8>(),
+                    2 * std::mem::size_of::<straydog_gpu::ffi::sd_muse_slot_attn_desc>(),
+                )
+            }).unwrap();
+            let d_o2 = gpu.buffer((2 * heads * dim * 4) as u64).unwrap();
+            gpu.muse_qk_norm_rope_kv_batched(
+                d_q2.base(), d_k2.base(), d_v2.base(), &d_qw, &d_kw, d_pos2.base(), d_pos2.base(), None,
+                d_descs.base(), 2, 2, heads as u64, kv_heads as u64, dim as u64, 1e-5, kv_q8,
+            ).unwrap();
+            gpu.muse_gqa_attention_batched(
+                d_q2.base(), d_descs.base(), 2, d_pos2.base(), d_pos2.base(), None, 0, Some(d_g2.base()),
+                2, 1, heads as u64, kv_heads as u64, dim as u64, scale, kv_q8, false,
+                Some(&attn_scratch), d_o2.base(),
+            ).unwrap();
+            let o2 = read_f32(&mut gpu, &d_o2, 2 * heads * dim);
+            // Also compute single-slot contiguous reference at pos = prefill_n + 1 and assert
+            // BOTH batched SharedPaged slots match contiguous 0-ULP!
+            let d_q1_next = upload_f32(&mut gpu, &q1);
+            let d_pos_next = gpu.buffer(4).unwrap();
+            gpu.write_buffer(&d_pos_next, 0, &[(prefill_n + 1) as i32]).unwrap();
+            let d_o1_next = gpu.buffer((heads * dim * 4) as u64).unwrap();
+            gpu.muse_qk_norm_rope_kv(
+                d_q1_next.base(), d_k1.base(), d_v1.base(), &d_qw, &d_kw, d_pos_next.base(), None,
+                1, heads as u64, kv_heads as u64, dim as u64, 1e-5,
+                d_kc_contig.base(), d_vc_contig.base(), pool_rows as u64, false, kv_q8,
+            ).unwrap();
+            gpu.muse_gqa_attention(
+                d_q1_next.base(), d_kc_contig.base(), d_vc_contig.base(), pool_rows as u64, d_pos_next.base(),
+                0, Some(d_g1.base()), 1, heads as u64, kv_heads as u64, dim as u64,
+                scale, kv_q8, Some(&attn_scratch), d_o1_next.base(),
+            ).unwrap();
+            let o1_next_contig = read_f32(&mut gpu, &d_o1_next, heads * dim);
+            let contig_bits: Vec<u32> = o1_next_contig.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                o2[..heads * dim].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                contig_bits,
+                "Batched SharedPaged slot 0 diverged from contiguous reference (kv_q8={kv_q8})"
+            );
+            assert_eq!(
+                o2[heads * dim..].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                contig_bits,
+                "Batched SharedPaged slot 1 diverged from contiguous reference (kv_q8={kv_q8})"
+            );
+        }
+
+        // 5. Paged tree attention + cross-256-page-boundary non-contiguous KV compaction `[0, 2, 5]`:
+        //    base = 254 spans logical page 0 (rows 254, 255 -> phys 3) and logical page 1 (256..259 -> phys 1).
+        let tree_base = 254i32;
+        let tree_n = 6usize;
+        let tree_pos: Vec<i32> = (0..tree_n as i32).map(|i| tree_base + i).collect();
+        // Tree topology: 0(d0) -> {1(d1), 2(d1)}; 1 -> {3(d2)}; 2 -> {4(d2), 5(d2)}.
+        let tree_rope_pos: [i32; 6] = [
+            tree_base,
+            tree_base + 1,
+            tree_base + 1,
+            tree_base + 2,
+            tree_base + 2,
+            tree_base + 2,
+        ];
+        let mut anc = vec![0u8; tree_n * 16];
+        let paths: [&[u8]; 6] = [&[0], &[0, 1], &[0, 2], &[0, 1, 3], &[0, 2, 4], &[0, 2, 5]];
+        for (r, p) in paths.iter().enumerate() {
+            for (d, &node) in p.iter().enumerate() {
+                anc[r * 16 + d] = node;
+            }
+        }
+        let qt: Vec<f32> = (0..tree_n * heads * dim).map(|i| (((i * 37 + 17) % 239) as f32 - 119.0) * 0.01).collect();
+        let kt: Vec<f32> = (0..tree_n * kv_heads * dim).map(|i| (((i * 41 + 19) % 233) as f32 - 116.0) * 0.01).collect();
+        let vt: Vec<f32> = (0..tree_n * kv_heads * dim).map(|i| (((i * 43 + 23) % 229) as f32 - 114.0) * 0.01).collect();
+        let gt: Vec<f32> = (0..tree_n * heads * dim).map(|i| (((i * 13 + 7) % 193) as f32 - 96.0) * 0.01).collect();
+        let d_qtc = upload_f32(&mut gpu, &qt);
+        let d_qtp = upload_f32(&mut gpu, &qt);
+        let d_kt = upload_f32(&mut gpu, &kt);
+        let d_vt = upload_f32(&mut gpu, &vt);
+        let d_gt = upload_f32(&mut gpu, &gt);
+        let d_tpos = gpu.buffer((tree_n * 4) as u64).unwrap();
+        let d_trpos = gpu.buffer((tree_n * 4) as u64).unwrap();
+        let d_anc = gpu.buffer(anc.len() as u64).unwrap();
+        gpu.write_buffer(&d_tpos, 0, &tree_pos).unwrap();
+        gpu.write_buffer(&d_trpos, 0, &tree_rope_pos).unwrap();
+        gpu.write_buffer(&d_anc, 0, &anc).unwrap();
+        let d_otc = gpu.buffer((tree_n * heads * dim * 4) as u64).unwrap();
+        let d_otp = gpu.buffer((tree_n * heads * dim * 4) as u64).unwrap();
+
+        gpu.muse_qk_norm_rope_kv(
+            d_qtc.base(), d_kt.base(), d_vt.base(), &d_qw, &d_kw, d_tpos.base(), None,
+            tree_n as u64, heads as u64, kv_heads as u64, dim as u64, 1e-5,
+            d_kc_contig.base(), d_vc_contig.base(), pool_rows as u64, false, kv_q8,
+        ).unwrap();
+        gpu.muse_gqa_attention_tree(
+            d_qtc.base(), d_kc_contig.base(), d_vc_contig.base(), pool_rows as u64, d_tpos.base(),
+            d_trpos.base(), d_anc.base(), 0, Some(d_gt.base()), tree_n as u64, heads as u64,
+            kv_heads as u64, dim as u64, scale, kv_q8, Some(&attn_scratch), d_otc.base(),
+        ).unwrap();
+
+        gpu.muse_qk_norm_rope_kv_paged(
+            d_qtp.base(), d_kt.base(), d_vt.base(), &d_qw, &d_kw, d_tpos.base(), Some(d_trpos.base()), None,
+            tree_n as u64, heads as u64, kv_heads as u64, dim as u64, 1e-5,
+            d_kc_paged.base(), d_vc_paged.base(), pool_rows as u64, false, kv_q8,
+            Some(d_pt0.base()), pt_slot0.len() as u64, page_size as u64,
+        ).unwrap();
+        gpu.muse_gqa_attention_paged(
+            d_qtp.base(), d_kc_paged.base(), d_vc_paged.base(), pool_rows as u64, d_tpos.base(),
+            Some(d_trpos.base()), Some(d_anc.base()), -1, 0, Some(d_gt.base()), tree_n as u64,
+            heads as u64, kv_heads as u64, dim as u64, scale, kv_q8, Some(&attn_scratch), d_otp.base(),
+            Some(d_pt0.base()), pt_slot0.len() as u64, page_size as u64, None, 0, None,
+        ).unwrap();
+
+        let otc = read_f32(&mut gpu, &d_otc, tree_n * heads * dim);
+        let otp = read_f32(&mut gpu, &d_otp, tree_n * heads * dim);
+        assert_eq!(
+            otc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            otp.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "SharedPaged tree attention across 256-tok boundary diverged from contiguous (kv_q8={kv_q8})"
+        );
+
+        // Compact non-contiguous winning path `[0, 2, 5]` starting at base=254:
+        // node 2 (pos 256, phys page 1 row 0) -> pos 255 (phys page 0 row 255),
+        // node 5 (pos 259, phys page 1 row 3) -> pos 256 (phys page 1 row 0).
+        let tbl_contig = gpu.buffer(Backend::MUSE_KV_LAYER_DESC_BYTES).unwrap();
+        gpu.muse_kv_table_init_paged(
+            &tbl_contig,
+            &[d_kc_contig.base() as *const std::ffi::c_void],
+            &[d_vc_contig.base() as *const std::ffi::c_void],
+            &[pool_rows as u64],
+            &[0],
+            &[std::ffi::c_int::from(kv_q8)],
+            kv_heads as u64,
+            None,
+            0,
+            0,
+        ).unwrap();
+        let tbl_slot0 = gpu.buffer(Backend::MUSE_KV_LAYER_DESC_BYTES).unwrap();
+        gpu.muse_kv_table_init_paged(
+            &tbl_slot0,
+            &[d_kc_paged.base() as *const std::ffi::c_void],
+            &[d_vc_paged.base() as *const std::ffi::c_void],
+            &[pool_rows as u64],
+            &[0],
+            &[std::ffi::c_int::from(kv_q8)],
+            kv_heads as u64,
+            Some(d_pt0.base()),
+            pt_slot0.len() as u64,
+            page_size as u64,
+        ).unwrap();
+        let win_path: [u32; 3] = [0, 2, 5];
+        gpu.muse_kv_compact_batch(&tbl_contig, 1, kv_heads as u64, tree_base as u64, &win_path).unwrap();
+        gpu.muse_kv_compact_batch(&tbl_slot0, 1, kv_heads as u64, tree_base as u64, &win_path).unwrap();
+
+        // Follow-up decode at pos = 257 after cross-page compaction must match contiguous 0-ULP!
+        let pos_after = [tree_base + win_path.len() as i32];
+        let d_pos_after = gpu.buffer(4).unwrap();
+        gpu.write_buffer(&d_pos_after, 0, &pos_after).unwrap();
+        let d_qac = upload_f32(&mut gpu, &q1);
+        let d_qap = upload_f32(&mut gpu, &q1);
+        let d_oac = gpu.buffer((heads * dim * 4) as u64).unwrap();
+        let d_oap = gpu.buffer((heads * dim * 4) as u64).unwrap();
+        gpu.muse_qk_norm_rope_kv(
+            d_qac.base(), d_k1.base(), d_v1.base(), &d_qw, &d_kw, d_pos_after.base(), None,
+            1, heads as u64, kv_heads as u64, dim as u64, 1e-5,
+            d_kc_contig.base(), d_vc_contig.base(), pool_rows as u64, false, kv_q8,
+        ).unwrap();
+        gpu.muse_gqa_attention(
+            d_qac.base(), d_kc_contig.base(), d_vc_contig.base(), pool_rows as u64, d_pos_after.base(),
+            0, Some(d_g1.base()), 1, heads as u64, kv_heads as u64, dim as u64,
+            scale, kv_q8, Some(&attn_scratch), d_oac.base(),
+        ).unwrap();
+        gpu.muse_qk_norm_rope_kv_paged(
+            d_qap.base(), d_k1.base(), d_v1.base(), &d_qw, &d_kw, d_pos_after.base(), None, None,
+            1, heads as u64, kv_heads as u64, dim as u64, 1e-5,
+            d_kc_paged.base(), d_vc_paged.base(), pool_rows as u64, false, kv_q8,
+            Some(d_pt0.base()), pt_slot0.len() as u64, page_size as u64,
+        ).unwrap();
+        gpu.muse_gqa_attention_paged(
+            d_qap.base(), d_kc_paged.base(), d_vc_paged.base(), pool_rows as u64, d_pos_after.base(),
+            None, None, -1, 0, Some(d_g1.base()), 1, heads as u64, kv_heads as u64, dim as u64,
+            scale, kv_q8, Some(&attn_scratch), d_oap.base(),
+            Some(d_pt0.base()), pt_slot0.len() as u64, page_size as u64, None, 0, None,
+        ).unwrap();
+        let oac = read_f32(&mut gpu, &d_oac, heads * dim);
+        let oap = read_f32(&mut gpu, &d_oap, heads * dim);
+        assert_eq!(
+            oac.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            oap.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "SharedPaged post-compact decode across 256-tok boundary diverged from contiguous (kv_q8={kv_q8})"
+        );
+    }
 }
