@@ -3623,11 +3623,35 @@ unsafe extern "C" {
         rows: u64,
     ) -> ::std::os::raw::c_int;
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_dflash2_batch_slot {
+    pub slot: u64,
+    pub start_pos: u64,
+    pub block_size: u64,
+}
 unsafe extern "C" {
     pub fn sd_dflash2_draft(
         handle: *mut ::std::os::raw::c_void,
         start_pos: u64,
         block_size: u64,
+        noise_embeddings: *const f32,
+        hidden_proj_out: *mut f32,
+        hidden_out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_validate_batch(
+        handle: *mut ::std::os::raw::c_void,
+        slots: *const sd_dflash2_batch_slot,
+        num_slots: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_draft_batch(
+        handle: *mut ::std::os::raw::c_void,
+        slots: *const sd_dflash2_batch_slot,
+        num_slots: u64,
         noise_embeddings: *const f32,
         hidden_proj_out: *mut f32,
         hidden_out: *mut f32,

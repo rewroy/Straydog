@@ -40,7 +40,10 @@ use budget::*;
 pub use cpu_experts::{
     cpu_error, expert_bytes, load_iq_tables, CpuExperts, SpanAbort, SPAN_ABORTED,
 };
-pub use dflash2::{dflash2_copy_tap, DFlash2RingSnapshot, DFLASH2_GPU_OPERANDS};
+pub use dflash2::{
+    dflash2_copy_tap, DFlash2BatchSlot, DFlash2RingSnapshot, DFLASH2_BATCH_MAX_PAIRS,
+    DFLASH2_BATCH_MAX_SLOTS, DFLASH2_GPU_OPERANDS,
+};
 #[allow(unused_imports)]
 use cpu_experts::*;
 

@@ -29,6 +29,33 @@ constexpr size_t dflash2_window = 2048;
 constexpr size_t dflash2_block_max = 8;
 constexpr size_t dflash2_selector_rank = 256;
 constexpr size_t dflash2_ingest_chunk = 64;
+constexpr size_t dflash2_batch_max_slots = 4;
+constexpr size_t dflash2_batch_max_rows = dflash2_block_max;
+constexpr size_t dflash2_batch_max_pairs = 5; // max sum_i ceil(b_i / 2) for b_i >= 2, sum b_i <= 8
+
+struct DFlash2BatchSlotDesc {
+    const __half* k_ring;
+    const __half* v_ring;
+    uint64_t start_pos;
+    uint64_t eff_begin;
+    uint64_t eff_end;
+    uint32_t row_off;
+    uint32_t block_size;
+};
+
+struct DFlash2BatchMeta {
+    DFlash2BatchSlotDesc slots[dflash2_batch_max_slots];
+    uint32_t row_to_slot[dflash2_batch_max_rows];
+    uint32_t row_local_t[dflash2_batch_max_rows];
+    uint32_t gamma_src_row[dflash2_batch_max_rows];
+    uint32_t pair_slot[dflash2_batch_max_pairs];
+    uint32_t pair_local_row0[dflash2_batch_max_pairs];
+    uint32_t num_slots;
+    uint32_t total_rows;
+    uint32_t total_gamma;
+    uint32_t total_pairs;
+};
+static_assert(sizeof(DFlash2BatchMeta) <= 128 * sizeof(float), "DFlash2BatchMeta must fit in 128 floats (512 bytes)");
 
 // ---- Target-layer 4-stream average tap kernels ----
 
@@ -177,16 +204,15 @@ __global__ void __launch_bounds__(256) dflash2_rmsnorm_kernel(
         const float v = in[i];
         sq = fmaf(v, v, sq);
     }
-    __shared__ float sums[256];
-    sums[threadIdx.x] = sq;
-    __syncthreads();
-    for (unsigned offset = 128; offset; offset /= 2) {
-        if (threadIdx.x < offset) sums[threadIdx.x] += sums[threadIdx.x + offset];
-        __syncthreads();
-    }
-    const float inv = 1.0f / sqrtf(sums[0] / float(width) + 1e-6f);
     const unsigned warp = threadIdx.x >> 5;
     const unsigned lane = threadIdx.x & 31u;
+    sq = wave_reduce_add<32>(sq);
+    __shared__ float warp_sums[8];
+    if (lane == 0) warp_sums[warp] = sq;
+    __syncthreads();
+    const float total = ((warp_sums[0] + warp_sums[1]) + (warp_sums[2] + warp_sums[3]))
+                      + ((warp_sums[4] + warp_sums[5]) + (warp_sums[6] + warp_sums[7]));
+    const float inv = 1.0f / sqrtf(total / float(width) + 1e-6f);
     const size_t groups = width / 32;
     const bool do_q8 = q8_xq != nullptr && row >= q8_row_offset;
     for (size_t base = 0; base < width; base += 256) {
@@ -195,6 +221,40 @@ __global__ void __launch_bounds__(256) dflash2_rmsnorm_kernel(
         dst[i] = val;
         if (do_q8) {
             dflash2_warp_store_q8(val, lane, row - q8_row_offset, (base >> 5) + warp, q8_vectors, groups, q8_xq, q8_xd);
+        }
+    }
+}
+
+// Final RMSNorm for E2 multi-slot batch: gathers only non-anchor rows (`meta->gamma_src_row[blockIdx.x]`),
+// writes packed normalized vectors to `out + blockIdx.x * width`, and optionally quantizes into Q8_0 staging.
+__global__ void __launch_bounds__(256) dflash2_rmsnorm_batch_pack_kernel(
+    const float* x, const float* weight, const DFlash2BatchMeta* meta, size_t width, float* out,
+    uint32_t* q8_xq = nullptr, float* q8_xd = nullptr, size_t q8_vectors = 0) { SD_KERNEL_ACQUIRE;
+    const size_t dst_row = blockIdx.x;
+    const size_t src_row = size_t(meta->gamma_src_row[dst_row]);
+    const float* in = x + src_row * width;
+    float* dst = out + dst_row * width;
+    float sq = 0.0f;
+    for (size_t i = threadIdx.x; i < width; i += 256) {
+        const float v = in[i];
+        sq = fmaf(v, v, sq);
+    }
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    sq = wave_reduce_add<32>(sq);
+    __shared__ float warp_sums[8];
+    if (lane == 0) warp_sums[warp] = sq;
+    __syncthreads();
+    const float total = ((warp_sums[0] + warp_sums[1]) + (warp_sums[2] + warp_sums[3]))
+                      + ((warp_sums[4] + warp_sums[5]) + (warp_sums[6] + warp_sums[7]));
+    const float inv = 1.0f / sqrtf(total / float(width) + 1e-6f);
+    const size_t groups = width / 32;
+    for (size_t base = 0; base < width; base += 256) {
+        const size_t i = base + threadIdx.x;
+        const float val = in[i] * inv * weight[i];
+        dst[i] = val;
+        if (q8_xq) {
+            dflash2_warp_store_q8(val, lane, dst_row, (base >> 5) + warp, q8_vectors, groups, q8_xq, q8_xd);
         }
     }
 }
@@ -233,6 +293,50 @@ __global__ void __launch_bounds__(256) dflash2_conv_add_kernel(
     const float w0 = base_kernel[base_stage + c] + dyn[dyn_stage + g];
     float val = w0 * x[t * width + c];
     if (t > 0) {
+        const float w1 = base_kernel[base_stage + width + c] + dyn[dyn_stage + groups + g];
+        val = fmaf(w1, x[(t - 1) * width + c], val);
+    }
+    hidden[t * width + c] += val;
+}
+
+// Slot-isolated 2-tap dynamic causal conv for E2 multi-slot batch (never reads across slot boundaries).
+__global__ void __launch_bounds__(256) dflash2_conv_batch_kernel(
+    const float* x, const float* dyn, const float* base_kernel, const DFlash2BatchMeta* meta,
+    int stage, float* out, size_t width, size_t groups,
+    uint32_t* q8_xq = nullptr, float* q8_xd = nullptr, size_t q8_vectors = 0) { SD_KERNEL_ACQUIRE;
+    const size_t c = size_t(blockIdx.x) * 256 + threadIdx.x;
+    const size_t t = blockIdx.y;
+    const uint32_t local_t = meta->row_local_t[t];
+    const size_t g = c / 16;
+    const size_t base_stage = size_t(stage) * 2 * width;
+    const size_t dyn_stage = (t * 2 + size_t(stage)) * 2 * groups;
+    const float w0 = base_kernel[base_stage + c] + dyn[dyn_stage + g];
+    float val = w0 * x[t * width + c];
+    if (local_t > 0) {
+        const float w1 = base_kernel[base_stage + width + c] + dyn[dyn_stage + groups + g];
+        val = fmaf(w1, x[(t - 1) * width + c], val);
+    }
+    if (out) out[t * width + c] = val;
+    if (q8_xq) {
+        const unsigned warp = threadIdx.x >> 5;
+        const unsigned lane = threadIdx.x & 31u;
+        dflash2_warp_store_q8(val, lane, t, size_t(blockIdx.x) * 8 + warp, q8_vectors, width / 32, q8_xq, q8_xd);
+    }
+}
+
+// Slot-isolated post-branch dynamic causal conv (stage=1) + residual add into `hidden`.
+__global__ void __launch_bounds__(256) dflash2_conv_add_batch_kernel(
+    const float* x, const float* dyn, const float* base_kernel, const DFlash2BatchMeta* meta,
+    float* hidden, size_t width, size_t groups) { SD_KERNEL_ACQUIRE;
+    const size_t c = size_t(blockIdx.x) * 256 + threadIdx.x;
+    const size_t t = blockIdx.y;
+    const uint32_t local_t = meta->row_local_t[t];
+    const size_t g = c / 16;
+    const size_t base_stage = 2 * width;
+    const size_t dyn_stage = (t * 2 + 1) * 2 * groups;
+    const float w0 = base_kernel[base_stage + c] + dyn[dyn_stage + g];
+    float val = w0 * x[t * width + c];
+    if (local_t > 0) {
         const float w1 = base_kernel[base_stage + width + c] + dyn[dyn_stage + groups + g];
         val = fmaf(w1, x[(t - 1) * width + c], val);
     }
@@ -300,6 +404,77 @@ __global__ void __launch_bounds__(640) dflash2_sum_conv_add_kernel(
         float4 val = make_float4(
             (bw0.x + d0) * cur.x, (bw0.y + d0) * cur.y, (bw0.z + d0) * cur.z, (bw0.w + d0) * cur.w);
         if (t > 0) {
+            const float d1 = dyn[dyn_stage + groups + g];
+            val.x = fmaf(bw1.x + d1, prev.x, val.x);
+            val.y = fmaf(bw1.y + d1, prev.y, val.y);
+            val.z = fmaf(bw1.z + d1, prev.z, val.z);
+            val.w = fmaf(bw1.w + d1, prev.w, val.w);
+        }
+        float4* dst = reinterpret_cast<float4*>(hidden + idx);
+        float4 h = *dst;
+        h.x += val.x; h.y += val.y; h.z += val.z; h.w += val.w;
+        *dst = h;
+        prev = cur;
+    }
+}
+
+// Slot-isolated TP=2 All-Reduce (SumLink) + 2-tap dynamic causal conv (stage=1) + residual add for E2 batch.
+__global__ void __launch_bounds__(640) dflash2_sum_conv_add_batch_kernel(
+    const float* branch_out, const float* dyn, const float* base_kernel, const DFlash2BatchMeta* meta,
+    float* hidden, uint32_t total_rows, uint32_t part,
+    uint32_t* state, uint32_t* peer_flag, float* peer_inbox, const float* inbox,
+    size_t capacity, uint64_t timeout, size_t width, size_t groups) { SD_KERNEL_ACQUIRE;
+    __shared__ uint32_t sent;
+    const uint32_t col4 = threadIdx.x;
+    const uint32_t col = col4 * 4u;
+    const uint32_t g = col / 16u;
+    if (!threadIdx.x) sent = state[0] + 1;
+    __syncthreads();
+    const uint32_t next = sent;
+    const size_t slot = size_t(next & 1u) * capacity;
+    float4 own[dflash2_block_max];
+    for (uint32_t t = 0; t < total_rows; ++t) {
+        const size_t idx = size_t(t) * width + col;
+        own[t] = *reinterpret_cast<const float4*>(branch_out + idx);
+        uint64_t lo, hi;
+        memcpy(&lo, &own[t].x, 8);
+        memcpy(&hi, &own[t].z, 8);
+        link_send64(peer_inbox + slot + idx, lo);
+        link_send64(peer_inbox + slot + idx + 2, hi);
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (!threadIdx.x) {
+        state[0] = next;
+        __threadfence_system();
+        peer_store(peer_flag, next);
+        const uint64_t start = peer_clock();
+        while (int32_t(peer_flag_load(state + 1) - next) < 0) {
+            if (peer_clock() - start > timeout) { state[2] = next; break; }
+            __builtin_amdgcn_s_sleep(1);
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    }
+    __syncthreads();
+    const size_t base_stage = 2 * width;
+    const float4 bw0 = *reinterpret_cast<const float4*>(base_kernel + base_stage + col);
+    const float4 bw1 = *reinterpret_cast<const float4*>(base_kernel + base_stage + width + col);
+    float4 prev = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t t = 0; t < total_rows; ++t) {
+        const size_t idx = size_t(t) * width + col;
+        const uint64_t rlo = link_load64(inbox + slot + idx);
+        const uint64_t rhi = link_load64(inbox + slot + idx + 2);
+        float4 theirs;
+        memcpy(&theirs.x, &rlo, 8);
+        memcpy(&theirs.z, &rhi, 8);
+        const float4 cur = part == 0
+            ? make_float4(own[t].x + theirs.x, own[t].y + theirs.y, own[t].z + theirs.z, own[t].w + theirs.w)
+            : make_float4(theirs.x + own[t].x, theirs.y + own[t].y, theirs.z + own[t].z, theirs.w + own[t].w);
+        const size_t dyn_stage = (size_t(t) * 2 + 1) * 2 * groups;
+        const float d0 = dyn[dyn_stage + g];
+        float4 val = make_float4(
+            (bw0.x + d0) * cur.x, (bw0.y + d0) * cur.y, (bw0.z + d0) * cur.z, (bw0.w + d0) * cur.w);
+        if (meta->row_local_t[t] > 0) {
             const float d1 = dyn[dyn_stage + groups + g];
             val.x = fmaf(bw1.x + d1, prev.x, val.x);
             val.y = fmaf(bw1.y + d1, prev.y, val.y);
@@ -803,6 +978,8 @@ __global__ void __launch_bounds__(128) dflash2_qk_norm_rope_kernel(
     const size_t head = blockIdx.x; // 0..q_heads-1: Q heads, q_heads..q_heads+kv_heads-1: K heads
     const size_t row = blockIdx.y;
     const unsigned t = threadIdx.x;
+    const unsigned warp = t >> 5;
+    const unsigned lane = t & 31u;
     const size_t q_dim = q_heads * dflash2_head_dim;
     const bool is_k = head >= q_heads;
     const size_t local_head = is_k ? head - q_heads : head;
@@ -810,19 +987,51 @@ __global__ void __launch_bounds__(128) dflash2_qk_norm_rope_kernel(
     float* vec = qkv + row * row_stride + offset;
     const float* norm = is_k ? k_norm : q_norm;
     const float v = vec[t];
-    __shared__ float sq[128], normed[128];
-    sq[t] = v * v;
+    const float sq = wave_reduce_add<32>(v * v);
+    __shared__ float warp_sums[4], normed[128];
+    if (lane == 0) warp_sums[warp] = sq;
     __syncthreads();
-    for (unsigned s = 64; s; s /= 2) {
-        if (t < s) sq[t] += sq[t + s];
-        __syncthreads();
-    }
-    const float inv = 1.0f / sqrtf(sq[0] / 128.0f + 1e-6f);
+    const float total = (warp_sums[0] + warp_sums[1]) + (warp_sums[2] + warp_sums[3]);
+    const float inv = 1.0f / sqrtf(total / 128.0f + 1e-6f);
     normed[t] = v * inv * norm[t];
     __syncthreads();
     const unsigned j = t & 63u;
     float cs, sn;
     dflash2_rope_sincos(base_pos + row, j, cs, sn, rope);
+    vec[t] = t < 64u ? fmaf(normed[j], cs, -normed[j + 64u] * sn)
+                     : fmaf(normed[j + 64u], cs, normed[j] * sn);
+}
+
+// Per-slot QK-Norm + RoPE for E2 multi-slot batch (`pos = meta->slots[s_idx].start_pos + local_t`).
+__global__ void __launch_bounds__(128) dflash2_qk_norm_rope_batch_kernel(
+    float* qkv, size_t row_stride, const float* q_norm, const float* k_norm, const DFlash2BatchMeta* meta,
+    size_t q_heads = dflash2_q_heads, int rope = 0) { SD_KERNEL_ACQUIRE;
+    const size_t head = blockIdx.x;
+    const size_t row = blockIdx.y;
+    const uint32_t s_idx = meta->row_to_slot[row];
+    const uint32_t local_t = meta->row_local_t[row];
+    const size_t pos = size_t(meta->slots[s_idx].start_pos) + size_t(local_t);
+    const unsigned t = threadIdx.x;
+    const unsigned warp = t >> 5;
+    const unsigned lane = t & 31u;
+    const size_t q_dim = q_heads * dflash2_head_dim;
+    const bool is_k = head >= q_heads;
+    const size_t local_head = is_k ? head - q_heads : head;
+    const size_t offset = is_k ? q_dim + local_head * dflash2_head_dim : local_head * dflash2_head_dim;
+    float* vec = qkv + row * row_stride + offset;
+    const float* norm = is_k ? k_norm : q_norm;
+    const float v = vec[t];
+    const float sq = wave_reduce_add<32>(v * v);
+    __shared__ float warp_sums[4], normed[128];
+    if (lane == 0) warp_sums[warp] = sq;
+    __syncthreads();
+    const float total = (warp_sums[0] + warp_sums[1]) + (warp_sums[2] + warp_sums[3]);
+    const float inv = 1.0f / sqrtf(total / 128.0f + 1e-6f);
+    normed[t] = v * inv * norm[t];
+    __syncthreads();
+    const unsigned j = t & 63u;
+    float cs, sn;
+    dflash2_rope_sincos(pos, j, cs, sn, rope);
     vec[t] = t < 64u ? fmaf(normed[j], cs, -normed[j + 64u] * sn)
                      : fmaf(normed[j + 64u], cs, normed[j] * sn);
 }
@@ -836,19 +1045,19 @@ __global__ void __launch_bounds__(128) dflash2_kv_ring_write_kernel(
     const size_t head = blockIdx.x;
     const size_t row = blockIdx.y;
     const unsigned t = threadIdx.x;
+    const unsigned warp = t >> 5;
+    const unsigned lane = t & 31u;
     const size_t pos = base_pos + row;
     const size_t slot = pos % dflash2_window;
     const float* kv_k = k_src + row * k_stride + head * dflash2_head_dim;
     const float* kv_v = v_src + row * v_stride + head * dflash2_head_dim;
     const float vk = kv_k[t];
-    __shared__ float sq[128], normed[128];
-    sq[t] = vk * vk;
+    const float sq = wave_reduce_add<32>(vk * vk);
+    __shared__ float warp_sums[4], normed[128];
+    if (lane == 0) warp_sums[warp] = sq;
     __syncthreads();
-    for (unsigned s = 64; s; s /= 2) {
-        if (t < s) sq[t] += sq[t + s];
-        __syncthreads();
-    }
-    const float inv = 1.0f / sqrtf(sq[0] / 128.0f + 1e-6f);
+    const float total = (warp_sums[0] + warp_sums[1]) + (warp_sums[2] + warp_sums[3]);
+    const float inv = 1.0f / sqrtf(total / 128.0f + 1e-6f);
     normed[t] = vk * inv * k_norm[t];
     __syncthreads();
     const unsigned j = t & 63u;
@@ -1209,6 +1418,298 @@ __global__ void __launch_bounds__(128) dflash2_sliding_attention_reduce_kernel(
     }
 }
 
+// Slot-isolated sliding-window GQA attention (non-split-K fallback) for E2 multi-slot batch.
+// Grid: dim3(q_heads / 2, total_pairs), Block: 256. Each block handles 2 Q heads x up to 2 rows within ONE slot.
+__global__ void __launch_bounds__(256) dflash2_sliding_attention_batch_kernel(
+    const float* qkv, size_t qkv_stride, const DFlash2BatchMeta* meta, size_t layer_off,
+    size_t total_rows, float* out, uint32_t* q8_xq = nullptr, float* q8_xd = nullptr,
+    size_t q_heads = dflash2_q_heads, size_t kv_heads = dflash2_kv_heads, bool causal = false) { SD_KERNEL_ACQUIRE;
+    const size_t q_dim = q_heads * dflash2_head_dim;
+    const size_t kv_dim = kv_heads * dflash2_head_dim;
+    const size_t pair_idx = blockIdx.y;
+    const uint32_t s_idx = meta->pair_slot[pair_idx];
+    const size_t local_row0 = size_t(meta->pair_local_row0[pair_idx]);
+    const DFlash2BatchSlotDesc sd = meta->slots[s_idx];
+    const size_t local_row1 = local_row0 + 1 < size_t(sd.block_size) ? local_row0 + 1 : local_row0;
+    const size_t row0 = size_t(sd.row_off) + local_row0;
+    const size_t row1 = size_t(sd.row_off) + local_row1;
+    const size_t q_pos0 = size_t(sd.start_pos) + local_row0;
+    const size_t q_pos1 = size_t(sd.start_pos) + local_row1;
+    const __half* k_ring = sd.k_ring + layer_off;
+    const __half* v_ring = sd.v_ring + layer_off;
+    const size_t ring_begin = size_t(sd.eff_begin);
+    const size_t ring_end = size_t(sd.eff_end);
+
+    const size_t q_per_kv = q_heads / kv_heads;
+    const size_t pairs = q_per_kv / 2;
+    const size_t kv_head = blockIdx.x / pairs;
+    const size_t q_pair = blockIdx.x % pairs;
+    const size_t q_head0 = kv_head * q_per_kv + q_pair * 2;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned d0 = lane * 4;
+    const float* q_base0 = qkv + row0 * qkv_stride + q_head0 * dflash2_head_dim + d0;
+    const float* q_base1 = qkv + row1 * qkv_stride + q_head0 * dflash2_head_dim + d0;
+    float4 qv[4];
+    qv[0] = *reinterpret_cast<const float4*>(q_base0);
+    qv[1] = *reinterpret_cast<const float4*>(q_base0 + dflash2_head_dim);
+    qv[2] = *reinterpret_cast<const float4*>(q_base1);
+    qv[3] = *reinterpret_cast<const float4*>(q_base1 + dflash2_head_dim);
+    const float scale = 0.08838834764831845f;
+    const size_t min_k0 = q_pos0 >= dflash2_window ? q_pos0 - dflash2_window + 1 : 0;
+    const size_t min_k1 = q_pos1 >= dflash2_window ? q_pos1 - dflash2_window + 1 : 0;
+    const size_t max_k0 = causal ? q_pos0 + 1 : q_pos0 + dflash2_window;
+    const size_t max_k1 = causal ? q_pos1 + 1 : q_pos1 + dflash2_window;
+    const size_t valid_begin = ring_begin > min_k0 ? ring_begin : min_k0;
+    const size_t valid_end = ring_end < max_k1 ? ring_end : max_k1;
+    const size_t ctx_count = valid_end > valid_begin ? valid_end - valid_begin : 0;
+
+    float m[4], l[4], o0[4], o1[4], o2[4], o3[4];
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        m[q] = -INFINITY; l[q] = 0.0f;
+        o0[q] = 0.0f; o1[q] = 0.0f; o2[q] = 0.0f; o3[q] = 0.0f;
+    }
+
+    const size_t head_off = kv_head * dflash2_head_dim + d0;
+    for (size_t idx = warp; idx < ctx_count; idx += 8) {
+        const size_t k_pos = valid_begin + idx;
+        const size_t slot = k_pos & (dflash2_window - 1);
+        const size_t off = slot * kv_dim + head_off;
+        const uint2 kh = *reinterpret_cast<const uint2*>(k_ring + off);
+        const uint2 vh = *reinterpret_cast<const uint2*>(v_ring + off);
+        __half2 kh0, kh1, vh0, vh1;
+        memcpy(&kh0, &kh.x, 4); memcpy(&kh1, &kh.y, 4);
+        memcpy(&vh0, &vh.x, 4); memcpy(&vh1, &vh.y, 4);
+        const float k0 = __low2float(kh0), k1 = __high2float(kh0), k2 = __low2float(kh1), k3 = __high2float(kh1);
+        const float v0 = __low2float(vh0), v1 = __high2float(vh0), v2 = __low2float(vh1), v3 = __high2float(vh1);
+        float d_acc[4];
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            d_acc[q] = fmaf(qv[q].x, k0, fmaf(qv[q].y, k1, fmaf(qv[q].z, k2, qv[q].w * k3)));
+        }
+        wave_sums(d_acc);
+        if (k_pos >= min_k0 && k_pos < max_k0) {
+            dflash2_attn_accum(d_acc[0] * scale, v0, v1, v2, v3, m[0], l[0], o0[0], o1[0], o2[0], o3[0]);
+            dflash2_attn_accum(d_acc[1] * scale, v0, v1, v2, v3, m[1], l[1], o0[1], o1[1], o2[1], o3[1]);
+        }
+        if (k_pos >= min_k1 && k_pos < max_k1) {
+            dflash2_attn_accum(d_acc[2] * scale, v0, v1, v2, v3, m[2], l[2], o0[2], o1[2], o2[2], o3[2]);
+            dflash2_attn_accum(d_acc[3] * scale, v0, v1, v2, v3, m[3], l[3], o0[3], o1[3], o2[3], o3[3]);
+        }
+    }
+
+    const size_t noise_end = causal ? local_row1 + 1 : size_t(sd.block_size);
+    for (size_t n_local = warp; n_local < noise_end; n_local += 8) {
+        const size_t n_row = size_t(sd.row_off) + n_local;
+        const float* base = qkv + n_row * qkv_stride + q_dim + head_off;
+        const float4 kv = *reinterpret_cast<const float4*>(base);
+        const float4 vv = *reinterpret_cast<const float4*>(base + kv_dim);
+        float d_acc[4];
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            d_acc[q] = fmaf(qv[q].x, kv.x, fmaf(qv[q].y, kv.y, fmaf(qv[q].z, kv.z, qv[q].w * kv.w)));
+        }
+        wave_sums(d_acc);
+        if (!causal || n_local <= local_row0) {
+            dflash2_attn_accum(d_acc[0] * scale, vv.x, vv.y, vv.z, vv.w, m[0], l[0], o0[0], o1[0], o2[0], o3[0]);
+            dflash2_attn_accum(d_acc[1] * scale, vv.x, vv.y, vv.z, vv.w, m[1], l[1], o0[1], o1[1], o2[1], o3[1]);
+        }
+        if (!causal || n_local <= local_row1) {
+            dflash2_attn_accum(d_acc[2] * scale, vv.x, vv.y, vv.z, vv.w, m[2], l[2], o0[2], o1[2], o2[2], o3[2]);
+            dflash2_attn_accum(d_acc[3] * scale, vv.x, vv.y, vv.z, vv.w, m[3], l[3], o0[3], o1[3], o2[3], o3[3]);
+        }
+    }
+
+    __shared__ float sm[8];
+    __shared__ float sl[8];
+    __shared__ float so[8][128];
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const size_t local_q_row = (q < 2) ? local_row0 : (local_row0 + 1);
+        const size_t q_head = q_head0 + size_t(q & 1);
+        if (local_q_row < size_t(sd.block_size)) {
+            const size_t q_row = size_t(sd.row_off) + local_q_row;
+            if (lane == 0) { sm[warp] = m[q]; sl[warp] = l[q]; }
+            so[warp][d0 + 0] = o0[q];
+            so[warp][d0 + 1] = o1[q];
+            so[warp][d0 + 2] = o2[q];
+            so[warp][d0 + 3] = o3[q];
+            __syncthreads();
+            if (threadIdx.x < 128) {
+                const unsigned dim = threadIdx.x;
+                float m_all = -INFINITY;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) m_all = fmaxf(m_all, sm[w]);
+                float l_all = 0.0f, acc = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    if (sm[w] != -INFINITY) {
+                        const float sw = __expf(sm[w] - m_all);
+                        l_all = fmaf(sl[w], sw, l_all);
+                        acc = fmaf(so[w][dim], sw, acc);
+                    }
+                }
+                const float out_val = l_all > 0.0f ? acc / l_all : 0.0f;
+                if (out) out[(q_row * q_heads + q_head) * dflash2_head_dim + dim] = out_val;
+                if (q8_xq) {
+                    dflash2_warp_store_q8(out_val, dim & 31u, q_row, q_head * 4 + (dim >> 5),
+                                          total_rows, q_dim / 32, q8_xq, q8_xd);
+                }
+            }
+            if (q < 3) __syncthreads();
+        }
+    }
+}
+
+// Slot-isolated Split-K=4 Pass 1 for E2 multi-slot batch.
+// Grid: dim3(q_heads / 2, total_pairs, dflash2_attn_splits), Block: 256.
+// Reduces via existing `dflash2_sliding_attention_reduce_kernel(..., total_rows, ...)`.
+__global__ void __launch_bounds__(256) dflash2_sliding_attention_batch_splitk_kernel(
+    const float* qkv, size_t qkv_stride, const DFlash2BatchMeta* meta, size_t layer_off,
+    size_t total_rows, float* sp_o, float* sp_m, float* sp_l,
+    size_t q_heads = dflash2_q_heads, size_t kv_heads = dflash2_kv_heads, bool causal = false) { SD_KERNEL_ACQUIRE;
+    const size_t q_dim = q_heads * dflash2_head_dim;
+    const size_t kv_dim = kv_heads * dflash2_head_dim;
+    const size_t pair_idx = blockIdx.y;
+    const uint32_t s_idx = meta->pair_slot[pair_idx];
+    const size_t local_row0 = size_t(meta->pair_local_row0[pair_idx]);
+    const DFlash2BatchSlotDesc sd = meta->slots[s_idx];
+    const size_t local_row1 = local_row0 + 1 < size_t(sd.block_size) ? local_row0 + 1 : local_row0;
+    const size_t row0 = size_t(sd.row_off) + local_row0;
+    const size_t row1 = size_t(sd.row_off) + local_row1;
+    const size_t q_pos0 = size_t(sd.start_pos) + local_row0;
+    const size_t q_pos1 = size_t(sd.start_pos) + local_row1;
+    const __half* k_ring = sd.k_ring + layer_off;
+    const __half* v_ring = sd.v_ring + layer_off;
+    const size_t ring_begin = size_t(sd.eff_begin);
+    const size_t ring_end = size_t(sd.eff_end);
+
+    const size_t q_per_kv = q_heads / kv_heads;
+    const size_t pairs = q_per_kv / 2;
+    const size_t kv_head = blockIdx.x / pairs;
+    const size_t q_pair = blockIdx.x % pairs;
+    const size_t q_head0 = kv_head * q_per_kv + q_pair * 2;
+    const unsigned split = blockIdx.z;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned d0 = lane * 4;
+    const float* q_base0 = qkv + row0 * qkv_stride + q_head0 * dflash2_head_dim + d0;
+    const float* q_base1 = qkv + row1 * qkv_stride + q_head0 * dflash2_head_dim + d0;
+    float4 qv[4];
+    qv[0] = *reinterpret_cast<const float4*>(q_base0);
+    qv[1] = *reinterpret_cast<const float4*>(q_base0 + dflash2_head_dim);
+    qv[2] = *reinterpret_cast<const float4*>(q_base1);
+    qv[3] = *reinterpret_cast<const float4*>(q_base1 + dflash2_head_dim);
+    const float scale = 0.08838834764831845f;
+    const size_t min_k0 = q_pos0 >= dflash2_window ? q_pos0 - dflash2_window + 1 : 0;
+    const size_t min_k1 = q_pos1 >= dflash2_window ? q_pos1 - dflash2_window + 1 : 0;
+    const size_t max_k0 = causal ? q_pos0 + 1 : q_pos0 + dflash2_window;
+    const size_t max_k1 = causal ? q_pos1 + 1 : q_pos1 + dflash2_window;
+    const size_t valid_begin = ring_begin > min_k0 ? ring_begin : min_k0;
+    const size_t valid_end = ring_end < max_k1 ? ring_end : max_k1;
+    const size_t ctx_count = valid_end > valid_begin ? valid_end - valid_begin : 0;
+
+    float m[4], l[4], o0[4], o1[4], o2[4], o3[4];
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        m[q] = -INFINITY; l[q] = 0.0f;
+        o0[q] = 0.0f; o1[q] = 0.0f; o2[q] = 0.0f; o3[q] = 0.0f;
+    }
+
+    const size_t head_off = kv_head * dflash2_head_dim + d0;
+    for (size_t idx = size_t(split) * 8 + warp; idx < ctx_count; idx += dflash2_attn_splits * 8) {
+        const size_t k_pos = valid_begin + idx;
+        const size_t slot = k_pos & (dflash2_window - 1);
+        const size_t off = slot * kv_dim + head_off;
+        const uint2 kh = *reinterpret_cast<const uint2*>(k_ring + off);
+        const uint2 vh = *reinterpret_cast<const uint2*>(v_ring + off);
+        __half2 kh0, kh1, vh0, vh1;
+        memcpy(&kh0, &kh.x, 4); memcpy(&kh1, &kh.y, 4);
+        memcpy(&vh0, &vh.x, 4); memcpy(&vh1, &vh.y, 4);
+        const float k0 = __low2float(kh0), k1 = __high2float(kh0), k2 = __low2float(kh1), k3 = __high2float(kh1);
+        const float v0 = __low2float(vh0), v1 = __high2float(vh0), v2 = __low2float(vh1), v3 = __high2float(vh1);
+        float d_acc[4];
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            d_acc[q] = fmaf(qv[q].x, k0, fmaf(qv[q].y, k1, fmaf(qv[q].z, k2, qv[q].w * k3)));
+        }
+        wave_sums(d_acc);
+        if (k_pos >= min_k0 && k_pos < max_k0) {
+            dflash2_attn_accum(d_acc[0] * scale, v0, v1, v2, v3, m[0], l[0], o0[0], o1[0], o2[0], o3[0]);
+            dflash2_attn_accum(d_acc[1] * scale, v0, v1, v2, v3, m[1], l[1], o0[1], o1[1], o2[1], o3[1]);
+        }
+        if (k_pos >= min_k1 && k_pos < max_k1) {
+            dflash2_attn_accum(d_acc[2] * scale, v0, v1, v2, v3, m[2], l[2], o0[2], o1[2], o2[2], o3[2]);
+            dflash2_attn_accum(d_acc[3] * scale, v0, v1, v2, v3, m[3], l[3], o0[3], o1[3], o2[3], o3[3]);
+        }
+    }
+
+    if (split == 0) {
+        const size_t noise_end = causal ? local_row1 + 1 : size_t(sd.block_size);
+        for (size_t n_local = warp; n_local < noise_end; n_local += 8) {
+            const size_t n_row = size_t(sd.row_off) + n_local;
+            const float* base = qkv + n_row * qkv_stride + q_dim + head_off;
+            const float4 kv = *reinterpret_cast<const float4*>(base);
+            const float4 vv = *reinterpret_cast<const float4*>(base + kv_dim);
+            float d_acc[4];
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                d_acc[q] = fmaf(qv[q].x, kv.x, fmaf(qv[q].y, kv.y, fmaf(qv[q].z, kv.z, qv[q].w * kv.w)));
+            }
+            wave_sums(d_acc);
+            if (!causal || n_local <= local_row0) {
+                dflash2_attn_accum(d_acc[0] * scale, vv.x, vv.y, vv.z, vv.w, m[0], l[0], o0[0], o1[0], o2[0], o3[0]);
+                dflash2_attn_accum(d_acc[1] * scale, vv.x, vv.y, vv.z, vv.w, m[1], l[1], o0[1], o1[1], o2[1], o3[1]);
+            }
+            if (!causal || n_local <= local_row1) {
+                dflash2_attn_accum(d_acc[2] * scale, vv.x, vv.y, vv.z, vv.w, m[2], l[2], o0[2], o1[2], o2[2], o3[2]);
+                dflash2_attn_accum(d_acc[3] * scale, vv.x, vv.y, vv.z, vv.w, m[3], l[3], o0[3], o1[3], o2[3], o3[3]);
+            }
+        }
+    }
+
+    __shared__ float sm[8];
+    __shared__ float sl[8];
+    __shared__ float so[8][128];
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const size_t local_q_row = (q < 2) ? local_row0 : (local_row0 + 1);
+        const size_t q_head = q_head0 + size_t(q & 1);
+        if (local_q_row < size_t(sd.block_size)) {
+            const size_t q_row = size_t(sd.row_off) + local_q_row;
+            if (lane == 0) { sm[warp] = m[q]; sl[warp] = l[q]; }
+            so[warp][d0 + 0] = o0[q];
+            so[warp][d0 + 1] = o1[q];
+            so[warp][d0 + 2] = o2[q];
+            so[warp][d0 + 3] = o3[q];
+            __syncthreads();
+            if (threadIdx.x < 128) {
+                const unsigned dim = threadIdx.x;
+                float m_all = -INFINITY;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) m_all = fmaxf(m_all, sm[w]);
+                float l_all = 0.0f, acc = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    if (sm[w] != -INFINITY) {
+                        const float sw = __expf(sm[w] - m_all);
+                        l_all = fmaf(sl[w], sw, l_all);
+                        acc = fmaf(so[w][dim], sw, acc);
+                    }
+                }
+                const size_t dst = (size_t(split) * total_rows + q_row) * q_heads + q_head;
+                sp_o[dst * dflash2_head_dim + dim] = acc;
+                if (dim == 0) {
+                    sp_m[dst] = m_all;
+                    sp_l[dst] = l_all;
+                }
+            }
+            if (q < 3) __syncthreads();
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256) dflash2_swiglu_kernel(
     const float* gate_up, size_t steps, float* out,
     uint32_t* q8_xq = nullptr, float* q8_xd = nullptr,
@@ -1265,6 +1766,9 @@ constexpr size_t dflash2_draft_scratch_floats =
 constexpr size_t dflash2_ingest_scratch_floats =
     dflash2_block_max * dflash2_hidden + // preserve draft_hidden region at start
     dflash2_ingest_chunk * (dflash2_feat_dim + dflash2_feat_dim / 2 + dflash2_hidden + dflash2_hidden / 2 + dflash2_kv_dim * 2);
+constexpr size_t dflash2_batch_scratch_floats = dflash2_draft_scratch_floats + 128;
+static_assert(dflash2_batch_scratch_floats <= dflash2_ingest_scratch_floats,
+              "DFlash2 batch scratch must fit inside existing ingest scratch with zero extra VRAM");
 
 void dflash2_create(Device& d, const sd_dflash2_weights& w, size_t parts = 1, size_t part = 0) {
     const DFlash2Shape* shape = dflash2_shape_of(d.qwen_model);
@@ -1328,6 +1832,8 @@ void dflash2_create(Device& d, const sd_dflash2_weights& w, size_t parts = 1, si
     }
     state->draft_hidden = state->scratch + hidden;
     state->draft_h_proj = state->scratch + dflash2_block_max * (dflash2_hidden * 4 + dflash2_conv_proj + dflash2_q_dim * 2 + dflash2_kv_dim * 2 + dflash2_inter * 3);
+    state->active_draft_hidden = state->draft_hidden;
+    state->active_draft_h_proj = state->draft_h_proj;
     state->ring_begin = 0;
     state->ring_end = 0;
     d.dflash2 = std::move(state);
@@ -1516,6 +2022,8 @@ void dflash2_draft(Device& d, size_t start_pos, size_t block_size, const float* 
         const_cast<uint8_t*>(s.hidden_proj.data), const_cast<uint8_t*>(s.layers[0].q_proj.data),
     };
     const size_t variant = (block_size << 2) | (size_t(d.q8_wide) << 1) | size_t(s.parts == 2);
+    s.active_draft_hidden = s.draft_hidden;
+    s.active_draft_h_proj = s.draft_h_proj;
     run_graph(d, "dflash2_draft", deps, 6, variant, [&]() {
         for (size_t l = 0; l < dflash2_layers; ++l) {
             const auto& ly = s.layers[l];
@@ -1626,9 +2134,248 @@ void dflash2_draft(Device& d, size_t start_pos, size_t block_size, const float* 
     }
 }
 
-// Shared target lm_head on the trailing `rows` (1..=7) normalized hidden vectors in s.draft_hidden
-// (2560-dim, skipping target HyperConnection), returning top `top_count` (logit, token_id) pairs per row.
-// When `hidden_proj_out != nullptr`, also downloads `s.draft_h_proj` in the same host sync.
+void dflash2_validate_batch(Device& d, const sd_dflash2_batch_slot* slots, size_t num_slots) {
+    if (!d.dflash2) throw std::runtime_error("DFlash2 is not initialized on this device");
+    if (!slots || num_slots < 2 || num_slots > dflash2_batch_max_slots)
+        throw std::runtime_error("invalid DFlash2 batch slot count");
+    if (d.dflash2_slots.empty())
+        throw std::runtime_error("DFlash2 VRAM slots are not configured");
+    size_t total_rows = 0;
+    size_t total_pairs = 0;
+    for (size_t i = 0; i < num_slots; ++i) {
+        const size_t slot = size_t(slots[i].slot);
+        if (slot >= d.dflash2_slots.size() || !d.dflash2_slots[slot].k_ring || !d.dflash2_slots[slot].v_ring)
+            throw std::runtime_error("invalid DFlash2 batch VRAM slot");
+        const size_t bs = size_t(slots[i].block_size);
+        if (bs < 2 || bs > dflash2_batch_max_rows)
+            throw std::runtime_error("invalid DFlash2 batch block_size");
+        total_rows += bs;
+        total_pairs += (bs + 1) / 2;
+    }
+    if (total_rows > dflash2_batch_max_rows)
+        throw std::runtime_error("DFlash2 batch total_rows exceeds 8");
+    if (total_pairs > dflash2_batch_max_pairs)
+        throw std::runtime_error("DFlash2 batch total_pairs exceeds 5");
+    const size_t total_gamma = total_rows - num_slots;
+    if (total_gamma == 0 || total_gamma >= verify_max)
+        throw std::runtime_error("invalid DFlash2 batch gamma count");
+    if (d.dflash2->parts == 2) {
+        if (!d.sums.peer || total_rows * d.dflash2->shape->hidden > d.sums.capacity)
+            throw std::runtime_error("DFlash2 batch exceeds SumLink capacity");
+    }
+}
+
+void dflash2_draft_batch(Device& d, const sd_dflash2_batch_slot* slots, size_t num_slots,
+                         const float* noise_embeddings, float* hidden_proj_out, float* hidden_out) {
+    dflash2_validate_batch(d, slots, num_slots);
+    if (!noise_embeddings) throw std::runtime_error("missing DFlash2 batch noise embeddings");
+    DFlash2State& s = *d.dflash2;
+    const DFlash2Shape& sh = *s.shape;
+    const size_t width = sh.hidden, groups = sh.groups(), conv_proj = sh.conv_proj();
+    dflash2_maybe_repack(d, s);
+
+    // Sync active VRAM slot's ring bounds before building per-slot descriptors (same convention as dflash2_ingest_verify_slot).
+    if (d.active_vram_slot < d.dflash2_slots.size()) {
+        d.dflash2_slots[d.active_vram_slot].ring_begin = s.ring_begin;
+        d.dflash2_slots[d.active_vram_slot].ring_end = s.ring_end;
+    }
+
+    DFlash2BatchMeta host_meta{};
+    host_meta.num_slots = uint32_t(num_slots);
+    size_t total_rows = 0;
+    size_t total_gamma = 0;
+    size_t total_pairs = 0;
+    size_t b_dims[dflash2_batch_max_slots] = {0, 0, 0, 0};
+    for (size_t i = 0; i < num_slots; ++i) {
+        const size_t slot = size_t(slots[i].slot);
+        const size_t start_pos = size_t(slots[i].start_pos);
+        const size_t bs = size_t(slots[i].block_size);
+        b_dims[i] = bs;
+        const auto& ds = d.dflash2_slots[slot];
+        const uint64_t eff_end = uint64_t(std::min(ds.ring_end, start_pos));
+        const uint64_t eff_begin = uint64_t(std::min(ds.ring_begin, size_t(eff_end)));
+        host_meta.slots[i] = {ds.k_ring, ds.v_ring, uint64_t(start_pos), eff_begin, eff_end, uint32_t(total_rows), uint32_t(bs)};
+        for (size_t local_t = 0; local_t < bs; ++local_t) {
+            const size_t r = total_rows + local_t;
+            host_meta.row_to_slot[r] = uint32_t(i);
+            host_meta.row_local_t[r] = uint32_t(local_t);
+            if (local_t > 0) {
+                host_meta.gamma_src_row[total_gamma++] = uint32_t(r);
+            }
+        }
+        for (size_t p = 0; p < bs; p += 2) {
+            host_meta.pair_slot[total_pairs] = uint32_t(i);
+            host_meta.pair_local_row0[total_pairs] = uint32_t(p);
+            ++total_pairs;
+        }
+        total_rows += bs;
+    }
+    host_meta.total_rows = uint32_t(total_rows);
+    host_meta.total_gamma = uint32_t(total_gamma);
+    host_meta.total_pairs = uint32_t(total_pairs);
+
+    // Zero-extra-VRAM scratch layout (identical to dflash2_draft + 128-float DFlash2BatchMeta at tail).
+    float* hidden = s.scratch;
+    float* normed = hidden + dflash2_block_max * dflash2_hidden;
+    float* conv_buf = normed + dflash2_block_max * dflash2_hidden;
+    float* branch_out = conv_buf + dflash2_block_max * dflash2_hidden;
+    float* dyn = branch_out + dflash2_block_max * dflash2_hidden;
+    float* qkv = dyn + dflash2_block_max * dflash2_conv_proj;
+    float* attn_out = qkv + dflash2_block_max * (dflash2_q_dim + 2 * dflash2_kv_dim);
+    float* gate_up = attn_out + dflash2_block_max * dflash2_q_dim;
+    float* mlp_prod = gate_up + dflash2_block_max * (2 * dflash2_inter);
+    float* h_proj = s.draft_h_proj;
+    uint64_t* params = reinterpret_cast<uint64_t*>(h_proj + dflash2_block_max * dflash2_selector_rank);
+    uint32_t* q8_xq = reinterpret_cast<uint32_t*>(params + 8);
+    float* q8_xd = reinterpret_cast<float*>(q8_xq + dflash2_block_max * (dflash2_inter / 4));
+    DFlash2BatchMeta* meta = reinterpret_cast<DFlash2BatchMeta*>(q8_xd + dflash2_block_max * (dflash2_inter / 32));
+
+    upload(d, hidden, noise_embeddings, total_rows * width * sizeof(float));
+    upload(d, meta, &host_meta, sizeof(host_meta));
+
+    const size_t q_heads = s.q_heads;
+    const size_t kv_heads = s.kv_heads;
+    const size_t q_dim = q_heads * dflash2_head_dim;
+    const size_t kv_dim = kv_heads * dflash2_head_dim;
+    const size_t inter = s.inter;
+    const size_t qkv_stride = q_dim + 2 * kv_dim;
+
+    // Omit s.k_ring/s.v_ring from graph deps: batch kernels read per-slot ring pointers from device `meta`
+    // uploaded before graph replay, bounding cached graphs to <= 26 partition patterns.
+    void* const deps[4] = {
+        s.scratch, const_cast<float*>(s.norm),
+        const_cast<uint8_t*>(s.hidden_proj.data), const_cast<uint8_t*>(s.layers[0].q_proj.data),
+    };
+    const size_t variant = (b_dims[0] & 7u)
+                         | ((b_dims[1] & 7u) << 3)
+                         | ((b_dims[2] & 7u) << 6)
+                         | ((b_dims[3] & 7u) << 9)
+                         | ((num_slots & 7u) << 12)
+                         | (size_t(d.q8_wide) << 15)
+                         | (size_t(s.parts == 2) << 16)
+                         | (size_t(1) << 17);
+
+    // Update active pointers outside run_graph so graph replays always point dflash2_head at packed normed / h_proj.
+    s.active_draft_hidden = normed;
+    s.active_draft_h_proj = h_proj;
+
+    run_graph(d, "dflash2_draft_batch", deps, 4, variant, [&]() {
+        for (size_t l = 0; l < dflash2_layers; ++l) {
+            const auto& ly = s.layers[l];
+            // ---- Attention block ----
+            const bool q8_ak = d.q8_wide && ly.attn_kproj.kind == 8;
+            dflash2_rmsnorm_kernel<<<unsigned(total_rows), 256, 0, d.stream>>>(
+                hidden, ly.attn_norm, width, normed,
+                q8_ak ? q8_xq : nullptr, q8_ak ? q8_xd : nullptr, 0, total_rows);
+            dflash2_project(d, &ly.attn_kproj, 1, normed, dyn, total_rows, width, conv_proj, q8_xq, q8_xd, q8_ak);
+
+            const bool q8_qkv = d.q8_wide && ly.q_proj.kind == 8 && ly.k_proj.kind == 8 && ly.v_proj.kind == 8;
+            dflash2_conv_batch_kernel<<<dim3(unsigned(width / 256), unsigned(total_rows)), 256, 0, d.stream>>>(
+                normed, dyn, ly.attn_base, meta, 0, q8_qkv ? nullptr : conv_buf, width, groups,
+                q8_qkv ? q8_xq : nullptr, q8_qkv ? q8_xd : nullptr, total_rows);
+
+            Matrix qkv_m[3] = {ly.q_proj, ly.k_proj, ly.v_proj};
+            qkv_m[1].output_offset = q_dim;
+            qkv_m[2].output_offset = q_dim + kv_dim;
+            dflash2_project(d, qkv_m, 3, conv_buf, qkv, total_rows, width, qkv_stride, q8_xq, q8_xd, q8_qkv);
+
+            dflash2_qk_norm_rope_batch_kernel<<<dim3(unsigned(q_heads + kv_heads), unsigned(total_rows)), 128, 0, d.stream>>>(
+                qkv, qkv_stride, ly.q_norm, ly.k_norm, meta, q_heads, sh.rope);
+
+            const bool q8_o = d.q8_wide && ly.o_proj.kind == 8;
+            const size_t layer_off = l * dflash2_window * kv_dim;
+            const size_t sp_stride = dflash2_attn_splits * total_rows * q_heads;
+            const size_t sp_floats = sp_stride * (dflash2_head_dim + 2);
+            if (sp_floats <= dflash2_block_max * 3 * dflash2_inter) {
+                float* sp_o = gate_up;
+                float* sp_m = sp_o + sp_stride * dflash2_head_dim;
+                float* sp_l = sp_m + sp_stride;
+                dflash2_sliding_attention_batch_splitk_kernel<<<dim3(unsigned(q_heads / 2), unsigned(total_pairs), unsigned(dflash2_attn_splits)), 256, 0, d.stream>>>(
+                    qkv, qkv_stride, meta, layer_off, total_rows, sp_o, sp_m, sp_l, q_heads, kv_heads, sh.causal);
+                dflash2_sliding_attention_reduce_kernel<<<dim3(unsigned(q_heads), unsigned(total_rows)), 128, 0, d.stream>>>(
+                    sp_o, sp_m, sp_l, total_rows, q_heads,
+                    q8_o ? nullptr : attn_out, q8_o ? q8_xq : nullptr, q8_o ? q8_xd : nullptr);
+            } else {
+                dflash2_sliding_attention_batch_kernel<<<dim3(unsigned(q_heads / 2), unsigned(total_pairs)), 256, 0, d.stream>>>(
+                    qkv, qkv_stride, meta, layer_off, total_rows, q8_o ? nullptr : attn_out,
+                    q8_o ? q8_xq : nullptr, q8_o ? q8_xd : nullptr, q_heads, kv_heads, sh.causal);
+            }
+
+            dflash2_project(d, &ly.o_proj, 1, attn_out, branch_out, total_rows, q_dim, width, q8_xq, q8_xd, q8_o);
+#if defined(__HIPCC__)
+            if (s.parts == 2) {
+                dflash2_sum_conv_add_batch_kernel<<<1, unsigned(width / 4), 0, d.stream>>>(
+                    branch_out, dyn, ly.attn_base, meta, hidden, uint32_t(total_rows), uint32_t(s.part),
+                    d.sums.state, d.sums.peer_flag, d.sums.peer_inbox, d.sums.inbox, d.sums.capacity, d.await_timeout, width, groups);
+            } else
+#endif
+            {
+                dflash2_conv_add_batch_kernel<<<dim3(unsigned(width / 256), unsigned(total_rows)), 256, 0, d.stream>>>(
+                    branch_out, dyn, ly.attn_base, meta, hidden, width, groups);
+            }
+
+            // ---- MLP block ----
+            const bool q8_fk = d.q8_wide && ly.ffn_kproj.kind == 8;
+            dflash2_rmsnorm_kernel<<<unsigned(total_rows), 256, 0, d.stream>>>(
+                hidden, ly.ffn_norm, width, normed,
+                q8_fk ? q8_xq : nullptr, q8_fk ? q8_xd : nullptr, 0, total_rows);
+            dflash2_project(d, &ly.ffn_kproj, 1, normed, dyn, total_rows, width, conv_proj, q8_xq, q8_xd, q8_fk);
+
+            const bool q8_gu = d.q8_wide && ly.gate_proj.kind == 8 && ly.up_proj.kind == 8;
+            dflash2_conv_batch_kernel<<<dim3(unsigned(width / 256), unsigned(total_rows)), 256, 0, d.stream>>>(
+                normed, dyn, ly.ffn_base, meta, 0, q8_gu ? nullptr : conv_buf, width, groups,
+                q8_gu ? q8_xq : nullptr, q8_gu ? q8_xd : nullptr, total_rows);
+
+            Matrix gu_m[2] = {ly.gate_proj, ly.up_proj};
+            gu_m[1].output_offset = inter;
+            dflash2_project(d, gu_m, 2, conv_buf, gate_up, total_rows, width, 2 * inter, q8_xq, q8_xd, q8_gu);
+
+            const bool q8_down = d.q8_wide && ly.down_proj.kind == 8;
+            dflash2_swiglu_kernel<<<dim3(unsigned((inter + 255) / 256), unsigned(total_rows)), 256, 0, d.stream>>>(
+                gate_up, total_rows, q8_down ? nullptr : mlp_prod,
+                q8_down ? q8_xq : nullptr, q8_down ? q8_xd : nullptr, inter);
+            dflash2_project(d, &ly.down_proj, 1, mlp_prod, branch_out, total_rows, inter, width, q8_xq, q8_xd, q8_down);
+#if defined(__HIPCC__)
+            if (s.parts == 2) {
+                dflash2_sum_conv_add_batch_kernel<<<1, unsigned(width / 4), 0, d.stream>>>(
+                    branch_out, dyn, ly.ffn_base, meta, hidden, uint32_t(total_rows), uint32_t(s.part),
+                    d.sums.state, d.sums.peer_flag, d.sums.peer_inbox, d.sums.inbox, d.sums.capacity, d.await_timeout, width, groups);
+            } else
+#endif
+            {
+                dflash2_conv_add_batch_kernel<<<dim3(unsigned(width / 256), unsigned(total_rows)), 256, 0, d.stream>>>(
+                    branch_out, dyn, ly.ffn_base, meta, hidden, width, groups);
+            }
+        }
+
+        // Final RMSNorm + pack non-anchor rows into `normed` (always executed on both TP=2 parts so
+        // split lm_head reads valid `active_draft_hidden` on peer GPU 0 as well as head GPU 1).
+        const bool run_hp = !(s.parts == 2 && s.part == 0);
+        const bool q8_hp = run_hp && d.q8_wide && s.hidden_proj.kind == 8;
+        dflash2_rmsnorm_batch_pack_kernel<<<unsigned(total_gamma), 256, 0, d.stream>>>(
+            hidden, s.norm, meta, width, normed,
+            q8_hp ? q8_xq : nullptr, q8_hp ? q8_xd : nullptr, total_gamma);
+        if (run_hp) {
+            dflash2_project(d, &s.hidden_proj, 1, normed, h_proj, total_gamma, width, dflash2_selector_rank, q8_xq, q8_xd, q8_hp);
+        }
+        check(hipGetLastError());
+    });
+
+    if (hidden_proj_out || hidden_out) {
+        Piece pieces[2];
+        size_t count = 0;
+        if (hidden_proj_out) pieces[count++] = {hidden_proj_out, h_proj, total_gamma * dflash2_selector_rank * sizeof(float)};
+        if (hidden_out) pieces[count++] = {hidden_out, normed, total_gamma * width * sizeof(float)};
+        download_pieces(d, pieces, count);
+    }
+}
+
+// Shared target lm_head on the `rows` (1..=7) normalized hidden vectors in `s.active_draft_hidden`
+// (skipping target HyperConnection), returning top `top_count` (logit, token_id) pairs per row.
+// When `hidden_proj_out != nullptr`, also downloads `s.active_draft_h_proj` in the same host sync.
+// Lifetime contract: after `dflash2_draft_batch`, `s.active_draft_hidden` aliases `normed` inside
+// `s.scratch` (which the next `dflash2_draft`/`dflash2_ingest` overwrites), so callers MUST invoke
+// `dflash2_head` immediately after `dflash2_draft_batch` (enforced by `Group::dflash2_draft_and_head_batch`).
 void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t vocabulary,
                   size_t split, void* peer_head, size_t rows, unsigned top_count, float* best_out, float* hidden_proj_out) {
     if (!d.dflash2 || !head_weight || !vocabulary || !rows || rows >= verify_max ||
@@ -1640,7 +2387,7 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
     if (found == d.allocations.end() || found->second != vocabulary * row_bytes)
         throw std::runtime_error("invalid DFlash2 head weight allocation");
 
-    const float* hidden = d.dflash2->draft_hidden;
+    const float* hidden = d.dflash2->active_draft_hidden;
     if (!split) {
         const bool reduced = d.draft_rows && d.draft_rows < vocabulary;
         const size_t read_vocab = reduced ? d.draft_rows : vocabulary;
@@ -1664,7 +2411,7 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
         if (hidden_proj_out) {
             Piece pieces[2] = {
                 {best_out, d.input, rows * 2 * top_count * sizeof(float)},
-                {hidden_proj_out, d.dflash2->draft_h_proj, rows * dflash2_selector_rank * sizeof(float)},
+                {hidden_proj_out, d.dflash2->active_draft_h_proj, rows * dflash2_selector_rank * sizeof(float)},
             };
             download_pieces(d, pieces, 2);
         } else {
@@ -1711,7 +2458,7 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
         float* ranked = h.input;
         const float* mixed_rows = nullptr;
         if (tp2_local) {
-            mixed_rows = h.dflash2->draft_hidden;
+            mixed_rows = h.dflash2->active_draft_hidden;
         } else {
             peer_receive_rows(h);
             mixed_rows = peer_inputs(h.link);
@@ -1750,7 +2497,7 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
     Piece pieces[3] = {
         {counters[0], d.link.counters, 32},
         {best_out, merged, rows * 2 * top_count * sizeof(float)},
-        {hidden_proj_out, d.dflash2->draft_h_proj, rows * dflash2_selector_rank * sizeof(float)},
+        {hidden_proj_out, d.dflash2->active_draft_h_proj, rows * dflash2_selector_rank * sizeof(float)},
     };
     download_pieces(d, pieces, hidden_proj_out ? 3 : 2);
     check(hipStreamSynchronize(d.helper_stream));
@@ -1973,6 +2720,22 @@ int sd_dflash2_draft(void* handle, uint64_t start_pos, uint64_t block_size, cons
     try {
         sdgpu::dflash2_draft(sdgpu::device(handle), size_t(start_pos), size_t(block_size),
                              noise_embeddings, hidden_proj_out, hidden_out);
+        return 0;
+    } catch (const std::exception& e) { sdgpu::last_error = e.what(); return -1; }
+}
+
+int sd_dflash2_validate_batch(void* handle, const sd_dflash2_batch_slot* slots, uint64_t num_slots) {
+    try {
+        sdgpu::dflash2_validate_batch(sdgpu::device(handle), slots, size_t(num_slots));
+        return 0;
+    } catch (const std::exception& e) { sdgpu::last_error = e.what(); return -1; }
+}
+
+int sd_dflash2_draft_batch(void* handle, const sd_dflash2_batch_slot* slots, uint64_t num_slots,
+                           const float* noise_embeddings, float* hidden_proj_out, float* hidden_out) {
+    try {
+        sdgpu::dflash2_draft_batch(sdgpu::device(handle), slots, size_t(num_slots),
+                                   noise_embeddings, hidden_proj_out, hidden_out);
         return 0;
     } catch (const std::exception& e) { sdgpu::last_error = e.what(); return -1; }
 }

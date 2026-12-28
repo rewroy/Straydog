@@ -12,7 +12,7 @@ use straydog_engine::dflash2::{
     RMS_EPS, ROPE_THETA, SELECTOR_RANK, SELECTOR_TOP_K, SLIDING_WINDOW, TARGET_FEATURE_DIM,
 };
 use straydog_engine::formats;
-use straydog_engine::gpu::{Backend, Operand, DFLASH2_GPU_OPERANDS};
+use straydog_engine::gpu::{Backend, DFlash2BatchSlot, Operand, DFLASH2_GPU_OPERANDS};
 
 // ---- Pure-Rust F32 reference of z-lab/dflash/model.py ----
 
@@ -373,12 +373,223 @@ fn dflash2_gpu_matches_exact_reference_synthetic() {
 }
 
 #[test]
-fn dflash2_real_q8_gguf_matches_dequantized_reference_and_benchmarks() {
-    let path = std::path::Path::new(r"C:\Development\gguf-models\Qwen3.8-Flash-Next\dflash2").join(FILE_NAME);
-    if !path.is_file() {
-        eprintln!("skipping real DFlash2 GGUF test ({} not present)", path.display());
-        return;
+fn dflash2_gpu_batch_matches_serial_and_replays_graph() {
+    let mut backend = Backend::new(0, 3u64 << 30).expect("GPU device 0");
+    let mut seed = 0xba7c_4051_df1a542u64;
+    let s = 0.04f32;
+    let mut blobs: Vec<(String, Vec<u8>, u64, u64)> = Vec::with_capacity(DFLASH2_GPU_OPERANDS);
+    blobs.push(("fc".into(), f32_bytes(&prng_vec(&mut seed, HIDDEN * TARGET_FEATURE_DIM, s)), HIDDEN as u64, TARGET_FEATURE_DIM as u64));
+    blobs.push(("hnorm".into(), f32_bytes(&prng_vec(&mut seed, HIDDEN, 0.4).into_iter().map(|v| v + 1.0).collect::<Vec<_>>()), 1, HIDDEN as u64));
+    blobs.push(("norm".into(), f32_bytes(&prng_vec(&mut seed, HIDDEN, 0.4).into_iter().map(|v| v + 1.0).collect::<Vec<_>>()), 1, HIDDEN as u64));
+    blobs.push(("hproj".into(), f32_bytes(&prng_vec(&mut seed, SELECTOR_RANK * HIDDEN, s)), SELECTOR_RANK as u64, HIDDEN as u64));
+    for l in 0..LAYERS {
+        let p = |n: &str| format!("l{l}.{n}");
+        blobs.push((p("an"), f32_bytes(&prng_vec(&mut seed, HIDDEN, 0.4).into_iter().map(|v| v + 1.0).collect::<Vec<_>>()), 1, HIDDEN as u64));
+        blobs.push((p("ab"), f32_bytes(&prng_vec(&mut seed, 4 * HIDDEN, 0.5)), 1, (4 * HIDDEN) as u64));
+        blobs.push((p("ak"), f32_bytes(&prng_vec(&mut seed, CONV_PROJ_DIM * HIDDEN, s)), CONV_PROJ_DIM as u64, HIDDEN as u64));
+        blobs.push((p("q"), f32_bytes(&prng_vec(&mut seed, Q_DIM * HIDDEN, s)), Q_DIM as u64, HIDDEN as u64));
+        blobs.push((p("k"), f32_bytes(&prng_vec(&mut seed, KV_DIM * HIDDEN, s)), KV_DIM as u64, HIDDEN as u64));
+        blobs.push((p("v"), f32_bytes(&prng_vec(&mut seed, KV_DIM * HIDDEN, s)), KV_DIM as u64, HIDDEN as u64));
+        blobs.push((p("o"), f32_bytes(&prng_vec(&mut seed, HIDDEN * Q_DIM, s)), HIDDEN as u64, Q_DIM as u64));
+        blobs.push((p("qn"), f32_bytes(&prng_vec(&mut seed, HEAD_DIM, 0.4).into_iter().map(|v| v + 1.0).collect::<Vec<_>>()), 1, HEAD_DIM as u64));
+        blobs.push((p("kn"), f32_bytes(&prng_vec(&mut seed, HEAD_DIM, 0.4).into_iter().map(|v| v + 1.0).collect::<Vec<_>>()), 1, HEAD_DIM as u64));
+        blobs.push((p("fn"), f32_bytes(&prng_vec(&mut seed, HIDDEN, 0.4).into_iter().map(|v| v + 1.0).collect::<Vec<_>>()), 1, HIDDEN as u64));
+        blobs.push((p("fb"), f32_bytes(&prng_vec(&mut seed, 4 * HIDDEN, 0.5)), 1, (4 * HIDDEN) as u64));
+        blobs.push((p("fk"), f32_bytes(&prng_vec(&mut seed, CONV_PROJ_DIM * HIDDEN, s)), CONV_PROJ_DIM as u64, HIDDEN as u64));
+        blobs.push((p("g"), f32_bytes(&prng_vec(&mut seed, INTERMEDIATE * HIDDEN, s)), INTERMEDIATE as u64, HIDDEN as u64));
+        blobs.push((p("u"), f32_bytes(&prng_vec(&mut seed, INTERMEDIATE * HIDDEN, s)), INTERMEDIATE as u64, HIDDEN as u64));
+        blobs.push((p("d"), f32_bytes(&prng_vec(&mut seed, HIDDEN * INTERMEDIATE, s)), HIDDEN as u64, INTERMEDIATE as u64));
     }
+    let operands: Vec<Operand> = blobs
+        .iter()
+        .map(|(k, b, r, c)| Operand::bytes(k.clone(), b.as_slice(), GGML_F32, *r, *c))
+        .collect();
+    backend.dflash2_create(&operands).expect("dflash2_create");
+
+    // Validation must fail before VRAM slots are configured.
+    let dummy_slots = [
+        DFlash2BatchSlot { slot: 0, start_pos: 0, block_size: 4 },
+        DFlash2BatchSlot { slot: 1, start_pos: 0, block_size: 4 },
+    ];
+    assert!(backend.dflash2_validate_batch(&dummy_slots).is_err());
+
+    backend.configure_vram_slots(4).expect("configure_vram_slots(4)");
+
+    // Populate 4 distinct slots:
+    //   slot 0: 9 rows at pos 0..9
+    //   slot 1: 5 rows at pos 0..5 (left active & unsynced after extra ingest!)
+    //   slot 2: empty ring at pos 0 (no committed context)
+    //   slot 3: 7 rows wrapping across 2048 at pos 2045..2052
+    let tap0 = prng_vec(&mut seed, 9 * TARGET_FEATURE_DIM, 0.5);
+    let tap1a = prng_vec(&mut seed, 3 * TARGET_FEATURE_DIM, 0.5);
+    let tap1b = prng_vec(&mut seed, 2 * TARGET_FEATURE_DIM, 0.5);
+    let tap3 = prng_vec(&mut seed, 7 * TARGET_FEATURE_DIM, 0.5);
+
+    backend.select_vram_slot(0).unwrap();
+    backend.dflash2_ingest_host(&tap0, 0, 9).unwrap();
+
+    backend.select_vram_slot(2).unwrap();
+    backend.dflash2_reset(0).unwrap();
+
+    backend.select_vram_slot(3).unwrap();
+    backend.dflash2_reset(2045).unwrap();
+    backend.dflash2_ingest_host(&tap3, 2045, 7).unwrap();
+
+    // Leave slot 1 active and ingest into it WITHOUT switching away before calling dflash2_draft_batch!
+    backend.select_vram_slot(1).unwrap();
+    backend.dflash2_ingest_host(&tap1a, 0, 3).unwrap();
+    backend.dflash2_ingest_host(&tap1b, 3, 2).unwrap();
+
+    let small_vocab = 256usize;
+    let lm_head = prng_vec(&mut seed, small_vocab * HIDDEN, 0.1);
+    let lm_bytes = f32_bytes(&lm_head);
+    let head_op = Operand::bytes("batch_lm_head", lm_bytes.as_slice(), GGML_F32, small_vocab as u64, HIDDEN as u64);
+
+    // Invalid batch shapes must be rejected cleanly.
+    assert!(backend.dflash2_validate_batch(&[DFlash2BatchSlot { slot: 0, start_pos: 9, block_size: 4 }]).is_err());
+    assert!(backend.dflash2_validate_batch(&[
+        DFlash2BatchSlot { slot: 0, start_pos: 9, block_size: 5 },
+        DFlash2BatchSlot { slot: 1, start_pos: 5, block_size: 4 },
+    ]).is_err());
+    assert!(backend.dflash2_validate_batch(&[
+        DFlash2BatchSlot { slot: 0, start_pos: 9, block_size: 4 },
+        DFlash2BatchSlot { slot: 4, start_pos: 5, block_size: 4 },
+    ]).is_err());
+    assert!(backend.dflash2_validate_batch(&[
+        DFlash2BatchSlot { slot: 0, start_pos: 9, block_size: 1 },
+        DFlash2BatchSlot { slot: 1, start_pos: 5, block_size: 4 },
+    ]).is_err());
+
+    let cases: &[(&str, &[(u64, u64, u64)])] = &[
+        ("4+4_unsynced_active", &[(0, 9, 4), (1, 5, 4)]),
+        ("3+3+2_five_pairs", &[(0, 9, 3), (1, 5, 3), (2, 0, 2)]),
+        ("5+3_wrap_five_pairs", &[(3, 2052, 5), (0, 9, 3)]),
+        ("2+2+2+2_four_slots", &[(0, 9, 2), (1, 5, 2), (2, 0, 2), (3, 2052, 2)]),
+    ];
+
+    for &(label, spec) in cases {
+        let slots: Vec<DFlash2BatchSlot> = spec
+            .iter()
+            .map(|&(slot, start_pos, block_size)| DFlash2BatchSlot { slot, start_pos, block_size })
+            .collect();
+        let total_rows: usize = spec.iter().map(|&(_, _, bs)| bs as usize).sum();
+        let total_gamma = total_rows - spec.len();
+        let noise = prng_vec(&mut seed, total_rows * HIDDEN, 0.5);
+
+        // Run batched draft + head first (with slot 1 still active/unsynced on case 0!).
+        let (batch_hproj_direct, batch_hidden) = backend.dflash2_draft_batch(&slots, &noise, true).unwrap();
+        let batch_hidden = batch_hidden.unwrap();
+        backend.dflash2_draft_batch_async(&slots, &noise).unwrap();
+        let (batch_top_k, batch_hproj) = backend.dflash2_head_with_proj(&head_op, total_gamma, SELECTOR_TOP_K, None).unwrap();
+        assert_eq!(batch_hproj_direct, batch_hproj, "{label}: sync vs async h_proj mismatch");
+
+        // Compare each slot against fresh serial N=1 execution.
+        let mut row_off = 0usize;
+        let mut gamma_off = 0usize;
+        for &(slot, start_pos, bs) in spec {
+            let bs = bs as usize;
+            let gamma = bs - 1;
+            let slot_noise = &noise[row_off * HIDDEN..(row_off + bs) * HIDDEN];
+            backend.select_vram_slot(slot as usize).unwrap();
+            let (ser_hproj, ser_hidden) = backend.dflash2_draft(start_pos, bs, slot_noise, true).unwrap();
+            let ser_hidden = ser_hidden.unwrap();
+            let ser_top = backend.dflash2_head(&head_op, gamma, SELECTOR_TOP_K, None).unwrap();
+
+            let b_hidden = &batch_hidden[gamma_off * HIDDEN..(gamma_off + gamma) * HIDDEN];
+            let b_hproj = &batch_hproj[gamma_off * SELECTOR_RANK..(gamma_off + gamma) * SELECTOR_RANK];
+            let (rel_h, max_h) = rel_l2(b_hidden, &ser_hidden);
+            let (rel_p, max_p) = rel_l2(b_hproj, &ser_hproj);
+            eprintln!("batch parity {label} slot={slot} bs={bs}: hidden rel_l2={rel_h:.3e} max={max_h:.3e} | h_proj rel_l2={rel_p:.3e} max={max_p:.3e}");
+            assert!(rel_h < 1e-5, "{label} slot={slot} hidden rel_l2={rel_h}");
+            assert!(rel_p < 1e-5, "{label} slot={slot} h_proj rel_l2={rel_p}");
+            for g in 0..gamma {
+                assert_eq!(batch_top_k[gamma_off + g].len(), SELECTOR_TOP_K);
+                for k in 0..SELECTOR_TOP_K {
+                    assert_eq!(
+                        batch_top_k[gamma_off + g][k].1, ser_top[g][k].1,
+                        "{label} slot={slot} row={g} rank={k} token mismatch"
+                    );
+                    assert!(
+                        (batch_top_k[gamma_off + g][k].0 - ser_top[g][k].0).abs() < 1e-4,
+                        "{label} slot={slot} row={g} rank={k} logit diff"
+                    );
+                }
+            }
+            row_off += bs;
+            gamma_off += gamma;
+        }
+    }
+
+    // Graph-replay verification: replay the EXACT same (4, 4) partition 4 times with rotated slots
+    // and different start_pos, proving cached_graphs stays bounded, graph_replays increments, and
+    // no stale ring pointers or positions leak across replays.
+    let info_before = backend.info().unwrap();
+    let graphs_before = info_before["cached_graphs"].as_u64().unwrap();
+    let replays_before = info_before["graph_replays"].as_u64().unwrap();
+    let replay_specs: [&[(u64, u64, u64)]; 4] = [
+        &[(1, 5, 4), (3, 2052, 4)],
+        &[(3, 2050, 4), (2, 0, 4)],
+        &[(2, 3, 4), (0, 8, 4)],
+        &[(0, 9, 4), (3, 2052, 4)],
+    ];
+    let mut replay_results = Vec::new();
+    for spec in replay_specs {
+        let slots: Vec<DFlash2BatchSlot> = spec
+            .iter()
+            .map(|&(slot, start_pos, block_size)| DFlash2BatchSlot { slot, start_pos, block_size })
+            .collect();
+        let noise = prng_vec(&mut seed, 8 * HIDDEN, 0.5);
+        backend.dflash2_draft_batch_async(&slots, &noise).unwrap();
+        let (top_k, h_proj) = backend.dflash2_head_with_proj(&head_op, 6, SELECTOR_TOP_K, None).unwrap();
+        replay_results.push((spec, noise, top_k, h_proj));
+    }
+    let info_after = backend.info().unwrap();
+    let graphs_after = info_after["cached_graphs"].as_u64().unwrap();
+    let replays_after = info_after["graph_replays"].as_u64().unwrap();
+    eprintln!(
+        "batch graph replay check: cached_graphs {graphs_before}->{graphs_after}, graph_replays {replays_before}->{replays_after}"
+    );
+    if graphs_after > 0 {
+        assert_eq!(graphs_after, graphs_before, "same (4,4) partition with rotated slots must not grow graph cache");
+        assert!(
+            replays_after >= replays_before + 4,
+            "expected >= 4 graph replays for rotated (4,4) batches, got {}",
+            replays_after - replays_before
+        );
+    }
+    for (idx, (spec, noise, batch_top, batch_hproj)) in replay_results.into_iter().enumerate() {
+        let mut row_off = 0usize;
+        let mut gamma_off = 0usize;
+        for &(slot, start_pos, bs) in spec {
+            let bs = bs as usize;
+            let gamma = bs - 1;
+            backend.select_vram_slot(slot as usize).unwrap();
+            let (ser_hproj, _) = backend.dflash2_draft(start_pos, bs, &noise[row_off * HIDDEN..(row_off + bs) * HIDDEN], false).unwrap();
+            let ser_top = backend.dflash2_head(&head_op, gamma, SELECTOR_TOP_K, None).unwrap();
+            let (rel_p, _) = rel_l2(&batch_hproj[gamma_off * SELECTOR_RANK..(gamma_off + gamma) * SELECTOR_RANK], &ser_hproj);
+            assert!(rel_p < 1e-5, "replay #{idx} slot={slot} h_proj rel_l2={rel_p}");
+            for g in 0..gamma {
+                for k in 0..SELECTOR_TOP_K {
+                    assert_eq!(batch_top[gamma_off + g][k].1, ser_top[g][k].1, "replay #{idx} slot={slot} token mismatch");
+                }
+            }
+            row_off += bs;
+            gamma_off += gamma;
+        }
+    }
+}
+
+#[test]
+fn dflash2_real_q8_gguf_matches_dequantized_reference_and_benchmarks() {
+    let Some(path) = [
+        std::path::Path::new(r"C:\Development\gguf-models\Qwen3.8-Flash-Next\dflash2").join(FILE_NAME),
+        std::path::Path::new("/server/gguf-models/Qwen3.8-Flash-Next-DFlash2").join(FILE_NAME),
+    ]
+    .into_iter()
+    .find(|p| p.is_file()) else {
+        eprintln!("skipping real DFlash2 GGUF test ({FILE_NAME} not present)");
+        return;
+    };
     let mut file = File::open(&path).unwrap();
     let header = straydog_gguf::inspect(&mut file).unwrap();
     dflash2::validate_header(&header).unwrap();
@@ -520,4 +731,72 @@ fn dflash2_real_q8_gguf_matches_dequantized_reference_and_benchmarks() {
         "real DFlash2 draft WITH wide_q8_decode (block_size=8, ctx=512): {:.3} ms/pass",
         t_q8.elapsed().as_secs_f64() * 1e3 / 20.0
     );
+
+    // M5-A A/B benchmark & parity on real Q8_0 weights with wide_q8_decode (N=2, 3, 4):
+    backend.configure_vram_slots(4).expect("configure_vram_slots(4) real Q8_0");
+    for slot in 0..4 {
+        backend.select_vram_slot(slot).unwrap();
+        backend.dflash2_reset(0).unwrap();
+        backend.dflash2_ingest_host(&prefill_tap, 0, 512).unwrap();
+    }
+    let ab_cases: &[(&str, &[(u64, u64, u64)])] = &[
+        ("N=2 (4+4)", &[(0, 512, 4), (1, 512, 4)]),
+        ("N=3 (3+3+2)", &[(0, 512, 3), (1, 512, 3), (2, 512, 2)]),
+        ("N=4 (2+2+2+2)", &[(0, 512, 2), (1, 512, 2), (2, 512, 2), (3, 512, 2)]),
+    ];
+    for &(label, spec) in ab_cases {
+        let slots: Vec<DFlash2BatchSlot> = spec
+            .iter()
+            .map(|&(slot, start_pos, block_size)| DFlash2BatchSlot { slot, start_pos, block_size })
+            .collect();
+        let total_rows: usize = spec.iter().map(|&(_, _, bs)| bs as usize).sum();
+        let batch_noise = prng_vec(&mut seed, total_rows * HIDDEN, 0.5);
+
+        // Parity check against serial on real Q8_0 weights.
+        let (b_hproj, _) = backend.dflash2_draft_batch(&slots, &batch_noise, false).unwrap();
+        let mut row_off = 0usize;
+        let mut gamma_off = 0usize;
+        for &(slot, start_pos, bs) in spec {
+            let bs = bs as usize;
+            let gamma = bs - 1;
+            backend.select_vram_slot(slot as usize).unwrap();
+            let (s_hproj, _) = backend.dflash2_draft(start_pos, bs, &batch_noise[row_off * HIDDEN..(row_off + bs) * HIDDEN], false).unwrap();
+            let (rel_p, _) = rel_l2(&b_hproj[gamma_off * SELECTOR_RANK..(gamma_off + gamma) * SELECTOR_RANK], &s_hproj);
+            assert!(rel_p < 1e-4, "real Q8_0 {label} slot={slot} h_proj rel_l2={rel_p}");
+            row_off += bs;
+            gamma_off += gamma;
+        }
+
+        // Warmup + timed serial vs batched (20 rounds each).
+        for _ in 0..3 {
+            let mut off = 0usize;
+            for &(slot, start_pos, bs) in spec {
+                let bs = bs as usize;
+                backend.select_vram_slot(slot as usize).unwrap();
+                backend.dflash2_draft(start_pos, bs, &batch_noise[off * HIDDEN..(off + bs) * HIDDEN], false).unwrap();
+                off += bs;
+            }
+            backend.dflash2_draft_batch(&slots, &batch_noise, false).unwrap();
+        }
+        let t_ser = Instant::now();
+        for _ in 0..20 {
+            let mut off = 0usize;
+            for &(slot, start_pos, bs) in spec {
+                let bs = bs as usize;
+                backend.select_vram_slot(slot as usize).unwrap();
+                backend.dflash2_draft(start_pos, bs, &batch_noise[off * HIDDEN..(off + bs) * HIDDEN], false).unwrap();
+                off += bs;
+            }
+        }
+        let ser_ms = t_ser.elapsed().as_secs_f64() * 1e3 / 20.0;
+        let t_bat = Instant::now();
+        for _ in 0..20 {
+            backend.dflash2_draft_batch(&slots, &batch_noise, false).unwrap();
+        }
+        let bat_ms = t_bat.elapsed().as_secs_f64() * 1e3 / 20.0;
+        eprintln!(
+            "real Q8_0 A/B {label} (ctx=512): serial={ser_ms:.3} ms vs batch={bat_ms:.3} ms ({:.2}x speedup)",
+            ser_ms / bat_ms
+        );
+    }
 }
