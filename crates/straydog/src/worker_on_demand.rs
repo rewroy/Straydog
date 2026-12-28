@@ -2025,6 +2025,13 @@ fn start_active_task<'t, E: Engines>(
         }
         0
     } else {
+        // P1-3 (`SharedPaged`): check whether active slots leave enough physical KV pages BEFORE
+        // acquiring or evicting any slot, cleanly requeueing instead of failing when pool is full.
+        if served.model.slot_layout() == SlotLayout::SharedPaged
+            && !served.model.can_admit_paged(prepared.ids.len(), prepared.max_new)
+        {
+            return StartTaskOutcome::Requeue(QueuedRun { id, body, prepared, cancel, started, kept_seconds });
+        }
         match served.model.acquire_slot(&prepared.ids) {
             Ok(Some(slot)) => slot,
             Ok(None) => return StartTaskOutcome::Failed(id, refused("no free S1 slot available")),
@@ -2042,6 +2049,23 @@ fn start_active_task<'t, E: Engines>(
                     // split slot and re-queue for exclusive combined-single execution (P1-2).
                     if fresh.needs_combined && !combined_single {
                         let _ = served.model.finish_slot(slot, false);
+                        return StartTaskOutcome::Requeue(QueuedRun {
+                            id,
+                            body,
+                            prepared: fresh,
+                            cancel,
+                            started,
+                            kept_seconds,
+                        });
+                    }
+                    // If re-alignment increased required SharedPaged pages past current headroom,
+                    // preserve any prior held state on `slot` and re-queue instead of failing.
+                    if served.model.slot_layout() == SlotLayout::SharedPaged
+                        && !combined_single
+                        && !served.model.can_admit_paged_for_slot(slot, fresh.ids.len(), fresh.max_new)
+                    {
+                        let keep_prior = !served.model.held_slot(slot).is_empty();
+                        let _ = served.model.finish_slot(slot, keep_prior);
                         return StartTaskOutcome::Requeue(QueuedRun {
                             id,
                             body,

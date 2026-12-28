@@ -120,6 +120,24 @@ __device__ __forceinline__ void muse_q8_unpack16_to_vt(const uint8_t* head_ptr, 
     }
 }
 
+__device__ __forceinline__ size_t muse_kv_phys_row(
+    size_t pos, size_t cache_rows, bool is_ring,
+    const int32_t* page_table, size_t page_table_len, uint32_t page_size) {
+    if (is_ring) {
+        return pos % cache_rows;
+    }
+    if (!page_table || page_size == 0u) {
+        return pos;
+    }
+    const size_t lp = (page_size == 256u) ? (pos >> 8) : (pos / size_t(page_size));
+    const size_t off = (page_size == 256u) ? (pos & 255u) : (pos % size_t(page_size));
+    if (lp >= page_table_len) return cache_rows;
+    const int32_t pp = page_table[lp];
+    if (pp < 0) return cache_rows;
+    const size_t phys = size_t(pp) * size_t(page_size) + off;
+    return (phys < cache_rows) ? phys : cache_rows;
+}
+
 template <bool KV_Q8>
 __global__ void __launch_bounds__(128) muse_qk_norm_rope_kv_kernel(
     float* __restrict__ q,
@@ -138,7 +156,10 @@ __global__ void __launch_bounds__(128) muse_qk_norm_rope_kv_kernel(
     void* __restrict__ k_cache,
     void* __restrict__ v_cache,
     size_t cache_rows,
-    int is_ring) {
+    int is_ring,
+    const int32_t* __restrict__ page_table,
+    size_t page_table_len,
+    uint32_t page_size) {
     SD_KERNEL_ACQUIRE;
     const size_t blk = blockIdx.x;
     const size_t row = blockIdx.y;
@@ -190,7 +211,8 @@ __global__ void __launch_bounds__(128) muse_qk_norm_rope_kv_kernel(
     } else {
         const int32_t pos = positions[row];
         if (pos >= 0) {
-            const size_t slot = is_ring ? (size_t(pos) % cache_rows) : size_t(pos);
+            const size_t slot = muse_kv_phys_row(
+                size_t(pos), cache_rows, is_ring != 0, page_table, page_table_len, page_size);
             if (slot < cache_rows) {
                 const size_t kvh = blk - q_heads;
                 if constexpr (KV_Q8) {
@@ -312,7 +334,9 @@ __global__ void __launch_bounds__(128) muse_qk_norm_rope_kv_batched_kernel(
                 const sd_muse_slot_attn_desc desc = descs[slot_idx];
                 const size_t cache_rows = size_t(desc.cache_rows);
                 const bool is_ring = (desc.flags & 1u) != 0u;
-                const size_t slot = is_ring ? (size_t(pos) % cache_rows) : size_t(pos);
+                const size_t slot = muse_kv_phys_row(
+                    size_t(pos), cache_rows, is_ring,
+                    desc.page_table, size_t(desc.page_table_len), desc.page_size);
                 if (slot < cache_rows) {
                     const size_t kvh = blk - q_heads;
                     if constexpr (KV_Q8) {
@@ -824,7 +848,11 @@ struct MuseKvLayerDesc {
     uint64_t cache_rows;
     uint32_t is_ring;
     uint32_t kv_q8;
+    uint64_t page_table;
+    uint32_t page_table_len;
+    uint32_t page_size;
 };
+static_assert(sizeof(MuseKvLayerDesc) == 48, "MuseKvLayerDesc must be 48 bytes");
 
 __global__ void __launch_bounds__(256) muse_tap_compact_kernel(
     float* __restrict__ tap,
@@ -857,6 +885,9 @@ __global__ void __launch_bounds__(128) muse_kv_compact_batch_kernel(
     const MuseKvLayerDesc desc = layers_desc[l];
     const size_t cache_rows = size_t(desc.cache_rows);
     const bool is_ring = desc.is_ring != 0u;
+    const int32_t* pt = reinterpret_cast<const int32_t*>(uintptr_t(desc.page_table));
+    const size_t pt_len = size_t(desc.page_table_len);
+    const uint32_t psize = desc.page_size;
     if (desc.kv_q8 != 0u) {
         if (tid >= 36u) return; // 144 bytes = 36 uint32_t
         uint8_t* kc = reinterpret_cast<uint8_t*>(uintptr_t(desc.k_ptr));
@@ -866,8 +897,9 @@ __global__ void __launch_bounds__(128) muse_kv_compact_batch_kernel(
             if (src_node == m) continue;
             const size_t src_pos = pos0 + src_node;
             const size_t dst_pos = pos0 + m;
-            const size_t src_slot = is_ring ? (src_pos % cache_rows) : src_pos;
-            const size_t dst_slot = is_ring ? (dst_pos % cache_rows) : dst_pos;
+            const size_t src_slot = muse_kv_phys_row(src_pos, cache_rows, is_ring, pt, pt_len, psize);
+            const size_t dst_slot = muse_kv_phys_row(dst_pos, cache_rows, is_ring, pt, pt_len, psize);
+            if (src_slot >= cache_rows || dst_slot >= cache_rows) continue;
             const size_t src_off = (src_slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
             const size_t dst_off = (dst_slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
             reinterpret_cast<uint32_t*>(kc + dst_off)[tid] = reinterpret_cast<const uint32_t*>(kc + src_off)[tid];
@@ -881,8 +913,48 @@ __global__ void __launch_bounds__(128) muse_kv_compact_batch_kernel(
             if (src_node == m) continue;
             const size_t src_pos = pos0 + src_node;
             const size_t dst_pos = pos0 + m;
-            const size_t src_slot = is_ring ? (src_pos % cache_rows) : src_pos;
-            const size_t dst_slot = is_ring ? (dst_pos % cache_rows) : dst_pos;
+            const size_t src_slot = muse_kv_phys_row(src_pos, cache_rows, is_ring, pt, pt_len, psize);
+            const size_t dst_slot = muse_kv_phys_row(dst_pos, cache_rows, is_ring, pt, pt_len, psize);
+            if (src_slot >= cache_rows || dst_slot >= cache_rows) continue;
+            const size_t src_off = (src_slot * kv_heads + kvh) * 128 + tid;
+            const size_t dst_off = (dst_slot * kv_heads + kvh) * 128 + tid;
+            kc[dst_off] = kc[src_off];
+            vc[dst_off] = vc[src_off];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128) muse_kv_copy_page_kernel(
+    const MuseKvLayerDesc* __restrict__ layers_desc,
+    size_t layers,
+    size_t kv_heads,
+    size_t src_page,
+    size_t dst_page,
+    size_t page_size) {
+    SD_KERNEL_ACQUIRE;
+    const size_t l = blockIdx.x;
+    const size_t row_in_page = blockIdx.y;
+    const unsigned tid = threadIdx.x; // 0..127
+    if (l >= layers || row_in_page >= page_size) return;
+    const MuseKvLayerDesc desc = layers_desc[l];
+    if (desc.is_ring != 0u) return; // SWA rings are per-slot, never in SharedPaged pool
+    const size_t src_slot = src_page * page_size + row_in_page;
+    const size_t dst_slot = dst_page * page_size + row_in_page;
+    if (src_slot >= size_t(desc.cache_rows) || dst_slot >= size_t(desc.cache_rows)) return;
+    if (desc.kv_q8 != 0u) {
+        if (tid >= 36u) return;
+        uint8_t* kc = reinterpret_cast<uint8_t*>(uintptr_t(desc.k_ptr));
+        uint8_t* vc = reinterpret_cast<uint8_t*>(uintptr_t(desc.v_ptr));
+        for (size_t kvh = 0; kvh < kv_heads; ++kvh) {
+            const size_t src_off = (src_slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+            const size_t dst_off = (dst_slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+            reinterpret_cast<uint32_t*>(kc + dst_off)[tid] = reinterpret_cast<const uint32_t*>(kc + src_off)[tid];
+            reinterpret_cast<uint32_t*>(vc + dst_off)[tid] = reinterpret_cast<const uint32_t*>(vc + src_off)[tid];
+        }
+    } else {
+        __half* kc = reinterpret_cast<__half*>(uintptr_t(desc.k_ptr));
+        __half* vc = reinterpret_cast<__half*>(uintptr_t(desc.v_ptr));
+        for (size_t kvh = 0; kvh < kv_heads; ++kvh) {
             const size_t src_off = (src_slot * kv_heads + kvh) * 128 + tid;
             const size_t dst_off = (dst_slot * kv_heads + kvh) * 128 + tid;
             kc[dst_off] = kc[src_off];
@@ -918,7 +990,10 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
     size_t splits,
     float* __restrict__ partial_out,
     float* __restrict__ partial_ml,
-    float* __restrict__ out) {
+    float* __restrict__ out,
+    const int32_t* __restrict__ page_table,
+    size_t page_table_len,
+    uint32_t page_size) {
     SD_KERNEL_ACQUIRE;
     constexpr int TILE_K = 32;
     const size_t split = blockIdx.x;
@@ -1032,29 +1107,8 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
         for (size_t row_off = warp; row_off < hist_len; row_off += 8) {
             const size_t t = k_base + row_off;
             if (t >= min_start) {
-                const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                if constexpr (KV_Q8) {
-                    const size_t head_off = (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
-                    const uint8_t* kp = static_cast<const uint8_t*>(k_cache) + head_off;
-                    const uint8_t* vp = static_cast<const uint8_t*>(v_cache) + head_off;
-                    const uint32_t kw = *reinterpret_cast<const uint32_t*>(kp + d0);
-                    const uint32_t vw = *reinterpret_cast<const uint32_t*>(vp + d0);
-                    const float ks = __half2float(reinterpret_cast<const __half*>(kp + 128)[lane >> 3]);
-                    const float vs = __half2float(reinterpret_cast<const __half*>(vp + 128)[lane >> 3]);
-                    *reinterpret_cast<uint2*>(&smem_k[row_off][d0]) = muse_q8_unpack4_bits(kw, ks);
-                    *reinterpret_cast<uint2*>(&smem_v[row_off][d0]) = muse_q8_unpack4_bits(vw, vs);
-                } else {
-                    const size_t kv_off = (slot * kv_heads + kvh) * 128 + d0;
-                    *reinterpret_cast<uint2*>(&smem_k[row_off][d0]) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(k_cache) + kv_off);
-                    *reinterpret_cast<uint2*>(&smem_v[row_off][d0]) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(v_cache) + kv_off);
-                }
-            }
-        }
-        if constexpr (IS_TREE) {
-            if (is_tree_tile) {
-                for (size_t m = warp; m < rows; m += 8) {
-                    const size_t t = tree_base + m;
-                    const size_t slot = (window > 0) ? (t % cache_rows) : t;
+                const size_t slot = muse_kv_phys_row(t, cache_rows, window > 0, page_table, page_table_len, page_size);
+                if (slot < cache_rows) {
                     if constexpr (KV_Q8) {
                         const size_t head_off = (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
                         const uint8_t* kp = static_cast<const uint8_t*>(k_cache) + head_off;
@@ -1063,12 +1117,43 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
                         const uint32_t vw = *reinterpret_cast<const uint32_t*>(vp + d0);
                         const float ks = __half2float(reinterpret_cast<const __half*>(kp + 128)[lane >> 3]);
                         const float vs = __half2float(reinterpret_cast<const __half*>(vp + 128)[lane >> 3]);
-                        *reinterpret_cast<uint2*>(&smem_tree_k[m][d0]) = muse_q8_unpack4_bits(kw, ks);
-                        *reinterpret_cast<uint2*>(&smem_tree_v[m][d0]) = muse_q8_unpack4_bits(vw, vs);
+                        *reinterpret_cast<uint2*>(&smem_k[row_off][d0]) = muse_q8_unpack4_bits(kw, ks);
+                        *reinterpret_cast<uint2*>(&smem_v[row_off][d0]) = muse_q8_unpack4_bits(vw, vs);
                     } else {
                         const size_t kv_off = (slot * kv_heads + kvh) * 128 + d0;
-                        *reinterpret_cast<uint2*>(&smem_tree_k[m][d0]) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(k_cache) + kv_off);
-                        *reinterpret_cast<uint2*>(&smem_tree_v[m][d0]) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(v_cache) + kv_off);
+                        *reinterpret_cast<uint2*>(&smem_k[row_off][d0]) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(k_cache) + kv_off);
+                        *reinterpret_cast<uint2*>(&smem_v[row_off][d0]) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(v_cache) + kv_off);
+                    }
+                } else {
+                    *reinterpret_cast<uint2*>(&smem_k[row_off][d0]) = make_uint2(0u, 0u);
+                    *reinterpret_cast<uint2*>(&smem_v[row_off][d0]) = make_uint2(0u, 0u);
+                }
+            }
+        }
+        if constexpr (IS_TREE) {
+            if (is_tree_tile) {
+                for (size_t m = warp; m < rows; m += 8) {
+                    const size_t t = tree_base + m;
+                    const size_t slot = muse_kv_phys_row(t, cache_rows, window > 0, page_table, page_table_len, page_size);
+                    if (slot < cache_rows) {
+                        if constexpr (KV_Q8) {
+                            const size_t head_off = (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+                            const uint8_t* kp = static_cast<const uint8_t*>(k_cache) + head_off;
+                            const uint8_t* vp = static_cast<const uint8_t*>(v_cache) + head_off;
+                            const uint32_t kw = *reinterpret_cast<const uint32_t*>(kp + d0);
+                            const uint32_t vw = *reinterpret_cast<const uint32_t*>(vp + d0);
+                            const float ks = __half2float(reinterpret_cast<const __half*>(kp + 128)[lane >> 3]);
+                            const float vs = __half2float(reinterpret_cast<const __half*>(vp + 128)[lane >> 3]);
+                            *reinterpret_cast<uint2*>(&smem_tree_k[m][d0]) = muse_q8_unpack4_bits(kw, ks);
+                            *reinterpret_cast<uint2*>(&smem_tree_v[m][d0]) = muse_q8_unpack4_bits(vw, vs);
+                        } else {
+                            const size_t kv_off = (slot * kv_heads + kvh) * 128 + d0;
+                            *reinterpret_cast<uint2*>(&smem_tree_k[m][d0]) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(k_cache) + kv_off);
+                            *reinterpret_cast<uint2*>(&smem_tree_v[m][d0]) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(v_cache) + kv_off);
+                        }
+                    } else {
+                        *reinterpret_cast<uint2*>(&smem_tree_k[m][d0]) = make_uint2(0u, 0u);
+                        *reinterpret_cast<uint2*>(&smem_tree_v[m][d0]) = make_uint2(0u, 0u);
                     }
                 }
             }
@@ -1345,7 +1430,10 @@ __global__ void __launch_bounds__(128) muse_gqa_wmma_kernel(
     size_t splits,
     float* __restrict__ partial_out,
     float* __restrict__ partial_ml,
-    float* __restrict__ out) {
+    float* __restrict__ out,
+    const int32_t* __restrict__ page_table,
+    size_t page_table_len,
+    uint32_t page_size) {
     SD_KERNEL_ACQUIRE;
     constexpr int TILE_K = 32;
     const size_t split = blockIdx.x;
@@ -1463,9 +1551,11 @@ __global__ void __launch_bounds__(128) muse_gqa_wmma_kernel(
                 const unsigned j = idx >> 3;
                 const unsigned c8 = idx & 7u;
                 __half* dst = &smem_kv[j][c8 * 16u];
-                if (j < tile_len && (k_base + j) >= min_start) {
-                    const size_t t = k_base + j;
-                    const size_t slot = (window > 0) ? (t % cache_rows) : t;
+                const size_t t = k_base + j;
+                const size_t slot = (j < tile_len && t >= min_start)
+                    ? muse_kv_phys_row(t, cache_rows, window > 0, page_table, page_table_len, page_size)
+                    : cache_rows;
+                if (slot < cache_rows) {
                     const size_t off = (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
                     muse_q8_unpack16_to_half(static_cast<const uint8_t*>(k_cache) + off, c8, dst);
                     muse_q8_unpack16_to_vt(static_cast<const uint8_t*>(v_cache) + off, c8, j, smem_v_t);
@@ -1487,10 +1577,12 @@ __global__ void __launch_bounds__(128) muse_gqa_wmma_kernel(
                 if (j < tile_len) {
                     const size_t t = k_base + j;
                     if (t >= min_start) {
-                        const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                        const size_t off = (slot * kv_heads + kvh) * 128 + d8;
-                        kv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache) + off);
-                        vv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache) + off);
+                        const size_t slot = muse_kv_phys_row(t, cache_rows, window > 0, page_table, page_table_len, page_size);
+                        if (slot < cache_rows) {
+                            const size_t off = (slot * kv_heads + kvh) * 128 + d8;
+                            kv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache) + off);
+                            vv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache) + off);
+                        }
                     }
                 }
                 *reinterpret_cast<uint4*>(&smem_kv[j][d8]) = kv;
@@ -1736,7 +1828,10 @@ __device__ __forceinline__ void muse_gqa_wmma_verify_body(
     size_t split,
     size_t kvh,
     size_t row_base,
-    bool runtime_tree) {
+    bool runtime_tree,
+    const int32_t* __restrict__ page_table,
+    size_t page_table_len,
+    uint32_t page_size) {
     constexpr unsigned THREADS = 32u * unsigned(TILE_Q);
     const unsigned tid = threadIdx.x;
     const unsigned warp = tid >> 5;   // 0..TILE_Q-1
@@ -1872,9 +1967,11 @@ __device__ __forceinline__ void muse_gqa_wmma_verify_body(
                 const unsigned j = idx >> 3;
                 const unsigned c8 = idx & 7u;
                 __half* dst = &smem_kv[j][c8 * 16u];
-                if (j < hist_len && (k_base + j) >= min_start) {
-                    const size_t t = k_base + j;
-                    const size_t slot = (window > 0) ? (t % cache_rows) : t;
+                const size_t t = k_base + j;
+                const size_t slot = (j < hist_len && t >= min_start)
+                    ? muse_kv_phys_row(t, cache_rows, window > 0, page_table, page_table_len, page_size)
+                    : cache_rows;
+                if (slot < cache_rows) {
                     const size_t off = (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
                     muse_q8_unpack16_to_half(static_cast<const uint8_t*>(k_cache) + off, c8, dst);
                     if constexpr (!IS_TREE) {
@@ -1897,9 +1994,15 @@ __device__ __forceinline__ void muse_gqa_wmma_verify_body(
                         const unsigned m = idx >> 3;
                         const unsigned c8 = idx & 7u;
                         const size_t t = tree_base + m;
-                        const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                        const uint8_t* kp = static_cast<const uint8_t*>(k_cache) + (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
-                        muse_q8_unpack16_to_half(kp, c8, &smem_tree_kv[m][c8 * 16u]);
+                        const size_t slot = muse_kv_phys_row(t, cache_rows, window > 0, page_table, page_table_len, page_size);
+                        __half* dst = &smem_tree_kv[m][c8 * 16u];
+                        if (slot < cache_rows) {
+                            const uint8_t* kp = static_cast<const uint8_t*>(k_cache) + (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+                            muse_q8_unpack16_to_half(kp, c8, dst);
+                        } else {
+                            *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                            *reinterpret_cast<uint4*>(dst + 8) = make_uint4(0u, 0u, 0u, 0u);
+                        }
                     }
                 }
             }
@@ -1912,11 +2015,13 @@ __device__ __forceinline__ void muse_gqa_wmma_verify_body(
                 if (j < hist_len) {
                     const size_t t = k_base + j;
                     if (t >= min_start) {
-                        const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                        const size_t off = (slot * kv_heads + kvh) * 128 + d8;
-                        kv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache) + off);
-                        if constexpr (!IS_TREE) {
-                            vv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache) + off);
+                        const size_t slot = muse_kv_phys_row(t, cache_rows, window > 0, page_table, page_table_len, page_size);
+                        if (slot < cache_rows) {
+                            const size_t off = (slot * kv_heads + kvh) * 128 + d8;
+                            kv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache) + off);
+                            if constexpr (!IS_TREE) {
+                                vv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache) + off);
+                            }
                         }
                     }
                 }
@@ -1931,9 +2036,11 @@ __device__ __forceinline__ void muse_gqa_wmma_verify_body(
                         const unsigned m = idx >> 4;
                         const unsigned d8 = (idx & 15u) << 3;
                         const size_t t = tree_base + m;
-                        const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                        *reinterpret_cast<uint4*>(&smem_tree_kv[m][d8]) = *reinterpret_cast<const uint4*>(
-                            static_cast<const __half*>(k_cache) + (slot * kv_heads + kvh) * 128 + d8);
+                        const size_t slot = muse_kv_phys_row(t, cache_rows, window > 0, page_table, page_table_len, page_size);
+                        *reinterpret_cast<uint4*>(&smem_tree_kv[m][d8]) = (slot < cache_rows)
+                            ? *reinterpret_cast<const uint4*>(
+                                static_cast<const __half*>(k_cache) + (slot * kv_heads + kvh) * 128 + d8)
+                            : make_uint4(0u, 0u, 0u, 0u);
                     }
                 }
             }
@@ -2173,9 +2280,11 @@ __device__ __forceinline__ void muse_gqa_wmma_verify_body(
                     const unsigned j = idx >> 3;
                     const unsigned c8 = idx & 7u;
                     __half* dst = &smem_kv[j][c8 * 16u];
-                    if (j < hist_len && (k_base + j) >= min_start) {
-                        const size_t t = k_base + j;
-                        const size_t slot = (window > 0) ? (t % cache_rows) : t;
+                    const size_t t = k_base + j;
+                    const size_t slot = (j < hist_len && t >= min_start)
+                        ? muse_kv_phys_row(t, cache_rows, window > 0, page_table, page_table_len, page_size)
+                        : cache_rows;
+                    if (slot < cache_rows) {
                         const uint8_t* vp = static_cast<const uint8_t*>(v_cache) + (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
                         muse_q8_unpack16_to_half(vp, c8, dst);
                     } else {
@@ -2188,9 +2297,15 @@ __device__ __forceinline__ void muse_gqa_wmma_verify_body(
                         const unsigned m = idx >> 3;
                         const unsigned c8 = idx & 7u;
                         const size_t t = tree_base + m;
-                        const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                        const uint8_t* vp = static_cast<const uint8_t*>(v_cache) + (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
-                        muse_q8_unpack16_to_half(vp, c8, &smem_tree_kv[m][c8 * 16u]);
+                        const size_t slot = muse_kv_phys_row(t, cache_rows, window > 0, page_table, page_table_len, page_size);
+                        __half* dst = &smem_tree_kv[m][c8 * 16u];
+                        if (slot < cache_rows) {
+                            const uint8_t* vp = static_cast<const uint8_t*>(v_cache) + (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+                            muse_q8_unpack16_to_half(vp, c8, dst);
+                        } else {
+                            *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                            *reinterpret_cast<uint4*>(dst + 8) = make_uint4(0u, 0u, 0u, 0u);
+                        }
                     }
                 }
             } else {
@@ -2201,8 +2316,10 @@ __device__ __forceinline__ void muse_gqa_wmma_verify_body(
                     if (j < hist_len) {
                         const size_t t = k_base + j;
                         if (t >= min_start) {
-                            const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                            vv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache) + (slot * kv_heads + kvh) * 128 + d8);
+                            const size_t slot = muse_kv_phys_row(t, cache_rows, window > 0, page_table, page_table_len, page_size);
+                            if (slot < cache_rows) {
+                                vv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache) + (slot * kv_heads + kvh) * 128 + d8);
+                            }
                         }
                     }
                     *reinterpret_cast<uint4*>(&smem_kv[j][d8]) = vv;
@@ -2212,9 +2329,11 @@ __device__ __forceinline__ void muse_gqa_wmma_verify_body(
                         const unsigned m = idx >> 4;
                         const unsigned d8 = (idx & 15u) << 3;
                         const size_t t = tree_base + m;
-                        const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                        *reinterpret_cast<uint4*>(&smem_tree_kv[m][d8]) = *reinterpret_cast<const uint4*>(
-                            static_cast<const __half*>(v_cache) + (slot * kv_heads + kvh) * 128 + d8);
+                        const size_t slot = muse_kv_phys_row(t, cache_rows, window > 0, page_table, page_table_len, page_size);
+                        *reinterpret_cast<uint4*>(&smem_tree_kv[m][d8]) = (slot < cache_rows)
+                            ? *reinterpret_cast<const uint4*>(
+                                static_cast<const __half*>(v_cache) + (slot * kv_heads + kvh) * 128 + d8)
+                            : make_uint4(0u, 0u, 0u, 0u);
                     }
                 }
             }
@@ -2359,12 +2478,16 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
     size_t splits,
     float* __restrict__ partial_out,
     float* __restrict__ partial_ml,
-    float* __restrict__ out) {
+    float* __restrict__ out,
+    const int32_t* __restrict__ page_table,
+    size_t page_table_len,
+    uint32_t page_size) {
     SD_KERNEL_ACQUIRE;
     muse_gqa_wmma_verify_body<TILE_Q, KV_Q8, IS_TREE>(
         q, k_cache, v_cache, cache_rows, positions, rope_positions, tree_ancestors, window, gate,
         rows, heads, kv_heads, scale, splits, partial_out, partial_ml, out,
-        blockIdx.x, blockIdx.y, size_t(blockIdx.z) * TILE_Q, IS_TREE);
+        blockIdx.x, blockIdx.y, size_t(blockIdx.z) * TILE_Q, IS_TREE,
+        page_table, page_table_len, page_size);
 }
 
 template<int TILE_Q, bool KV_Q8, bool HAS_TREE>
@@ -2414,7 +2537,10 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_batched_kern
         blockIdx.x,
         blockIdx.y,
         row_base,
-        slot_is_tree);
+        slot_is_tree,
+        desc.page_table,
+        size_t(desc.page_table_len),
+        desc.page_size);
 }
 
 // Fused FlashAttention-2 WMMA / Tensor-Core prefill kernel (q_per_kv == 16, head_dim == 128).
@@ -2434,7 +2560,10 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
     size_t heads,
     size_t kv_heads,
     float scale,
-    float* __restrict__ out) {
+    float* __restrict__ out,
+    const int32_t* __restrict__ page_table,
+    size_t page_table_len,
+    uint32_t page_size) {
     SD_KERNEL_ACQUIRE;
     // Reverse causal row-tile launch order so the heaviest trailing query tiles start first and
     // light leading tiles backfill the tail across CUs/SMs.
@@ -2554,9 +2683,11 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
             const unsigned j = tid >> 3;
             const unsigned c8 = tid & 7u;
             __half* dst_k = &smem_k[j][c8 * 16u];
-            if (j < tile_len && (k_base + j) >= min_start) {
-                const size_t t = k_base + j;
-                const size_t slot = (window > 0) ? (t % cache_rows) : t;
+            const size_t t = k_base + j;
+            const size_t slot = (j < tile_len && t >= min_start)
+                ? muse_kv_phys_row(t, cache_rows, window > 0, page_table, page_table_len, page_size)
+                : cache_rows;
+            if (slot < cache_rows) {
                 const size_t off = (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
                 muse_q8_unpack16_to_half(static_cast<const uint8_t*>(k_cache) + off, c8, dst_k);
                 muse_q8_unpack16_to_vt(static_cast<const uint8_t*>(v_cache) + off, c8, j, smem_v_t);
@@ -2577,10 +2708,12 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
                 if (j < tile_len) {
                     const size_t t = k_base + j;
                     if (t >= min_start) {
-                        const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                        const size_t base = (slot * kv_heads + kvh) * 128 + d8;
-                        kv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache) + base);
-                        vv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache) + base);
+                        const size_t slot = muse_kv_phys_row(t, cache_rows, window > 0, page_table, page_table_len, page_size);
+                        if (slot < cache_rows) {
+                            const size_t base = (slot * kv_heads + kvh) * 128 + d8;
+                            kv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache) + base);
+                            vv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache) + base);
+                        }
                     }
                 }
                 *reinterpret_cast<uint4*>(&smem_k[j][d8]) = kv;
@@ -3047,7 +3180,10 @@ __global__ void __launch_bounds__(32) muse_flash_gather_kv_kernel(
     size_t k_base,
     size_t tile_len,
     T* __restrict__ k_t,
-    T* __restrict__ v_t) {
+    T* __restrict__ v_t,
+    const int32_t* __restrict__ page_table,
+    size_t page_table_len,
+    uint32_t page_size) {
     SD_KERNEL_ACQUIRE;
     const size_t j = blockIdx.x;
     const size_t kvh = blockIdx.y;
@@ -3055,8 +3191,18 @@ __global__ void __launch_bounds__(32) muse_flash_gather_kv_kernel(
     const unsigned d0 = lane * 4;      // 32 lanes * 4 = 128
     if (j >= tile_len || kvh >= kv_heads) return;
     const size_t t = k_base + j;
-    const size_t slot = (window > 0) ? (t % cache_rows) : t;
+    const size_t slot = muse_kv_phys_row(t, cache_rows, window > 0, page_table, page_table_len, page_size);
     const size_t dst = (kvh * tile_len + j) * 128 + d0;
+    if (slot >= cache_rows) {
+        if constexpr (std::is_same_v<T, __half>) {
+            *reinterpret_cast<uint2*>(k_t + dst) = make_uint2(0u, 0u);
+            *reinterpret_cast<uint2*>(v_t + dst) = make_uint2(0u, 0u);
+        } else {
+            *reinterpret_cast<float4*>(k_t + dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            *reinterpret_cast<float4*>(v_t + dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        return;
+    }
     if constexpr (KV_Q8) {
         const size_t head_off = (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
         const uint8_t* kp = static_cast<const uint8_t*>(k_cache) + head_off;
@@ -6233,7 +6379,8 @@ static int muse_qk_norm_rope_kv_impl(void* handle, float* q, const float* k, con
                                      const int32_t* positions, const int32_t* rope_positions, const float* rope_freqs,
                                      uint64_t rows, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim,
                                      float eps, int apply_rope,
-                                     void* k_cache, void* v_cache, uint64_t cache_rows, int is_ring, int kv_q8) {
+                                     void* k_cache, void* v_cache, uint64_t cache_rows, int is_ring, int kv_q8,
+                                     const int32_t* page_table = nullptr, uint64_t page_table_len = 0, uint64_t page_size = 0) {
     try {
         auto& d = device(handle);
         if (!rows || !q_heads || !kv_heads) return 0;
@@ -6252,17 +6399,23 @@ static int muse_qk_norm_rope_kv_impl(void* handle, float* q, const float* k, con
         if (apply_rope) op_span(d, rope_freqs, checked_floats({head_dim / 2}), "muse_qk_norm_rope_kv rope_freqs");
         op_span(d, k_cache, kv_bytes, "muse_qk_norm_rope_kv k_cache");
         op_span(d, v_cache, kv_bytes, "muse_qk_norm_rope_kv v_cache");
+        if (page_table && page_size > 0) {
+            if (!page_table_len) throw std::runtime_error("muse_qk_norm_rope_kv page_table_len == 0");
+            op_span(d, page_table, checked_product({page_table_len, uint64_t(4)}), "muse_qk_norm_rope_kv page_table");
+        }
         const dim3 grid(checked_dim(q_heads + kv_heads), checked_dim(rows));
         if (kv_q8) {
             muse_qk_norm_rope_kv_kernel<true><<<grid, 128, 0, d.stream>>>(
                 q, k, v, q_norm_w, k_norm_w, positions, rope_positions, rope_freqs,
                 size_t(rows), size_t(q_heads), size_t(kv_heads), eps, apply_rope,
-                k_cache, v_cache, size_t(cache_rows), is_ring);
+                k_cache, v_cache, size_t(cache_rows), is_ring,
+                page_table, size_t(page_table_len), uint32_t(page_size));
         } else {
             muse_qk_norm_rope_kv_kernel<false><<<grid, 128, 0, d.stream>>>(
                 q, k, v, q_norm_w, k_norm_w, positions, rope_positions, rope_freqs,
                 size_t(rows), size_t(q_heads), size_t(kv_heads), eps, apply_rope,
-                k_cache, v_cache, size_t(cache_rows), is_ring);
+                k_cache, v_cache, size_t(cache_rows), is_ring,
+                page_table, size_t(page_table_len), uint32_t(page_size));
         }
         check(hipGetLastError());
         return 0;
@@ -6289,6 +6442,19 @@ int sd_op_muse_qk_norm_rope_kv_tree(void* handle, float* q, const float* k, cons
     return muse_qk_norm_rope_kv_impl(handle, q, k, v, q_norm_w, k_norm_w, positions, rope_positions, rope_freqs,
                                      rows, q_heads, kv_heads, head_dim, eps, apply_rope,
                                      k_cache, v_cache, cache_rows, is_ring, kv_q8);
+}
+
+int sd_op_muse_qk_norm_rope_kv_paged(void* handle, float* q, const float* k, const float* v,
+                                     const float* q_norm_w, const float* k_norm_w,
+                                     const int32_t* positions, const int32_t* rope_positions, const float* rope_freqs,
+                                     uint64_t rows, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim,
+                                     float eps, int apply_rope,
+                                     void* k_cache, void* v_cache, uint64_t cache_rows, int is_ring, int kv_q8,
+                                     const int32_t* page_table, uint64_t page_table_len, uint64_t page_size) {
+    return muse_qk_norm_rope_kv_impl(handle, q, k, v, q_norm_w, k_norm_w, positions, rope_positions, rope_freqs,
+                                     rows, q_heads, kv_heads, head_dim, eps, apply_rope,
+                                     k_cache, v_cache, cache_rows, is_ring, kv_q8,
+                                     page_table, page_table_len, page_size);
 }
 
 int sd_muse_supports_batched_attn(void* handle) {
@@ -6524,9 +6690,10 @@ int sd_op_muse_tap_compact(void* handle, float* tap, uint64_t max_rows, uint64_t
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
-int sd_muse_kv_table_init(void* handle, void* table_buf, const void* const* k_caches, const void* const* v_caches,
-                          const uint64_t* cache_rows, const int* is_ring, const int* kv_q8,
-                          uint64_t layers, uint64_t kv_heads) {
+int sd_muse_kv_table_init_paged(void* handle, void* table_buf, const void* const* k_caches, const void* const* v_caches,
+                                const uint64_t* cache_rows, const int* is_ring, const int* kv_q8,
+                                uint64_t layers, uint64_t kv_heads,
+                                const int32_t* page_table, uint64_t page_table_len, uint64_t page_size) {
     try {
         auto& d = device(handle);
         if (!layers) return 0;
@@ -6534,6 +6701,10 @@ int sd_muse_kv_table_init(void* handle, void* table_buf, const void* const* k_ca
             throw std::runtime_error("muse_kv_table_init: null pointer");
         const size_t table_bytes = checked_product({layers, uint64_t(sizeof(MuseKvLayerDesc))});
         op_span(d, table_buf, table_bytes, "muse_kv_table_init table_buf");
+        if (page_table && page_size > 0) {
+            if (!page_table_len) throw std::runtime_error("muse_kv_table_init_paged: page_table_len == 0");
+            op_span(d, page_table, checked_product({page_table_len, uint64_t(4)}), "muse_kv_table_init page_table");
+        }
         std::vector<MuseKvLayerDesc> host(static_cast<size_t>(layers));
         for (uint64_t l = 0; l < layers; ++l) {
             const uint64_t kv_bytes = kv_q8[l]
@@ -6541,16 +6712,43 @@ int sd_muse_kv_table_init(void* handle, void* table_buf, const void* const* k_ca
                 : checked_product({cache_rows[l], kv_heads, uint64_t(128), uint64_t(2)});
             op_span(d, k_caches[l], kv_bytes, "muse_kv_table_init k_cache");
             op_span(d, v_caches[l], kv_bytes, "muse_kv_table_init v_cache");
+            const bool paged_layer = !is_ring[l] && page_table && page_size > 0;
             host[size_t(l)] = MuseKvLayerDesc{
                 uint64_t(uintptr_t(k_caches[l])),
                 uint64_t(uintptr_t(v_caches[l])),
                 cache_rows[l],
                 uint32_t(is_ring[l] ? 1u : 0u),
                 uint32_t(kv_q8[l] ? 1u : 0u),
+                paged_layer ? uint64_t(uintptr_t(page_table)) : 0ull,
+                paged_layer ? uint32_t(page_table_len) : 0u,
+                paged_layer ? uint32_t(page_size) : 0u,
             };
         }
         check(hipMemcpyAsync(table_buf, host.data(), table_bytes, hipMemcpyHostToDevice, d.stream));
         check(hipStreamSynchronize(d.stream));
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_muse_kv_table_init(void* handle, void* table_buf, const void* const* k_caches, const void* const* v_caches,
+                          const uint64_t* cache_rows, const int* is_ring, const int* kv_q8,
+                          uint64_t layers, uint64_t kv_heads) {
+    return sd_muse_kv_table_init_paged(handle, table_buf, k_caches, v_caches, cache_rows, is_ring, kv_q8,
+                                       layers, kv_heads, nullptr, 0, 0);
+}
+
+int sd_op_muse_kv_copy_page(void* handle, const void* table_buf, uint64_t layers, uint64_t kv_heads,
+                            uint64_t src_page, uint64_t dst_page, uint64_t page_size) {
+    try {
+        auto& d = device(handle);
+        if (!layers || !kv_heads || !page_size || src_page == dst_page) return 0;
+        if (!table_buf) throw std::runtime_error("muse_kv_copy_page: null table_buf");
+        op_span(d, table_buf, checked_product({layers, uint64_t(sizeof(MuseKvLayerDesc))}), "muse_kv_copy_page table");
+        const dim3 grid(checked_dim(layers), checked_dim(page_size));
+        muse_kv_copy_page_kernel<<<grid, 128, 0, d.stream>>>(
+            static_cast<const MuseKvLayerDesc*>(table_buf), size_t(layers), size_t(kv_heads),
+            size_t(src_page), size_t(dst_page), size_t(page_size));
+        check(hipGetLastError());
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
@@ -6586,7 +6784,8 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
                                    const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
                                    uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
                                    float* out,
-                                   const float* lora_a = nullptr, uint64_t lora_rank = 0, float* lora_t_out = nullptr) {
+                                   const float* lora_a = nullptr, uint64_t lora_rank = 0, float* lora_t_out = nullptr,
+                                   const int32_t* page_table = nullptr, uint64_t page_table_len = 0, uint64_t page_size = 0) {
     try {
         auto& d = device(handle);
         if (!rows || !heads || !kv_heads) return 0;
@@ -6612,6 +6811,10 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
         if (tree_ancestors) op_span(d, tree_ancestors, checked_product({rows, uint64_t(16)}), "muse_gqa_attention tree_ancestors");
         if (gate) op_span(d, gate, checked_floats({rows, heads, head_dim}), "muse_gqa_attention gate");
         op_span(d, out, checked_floats({rows, heads, head_dim}), "muse_gqa_attention out");
+        if (page_table && page_size > 0) {
+            if (!page_table_len) throw std::runtime_error("muse_gqa_attention page_table_len == 0");
+            op_span(d, page_table, checked_product({page_table_len, uint64_t(4)}), "muse_gqa_attention page_table");
+        }
 
         size_t splits = 1;
         if (rows <= 16 && scratch) {
@@ -6696,13 +6899,15 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
                         q, k_cache, v_cache,
                         size_t(cache_rows), positions, nullptr, nullptr, size_t(window), gate,
                         size_t(rows), size_t(heads), size_t(kv_heads),
-                        scale, pref_splits, p_out, p_ml, out);
+                        scale, pref_splits, p_out, p_ml, out,
+                        page_table, size_t(page_table_len), uint32_t(page_size));
                 } else {
                     muse_gqa_wmma_verify_kernel<8, false, false><<<grid, 256, 0, d.stream>>>(
                         q, k_cache, v_cache,
                         size_t(cache_rows), positions, nullptr, nullptr, size_t(window), gate,
                         size_t(rows), size_t(heads), size_t(kv_heads),
-                        scale, pref_splits, p_out, p_ml, out);
+                        scale, pref_splits, p_out, p_ml, out,
+                        page_table, size_t(page_table_len), uint32_t(page_size));
                 }
                 check(hipGetLastError());
                 const dim3 rgrid(checked_dim((heads + 3) / 4), checked_dim(rows));
@@ -6718,12 +6923,14 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
                 muse_gqa_prefill_wmma_kernel<true><<<grid, 256, 0, d.stream>>>(
                     q, k_cache, v_cache,
                     size_t(cache_rows), positions, size_t(window), gate,
-                    size_t(rows), size_t(heads), size_t(kv_heads), scale, out);
+                    size_t(rows), size_t(heads), size_t(kv_heads), scale, out,
+                    page_table, size_t(page_table_len), uint32_t(page_size));
             } else {
                 muse_gqa_prefill_wmma_kernel<false><<<grid, 256, 0, d.stream>>>(
                     q, k_cache, v_cache,
                     size_t(cache_rows), positions, size_t(window), gate,
-                    size_t(rows), size_t(heads), size_t(kv_heads), scale, out);
+                    size_t(rows), size_t(heads), size_t(kv_heads), scale, out,
+                    page_table, size_t(page_table_len), uint32_t(page_size));
             }
             check(hipGetLastError());
             return 0;
@@ -6829,12 +7036,12 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
                             muse_flash_gather_kv_kernel<true, T><<<g_kv, 32, 0, d.stream>>>(
                                 k_cache, v_cache,
                                 size_t(cache_rows), size_t(kv_heads), size_t(window), k_base, tile_len,
-                                k_t, v_t);
+                                k_t, v_t, page_table, size_t(page_table_len), uint32_t(page_size));
                         } else {
                             muse_flash_gather_kv_kernel<false, T><<<g_kv, 32, 0, d.stream>>>(
                                 k_cache, v_cache,
                                 size_t(cache_rows), size_t(kv_heads), size_t(window), k_base, tile_len,
-                                k_t, v_t);
+                                k_t, v_t, page_table, size_t(page_table_len), uint32_t(page_size));
                         }
                         check(hipGetLastError());
 
@@ -6895,13 +7102,15 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
                             q, k_cache, v_cache,
                             size_t(cache_rows), positions, size_t(window), gate,
                             size_t(rows), size_t(heads), size_t(kv_heads),
-                            scale, splits, partial_out, partial_ml, out);
+                            scale, splits, partial_out, partial_ml, out,
+                            page_table, size_t(page_table_len), uint32_t(page_size));
                     } else {
                         muse_gqa_wmma_kernel<1, false><<<grid, 128, 0, d.stream>>>(
                             q, k_cache, v_cache,
                             size_t(cache_rows), positions, size_t(window), gate,
                             size_t(rows), size_t(heads), size_t(kv_heads),
-                            scale, splits, partial_out, partial_ml, out);
+                            scale, splits, partial_out, partial_ml, out,
+                            page_table, size_t(page_table_len), uint32_t(page_size));
                     }
                 } else {
                     if (tree_ancestors) {
@@ -6910,26 +7119,30 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
                                 q, k_cache, v_cache,
                                 size_t(cache_rows), positions, rope_positions, tree_ancestors, size_t(window), gate,
                                 size_t(rows), size_t(heads), size_t(kv_heads),
-                                scale, splits, partial_out, partial_ml, out);
+                                scale, splits, partial_out, partial_ml, out,
+                                page_table, size_t(page_table_len), uint32_t(page_size));
                         } else {
                             muse_gqa_wmma_verify_kernel<TQ, false, true><<<grid, 32 * TQ, 0, d.stream>>>(
                                 q, k_cache, v_cache,
                                 size_t(cache_rows), positions, rope_positions, tree_ancestors, size_t(window), gate,
                                 size_t(rows), size_t(heads), size_t(kv_heads),
-                                scale, splits, partial_out, partial_ml, out);
+                                scale, splits, partial_out, partial_ml, out,
+                                page_table, size_t(page_table_len), uint32_t(page_size));
                         }
                     } else if (kv_q8) {
                         muse_gqa_wmma_verify_kernel<TQ, true, false><<<grid, 32 * TQ, 0, d.stream>>>(
                             q, k_cache, v_cache,
                             size_t(cache_rows), positions, nullptr, nullptr, size_t(window), gate,
                             size_t(rows), size_t(heads), size_t(kv_heads),
-                            scale, splits, partial_out, partial_ml, out);
+                            scale, splits, partial_out, partial_ml, out,
+                            page_table, size_t(page_table_len), uint32_t(page_size));
                     } else {
                         muse_gqa_wmma_verify_kernel<TQ, false, false><<<grid, 32 * TQ, 0, d.stream>>>(
                             q, k_cache, v_cache,
                             size_t(cache_rows), positions, nullptr, nullptr, size_t(window), gate,
                             size_t(rows), size_t(heads), size_t(kv_heads),
-                            scale, splits, partial_out, partial_ml, out);
+                            scale, splits, partial_out, partial_ml, out,
+                            page_table, size_t(page_table_len), uint32_t(page_size));
                     }
                 }
             } else if constexpr (TQ <= 6) {
@@ -6942,26 +7155,30 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
                                 q, k_cache, v_cache,
                                 size_t(cache_rows), positions, rope_positions, tree_ancestors, size_t(window), gate,
                                 size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
-                                scale, splits, partial_out, partial_ml, out);
+                                scale, splits, partial_out, partial_ml, out,
+                                page_table, size_t(page_table_len), uint32_t(page_size));
                         } else {
                             muse_gqa_flash_kernel<TQI, GPW, false, true><<<grid, 256, 0, d.stream>>>(
                                 q, k_cache, v_cache,
                                 size_t(cache_rows), positions, rope_positions, tree_ancestors, size_t(window), gate,
                                 size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
-                                scale, splits, partial_out, partial_ml, out);
+                                scale, splits, partial_out, partial_ml, out,
+                                page_table, size_t(page_table_len), uint32_t(page_size));
                         }
                     } else if (kv_q8) {
                         muse_gqa_flash_kernel<TQI, GPW, true, false><<<grid, 256, 0, d.stream>>>(
                             q, k_cache, v_cache,
                             size_t(cache_rows), positions, nullptr, nullptr, size_t(window), gate,
                             size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
-                            scale, splits, partial_out, partial_ml, out);
+                            scale, splits, partial_out, partial_ml, out,
+                            page_table, size_t(page_table_len), uint32_t(page_size));
                     } else {
                         muse_gqa_flash_kernel<TQI, GPW, false, false><<<grid, 256, 0, d.stream>>>(
                             q, k_cache, v_cache,
                             size_t(cache_rows), positions, nullptr, nullptr, size_t(window), gate,
                             size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
-                            scale, splits, partial_out, partial_ml, out);
+                            scale, splits, partial_out, partial_ml, out,
+                            page_table, size_t(page_table_len), uint32_t(page_size));
                     }
                 };
                 if (q_per_kv <= 8) launch_scalar(tq_tag, std::integral_constant<int, 1>{});
@@ -7094,6 +7311,19 @@ int sd_op_muse_gqa_attention_prefill(void* handle, const float* q, const void* k
                                      float* out) {
     return muse_gqa_attention_impl(handle, q, k_cache, v_cache, cache_rows, positions, nullptr, nullptr, int64_t(pos0), window, gate,
                                    rows, heads, kv_heads, head_dim, scale, kv_q8, scratch, scratch_bytes, out);
+}
+
+int sd_op_muse_gqa_attention_paged(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                                   uint64_t cache_rows, const int32_t* positions, const int32_t* rope_positions,
+                                   const uint8_t* tree_ancestors, int64_t pos0_hint, uint64_t window,
+                                   const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                                   uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
+                                   float* out, const int32_t* page_table, uint64_t page_table_len, uint64_t page_size,
+                                   const float* lora_a, uint64_t lora_rank, float* lora_t_out) {
+    return muse_gqa_attention_impl(handle, q, k_cache, v_cache, cache_rows, positions, rope_positions, tree_ancestors,
+                                   pos0_hint, window, gate, rows, heads, kv_heads, head_dim, scale, kv_q8,
+                                   scratch, scratch_bytes, out, lora_a, lora_rank, lora_t_out,
+                                   page_table, page_table_len, page_size);
 }
 
 int sd_op_muse_logit_softcap(void* handle, float* logits, uint64_t count, float scale, float softcap) {

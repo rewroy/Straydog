@@ -19,7 +19,7 @@ use crate::arch::checkpoints::{checkpoint_gib_env, checkpoint_slots, CheckpointS
 pub use crate::arch::checkpoints::{CHECKPOINTS, CHECKPOINT_BYTES};
 use crate::arch::served::{
     self, DraftTree, Draw, ParallelMode, Placed, Proposal, Session, Settings, SlotLayout,
-    MAX_AUTO_PARALLEL, MIN_SPLIT_CTX, RESERVE,
+    MAX_AUTO_PARALLEL, RESERVE,
 };
 use crate::bundle;
 use crate::experts::{Contents, Counts};
@@ -82,16 +82,22 @@ pub struct Engines {
 impl Engines {
     /// Save a checkpoint at `pos` into `slot`, reusing pages from existing snapshots (including
     /// the previous occupant of `slot` and any slots scheduled for eviction) before evicting.
-    fn save_at(&mut self, slot: usize, pos: usize) -> Result<(), String> {
+    /// Non-fatal on host budget skip (`CheckpointSaved::SkippedBudget`), restoring any prior
+    /// occupant intact so `Session::save_checkpoint_of` never binds new tokens to the old snapshot.
+    fn save_at(&mut self, slot: usize, pos: usize) -> Result<served::CheckpointSaved, String> {
         if slot >= self.checkpoints.len() {
             return Err("no such Straydog checkpoint".into());
         }
         // Take the existing slot snapshot (instead of dropping immediately) so an in-place
-        // conversation extension can incrementally reuse its Arc pages & SWA window rows.
+        // conversation extension can incrementally reuse its Arc pages & SWA window rows,
+        // and restore it if budget refuses or snapshot fails (Invariant C).
         let prev_slot = self.checkpoints.take(slot);
         let required = snapshot_bytes_at(&self.hp, self.batch, pos, self.kv_q8, self.engine.dflash_snapshot_shape());
         let Some(given_up) = self.checkpoints.plan_evictions(slot, required, Snapshot::bytes) else {
-            return Ok(());
+            if let Some(prev) = prev_slot {
+                self.checkpoints.insert(slot, prev);
+            }
+            return Ok(served::CheckpointSaved::SkippedBudget);
         };
         let lineage = self.engine.lineage();
         let target = self.engine.history().get(..pos);
@@ -102,11 +108,88 @@ impl Engines {
                 .filter(|s| s.lineage() == lineage && s.position() <= pos && hist.starts_with(s.history()))
                 .max_by_key(|s| s.position())
         });
-        let snap = self.engine.snapshot_at_with_base(pos, base_snap)?;
+        let snap = match self.engine.snapshot_at_with_base(pos, base_snap) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(prev) = prev_slot {
+                    self.checkpoints.insert(slot, prev);
+                }
+                return Err(err);
+            }
+        };
         drop(prev_slot);
         self.checkpoints.evict(&given_up);
         self.checkpoints.insert(slot, snap);
-        Ok(())
+        Ok(served::CheckpointSaved::Saved)
+    }
+
+    /// Dedicated non-destructive SharedPaged preemption eviction API (Invariant C):
+    /// checks host memory admission & checkpoint budget first, saves `slot`'s full state into
+    /// `ckpt_slot`, and ONLY releases `slot`'s GPU pages after the host snapshot succeeds.
+    fn evict_slot_to_host_impl(&mut self, slot: usize, ckpt_slot: usize) -> Result<bool, String> {
+        if slot >= self.engine.total_slots() || ckpt_slot >= self.checkpoints.len() {
+            return Ok(false);
+        }
+        let saved_active = self.engine.active_slot();
+        if saved_active != slot {
+            self.engine.select_slot(slot)?;
+        }
+        let pos = self.engine.position();
+        if pos == 0 {
+            self.engine.release_slot(slot);
+            if saved_active != slot {
+                let _ = self.engine.select_slot(saved_active);
+            }
+            return Ok(true);
+        }
+        let required = snapshot_bytes_at(&self.hp, self.batch, pos, self.kv_q8, self.engine.dflash_snapshot_shape());
+        if !<Self as served::Engines>::can_accept_s2(self, required) {
+            if saved_active != slot {
+                let _ = self.engine.select_slot(saved_active);
+            }
+            return Ok(false);
+        }
+        let prev_ckpt = self.checkpoints.take(ckpt_slot);
+        let Some(given_up) = self.checkpoints.plan_evictions(ckpt_slot, required, Snapshot::bytes) else {
+            if let Some(prev) = prev_ckpt {
+                self.checkpoints.insert(ckpt_slot, prev);
+            }
+            if saved_active != slot {
+                let _ = self.engine.select_slot(saved_active);
+            }
+            return Ok(false);
+        };
+        let lineage = self.engine.lineage();
+        let target = self.engine.history().get(..pos);
+        let base_snap = target.and_then(|hist| {
+            self.checkpoints
+                .iter()
+                .chain(prev_ckpt.iter())
+                .filter(|s| s.lineage() == lineage && s.position() <= pos && hist.starts_with(s.history()))
+                .max_by_key(|s| s.position())
+        });
+        let snap = match self.engine.snapshot_at_with_base(pos, base_snap) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(prev) = prev_ckpt {
+                    self.checkpoints.insert(ckpt_slot, prev);
+                }
+                if saved_active != slot {
+                    let _ = self.engine.select_slot(saved_active);
+                }
+                return Err(err);
+            }
+        };
+        drop(prev_ckpt);
+        self.checkpoints.evict(&given_up);
+        self.checkpoints.insert(ckpt_slot, snap);
+        // Host snapshot is now safely stored: release `slot`'s GPU pages and reservation,
+        // and restore previous active slot.
+        self.engine.release_slot(slot);
+        if saved_active != slot {
+            self.engine.select_slot(saved_active)?;
+        }
+        Ok(true)
     }
 }
 
@@ -160,9 +243,39 @@ impl served::Engines for Engines {
         self.engine.reset_slot(slot);
     }
 
+    fn can_admit_paged_pages(&self, required_tokens: usize, active_slots: &[usize]) -> bool {
+        self.engine.can_admit_paged_pages(required_tokens, active_slots)
+    }
+
+    fn reserve_slot_pages(
+        &mut self,
+        slot: usize,
+        required_tokens: usize,
+        bounded: bool,
+        fresh_admit: bool,
+    ) -> Result<bool, String> {
+        self.engine.reserve_slot_pages(slot, required_tokens, bounded, fresh_admit)
+    }
+
+    fn release_slot_reservation(&mut self, slot: usize) {
+        self.engine.release_slot_reservation(slot);
+    }
+
+    fn shrink_slot_reservation(&mut self, slot: usize) {
+        self.engine.shrink_slot_reservation(slot);
+    }
+
+    fn select_preemption_victim(&self, requester_slot: usize, active_slots: &[usize]) -> Option<usize> {
+        self.engine.select_preemption_victim(requester_slot, active_slots)
+    }
+
+    fn evict_slot_to_host(&mut self, slot: usize, ckpt_slot: usize) -> Result<bool, String> {
+        self.evict_slot_to_host_impl(slot, ckpt_slot)
+    }
+
     fn release_slot(&mut self, slot: usize) -> Result<(), String> {
         self.captured_pos = None;
-        self.engine.reset_slot(slot);
+        self.engine.release_slot(slot);
         Ok(())
     }
 
@@ -496,6 +609,10 @@ impl served::Engines for Engines {
     }
 
     fn checkpoint_captured(&mut self, slot: usize) -> Result<(), String> {
+        self.checkpoint_captured_save(slot).map(|_| ())
+    }
+
+    fn checkpoint_captured_save(&mut self, slot: usize) -> Result<served::CheckpointSaved, String> {
         let pos = self.captured_pos.take().ok_or("no captured Muse-Glimmer checkpoint position")?;
         self.save_at(slot, pos)
     }
@@ -508,6 +625,10 @@ impl served::Engines for Engines {
             let snap = self.checkpoints.get(slot).ok_or("the Straydog checkpoint was given up")?;
             return self.engine.restore(snap);
         }
+        self.checkpoint_save(slot).map(|_| ())
+    }
+
+    fn checkpoint_save(&mut self, slot: usize) -> Result<served::CheckpointSaved, String> {
         let pos = self.engine.position();
         self.save_at(slot, pos)
     }
@@ -536,11 +657,12 @@ impl served::Engines for Engines {
     }
 }
 
-/// Pure Muse-Glimmer S1 slot planner (Design §3.2 & §3.3 (B)):
-/// - `Auto` ONLY permits Tier H1 (`IndependentFull`) up to `MAX_AUTO_PARALLEL` and NEVER selects `FixedSplit`.
-/// - Explicit `--parallel N` prefers H1 (`IndependentFull`), falling back to `FixedSplit` only when
-///   H1 does not fit, the model is full-resident (`!host_kv`), `slot_rows >= MIN_SPLIT_CTX`, and
-///   per-slot SWA/DFlash/Graph headroom fits in `spare_vram`.
+/// Pure Muse-Glimmer S1/S4 slot planner (Design §3.2, §3.3 (B), & Stage S4):
+/// - `Auto` ONLY permits Tier H1 (`IndependentFull`) up to `MAX_AUTO_PARALLEL` and NEVER selects
+///   `FixedSplit` (preserving full per-slot context).
+/// - Explicit `--parallel N` prefers H1 (`IndependentFull`), falling back to **`SharedPaged`**
+///   (full `context` per slot up to 1M tokens via a dynamically sized 256-tok page pool!) when H1
+///   does not fit all `N` slots and per-slot SWA/DFlash/page-table overhead fits in `spare_vram`.
 /// - All host-KV or host-FFN-spill configurations stay `Single`.
 pub(crate) fn plan_muse_parallel(
     mode: ParallelMode,
@@ -575,18 +697,16 @@ pub(crate) fn plan_muse_parallel(
     if matches!(mode, ParallelMode::Auto) {
         return (1, SlotLayout::Single, context);
     }
-    let max_by_ctx = context / MIN_SPLIT_CTX;
     let max_by_vram = if split_extra_vram > 0 {
         1usize.saturating_add((spare_vram / split_extra_vram) as usize)
     } else {
         cap
     };
-    let n = cap.min(max_by_ctx).min(max_by_vram);
-    if n >= 2 {
-        let slot_rows = (context / n) & !31;
-        if slot_rows >= MIN_SPLIT_CTX && full_best.is_none_or(|(nf, _, _)| n > nf) {
-            return (n, SlotLayout::FixedSplit, slot_rows);
-        }
+    let n = cap.min(max_by_vram);
+    if n >= 2 && full_best.is_none_or(|(nf, _, _)| n > nf) {
+        // S4 SharedPaged: keeps FULL `context` (up to 1M!) across all `n` slots using a dynamic
+        // physical 256-token page pool (base `context.div_ceil(256)` pages + extra spare VRAM pages).
+        return (n, SlotLayout::SharedPaged, context);
     }
     if let Some(best) = full_best {
         return best;
@@ -599,7 +719,7 @@ pub(crate) fn plan_muse_parallel(
 /// `n` requested slots. `Single` and `Auto` always return 0 so `N=1` residency is untouched.
 pub(crate) fn expansion_cache_parallel_reserve(
     mode: ParallelMode,
-    context: usize,
+    _context: usize,
     is_resident: bool,
     host_kv: bool,
     min_free: u64,
@@ -618,17 +738,11 @@ pub(crate) fn expansion_cache_parallel_reserve(
     let extra = (n - 1) as u64;
     let full_reserve = extra.saturating_mul(one_slot_vram).saturating_add(640 << 20);
     // Prefer full-context `IndependentFull` slots whenever at least 4 GiB still remains for the
-    // expansion cache; otherwise reserve `FixedSplit` headroom when the context permits splitting.
+    // expansion cache; otherwise reserve `SharedPaged` per-slot SWA/DFlash + page-table headroom.
     if min_free >= full_reserve.saturating_add(4 << 30) {
         return full_reserve;
     }
-    let max_split_n = context / MIN_SPLIT_CTX;
-    let slot_rows = (context / n) & !31;
-    if n <= max_split_n && slot_rows >= MIN_SPLIT_CTX {
-        extra.saturating_mul(split_extra_vram).saturating_add(640 << 20)
-    } else {
-        full_reserve
-    }
+    extra.saturating_mul(split_extra_vram).saturating_add(640 << 20)
 }
 
 fn pick_batch(settings: &Settings, min_budget: u64, context: usize) -> usize {
@@ -1007,14 +1121,49 @@ pub fn place(
             split_extra_vram,
         );
         if planned_slots >= 2 {
-            match engine.configure_slots(planned_slots, planned_layout, planned_slot_rows) {
-                Ok(()) => {
+            let base_pages = settings.context.div_ceil(super::paged_kv::MUSE_KV_PAGE_SIZE).max(1);
+            let config_rows = if planned_layout == SlotLayout::SharedPaged {
+                // Compute dynamic physical page pool size accounting for transition peak VRAM
+                // (expanding past `base_pages` allocates the new `(base + extra)` pool BEFORE
+                // freeing the superseded `base_pages` Full-KV buffers, P1-2).
+                let swa_need = (planned_slots.saturating_sub(1) as u64).saturating_mul(split_extra_vram);
+                let page_bytes = engine.paged_pool_page_bundle_bytes().max(1);
+                let base_full_bytes = (base_pages as u64).saturating_mul(page_bytes);
+                let transition_headroom = spare_vram.saturating_sub(swa_need.saturating_add(base_full_bytes));
+                let extra_pages = (transition_headroom / page_bytes) as usize;
+                base_pages.saturating_add(extra_pages).min(planned_slots.saturating_mul(base_pages))
+            } else {
+                planned_slot_rows
+            };
+            let cfg_res = match engine.configure_slots(planned_slots, planned_layout, config_rows) {
+                Ok(()) => Ok(()),
+                Err(first_err) if planned_layout == SlotLayout::SharedPaged && config_rows > base_pages => {
                     eprintln!(
-                        "Straydog Muse-Glimmer: S1 parallel {} slots ({}, slot_ctx={})",
-                        engine.total_slots(),
-                        engine.slot_layout().as_str(),
-                        engine.slot_context(),
+                        "WARN Straydog Muse-Glimmer: expanded SharedPaged pool ({config_rows} pages) failed ({first_err}); retrying in-place with base {base_pages} pages"
                     );
+                    engine.configure_slots(planned_slots, planned_layout, base_pages)
+                }
+                Err(err) => Err(err),
+            };
+            match cfg_res {
+                Ok(()) => {
+                    if let Some((tot_p, _, _, _)) = engine.paged_pool_stats() {
+                        eprintln!(
+                            "Straydog Muse-Glimmer: S4 parallel {} slots ({}, slot_ctx={}, pool_pages={} [{} tok])",
+                            engine.total_slots(),
+                            engine.slot_layout().as_str(),
+                            engine.slot_context(),
+                            tot_p,
+                            tot_p * super::paged_kv::MUSE_KV_PAGE_SIZE,
+                        );
+                    } else {
+                        eprintln!(
+                            "Straydog Muse-Glimmer: S1 parallel {} slots ({}, slot_ctx={})",
+                            engine.total_slots(),
+                            engine.slot_layout().as_str(),
+                            engine.slot_context(),
+                        );
+                    }
                 }
                 Err(err) => {
                     eprintln!(
@@ -1251,27 +1400,32 @@ mod tests {
             plan_muse_parallel(ParallelMode::Auto, ctx, true, false, 1 << 30, one_slot, split_extra),
             (1, SlotLayout::Single, ctx)
         );
-        // Explicit --parallel 2 chooses FixedSplit when H1 doesn't fit but context/2 >= 32,768.
+        // Explicit --parallel 2 chooses SharedPaged (preserving full context!) when H1 doesn't fit.
         assert_eq!(
             plan_muse_parallel(ParallelMode::Fixed(2), ctx, true, false, 1 << 30, one_slot, split_extra),
-            (2, SlotLayout::FixedSplit, 131_072)
+            (2, SlotLayout::SharedPaged, ctx)
         );
-        // Explicit --parallel 4 with 65,536 context clamps to 2 (MIN_SPLIT_CTX = 32,768).
+        // Explicit --parallel 4 with 65,536 context keeps all 4 slots at FULL 65,536 context via SharedPaged!
         assert_eq!(
             plan_muse_parallel(ParallelMode::Fixed(4), 65_536, true, false, 1 << 30, one_slot, split_extra),
-            (2, SlotLayout::FixedSplit, 32_768)
+            (4, SlotLayout::SharedPaged, 65_536)
         );
-        // Explicit --parallel 2 with 32,768 context cannot split (32,768 / 2 < MIN_SPLIT_CTX).
+        // Explicit --parallel 2 with 32,768 context keeps FULL 32,768 context via SharedPaged!
         assert_eq!(
             plan_muse_parallel(ParallelMode::Fixed(2), 32_768, true, false, 1 << 30, one_slot, split_extra),
-            (1, SlotLayout::Single, 32_768)
+            (2, SlotLayout::SharedPaged, 32_768)
         );
-        // Explicit --parallel 4 when IndependentFull only fits 3 prefers FixedSplit 4 to honor `--parallel 4`.
+        // Explicit --parallel 4 with 1M context preserves 1M per-slot context via SharedPaged!
+        assert_eq!(
+            plan_muse_parallel(ParallelMode::Fixed(4), 1_048_576, true, false, 1 << 30, 5 << 30, split_extra),
+            (4, SlotLayout::SharedPaged, 1_048_576)
+        );
+        // Explicit --parallel 4 when IndependentFull only fits 3 prefers SharedPaged 4 to honor `--parallel 4`.
         assert_eq!(
             plan_muse_parallel(ParallelMode::Fixed(4), ctx, true, false, 4 << 30, one_slot, split_extra),
-            (4, SlotLayout::FixedSplit, 65_536)
+            (4, SlotLayout::SharedPaged, ctx)
         );
-        // Expansion-cache parallel reserve is 0 for Single/Auto and reserves H1 when >= 4 GiB remains, else FixedSplit.
+        // Expansion-cache parallel reserve is 0 for Single/Auto and reserves H1 when >= 4 GiB remains, else SharedPaged.
         assert_eq!(expansion_cache_parallel_reserve(ParallelMode::Single, ctx, true, false, 18 << 30, one_slot, split_extra), 0);
         assert_eq!(expansion_cache_parallel_reserve(ParallelMode::Auto, ctx, true, false, 18 << 30, one_slot, split_extra), 0);
         assert_eq!(
@@ -1284,7 +1438,7 @@ mod tests {
         );
         assert_eq!(
             expansion_cache_parallel_reserve(ParallelMode::Fixed(2), 32_768, true, false, 6 << 30, one_slot, split_extra),
-            one_slot + (640 << 20)
+            split_extra + (640 << 20)
         );
     }
 
