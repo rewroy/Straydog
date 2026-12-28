@@ -495,74 +495,7 @@ __device__ __forceinline__ float hc_step_load(float* at) {
     return *static_cast<volatile float*>(at);
 #endif
 }
-// v plus the value of lane ^ OFFSET of a 32-lane wave (OFFSET 1, 2, 4, 8 or 16): __shfl_xor's exchange, on
-// RDNA4 through DPP (row_xmask) and permlanex16 instead of an LDS permute (ds_bpermute's ~50-cycle
-// round trip), the same values in the same sums.
-template<unsigned OFFSET>
-__device__ __forceinline__ float wave_xor_add(float v) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
-    const int bits = __float_as_int(v);
-    if constexpr (OFFSET == 16) return v + __int_as_float(__builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false));
-    else return v + __int_as_float(__builtin_amdgcn_update_dpp(bits, bits, 0x160 | OFFSET, 0xf, 0xf, false));
-#else
-    return v + __shfl_xor(v, OFFSET, 32);
-#endif
-}
-// Each of N values summed over its wave as wave_xor_add's five steps sum it (lane 0's the same), a step of every value at a
-// time: the N chains interleave. (A value's five steps at a time, then lane 0's store, stalled on each step and changed
-// the exec mask between values: the HC step's 26 sums serialized ~400 dependent instructions a row.)
-template<int N>
-__device__ __forceinline__ void wave_sums(float (&v)[N]) {
-    #pragma unroll
-    for (int m = 0; m < N; ++m) v[m] = wave_xor_add<16>(v[m]);
-    #pragma unroll
-    for (int m = 0; m < N; ++m) v[m] = wave_xor_add<8>(v[m]);
-    #pragma unroll
-    for (int m = 0; m < N; ++m) v[m] = wave_xor_add<4>(v[m]);
-    #pragma unroll
-    for (int m = 0; m < N; ++m) v[m] = wave_xor_add<2>(v[m]);
-    #pragma unroll
-    for (int m = 0; m < N; ++m) v[m] = wave_xor_add<1>(v[m]);
-}
-// The value lane (lane ^ OFFSET) holds, as wave_xor_add exchanges it.
-template<unsigned OFFSET>
-__device__ __forceinline__ float wave_xor_value(float v) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
-    const int bits = __float_as_int(v);
-    if constexpr (OFFSET == 16) return __int_as_float(__builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_update_dpp(bits, bits, 0x160 | OFFSET, 0xf, 0xf, false));
-#else
-    return __shfl_xor(v, OFFSET, 32);
-#endif
-}
-// One step of wave_scatter_sums: of 2 x HALF values a lane keeps the half its lane bit (OFFSET) picks and sends the other, and adds
-// what its partner sent to the half it kept, its own value first as wave_xor_add adds.
-template<unsigned OFFSET, int HALF>
-__device__ __forceinline__ void wave_scatter_step(const float (&v)[2 * HALF], float (&kept)[HALF]) {
-    const bool upper = threadIdx.x & OFFSET;
-    #pragma unroll
-    for (int i = 0; i < HALF; ++i) {
-        const float keep = upper ? v[HALF + i] : v[i], send = upper ? v[i] : v[HALF + i];
-        kept[i] = keep + wave_xor_value<OFFSET>(send);
-    }
-}
-// Each of N (at most 32) values summed over its wave as wave_sums sums it, value m's sum in lane m (lanes past N: 0): five steps that
-// each halve the values a lane holds (31 exchanges where wave_sums takes 5 N). A step adds the two partial sums of a value that
-// wave_sums' step adds in every lane, and a butterfly's sums are the same in every lane (an addition commutes), so lane m's sum is
-// the one wave_sums leaves in lane 0.
-template<int N>
-__device__ __forceinline__ float wave_scatter_sums(const float (&v)[N]) {
-    static_assert(N <= 32, "wave_scatter_sums: at most 32 values");
-    float all[32], a[16], b[8], c[4], d[2], e[1];
-    #pragma unroll
-    for (int m = 0; m < 32; ++m) all[m] = m < N ? v[m] : 0.0f;
-    wave_scatter_step<16, 16>(all, a);
-    wave_scatter_step<8, 8>(a, b);
-    wave_scatter_step<4, 4>(b, c);
-    wave_scatter_step<2, 2>(c, d);
-    wave_scatter_step<1, 1>(d, e);
-    return e[0];
-}
+// (wave_xor_value, wave_xor_add, wave_sums, wave_scatter_sums now live in core.hpp for all TUs.)
 // The last of a row's sublayer: its blocks' sums gathered, its norm and coefficients, and its columns normalized. The row's blocks have
 // finished; every thread of one block runs this, with `totals` and `gathered` in its LDS.
 template<int HC, size_t GATHER>

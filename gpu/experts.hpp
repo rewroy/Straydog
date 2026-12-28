@@ -41,8 +41,7 @@ __device__ void expert_row_pair(const Matrix& m, size_t first_row, unsigned lane
     }
     #pragma unroll
     for (int r = 0; r < 2; ++r) {
-        float total = sum[r];
-        for (unsigned offset = lanes / 2; offset; offset /= 2) total += __shfl_xor(total, offset, 32);
+        const float total = wave_reduce_add_dyn(sum[r], lanes);
         if (sub == 0 && row + r < m.rows) output[m.output_offset + row + r] = total;
     }
 }
@@ -412,8 +411,7 @@ __device__ __forceinline__ void slot_dots(const uint8_t* first, const uint8_t* s
     }
 }
 __device__ __forceinline__ float slot_reduce(float value, unsigned lanes) {
-    for (unsigned offset = lanes / 2; offset; offset /= 2) value += __shfl_xor(value, offset, 32);
-    return value;
+    return wave_reduce_add_dyn(value, lanes);
 }
 // blockIdx.y selects a token; the waves cover every route's rows. product[token][route][row] =
 // silu(min(gate, c)) * clamp(up, -c, c) * weight, as op_swiglu_kernel forms it.
@@ -444,7 +442,7 @@ __device__ __forceinline__ void slot_gate_up_rows(const SlotExperts& plan, const
     if (peer) link_send(peer + at, value);
 }
 template<int kind>
-__global__ void slot_gate_up(SlotExperts plan, const uint64_t* bases, const float* input, size_t input_stride,
+__global__ void __launch_bounds__(256) slot_gate_up(SlotExperts plan, const uint64_t* bases, const float* input, size_t input_stride,
                              const float* weights, float* product) { SD_KERNEL_ACQUIRE;
     slot_gate_up_rows<kind>(plan, bases, input, input_stride, weights, product, nullptr);
 }
@@ -453,7 +451,7 @@ __global__ void slot_gate_up(SlotExperts plan, const uint64_t* bases, const floa
 // `raise`, the last block raises the other's flag (link_tail; without, a later call sends the sum's
 // other values and raises it).
 template<int kind>
-__global__ void slot_gate_up_sent(SlotExperts plan, const uint64_t* bases, const float* input, size_t input_stride,
+__global__ void __launch_bounds__(256) slot_gate_up_sent(SlotExperts plan, const uint64_t* bases, const float* input, size_t input_stride,
                                   const float* weights, float* product, LinkTail tail, size_t send_at, int raise) {
     slot_gate_up_rows<kind>(plan, bases, input, input_stride, weights, product, link_tail_slot(tail) + send_at);
     if (raise) link_tail(tail);
@@ -486,7 +484,7 @@ __device__ __forceinline__ void slot_down_rows(const SlotExperts& plan, const ui
     if (peer) link_send(peer + (target - out), value);
 }
 template<int kind>
-__global__ void slot_down(SlotExperts plan, const uint64_t* bases, const float* product, float* out, size_t out_stride) { SD_KERNEL_ACQUIRE;
+__global__ void __launch_bounds__(256) slot_down(SlotExperts plan, const uint64_t* bases, const float* product, float* out, size_t out_stride) { SD_KERNEL_ACQUIRE;
     slot_down_rows<kind>(plan, bases, product, out, out_stride, nullptr);
 }
 // slot_down of IQ1_M for several tokens, two rows to a lane group (`waves` of them): a lane's unit of both rows is dotted with the activations it
@@ -494,7 +492,7 @@ __global__ void slot_down(SlotExperts plan, const uint64_t* bases, const float* 
 // every lane group of every wave loads them again; here a row's share of them is half (2 to 4 tokens: 52 / 74 / 92 us to 49 / 68 / 87). Each row
 // is summed as slot_down_rows sums it.
 template<int kind>
-__global__ void slot_down_pairs(SlotExperts plan, const uint64_t* bases, const float* product, float* out, size_t out_stride, uint32_t waves) {
+__global__ void __launch_bounds__(256) slot_down_pairs(SlotExperts plan, const uint64_t* bases, const float* product, float* out, size_t out_stride, uint32_t waves) {
     static_assert(kind == 29, "slot_down_pairs: IQ1_M");
     const uint2* grid = reinterpret_cast<const uint2*>(iq_grid1s);
     const size_t wave = SD_WAVE_UNIFORM(blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32);
@@ -528,7 +526,7 @@ __global__ void slot_down_pairs(SlotExperts plan, const uint64_t* bases, const f
 // slot_down whose output is this device's part of a linked sum (one row): the last block adds the
 // parts (link_tail).
 template<int kind>
-__global__ void slot_down_linked(SlotExperts plan, const uint64_t* bases, const float* product, float* out, size_t out_stride,
+__global__ void __launch_bounds__(256) slot_down_linked(SlotExperts plan, const uint64_t* bases, const float* product, float* out, size_t out_stride,
                                  LinkTail tail) {
     slot_down_rows<kind>(plan, bases, product, out, out_stride, link_tail_slot(tail));
     link_tail(tail);

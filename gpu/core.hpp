@@ -1887,5 +1887,110 @@ typedef uint2 moe_word2_u __attribute__((aligned(2)));
 typedef moe_word4 moe_word4_u __attribute__((aligned(2)));
 typedef moe_word4 moe_word4_b __attribute__((aligned(1)));   // MXFP4: 17-byte blocks at any byte
 #endif
+// ---- 0-LDS Wave32 butterfly exchange & reduction helpers (promoted from ops.hpp to all TUs) ----
+// Contract: callers MUST invoke these under wave-uniform control flow (all 32 lanes active, matching
+// CUDA __shfl_xor_sync(0xffffffffu, ...)). On RDNA4 (gfx1200/gfx1201), OFFSET 1..15 use 1-cycle
+// VALU DPP row_xmask (0x160 | OFFSET) and OFFSET 16 uses v_permlanex16_b32 — eliminating the
+// ~50-cycle LDS ds_bpermute_b32 round-trip while preserving 0-ULP bitwise parity.
+template<unsigned OFFSET, class T>
+__device__ __forceinline__ T wave_xor_value(T v) {
+    static_assert(sizeof(T) == 4, "wave_xor_value: 32-bit values only");
+    static_assert((OFFSET >= 1 && OFFSET <= 15) || OFFSET == 16, "wave_xor_value: OFFSET must be 1..15 or 16");
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    int bits;
+    std::memcpy(&bits, &v, 4);
+    int out_bits;
+    if constexpr (OFFSET == 16) {
+        out_bits = __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false);
+    } else {
+        out_bits = __builtin_amdgcn_update_dpp(bits, bits, 0x160 | OFFSET, 0xf, 0xf, false);
+    }
+    T out;
+    std::memcpy(&out, &out_bits, 4);
+    return out;
+#else
+    return __shfl_xor(v, int(OFFSET), 32);
+#endif
+}
+template<unsigned OFFSET>
+__device__ __forceinline__ float wave_xor_add(float v) {
+    return v + wave_xor_value<OFFSET>(v);
+}
+template<unsigned OFFSET>
+__device__ __forceinline__ float wave_xor_max(float v) {
+    return fmaxf(v, wave_xor_value<OFFSET>(v));
+}
+template<unsigned WIDTH>
+__device__ __forceinline__ float wave_reduce_add(float v) {
+    static_assert(WIDTH == 1 || WIDTH == 2 || WIDTH == 4 || WIDTH == 8 || WIDTH == 16 || WIDTH == 32,
+                  "wave_reduce_add: WIDTH must be a power of 2 in 1..32");
+    if constexpr (WIDTH >= 32) v = wave_xor_add<16>(v);
+    if constexpr (WIDTH >= 16) v = wave_xor_add<8>(v);
+    if constexpr (WIDTH >= 8) v = wave_xor_add<4>(v);
+    if constexpr (WIDTH >= 4) v = wave_xor_add<2>(v);
+    if constexpr (WIDTH >= 2) v = wave_xor_add<1>(v);
+    return v;
+}
+template<unsigned WIDTH>
+__device__ __forceinline__ float wave_reduce_max(float v) {
+    static_assert(WIDTH == 1 || WIDTH == 2 || WIDTH == 4 || WIDTH == 8 || WIDTH == 16 || WIDTH == 32,
+                  "wave_reduce_max: WIDTH must be a power of 2 in 1..32");
+    if constexpr (WIDTH >= 32) v = wave_xor_max<16>(v);
+    if constexpr (WIDTH >= 16) v = wave_xor_max<8>(v);
+    if constexpr (WIDTH >= 8) v = wave_xor_max<4>(v);
+    if constexpr (WIDTH >= 4) v = wave_xor_max<2>(v);
+    if constexpr (WIDTH >= 2) v = wave_xor_max<1>(v);
+    return v;
+}
+__device__ __forceinline__ float wave_reduce_add_dyn(float v, unsigned lanes) {
+    switch (lanes) {
+        case 32: return wave_reduce_add<32>(v);
+        case 16: return wave_reduce_add<16>(v);
+        case 8:  return wave_reduce_add<8>(v);
+        case 4:  return wave_reduce_add<4>(v);
+        case 2:  return wave_reduce_add<2>(v);
+        case 1:  return v;
+        default:
+            for (unsigned offset = lanes / 2; offset; offset /= 2) v += __shfl_xor(v, int(offset), 32);
+            return v;
+    }
+}
+// Interleaved butterfly sum of N values across all 32 lanes (same reduction tree & 0-ULP result as wave_reduce_add<32>).
+template<int N>
+__device__ __forceinline__ void wave_sums(float (&v)[N]) {
+    #pragma unroll
+    for (int m = 0; m < N; ++m) v[m] = wave_xor_add<16>(v[m]);
+    #pragma unroll
+    for (int m = 0; m < N; ++m) v[m] = wave_xor_add<8>(v[m]);
+    #pragma unroll
+    for (int m = 0; m < N; ++m) v[m] = wave_xor_add<4>(v[m]);
+    #pragma unroll
+    for (int m = 0; m < N; ++m) v[m] = wave_xor_add<2>(v[m]);
+    #pragma unroll
+    for (int m = 0; m < N; ++m) v[m] = wave_xor_add<1>(v[m]);
+}
+template<unsigned OFFSET, int HALF>
+__device__ __forceinline__ void wave_scatter_step(const float (&v)[2 * HALF], float (&kept)[HALF]) {
+    const bool upper = (threadIdx.x & OFFSET) != 0;
+    #pragma unroll
+    for (int i = 0; i < HALF; ++i) {
+        const float keep = upper ? v[HALF + i] : v[i], send = upper ? v[i] : v[HALF + i];
+        kept[i] = keep + wave_xor_value<OFFSET>(send);
+    }
+}
+// Reduce up to 32 independent values across a 32-lane wave, placing sum(v[m]) in lane m using 31 exchanges instead of 5*N.
+template<int N>
+__device__ __forceinline__ float wave_scatter_sums(const float (&v)[N]) {
+    static_assert(N <= 32, "wave_scatter_sums: at most 32 values");
+    float all[32], a[16], b[8], c[4], d[2], e[1];
+    #pragma unroll
+    for (int m = 0; m < 32; ++m) all[m] = m < N ? v[m] : 0.0f;
+    wave_scatter_step<16, 16>(all, a);
+    wave_scatter_step<8, 8>(a, b);
+    wave_scatter_step<4, 4>(b, c);
+    wave_scatter_step<2, 2>(c, d);
+    wave_scatter_step<1, 1>(d, e);
+    return e[0];
+}
 #include "peer_common.hpp"
 } // namespace sdgpu

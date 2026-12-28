@@ -2418,16 +2418,23 @@ __global__ void __launch_bounds__(256) nemo_mqa_shared_kv_fast_kernel(
         const __half2 vh3 = *reinterpret_cast<const __half2*>(&vr.w);
         const float2 vf0 = __half22float2(vh0), vf1 = __half22float2(vh1), vf2 = __half22float2(vh2), vf3 = __half22float2(vh3);
 
+        float dots[HPW];
+        #pragma unroll
+        for (int hi = 0; hi < HPW; ++hi) {
+            const size_t h = size_t(wave) * size_t(HPW) + size_t(hi);
+            dots[hi] = (h < heads)
+                ? fmaf(qv[hi][0], kf0.x, fmaf(qv[hi][1], kf0.y,
+                  fmaf(qv[hi][2], kf1.x, fmaf(qv[hi][3], kf1.y,
+                  fmaf(qv[hi][4], kf2.x, fmaf(qv[hi][5], kf2.y,
+                  fmaf(qv[hi][6], kf3.x, qv[hi][7] * kf3.y)))))))
+                : 0.0f;
+        }
+        wave_sums(dots);
         #pragma unroll
         for (int hi = 0; hi < HPW; ++hi) {
             const size_t h = size_t(wave) * size_t(HPW) + size_t(hi);
             if (h < heads) {
-                float dot = fmaf(qv[hi][0], kf0.x, fmaf(qv[hi][1], kf0.y,
-                            fmaf(qv[hi][2], kf1.x, fmaf(qv[hi][3], kf1.y,
-                            fmaf(qv[hi][4], kf2.x, fmaf(qv[hi][5], kf2.y,
-                            fmaf(qv[hi][6], kf3.x, qv[hi][7] * kf3.y)))))));
-                #pragma unroll
-                for (unsigned off = 16; off; off >>= 1) dot += __shfl_xor(dot, off, 32);
+                const float dot = dots[hi];
                 const float new_m = fmaxf(m[hi], dot);
                 const float alpha = (m[hi] == -INFINITY) ? 0.0f : expf(m[hi] - new_m);
                 const float p = expf(dot - new_m);
