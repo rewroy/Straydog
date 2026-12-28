@@ -1328,7 +1328,8 @@ typedef struct sd_muse_slot_attn_desc {
     uint32_t rows;
     uint32_t flags;       /* bit 0: is_ring, bit 1: is_tree, bit 2: kv_q8 */
     uint32_t page_size;
-    uint64_t reserved;
+    uint32_t page_table_len;
+    uint32_t reserved;
 } sd_muse_slot_attn_desc;
 
 /* Returns 1 when this device supports `sd_op_muse_gqa_attention_batched` (RDNA4 HIP or sm_80+ CUDA
@@ -1361,6 +1362,13 @@ int sd_op_muse_qk_norm_rope_kv_tree(void* handle, float* q, const float* k, cons
                                     uint64_t rows, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim,
                                     float eps, int apply_rope,
                                     void* k_cache, void* v_cache, uint64_t cache_rows, int is_ring, int kv_q8);
+int sd_op_muse_qk_norm_rope_kv_paged(void* handle, float* q, const float* k, const float* v,
+                                     const float* q_norm_w, const float* k_norm_w,
+                                     const int32_t* positions, const int32_t* rope_positions, const float* rope_freqs,
+                                     uint64_t rows, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim,
+                                     float eps, int apply_rope,
+                                     void* k_cache, void* v_cache, uint64_t cache_rows, int is_ring, int kv_q8,
+                                     const int32_t* page_table, uint64_t page_table_len, uint64_t page_size);
 int sd_op_muse_dflash_qk_norm_rope_kv(void* handle, float* q, float* k, const float* v,
                                       const float* q_norm_w, const float* k_norm_w,
                                       const int32_t* positions, const float* rope_freqs,
@@ -1380,8 +1388,14 @@ int sd_op_muse_tap_compact(void* handle, float* tap, uint64_t max_rows, uint64_t
 int sd_muse_kv_table_init(void* handle, void* table_buf, const void* const* k_caches, const void* const* v_caches,
                           const uint64_t* cache_rows, const int* is_ring, const int* kv_q8,
                           uint64_t layers, uint64_t kv_heads);
+int sd_muse_kv_table_init_paged(void* handle, void* table_buf, const void* const* k_caches, const void* const* v_caches,
+                                const uint64_t* cache_rows, const int* is_ring, const int* kv_q8,
+                                uint64_t layers, uint64_t kv_heads,
+                                const int32_t* page_table, uint64_t page_table_len, uint64_t page_size);
 int sd_op_muse_kv_compact_batch(void* handle, const void* table_buf, uint64_t layers, uint64_t kv_heads,
                                 uint64_t pos0, const uint32_t* path, uint64_t keep);
+int sd_op_muse_kv_copy_page(void* handle, const void* table_buf, uint64_t layers, uint64_t kv_heads,
+                            uint64_t src_page, uint64_t dst_page, uint64_t page_size);
 int sd_op_muse_gqa_attention(void* handle, const float* q, const void* k_cache, const void* v_cache,
                              uint64_t cache_rows, const int32_t* positions, uint64_t window,
                              const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
@@ -1409,6 +1423,13 @@ int sd_op_muse_gqa_attention_prefill(void* handle, const float* q, const void* k
                                      const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
                                      uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
                                      float* out);
+int sd_op_muse_gqa_attention_paged(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                                   uint64_t cache_rows, const int32_t* positions, const int32_t* rope_positions,
+                                   const uint8_t* tree_ancestors, int64_t pos0_hint, uint64_t window,
+                                   const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                                   uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
+                                   float* out, const int32_t* page_table, uint64_t page_table_len, uint64_t page_size,
+                                   const float* lora_a, uint64_t lora_rank, float* lora_t_out);
 int sd_op_muse_logit_softcap(void* handle, float* logits, uint64_t count, float scale, float softcap);
 int sd_op_muse_dflash_conv(void* handle, const float* x, const float* dyn, const float* base_kernel,
                            uint64_t rows, uint64_t width, uint64_t group_size,

@@ -347,3 +347,184 @@ fn e2_batch_parity_tree_commit_and_mixed_readback() {
         assert_eq!(t0.tokens, t3.tokens, "slot {s} graph replay mismatch");
     }
 }
+
+#[test]
+fn s4_shared_paged_real_gpu_4slot_reset_snapshot_restore_parity() {
+    use straydog_engine::arch::muse_glimmer::engine::{Engine, Settings as EngSettings};
+    use straydog_engine::arch::muse_glimmer::Hparams;
+    use straydog_engine::arch::served::SlotLayout;
+    use straydog_engine::pinned::Pinned;
+
+    let Some(root) = common::model_env("STRAYDOG_MUSE", "a Muse-Glimmer-1.5-30B GGUF directory") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let (id, data) = muse_bundle_and_data(&root);
+    let (devices, vram_bytes) = muse_devices();
+    let pins = bundle::on_demand(id).expect("pins");
+    let files = Pinned::open(&root, &data, &pins).expect("pinned");
+    let hp = Hparams::from_header(&files.header).expect("hparams");
+    let text = Text::from_gguf(&files.header).expect("tokenizer");
+
+    let dev_pairs: Vec<(usize, u64)> = devices.into_iter().zip(vram_bytes).collect();
+    // Use a non-256-multiple context (8000 -> base_pages=32, physical rows=8192) to verify
+    // zero-copy in-place reuse of Full KV buffers (P1-2) before testing expanded pools!
+    let eng_settings = EngSettings {
+        context: 8000,
+        batch: 1024,
+        host_kv: false,
+        kv_q8: true,
+        host_ffn_layers: 0,
+        scratch_bytes: 256 << 20,
+        expansion_bytes: 0,
+        half_gemm: true,
+    };
+    let mut eng = Engine::new(hp.clone(), &files, &dev_pairs, eng_settings, &|_, _, _| {}).expect("open Engine");
+    let base_k_ptr = eng.first_full_kv_k_ptr().expect("full kv ptr");
+    // Step 0 (P1-2): base_pages = 8000.div_ceil(256) = 32 MUST reuse base Full KV buffer in-place!
+    eng.configure_slots(4, SlotLayout::SharedPaged, 32).expect("configure SharedPaged base pool in-place");
+    assert_eq!(eng.slot_layout(), SlotLayout::SharedPaged);
+    assert_eq!(eng.slot_context(), 8000);
+    assert_eq!(
+        eng.first_full_kv_k_ptr(),
+        Some(base_k_ptr),
+        "SharedPaged base pool with non-256-multiple context MUST reuse Full KV buffer in-place!"
+    );
+    // Re-open or test expanded 40-page pool on top of non-256-multiple context (8000):
+    // Configure 4 SharedPaged slots over 40 physical pages (> base 32 pages -> exercises expanded pool!).
+    drop(eng);
+    let mut eng = Engine::new(hp, &files, &dev_pairs, EngSettings {
+        context: 8000,
+        batch: 1024,
+        host_kv: false,
+        kv_q8: true,
+        host_ffn_layers: 0,
+        scratch_bytes: 256 << 20,
+        expansion_bytes: 0,
+        half_gemm: true,
+    }, &|_, _, _| {}).expect("re-open Engine");
+    eng.configure_slots(4, SlotLayout::SharedPaged, 40).expect("configure SharedPaged expanded pool");
+    assert_eq!(eng.slot_layout(), SlotLayout::SharedPaged);
+    assert_eq!(eng.slot_context(), 8000);
+    assert_eq!(eng.paged_pool_stats().unwrap().0, 40);
+
+    // Build 2 prompts > 256 tokens each so both cross a 256-token page boundary!
+    let mk_prompt = |tag: &str| -> Vec<u32> {
+        let mut s = format!("Topic {tag}: ");
+        for i in 0..45 {
+            s.push_str(&format!("segment {i} in {tag} verifies paged KV memory isolation across 256-token blocks. "));
+        }
+        text.encode(&s).expect("encode")
+    };
+    let p0 = mk_prompt("Alpha");
+    let p1 = mk_prompt("Beta");
+    assert!(p0.len() > 260 && p1.len() > 260, "prompts must span >= 2 pages");
+
+    // 1. Solo greedy reference on slot 0 for p1.
+    eng.select_slot(0).unwrap();
+    eng.reset_slot(0);
+    let mut next_ref = argmax(&eng.forward(&p1).unwrap());
+    let mut ref_p1 = vec![next_ref];
+    for _ in 0..4 {
+        next_ref = argmax(&eng.forward(&[next_ref]).unwrap());
+        ref_p1.push(next_ref);
+    }
+    eng.reset_slot(0);
+
+    // 2. Prefill slot 0 (p0) and slot 1 (p1) into the shared pool, then reset slot 0!
+    //    Resetting slot 0 MUST NOT disturb slot 1's pages!
+    eng.select_slot(0).unwrap();
+    let _ = eng.forward(&p0).unwrap();
+    eng.select_slot(1).unwrap();
+    let tok1_0 = argmax(&eng.forward(&p1).unwrap());
+    assert_eq!(tok1_0, ref_p1[0], "SharedPaged slot 1 first token diverged from solo");
+
+    // Reset slot 0 while slot 1 is live!
+    eng.reset_slot(0);
+    // Continue slot 1 for 4 decode steps -> must match solo reference identically!
+    eng.select_slot(1).unwrap();
+    let mut got_p1 = vec![tok1_0];
+    let mut cur = tok1_0;
+    for _ in 0..4 {
+        cur = argmax(&eng.forward(&[cur]).unwrap());
+        got_p1.push(cur);
+    }
+    assert_eq!(got_p1, ref_p1, "Resetting slot 0 corrupted live slot 1 in SharedPaged pool!");
+
+    // 3. Snapshot slot 1 (coalesced DMA across 2+ pages!), reset slot 1, restore into slot 2,
+    //    and verify next token matches identically!
+    let snap = eng.snapshot().expect("snapshot SharedPaged slot 1");
+    let next_before = argmax(&eng.forward(&[cur]).unwrap());
+    eng.reset_slot(1);
+    eng.select_slot(2).unwrap();
+    eng.restore(&snap).expect("restore SharedPaged snapshot into slot 2");
+    let next_after = argmax(&eng.forward(&[cur]).unwrap());
+    assert_eq!(next_before, next_after, "SharedPaged snapshot->restore diverged!");
+
+    // 4. Real-engine E2 `forward_batch` + `commit_batch_slots` across two live SharedPaged slots
+    //    (slot 0 with p0 and slot 2 restored from p1's snapshot) must match solo greedy exactly!
+    use straydog_engine::arch::muse_glimmer::engine::{BatchSlotInput, BatchSlotRead};
+    use straydog_engine::arch::served::BatchCommitSlot;
+    eng.select_slot(0).unwrap();
+    eng.reset_slot(0);
+    let p0_tok0 = argmax(&eng.forward(&p0).unwrap());
+    let p0_tok1_ref = argmax(&eng.forward(&[p0_tok0]).unwrap());
+    // Re-prefill slot 0 to p0 so both slot 0 and slot 2 step together via E2 `forward_batch`.
+    eng.reset_slot(0);
+    let p0_tok0_b = argmax(&eng.forward(&p0).unwrap());
+    assert_eq!(p0_tok0_b, p0_tok0);
+    // Solo reference for slot 2's next token after `next_after`.
+    eng.select_slot(3).unwrap();
+    eng.reset_slot(3);
+    eng.restore(&snap).expect("restore SharedPaged snapshot into slot 3");
+    let _ = eng.forward(&[cur]).unwrap();
+    let p1_after2_ref = argmax(&eng.forward(&[next_after]).unwrap());
+    eng.reset_slot(3);
+
+    let batch_outs = eng
+        .forward_batch(&[
+            BatchSlotInput { slot: 0, tokens: &[p0_tok0], tree: None, top_k: Some((1, None)) },
+            BatchSlotInput { slot: 2, tokens: &[next_after], tree: None, top_k: Some((1, None)) },
+        ])
+        .expect("SharedPaged E2 forward_batch");
+    assert_eq!(batch_outs.len(), 2);
+    let got_s0 = match &batch_outs[0].read {
+        BatchSlotRead::TopK { rows, .. } => rows[0][0].1,
+        _ => panic!("expected TopK"),
+    };
+    let got_s2 = match &batch_outs[1].read {
+        BatchSlotRead::TopK { rows, .. } => rows[0][0].1,
+        _ => panic!("expected TopK"),
+    };
+    assert_eq!(got_s0, p0_tok1_ref, "SharedPaged E2 forward_batch slot 0 mismatch");
+    assert_eq!(got_s2, p1_after2_ref, "SharedPaged E2 forward_batch slot 2 mismatch");
+    let commits = eng.commit_batch_slots(&[
+        BatchCommitSlot {
+            slot: 0,
+            row_off: batch_outs[0].row_off,
+            rows_fed: batch_outs[0].rows,
+            pos0: batch_outs[0].pos0,
+            path: &[0],
+            accepted_tokens: &[p0_tok0],
+        },
+        BatchCommitSlot {
+            slot: 2,
+            row_off: batch_outs[1].row_off,
+            rows_fed: batch_outs[1].rows,
+            pos0: batch_outs[1].pos0,
+            path: &[0],
+            accepted_tokens: &[next_after],
+        },
+    ]);
+    for (idx, r) in commits.into_iter().enumerate() {
+        r.unwrap_or_else(|e| panic!("SharedPaged E2 commit_batch_slots[{idx}] failed: {e}"));
+    }
+    eprintln!(
+        "S4 SharedPaged real-GPU test PASSED: p1_len={} ref={:?} next_after_restore={} e2=({},{})",
+        p1.len(),
+        ref_p1,
+        next_after,
+        got_s0,
+        got_s2
+    );
+}

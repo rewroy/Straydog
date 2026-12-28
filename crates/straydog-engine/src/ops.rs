@@ -2830,6 +2830,139 @@ impl Backend {
         })
     }
 
+    /// Fused Muse-Glimmer QK-RMSNorm + optional interleaved RoPE + paged/contiguous KV append.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_qk_norm_rope_kv_paged(
+        &mut self,
+        q: M,
+        k: P,
+        v: P,
+        q_norm_w: &Buffer,
+        k_norm_w: &Buffer,
+        positions: P,
+        rope_positions: Option<P>,
+        rope_freqs: Option<&Buffer>,
+        rows: u64,
+        q_heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        eps: f32,
+        k_cache: M,
+        v_cache: M,
+        cache_rows: u64,
+        is_ring: bool,
+        kv_q8: bool,
+        page_table: Option<P>,
+        page_table_len: u64,
+        page_size: u64,
+    ) -> Result<()> {
+        let (apply_rope, freqs_ptr) = match rope_freqs {
+            Some(buf) => (1, buf.pointer.cast_const().cast()),
+            None => (0, std::ptr::null()),
+        };
+        let rope_pos_ptr = rope_positions.map_or(std::ptr::null(), |p| p.cast());
+        let pt_ptr = page_table.map_or(std::ptr::null(), |p| p.cast());
+        check(unsafe {
+            ffi::sd_op_muse_qk_norm_rope_kv_paged(
+                self.handle(),
+                q.cast(),
+                k.cast(),
+                v.cast(),
+                q_norm_w.pointer.cast_const().cast(),
+                k_norm_w.pointer.cast_const().cast(),
+                positions.cast(),
+                rope_pos_ptr,
+                freqs_ptr,
+                rows,
+                q_heads,
+                kv_heads,
+                head_dim,
+                eps,
+                apply_rope,
+                k_cache,
+                v_cache,
+                cache_rows,
+                c_int::from(is_ring),
+                c_int::from(kv_q8),
+                pt_ptr,
+                page_table_len,
+                page_size,
+            )
+        })
+    }
+
+    /// Paged/contiguous Muse-Glimmer GQA attention supporting prefill, decode, verify, tree, and
+    /// optional fused LoRA projection A.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_gqa_attention_paged(
+        &mut self,
+        q: P,
+        k_cache: P,
+        v_cache: P,
+        cache_rows: u64,
+        positions: P,
+        rope_positions: Option<P>,
+        tree_ancestors: Option<P>,
+        pos0_hint: i64,
+        window: u64,
+        gate: Option<P>,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: bool,
+        scratch: Option<&Buffer>,
+        out: M,
+        page_table: Option<P>,
+        page_table_len: u64,
+        page_size: u64,
+        lora_a: Option<P>,
+        lora_rank: u64,
+        lora_t_out: Option<M>,
+    ) -> Result<()> {
+        let (s_ptr, s_bytes) = match scratch {
+            Some(buf) => (buf.pointer.cast(), buf.bytes),
+            None => (std::ptr::null_mut(), 0),
+        };
+        let rope_pos_ptr = rope_positions.map_or(std::ptr::null(), |p| p.cast());
+        let anc_ptr = tree_ancestors.map_or(std::ptr::null(), |p| p.cast());
+        let gate_ptr = gate.map_or(std::ptr::null(), |p| p.cast());
+        let pt_ptr = page_table.map_or(std::ptr::null(), |p| p.cast());
+        let la_ptr = lora_a.map_or(std::ptr::null(), |p| p.cast());
+        let lt_ptr = lora_t_out.map_or(std::ptr::null_mut(), |p| p.cast());
+        check(unsafe {
+            ffi::sd_op_muse_gqa_attention_paged(
+                self.handle(),
+                q.cast(),
+                k_cache,
+                v_cache,
+                cache_rows,
+                positions.cast(),
+                rope_pos_ptr,
+                anc_ptr,
+                pos0_hint,
+                window,
+                gate_ptr,
+                rows,
+                heads,
+                kv_heads,
+                head_dim,
+                scale,
+                c_int::from(kv_q8),
+                s_ptr,
+                s_bytes,
+                out.cast(),
+                pt_ptr,
+                page_table_len,
+                page_size,
+                la_ptr,
+                lora_rank,
+                lt_ptr,
+            )
+        })
+    }
+
     /// Fused Muse-Glimmer QK-RMSNorm + optional interleaved RoPE + FP16 or Q8_0 KV append.
     #[allow(clippy::too_many_arguments)]
     pub fn muse_qk_norm_rope_kv(
@@ -2982,6 +3115,9 @@ impl Backend {
         })
     }
 
+    /// Byte size of one `MuseKvLayerDesc` entry in `muse_kv_table_init` / `muse_kv_table_init_paged`.
+    pub const MUSE_KV_LAYER_DESC_BYTES: u64 = 48;
+
     /// Initialize validated per-layer KV descriptor table on device for [`muse_kv_compact_batch`](Self::muse_kv_compact_batch).
     #[allow(clippy::too_many_arguments)]
     pub fn muse_kv_table_init(
@@ -2994,12 +3130,32 @@ impl Backend {
         kv_q8: &[c_int],
         kv_heads: u64,
     ) -> Result<()> {
+        self.muse_kv_table_init_paged(table_buf, k_caches, v_caches, cache_rows, is_ring, kv_q8, kv_heads, None, 0, 0)
+    }
+
+    /// Initialize validated per-layer KV descriptor table with optional SharedPaged `page_table`
+    /// applied to all non-ring (Full-attention) layers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_kv_table_init_paged(
+        &mut self,
+        table_buf: &Buffer,
+        k_caches: &[P],
+        v_caches: &[P],
+        cache_rows: &[u64],
+        is_ring: &[c_int],
+        kv_q8: &[c_int],
+        kv_heads: u64,
+        page_table: Option<P>,
+        page_table_len: u64,
+        page_size: u64,
+    ) -> Result<()> {
         let layers = k_caches.len();
         if v_caches.len() != layers || cache_rows.len() != layers || is_ring.len() != layers || kv_q8.len() != layers {
             return Err("muse_kv_table_init: layer metadata length mismatch".into());
         }
+        let pt_ptr = page_table.map_or(std::ptr::null(), |p| p.cast());
         check(unsafe {
-            ffi::sd_muse_kv_table_init(
+            ffi::sd_muse_kv_table_init_paged(
                 self.handle(),
                 table_buf.pointer,
                 k_caches.as_ptr(),
@@ -3009,6 +3165,33 @@ impl Backend {
                 kv_q8.as_ptr(),
                 layers as u64,
                 kv_heads,
+                pt_ptr,
+                page_table_len,
+                page_size,
+            )
+        })
+    }
+
+    /// Copy one physical Full-attention KV page (`src_page` -> `dst_page`, `page_size` rows) across
+    /// all non-ring layers in one GPU launch (for SharedPaged CoW).
+    pub fn muse_kv_copy_page(
+        &mut self,
+        table_buf: &Buffer,
+        layers: u64,
+        kv_heads: u64,
+        src_page: u64,
+        dst_page: u64,
+        page_size: u64,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_kv_copy_page(
+                self.handle(),
+                table_buf.pointer.cast_const(),
+                layers,
+                kv_heads,
+                src_page,
+                dst_page,
+                page_size,
             )
         })
     }
