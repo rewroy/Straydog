@@ -1162,8 +1162,8 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
 
         const bool full_tile = all_active && (k_base >= max_start) && (k_base + TILE_K <= min_n_kv) && !is_tree_tile;
 
-        // Phase 1: Q.K scores across all TILE_Q rows, loading each smem_k[j] once for all
-        // TILE_Q x G_PER_WARP queries (up to 12x fewer LDS reads & fp16->fp32 conversions).
+        // Phase 1: Q.K scores across all TILE_Q rows (full_tile uses wave_scatter_sums<32> to cut
+        // 160 shuffles to 31 DPP/permlanex16 exchanges per (qi, gi) while reading smem_k from LDS).
         float s_lane[TILE_Q][G_PER_WARP];
         #pragma unroll
         for (int qi = 0; qi < TILE_Q; ++qi) {
@@ -1172,30 +1172,29 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
         }
 
         if (full_tile) {
-            #pragma unroll 2
-            for (int j = 0; j < TILE_K; ++j) {
-                const uint2 kh = *reinterpret_cast<const uint2*>(&smem_k[j][d0]);
-                __half2 kh0, kh1;
-                std::memcpy(&kh0, &kh.x, 4);
-                std::memcpy(&kh1, &kh.y, 4);
-                const float2 kf0 = __half22float2(kh0);
-                const float2 kf1 = __half22float2(kh1);
+            // Reduce all 32 K-rows of each (qi, gi) with wave_scatter_sums<32>: 31 DPP/permlanex16
+            // exchanges instead of 160 ds_bpermute_b32 shuffles, 0-ULP bitwise identical.
+            #pragma unroll
+            for (int qi = 0; qi < TILE_Q; ++qi) {
                 #pragma unroll
-                for (int qi = 0; qi < TILE_Q; ++qi) {
-                    #pragma unroll
-                    for (int gi = 0; gi < G_PER_WARP; ++gi) {
-                        const size_t g = warp + size_t(gi) * 8;
-                        if (g >= q_per_kv) continue;
-                        float dot = fmaf(qv[qi][gi][0], kf0.x,
-                                    fmaf(qv[qi][gi][1], kf0.y,
-                                    fmaf(qv[qi][gi][2], kf1.x,
-                                         qv[qi][gi][3] * kf1.y)));
-                        #pragma unroll
-                        for (unsigned off = 16; off > 0; off >>= 1) {
-                            dot += __shfl_xor(dot, off, 32);
-                        }
-                        if (int(lane) == j) s_lane[qi][gi] = dot;
+                for (int gi = 0; gi < G_PER_WARP; ++gi) {
+                    const size_t g = warp + size_t(gi) * 8;
+                    if (g >= q_per_kv) continue;
+                    float dots[TILE_K];
+                    #pragma unroll 4
+                    for (int j = 0; j < TILE_K; ++j) {
+                        const uint2 kh = *reinterpret_cast<const uint2*>(&smem_k[j][d0]);
+                        __half2 kh0, kh1;
+                        std::memcpy(&kh0, &kh.x, 4);
+                        std::memcpy(&kh1, &kh.y, 4);
+                        const float2 kf0 = __half22float2(kh0);
+                        const float2 kf1 = __half22float2(kh1);
+                        dots[j] = fmaf(qv[qi][gi][0], kf0.x,
+                                  fmaf(qv[qi][gi][1], kf0.y,
+                                  fmaf(qv[qi][gi][2], kf1.x,
+                                       qv[qi][gi][3] * kf1.y)));
                     }
+                    s_lane[qi][gi] = wave_scatter_sums<TILE_K>(dots);
                 }
             }
         } else {
@@ -1233,10 +1232,7 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
                                     fmaf(qv[qi][gi][1], kf0.y,
                                     fmaf(qv[qi][gi][2], kf1.x,
                                          qv[qi][gi][3] * kf1.y)));
-                        #pragma unroll
-                        for (unsigned off = 16; off > 0; off >>= 1) {
-                            dot += __shfl_xor(dot, off, 32);
-                        }
+                        dot = wave_reduce_add<32>(dot);
                         if (lane == j) s_lane[qi][gi] = dot;
                     }
                 }
@@ -1259,11 +1255,7 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
                     s_lane[qi][gi] = 0.0f;
                     continue;
                 }
-                float tmax = s_lane[qi][gi];
-                #pragma unroll
-                for (unsigned off = 16; off > 0; off >>= 1) {
-                    tmax = fmaxf(tmax, __shfl_xor(tmax, off, 32));
-                }
+                const float tmax = wave_reduce_max<32>(s_lane[qi][gi]);
                 if (tmax == -INFINITY) {
                     s_lane[qi][gi] = 0.0f;
                     continue;
@@ -1274,11 +1266,7 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
                 const float alpha = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
                 const float p = (s_lane[qi][gi] == -INFINITY) ? 0.0f : expf(s_lane[qi][gi] - m_new);
                 s_lane[qi][gi] = p;
-                float tile_l = p;
-                #pragma unroll
-                for (unsigned off = 16; off > 0; off >>= 1) {
-                    tile_l += __shfl_xor(tile_l, off, 32);
-                }
+                const float tile_l = wave_reduce_add<32>(p);
                 acc[qi][gi][0] *= alpha;
                 acc[qi][gi][1] *= alpha;
                 acc[qi][gi][2] *= alpha;

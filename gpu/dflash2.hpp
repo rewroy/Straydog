@@ -953,11 +953,7 @@ __global__ void __launch_bounds__(256) dflash2_sliding_attention_kernel(
         for (int q = 0; q < 4; ++q) {
             d_acc[q] = fmaf(qv[q].x, k0, fmaf(qv[q].y, k1, fmaf(qv[q].z, k2, qv[q].w * k3)));
         }
-        #pragma unroll
-        for (unsigned offset = 16; offset; offset /= 2) {
-            #pragma unroll
-            for (int q = 0; q < 4; ++q) d_acc[q] += __shfl_xor(d_acc[q], offset, 32);
-        }
+        wave_sums(d_acc);
         if (k_pos >= min_k0 && k_pos < max_k0) {
             dflash2_attn_accum(d_acc[0] * scale, v0, v1, v2, v3, m[0], l[0], o0[0], o1[0], o2[0], o3[0]);
             dflash2_attn_accum(d_acc[1] * scale, v0, v1, v2, v3, m[1], l[1], o0[1], o1[1], o2[1], o3[1]);
@@ -979,11 +975,7 @@ __global__ void __launch_bounds__(256) dflash2_sliding_attention_kernel(
         for (int q = 0; q < 4; ++q) {
             d_acc[q] = fmaf(qv[q].x, kv.x, fmaf(qv[q].y, kv.y, fmaf(qv[q].z, kv.z, qv[q].w * kv.w)));
         }
-        #pragma unroll
-        for (unsigned offset = 16; offset; offset /= 2) {
-            #pragma unroll
-            for (int q = 0; q < 4; ++q) d_acc[q] += __shfl_xor(d_acc[q], offset, 32);
-        }
+        wave_sums(d_acc);
         if (!causal || n_row <= row0) {
             dflash2_attn_accum(d_acc[0] * scale, vv.x, vv.y, vv.z, vv.w, m[0], l[0], o0[0], o1[0], o2[0], o3[0]);
             dflash2_attn_accum(d_acc[1] * scale, vv.x, vv.y, vv.z, vv.w, m[1], l[1], o0[1], o1[1], o2[1], o3[1]);
@@ -1105,11 +1097,7 @@ __global__ void __launch_bounds__(256) dflash2_sliding_attention_splitk_kernel(
         for (int q = 0; q < 4; ++q) {
             d_acc[q] = fmaf(qv[q].x, k0, fmaf(qv[q].y, k1, fmaf(qv[q].z, k2, qv[q].w * k3)));
         }
-        #pragma unroll
-        for (unsigned offset = 16; offset; offset /= 2) {
-            #pragma unroll
-            for (int q = 0; q < 4; ++q) d_acc[q] += __shfl_xor(d_acc[q], offset, 32);
-        }
+        wave_sums(d_acc);
         if (k_pos >= min_k0 && k_pos < max_k0) {
             dflash2_attn_accum(d_acc[0] * scale, v0, v1, v2, v3, m[0], l[0], o0[0], o1[0], o2[0], o3[0]);
             dflash2_attn_accum(d_acc[1] * scale, v0, v1, v2, v3, m[1], l[1], o0[1], o1[1], o2[1], o3[1]);
@@ -1131,11 +1119,7 @@ __global__ void __launch_bounds__(256) dflash2_sliding_attention_splitk_kernel(
             for (int q = 0; q < 4; ++q) {
                 d_acc[q] = fmaf(qv[q].x, kv.x, fmaf(qv[q].y, kv.y, fmaf(qv[q].z, kv.z, qv[q].w * kv.w)));
             }
-            #pragma unroll
-            for (unsigned offset = 16; offset; offset /= 2) {
-                #pragma unroll
-                for (int q = 0; q < 4; ++q) d_acc[q] += __shfl_xor(d_acc[q], offset, 32);
-            }
+            wave_sums(d_acc);
             if (!causal || n_row <= row0) {
                 dflash2_attn_accum(d_acc[0] * scale, vv.x, vv.y, vv.z, vv.w, m[0], l[0], o0[0], o1[0], o2[0], o3[0]);
                 dflash2_attn_accum(d_acc[1] * scale, vv.x, vv.y, vv.z, vv.w, m[1], l[1], o0[1], o1[1], o2[1], o3[1]);
