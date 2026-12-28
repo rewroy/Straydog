@@ -51,6 +51,12 @@ pub fn e2_batch_enabled() -> bool {
     crate::arch::common::e2_batch_enabled()
 }
 
+/// Whether Snapshot-based CoW Prefix Sharing is enabled on `SlotLayout::SharedPaged`
+/// (Stage M3b; default OFF until opted in via `STRAYDOG_MUSE_PREFIX_SHARE=1`).
+pub fn prefix_share_enabled() -> bool {
+    std::env::var("STRAYDOG_MUSE_PREFIX_SHARE").is_ok_and(|v| v == "1")
+}
+
 /// Per-slot input to [`Engine::forward_batch`].
 pub struct BatchSlotInput<'a> {
     pub slot: usize,
@@ -717,6 +723,55 @@ pub struct Snapshot {
     kv: Vec<Vec<(LayerKv, LayerKv)>>,
     /// Optional companion DFlash2 KV ring snapshot covering `[ring_begin, ring_end)`.
     dflash: Option<DFlashSnapshot>,
+    /// In-memory metadata for exact CoW prefix-sharing eligibility (M3b); imported snapshots leave
+    /// `lineage == 0`, which structurally disables prefix sharing for them.
+    kv_q8: bool,
+    lora_sig: Vec<(String, u64)>,
+    images: Vec<(usize, Arc<Vec<f32>>)>,
+}
+
+fn images_in_prefix(images: &[(usize, Arc<Vec<f32>>)], pos: usize, width: usize) -> Vec<(usize, Arc<Vec<f32>>)> {
+    if pos == 0 || width == 0 || images.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(usize, Arc<Vec<f32>>)> = images
+        .iter()
+        .filter(|(start, _)| *start < pos)
+        .map(|(start, buf)| (*start, Arc::clone(buf)))
+        .collect();
+    out.sort_by_key(|(start, _)| *start);
+    out
+}
+
+fn images_prefix_equal(
+    a: &[(usize, Arc<Vec<f32>>)],
+    b: &[(usize, Arc<Vec<f32>>)],
+    pos: usize,
+    width: usize,
+) -> bool {
+    let ap = images_in_prefix(a, pos, width);
+    let bp = images_in_prefix(b, pos, width);
+    if ap.len() != bp.len() {
+        return false;
+    }
+    for ((sa, ba), (sb, bb)) in ap.iter().zip(bp.iter()) {
+        if sa != sb {
+            return false;
+        }
+        if Arc::ptr_eq(ba, bb) {
+            continue;
+        }
+        let rows_a = (ba.len() / width).min(pos.saturating_sub(*sa));
+        let rows_b = (bb.len() / width).min(pos.saturating_sub(*sb));
+        if rows_a != rows_b {
+            return false;
+        }
+        let elems = rows_a * width;
+        if ba[..elems].iter().zip(&bb[..elems]).any(|(x, y)| x.to_bits() != y.to_bits()) {
+            return false;
+        }
+    }
+    true
 }
 
 impl Snapshot {
@@ -832,7 +887,16 @@ impl Snapshot {
             }
         };
         r.finish()?;
-        Ok(Snapshot { lineage: 0, position, history, kv, dflash })
+        Ok(Snapshot {
+            lineage: 0,
+            position,
+            history,
+            kv,
+            dflash,
+            kv_q8: false,
+            lora_sig: Vec::new(),
+            images: Vec::new(),
+        })
     }
 }
 
@@ -890,6 +954,14 @@ pub struct Engine<'a, T: Tensors> {
     e2_graphs_captured: usize,
     /// Dynamic 13-layer Full-attention page pool active when `slot_layout == SlotLayout::SharedPaged`.
     paged_pool: Option<super::paged_kv::PagedKvPool>,
+    /// Snapshot-based CoW prefix sharing toggle (M3b; initialized from `STRAYDOG_MUSE_PREFIX_SHARE=1`).
+    prefix_share: bool,
+    prefix_share_hits: u64,
+    prefix_share_pages_saved: u64,
+    #[cfg(test)]
+    inject_fail_cow_copy: Option<usize>,
+    #[cfg(test)]
+    inject_fail_pt_upload: Option<usize>,
 }
 
 fn align256(n: u64) -> u64 {
@@ -1369,6 +1441,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
             e2_graphs: std::collections::HashMap::new(),
             e2_graphs_captured: 0,
             paged_pool: None,
+            prefix_share: prefix_share_enabled(),
+            prefix_share_hits: 0,
+            prefix_share_pages_saved: 0,
+            #[cfg(test)]
+            inject_fail_cow_copy: None,
+            #[cfg(test)]
+            inject_fail_pt_upload: None,
         })
     }
 
@@ -1938,20 +2017,16 @@ impl<'a, T: Tensors> Engine<'a, T> {
             // `release_slot` clears the reservation when the slot transitions to `Free`).
             if let Some(pool) = self.paged_pool.as_mut() {
                 pool.clear_slot_pages(slot);
-                let host_pt = pool.build_host_page_table(slot);
-                let bytes: &[u8] = unsafe {
-                    std::slice::from_raw_parts(host_pt.as_ptr().cast(), host_pt.len() * 4)
-                };
-                for shard in &mut self.shards {
-                    if let Some(&pt_buf) = shard.slot_page_tables.get(slot) {
-                        let _ = shard.gpu.write_buffer(&pt_buf, 0, bytes);
-                    }
-                    if let Some(kvs) = shard.slot_kvs.get(slot) {
-                        for kv in kvs {
-                            if kv.is_ring {
-                                let _ = shard.gpu.zero(&kv.k);
-                                let _ = shard.gpu.zero(&kv.v);
-                            }
+            }
+            // Upload cleared page table; if upload fails, sticky `slot_table_dirty[slot]` remains
+            // true so the next `ensure_paged_write` retries and propagates any persistent error.
+            let _sync_ok = self.sync_slot_page_table(slot).is_ok();
+            for shard in &mut self.shards {
+                if let Some(kvs) = shard.slot_kvs.get(slot) {
+                    for kv in kvs {
+                        if kv.is_ring {
+                            let _ = shard.gpu.zero(&kv.k);
+                            let _ = shard.gpu.zero(&kv.v);
                         }
                     }
                 }
@@ -1981,10 +2056,172 @@ impl<'a, T: Tensors> Engine<'a, T> {
         full_layers * 2 * (super::paged_kv::MUSE_KV_PAGE_SIZE as u64) * (shard.kv_share as u64) * head_b
     }
 
+    pub fn set_prefix_share(&mut self, enabled: bool) {
+        self.prefix_share = enabled;
+    }
+
+    pub fn prefix_share_active(&self) -> bool {
+        self.prefix_share && self.slot_layout == SlotLayout::SharedPaged && self.paged_pool.is_some()
+    }
+
+    pub fn prefix_share_stats(&self) -> (u64, u64) {
+        (self.prefix_share_hits, self.prefix_share_pages_saved)
+    }
+
+    fn lora_signature(&self) -> Vec<(String, u64)> {
+        self.adapters
+            .iter()
+            .map(|a| (a.sha256.clone(), (a.strength as f64).to_bits()))
+            .collect()
+    }
+
+    fn slot_snapshot_meta(&self, slot: usize) -> Option<(u64, usize, &[u32], &[(usize, Arc<Vec<f32>>)])> {
+        if slot == self.active_slot {
+            Some((self.lineage, self.position, &self.history, &self.images))
+        } else {
+            self.slots
+                .get(slot)
+                .map(|st| (st.lineage, st.position, st.history.as_slice(), st.images.as_slice()))
+        }
+    }
+
+    /// Invalidate only the SWA and DFlash2 rings on `slot` after a recoverable PartLink void pass,
+    /// rewinding `position`/`history`/pages back to `valid_len` (the last committed token count
+    /// before the void pass) while preserving Full-KV pages `[0..valid_len)`, lineage, and
+    /// `admitted_seq` so the subsequent retry restores its own checkpoint in-place with fresh rings.
+    pub fn invalidate_rings_for_void(&mut self, slot: usize, valid_len: usize) -> bool {
+        if self.slot_layout != SlotLayout::SharedPaged || slot >= self.total_slots {
+            return false;
+        }
+        let keep_len = if slot == self.active_slot {
+            let keep = valid_len.min(self.position);
+            self.position = keep;
+            self.history.truncate(keep);
+            self.swa_valid_from = usize::MAX;
+            self.last_verify_base = None;
+            self.last_verify_len = 0;
+            self.last_verify_tree = None;
+            keep
+        } else if let Some(st) = self.slots.get_mut(slot) {
+            let keep = valid_len.min(st.position);
+            st.position = keep;
+            st.history.truncate(keep);
+            st.swa_valid_from = usize::MAX;
+            keep
+        } else {
+            return false;
+        };
+        self.truncate_slot_paged(slot, keep_len);
+        if let Some(df) = self.dflash.as_mut() {
+            df.invalidate_slot_ring(slot);
+        }
+        true
+    }
+
+    /// Find an eligible live/kept source slot whose GPU Full-KV pages `[0..floor(P/256))` match
+    /// `snap` bit-for-bit (`lineage`, token history, image spans, LoRA signature, and `kv_q8`).
+    /// Prefers an already-`Active` source slot (0 extra pinned tail), then the shortest materialized
+    /// `Kept` slot. Returns `Some((src_slot, shared_full_pages))`.
+    pub fn plan_prefix_share(
+        &self,
+        dst_slot: usize,
+        snap: &Snapshot,
+        active_slots: &[usize],
+    ) -> Option<(usize, usize)> {
+        if !self.prefix_share_active() {
+            return None;
+        }
+        let pool = self.paged_pool.as_ref()?;
+        let shared_full_pages = snap.position / super::paged_kv::MUSE_KV_PAGE_SIZE;
+        if shared_full_pages == 0 || snap.lineage == 0 {
+            return None;
+        }
+        if snap.kv_q8 != self.settings.kv_q8 || snap.lora_sig != self.lora_signature() {
+            return None;
+        }
+        // Check destination slot's images against snapshot images over `[0..snap.position)`.
+        // Note: on a fresh/Free slot `dst_images` is empty until `set_images` runs after admission,
+        // so image prompts on Free slots conservatively skip prefix sharing (safe, never mismatches).
+        let (_, _, _, dst_images) = self.slot_snapshot_meta(dst_slot)?;
+        if !images_prefix_equal(dst_images, &snap.images, snap.position, self.hp.width) {
+            return None;
+        }
+        // If tokens contain any image token inside `[0..snap.position)` and `snap.images` is empty
+        // (e.g. an imported or skipped-image snapshot), refuse sharing to avoid image mismatch.
+        let has_img_tok = snap.history.iter().any(|&t| t >= crate::vision::IMAGE_TOKEN);
+        if has_img_tok && snap.images.is_empty() {
+            return None;
+        }
+
+        let mut best: Option<(bool, usize, usize)> = None; // (not_active, src_mat_pages, src_slot)
+        for src_slot in 0..self.total_slots {
+            if src_slot == dst_slot {
+                continue;
+            }
+            if pool.slot_materialized_pages(src_slot) < shared_full_pages {
+                continue;
+            }
+            let Some((src_lineage, src_pos, src_hist, src_images)) = self.slot_snapshot_meta(src_slot) else {
+                continue;
+            };
+            if src_lineage != snap.lineage || src_pos < snap.position {
+                continue;
+            }
+            if src_hist.len() < snap.position || src_hist[..snap.position] != snap.history[..] {
+                continue;
+            }
+            if !images_prefix_equal(src_images, &snap.images, snap.position, self.hp.width) {
+                continue;
+            }
+            let key = (!active_slots.contains(&src_slot), pool.slot_materialized_pages(src_slot), src_slot);
+            if best.is_none_or(|cur| key < cur) {
+                best = Some(key);
+            }
+        }
+        best.map(|(_, _, src_slot)| (src_slot, shared_full_pages))
+    }
+
+    pub fn slot_prefix_intact_at(&self, slot: usize, snap: &Snapshot) -> bool {
+        if snap.lineage == 0 {
+            return false;
+        }
+        let Some((lineage, pos, hist, _)) = self.slot_snapshot_meta(slot) else {
+            return false;
+        };
+        lineage == snap.lineage
+            && pos >= snap.position
+            && hist.len() >= snap.position
+            && hist[..snap.position] == snap.history[..]
+    }
+
     pub fn can_admit_paged_pages(&self, required_tokens: usize, active_slots: &[usize]) -> bool {
         self.paged_pool
             .as_ref()
             .is_none_or(|pool| pool.can_reserve_with_active(required_tokens, active_slots))
+    }
+
+    pub fn can_admit_paged_pages_keeping(
+        &self,
+        slot: usize,
+        required_tokens: usize,
+        active_slots: &[usize],
+        keep_intact_pages: usize,
+    ) -> bool {
+        self.paged_pool.as_ref().is_none_or(|pool| {
+            pool.can_reserve_keeping_slot_prefix(slot, required_tokens, active_slots, keep_intact_pages)
+        })
+    }
+
+    pub fn can_admit_paged_pages_sharing(
+        &self,
+        required_tokens: usize,
+        active_slots: &[usize],
+        src_slot: usize,
+        shared_full_pages: usize,
+    ) -> bool {
+        self.paged_pool.as_ref().is_some_and(|pool| {
+            pool.can_reserve_with_active_sharing(required_tokens, active_slots, src_slot, shared_full_pages)
+        })
     }
 
     pub fn reserve_slot_pages(
@@ -1998,6 +2235,35 @@ impl<'a, T: Tensors> Engine<'a, T> {
             return Ok(true);
         };
         pool.reserve_slot(slot, required_tokens, bounded, fresh_admit)
+    }
+
+    pub fn reserve_slot_pages_keeping(
+        &mut self,
+        slot: usize,
+        required_tokens: usize,
+        keep_intact_pages: usize,
+        bounded: bool,
+        fresh_admit: bool,
+    ) -> Result<bool> {
+        let Some(pool) = self.paged_pool.as_mut() else {
+            return Ok(true);
+        };
+        pool.reserve_slot_keeping_prefix(slot, required_tokens, keep_intact_pages, bounded, fresh_admit)
+    }
+
+    pub fn reserve_slot_pages_for_share(
+        &mut self,
+        slot: usize,
+        required_tokens: usize,
+        src_slot: usize,
+        shared_full_pages: usize,
+        bounded: bool,
+        fresh_admit: bool,
+    ) -> Result<bool> {
+        let Some(pool) = self.paged_pool.as_mut() else {
+            return Ok(false);
+        };
+        pool.reserve_slot_for_share(slot, required_tokens, src_slot, shared_full_pages, bounded, fresh_admit)
     }
 
     pub fn release_slot_reservation(&mut self, slot: usize) {
@@ -2039,15 +2305,19 @@ impl<'a, T: Tensors> Engine<'a, T> {
             .map(|c| c.k.base() as usize)
     }
 
-    fn sync_slot_page_table(&mut self, slot: usize) -> Result<()> {
-        let Some(pool) = self.paged_pool.as_ref() else {
-            return Ok(());
-        };
-        let host_pt = pool.build_host_page_table(slot);
+    fn upload_slot_page_table_slice(&mut self, slot: usize, host_pt: &[i32]) -> Result<()> {
         let bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(host_pt.as_ptr().cast(), host_pt.len() * 4)
         };
         for shard in &mut self.shards {
+            #[cfg(test)]
+            if let Some(rem) = self.inject_fail_pt_upload.as_mut() {
+                if *rem == 0 {
+                    self.inject_fail_pt_upload = None;
+                    return Err("injected GPU page-table upload failure".into());
+                }
+                *rem -= 1;
+            }
             if let Some(&pt_buf) = shard.slot_page_tables.get(slot) {
                 shard.gpu.write_buffer(&pt_buf, 0, bytes)?;
             }
@@ -2055,21 +2325,48 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok(())
     }
 
-    /// Ensure `[pos0, pos1)` on `slot` has mapped, privately writable Full-KV pages on GPU.
-    /// Drains `deferred_free` only after host-blocking stream synchronization (`hipStreamSynchronize`
-    /// via `muse_kv_transfer_batch(..., sync=true)`) on every shard, executes CoW page copies on GPU,
-    /// and uploads the updated GPU page table when dirty. Idempotent across `PartLink` retries.
+    fn sync_slot_page_table(&mut self, slot: usize) -> Result<()> {
+        let Some(host_pt) = self.paged_pool.as_ref().map(|p| p.build_host_page_table(slot)) else {
+            return Ok(());
+        };
+        match self.upload_slot_page_table_slice(slot, &host_pt) {
+            Ok(()) => {
+                if let Some(pool) = self.paged_pool.as_mut() {
+                    pool.clear_table_dirty(slot);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(pool) = self.paged_pool.as_mut() {
+                    pool.mark_table_dirty(slot);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Ensure `[pos0, pos1)` on `slot` has mapped, privately writable Full-KV pages on GPU using
+    /// 2-phase CoW (`M3a`):
+    /// 1. `prepare_cow_plan` pops only destination physical pages from `free_list` without mutating
+    ///    `refcounts`, `slot_pages`, or reservations (reclaiming `deferred_free` after host-blocking
+    ///    stream sync across all shards if needed).
+    /// 2. Executes GPU `muse_kv_copy_page` across all shards; on any error, calls `abort_cow_plan`
+    ///    (sending all allocated `dst` pages to `deferred_free` and setting sticky `table_dirty = true`).
+    /// 3. Uploads `plan.provisional_table` to all shards; on any error, calls `abort_cow_plan`.
+    /// 4. Commits `commit_cow_plan` ONLY after all GPU copies and page-table uploads succeed.
     fn ensure_paged_write(&mut self, slot: usize, pos0: usize, pos1: usize) -> Result<()> {
-        if self.slot_layout != SlotLayout::SharedPaged || pos1 <= pos0 {
+        if self.slot_layout != SlotLayout::SharedPaged {
             return Ok(());
         }
-        let prev_mat_pages = self
-            .paged_pool
-            .as_ref()
-            .map_or(0, |p| p.slot_materialized_pages(slot));
+        if pos1 <= pos0 {
+            if self.paged_pool.as_ref().is_some_and(|p| p.is_table_dirty(slot)) {
+                self.sync_slot_page_table(slot)?;
+            }
+            return Ok(());
+        }
         let plan = {
             let pool = self.paged_pool.as_mut().ok_or("missing SharedPaged pool")?;
-            match pool.prepare_write_range(slot, pos0, pos1) {
+            match pool.prepare_cow_plan(slot, pos0, pos1) {
                 Ok(p) => p,
                 Err(first_err) => {
                     if pool.deferred_pages_count() == 0 {
@@ -2084,15 +2381,26 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         }
                     }
                     pool.reclaim_all_synced();
-                    pool.prepare_write_range(slot, pos0, pos1)?
+                    pool.prepare_cow_plan(slot, pos0, pos1)?
                 }
             }
         };
         if !plan.cow_copies.is_empty() {
             let layers = self.hp.layers as u64;
             let page_sz = super::paged_kv::MUSE_KV_PAGE_SIZE as u64;
-            for &(src_p, dst_p) in &plan.cow_copies {
+            for &(_lp, src_p, dst_p) in &plan.cow_copies {
                 for shard in &mut self.shards {
+                    #[cfg(test)]
+                    if let Some(rem) = self.inject_fail_cow_copy.as_mut() {
+                        if *rem == 0 {
+                            self.inject_fail_cow_copy = None;
+                            if let Some(pool) = self.paged_pool.as_mut() {
+                                pool.abort_cow_plan(plan);
+                            }
+                            return Err("injected GPU muse_kv_copy_page failure".into());
+                        }
+                        *rem -= 1;
+                    }
                     let tbl = shard
                         .slot_compact_tables
                         .get(slot)
@@ -2106,17 +2414,24 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         dst_p as u64,
                         page_sz,
                     ) {
-                        self.truncate_slot_paged(slot, prev_mat_pages * super::paged_kv::MUSE_KV_PAGE_SIZE);
+                        if let Some(pool) = self.paged_pool.as_mut() {
+                            pool.abort_cow_plan(plan);
+                        }
                         return Err(err);
                     }
                 }
             }
         }
         if plan.table_dirty {
-            if let Err(err) = self.sync_slot_page_table(slot) {
-                self.truncate_slot_paged(slot, prev_mat_pages * super::paged_kv::MUSE_KV_PAGE_SIZE);
+            if let Err(err) = self.upload_slot_page_table_slice(slot, &plan.provisional_table) {
+                if let Some(pool) = self.paged_pool.as_mut() {
+                    pool.abort_cow_plan(plan);
+                }
                 return Err(err);
             }
+        }
+        if let Some(pool) = self.paged_pool.as_mut() {
+            pool.commit_cow_plan(plan);
         }
         Ok(())
     }
@@ -2130,7 +2445,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
             .as_mut()
             .is_some_and(|pool| pool.truncate_slot(slot, keep_tokens));
         if changed {
-            let _ = self.sync_slot_page_table(slot);
+            // If upload fails, sticky `slot_table_dirty[slot]` remains true for retry before next GPU read.
+            let _sync_ok = self.sync_slot_page_table(slot).is_ok();
         }
     }
 
@@ -2764,21 +3080,17 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if self.slot_layout == SlotLayout::SharedPaged {
             // NEVER zero the shared physical Full-KV pool; release only `active_slot`'s pages
             // while preserving active admission reservation across cold-start `resume()` resets!
+            let active = self.active_slot;
             if let Some(pool) = self.paged_pool.as_mut() {
-                pool.clear_slot_pages(self.active_slot);
-                let host_pt = pool.build_host_page_table(self.active_slot);
-                let bytes: &[u8] = unsafe {
-                    std::slice::from_raw_parts(host_pt.as_ptr().cast(), host_pt.len() * 4)
-                };
-                for shard in &mut self.shards {
-                    if let Some(&pt_buf) = shard.slot_page_tables.get(self.active_slot) {
-                        let _ = shard.gpu.write_buffer(&pt_buf, 0, bytes);
-                    }
-                    for kv in &shard.kv {
-                        if kv.is_ring {
-                            let _ = shard.gpu.zero(&kv.k);
-                            let _ = shard.gpu.zero(&kv.v);
-                        }
+                pool.clear_slot_pages(active);
+            }
+            // If upload fails, sticky `slot_table_dirty[active]` stays true for retry before next GPU read.
+            let _sync_ok = self.sync_slot_page_table(active).is_ok();
+            for shard in &mut self.shards {
+                for kv in &shard.kv {
+                    if kv.is_ring {
+                        let _ = shard.gpu.zero(&kv.k);
+                        let _ = shard.gpu.zero(&kv.v);
                     }
                 }
             }
@@ -6455,10 +6767,65 @@ impl<'a, T: Tensors> Engine<'a, T> {
             history: self.history[..capture_pos].to_vec(),
             kv,
             dflash,
+            kv_q8: self.settings.kv_q8,
+            lora_sig: self.lora_signature(),
+            images: images_in_prefix(&self.images, capture_pos, self.hp.width),
         })
     }
 
     pub fn restore(&mut self, snap: &Snapshot) -> Result<()> {
+        self.restore_impl(snap, None)
+    }
+
+    /// Snapshot-based CoW Prefix Sharing restore (`M3b`):
+    /// Zero-copy shares the complete `floor(P/256)` Full-KV pages (`refcount++`) from `src_slot`
+    /// into `self.active_slot`, allocates ONLY the 1 fractional tail page when `P % 256 > 0`
+    /// (never calling `ensure_paged_write` over the shared `[0..floor(P/256)*256)` prefix), and
+    /// restores ONLY the fractional Full tail + 39-layer SWA rings + DFlash2 rings from `snap`.
+    /// On any error, rolls back `active_slot` cleanly (decrementing refcounts on shared pages and
+    /// leaving `src_slot` intact).
+    pub fn restore_ring_and_tail_with_shared_full(
+        &mut self,
+        snap: &Snapshot,
+        src_slot: usize,
+        shared_full_pages: usize,
+    ) -> Result<()> {
+        if self.slot_layout != SlotLayout::SharedPaged {
+            return Err("muse-glimmer prefix sharing requires SharedPaged layout".into());
+        }
+        if src_slot == self.active_slot {
+            return Err("muse-glimmer prefix sharing cannot share slot with itself".into());
+        }
+        let expected_pages = snap.position / super::paged_kv::MUSE_KV_PAGE_SIZE;
+        if shared_full_pages == 0 || shared_full_pages != expected_pages {
+            return Err(format!(
+                "muse-glimmer prefix sharing page count mismatch: got {shared_full_pages}, expected {expected_pages}"
+            ));
+        }
+        if snap.lineage == 0 || snap.kv_q8 != self.settings.kv_q8 || snap.lora_sig != self.lora_signature() {
+            return Err("muse-glimmer prefix sharing snapshot metadata mismatch".into());
+        }
+        {
+            let (src_lineage, src_pos, src_hist, src_images) = self
+                .slot_snapshot_meta(src_slot)
+                .ok_or("muse-glimmer prefix sharing source slot out of range")?;
+            if src_lineage != snap.lineage
+                || src_pos < snap.position
+                || src_hist.len() < snap.position
+                || src_hist[..snap.position] != snap.history[..]
+                || !images_prefix_equal(src_images, &snap.images, snap.position, self.hp.width)
+                || !images_prefix_equal(&self.images, &snap.images, snap.position, self.hp.width)
+            {
+                return Err("muse-glimmer prefix sharing source slot no longer matches snapshot".into());
+            }
+        }
+        self.restore_impl(snap, Some((src_slot, shared_full_pages)))?;
+        self.prefix_share_hits += 1;
+        self.prefix_share_pages_saved += shared_full_pages as u64;
+        Ok(())
+    }
+
+    fn restore_impl(&mut self, snap: &Snapshot, share: Option<(usize, usize)>) -> Result<()> {
         if snap.kv.len() != self.shards.len() {
             return Err("muse-glimmer snapshot shard count mismatch".into());
         }
@@ -6502,8 +6869,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
         }
 
+        let shared_rows = share.map_or(0, |(_, pages)| pages * super::paged_kv::MUSE_KV_PAGE_SIZE);
         let same_lineage = snap.lineage != 0 && snap.lineage == self.lineage;
-        let prefix_intact = same_lineage
+        let prefix_intact = share.is_none()
+            && same_lineage
             && self.position >= snap.position
             && self.history.len() >= snap.position
             && self.history[..snap.position] == snap.history;
@@ -6540,9 +6909,48 @@ impl<'a, T: Tensors> Engine<'a, T> {
             _ => None,
         };
 
-        // In SharedPaged mode, ensure `[0..snap.position)` is mapped and privately owned before H2D copy.
-        if self.slot_layout == SlotLayout::SharedPaged && !prefix_intact && snap.position > 0 {
-            self.ensure_paged_write(self.active_slot, 0, snap.position)?;
+        // In SharedPaged mode:
+        // - With CoW Prefix Sharing (`Some((src_slot, shared_full_pages))`): clear old pages,
+        //   zero-copy share `[0..shared_full_pages)` via `refcount++`, and allocate ONLY the
+        //   fractional tail `[shared_rows..snap.position)` (never calling `ensure_paged_write`
+        //   over shared pages!).
+        // - Without sharing: ensure `[0..snap.position)` is mapped and privately owned before H2D.
+        if let Some((src_slot, shared_full_pages)) = share {
+            let active = self.active_slot;
+            let prep_res = {
+                let pool = self.paged_pool.as_mut().ok_or("missing SharedPaged pool")?;
+                pool.clear_slot_pages(active);
+                pool.share_prefix_pages(src_slot, active, shared_full_pages)
+            }
+            .and_then(|()| {
+                if snap.position > shared_rows {
+                    self.ensure_paged_write(active, shared_rows, snap.position)
+                } else {
+                    self.sync_slot_page_table(active)
+                }
+            });
+            if let Err(err) = prep_res {
+                self.position = 0;
+                self.history.clear();
+                self.lineage = next_lineage_id();
+                self.swa_valid_from = 0;
+                if let Some(pool) = self.paged_pool.as_mut() {
+                    pool.clear_slot_pages(active);
+                }
+                let _sync_ok = self.sync_slot_page_table(active).is_ok();
+                return Err(err);
+            }
+        } else if self.slot_layout == SlotLayout::SharedPaged && !prefix_intact && snap.position > 0 {
+            // P0-1: When overwriting an unrelated prefix (`!prefix_intact`), drop any stale shared
+            // page references BEFORE `ensure_paged_write` so we never trigger useless CoW copies
+            // or overcharge `unique_materialized` beyond the slot's admission reservation!
+            let active = self.active_slot;
+            if self.paged_pool.as_ref().is_some_and(|p| p.slot_has_shared_pages(active)) {
+                if let Some(pool) = self.paged_pool.as_mut() {
+                    pool.clear_slot_pages(active);
+                }
+            }
+            self.ensure_paged_write(active, 0, snap.position)?;
         }
 
         let mut queue_res: Result<()> = Ok(());
@@ -6611,23 +7019,26 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     (LayerKv::Raw(k), LayerKv::Raw(v)) => {
                         if let (false, Some(pool)) = (cache.is_ring, pool_ref) {
                             let nrows = k.len() / row_b;
-                            match pool.coalesced_runs(active_slot_id, 0, nrows) {
-                                Ok(runs) => {
-                                    for run in runs {
-                                        let nbytes = run.rows * row_b;
-                                        unsafe {
-                                            dev_ptrs.push(k_base.add(run.phys_row_start * row_b) as P);
-                                            host_ptrs.push(k.as_ptr().add(run.logical_row_start * row_b) as M);
-                                            sizes.push(nbytes as u64);
-                                            dev_ptrs.push(v_base.add(run.phys_row_start * row_b) as P);
-                                            host_ptrs.push(v.as_ptr().add(run.logical_row_start * row_b) as M);
-                                            sizes.push(nbytes as u64);
+                            let start_r = shared_rows.min(nrows);
+                            if start_r < nrows {
+                                match pool.coalesced_runs(active_slot_id, start_r, nrows) {
+                                    Ok(runs) => {
+                                        for run in runs {
+                                            let nbytes = run.rows * row_b;
+                                            unsafe {
+                                                dev_ptrs.push(k_base.add(run.phys_row_start * row_b) as P);
+                                                host_ptrs.push(k.as_ptr().add(run.logical_row_start * row_b) as M);
+                                                sizes.push(nbytes as u64);
+                                                dev_ptrs.push(v_base.add(run.phys_row_start * row_b) as P);
+                                                host_ptrs.push(v.as_ptr().add(run.logical_row_start * row_b) as M);
+                                                sizes.push(nbytes as u64);
+                                            }
                                         }
                                     }
-                                }
-                                Err(err) => {
-                                    queue_res = Err(err);
-                                    break;
+                                    Err(err) => {
+                                        queue_res = Err(err);
+                                        break;
+                                    }
                                 }
                             }
                         } else {
@@ -6676,25 +7087,29 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         let mut logical_row = 0usize;
                         for (page_k, page_v) in pk.iter().zip(pv.iter()) {
                             let nrows = page_k.len() / row_b;
+                            let seg_end = logical_row + nrows;
                             if let (false, Some(pool)) = (cache.is_ring, pool_ref) {
-                                match pool.coalesced_runs(active_slot_id, logical_row, logical_row + nrows) {
-                                    Ok(runs) => {
-                                        for run in runs {
-                                            let rel = run.logical_row_start - logical_row;
-                                            let nbytes = run.rows * row_b;
-                                            unsafe {
-                                                dev_ptrs.push(k_base.add(run.phys_row_start * row_b) as P);
-                                                host_ptrs.push(page_k.as_ptr().add(rel * row_b) as M);
-                                                sizes.push(nbytes as u64);
-                                                dev_ptrs.push(v_base.add(run.phys_row_start * row_b) as P);
-                                                host_ptrs.push(page_v.as_ptr().add(rel * row_b) as M);
-                                                sizes.push(nbytes as u64);
+                                let copy_start = logical_row.max(shared_rows);
+                                if copy_start < seg_end {
+                                    match pool.coalesced_runs(active_slot_id, copy_start, seg_end) {
+                                        Ok(runs) => {
+                                            for run in runs {
+                                                let rel = run.logical_row_start - logical_row;
+                                                let nbytes = run.rows * row_b;
+                                                unsafe {
+                                                    dev_ptrs.push(k_base.add(run.phys_row_start * row_b) as P);
+                                                    host_ptrs.push(page_k.as_ptr().add(rel * row_b) as M);
+                                                    sizes.push(nbytes as u64);
+                                                    dev_ptrs.push(v_base.add(run.phys_row_start * row_b) as P);
+                                                    host_ptrs.push(page_v.as_ptr().add(rel * row_b) as M);
+                                                    sizes.push(nbytes as u64);
+                                                }
                                             }
                                         }
-                                    }
-                                    Err(err) => {
-                                        queue_res = Err(err);
-                                        break;
+                                        Err(err) => {
+                                            queue_res = Err(err);
+                                            break;
+                                        }
                                     }
                                 }
                             } else {
@@ -6708,32 +7123,36 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                     sizes.push(page_v.len() as u64);
                                 }
                             }
-                            logical_row += nrows;
+                            logical_row = seg_end;
                         }
                         if queue_res.is_err() {
                             break;
                         }
                         if !tk.is_empty() {
                             let nrows = tk.len() / row_b;
+                            let seg_end = logical_row + nrows;
                             if let (false, Some(pool)) = (cache.is_ring, pool_ref) {
-                                match pool.coalesced_runs(active_slot_id, logical_row, logical_row + nrows) {
-                                    Ok(runs) => {
-                                        for run in runs {
-                                            let rel = run.logical_row_start - logical_row;
-                                            let nbytes = run.rows * row_b;
-                                            unsafe {
-                                                dev_ptrs.push(k_base.add(run.phys_row_start * row_b) as P);
-                                                host_ptrs.push(tk.as_ptr().add(rel * row_b) as M);
-                                                sizes.push(nbytes as u64);
-                                                dev_ptrs.push(v_base.add(run.phys_row_start * row_b) as P);
-                                                host_ptrs.push(tv.as_ptr().add(rel * row_b) as M);
-                                                sizes.push(nbytes as u64);
+                                let copy_start = logical_row.max(shared_rows);
+                                if copy_start < seg_end {
+                                    match pool.coalesced_runs(active_slot_id, copy_start, seg_end) {
+                                        Ok(runs) => {
+                                            for run in runs {
+                                                let rel = run.logical_row_start - logical_row;
+                                                let nbytes = run.rows * row_b;
+                                                unsafe {
+                                                    dev_ptrs.push(k_base.add(run.phys_row_start * row_b) as P);
+                                                    host_ptrs.push(tk.as_ptr().add(rel * row_b) as M);
+                                                    sizes.push(nbytes as u64);
+                                                    dev_ptrs.push(v_base.add(run.phys_row_start * row_b) as P);
+                                                    host_ptrs.push(tv.as_ptr().add(rel * row_b) as M);
+                                                    sizes.push(nbytes as u64);
+                                                }
                                             }
                                         }
-                                    }
-                                    Err(err) => {
-                                        queue_res = Err(err);
-                                        break;
+                                        Err(err) => {
+                                            queue_res = Err(err);
+                                            break;
+                                        }
                                     }
                                 }
                             } else {
@@ -6749,7 +7168,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             }
                         }
                     }
-                    _ => return Err("muse-glimmer snapshot mismatched K/V storage variants".into()),
+                    _ => {
+                        queue_res = Err("muse-glimmer snapshot mismatched K/V storage variants".into());
+                        break;
+                    }
                 }
             }
             if let (Some(df), Some(dfs), Some((df_begin, df_end, false))) =
@@ -6851,8 +7273,20 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
             }
         }
-        queue_res?;
-        sync_res?;
+        if let Err(err) = queue_res.and(sync_res) {
+            if share.is_some() {
+                let active = self.active_slot;
+                self.position = 0;
+                self.history.clear();
+                self.lineage = next_lineage_id();
+                self.swa_valid_from = 0;
+                if let Some(pool) = self.paged_pool.as_mut() {
+                    pool.clear_slot_pages(active);
+                }
+                let _sync_ok = self.sync_slot_page_table(active).is_ok();
+            }
+            return Err(err);
+        }
         self.position = snap.position;
         self.history = snap.history.clone();
         self.last_verify_base = None;
@@ -6977,6 +7411,7 @@ mod tests {
                     ),
                 ]],
                 dflash: None,
+                ..Snapshot::default()
             };
 
             let encoded = snap.to_bytes().expect("encode");
@@ -7081,6 +7516,7 @@ mod tests {
                     },
                 )]],
             }),
+            ..Snapshot::default()
         };
         let encoded = snap.to_bytes().expect("encode with dflash");
         let decoded = Snapshot::from_bytes(&encoded).expect("decode with dflash");
@@ -7228,5 +7664,198 @@ mod tests {
         run_d2h(&mut s3b, &rk3, &rv3);
         let kv3b = s3b.into_layer_kv();
         verify_restore(&kv3b, 265, 290);
+    }
+
+    /// Real-GPU 30B Muse-Glimmer verification for Stage M3a (2-phase CoW failure injection for both
+    /// `muse_kv_copy_page` and page-table upload + sticky `table_dirty`) and Stage M3b (Snapshot-based
+    /// CoW Prefix Sharing: 0-ULP bitwise logit equivalence for both aligned P=512 and fractional P=600,
+    /// verified unique physical-page savings, and CoW isolation across slots).
+    ///
+    /// Run on a GPU host with Muse-Glimmer GGUF:
+    /// `MUSE_M3_GGUF=/path/to/model.gguf cargo test -p straydog-engine --features hip --lib real_gpu_m3_cow_failure_injection_and_prefix_sharing_zero_ulp -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_gpu_m3_cow_failure_injection_and_prefix_sharing_zero_ulp() {
+        let model_path = std::env::var("MUSE_M3_GGUF")
+            .expect("set MUSE_M3_GGUF to a Muse-Glimmer-1.5-30B GGUF path");
+        let model_dir = std::path::Path::new(&model_path);
+        let root = if model_dir.is_file() { model_dir.parent().unwrap() } else { model_dir };
+        let id = crate::bundle::Id::find(Some("Muse-Glimmer-1.5-30B"), None, "UD-Q4_K_XL")
+            .ok()
+            .filter(|&id| crate::bundle::on_demand(id).is_ok_and(|p| p.shards.iter().all(|s| root.join(&s.name).is_file())))
+            .unwrap_or_else(|| crate::bundle::register_local(root).expect("register_local"));
+        let pins = crate::bundle::on_demand(id).expect("on_demand");
+        let data_dir = crate::bundle::default_data_dir(root);
+        let files = crate::pinned::Pinned::open(root, &data_dir, &pins).expect("open gguf");
+        let hp = Hparams::from_header(&files.header).expect("hparams");
+        let dev_count = straydog_gpu::device_count().expect("device_count");
+        let devs: Vec<(usize, u64)> = if dev_count >= 2 {
+            vec![(0, 28u64 << 30), (1, 28u64 << 30)]
+        } else {
+            vec![(0, 14u64 << 30)]
+        };
+        let settings = Settings {
+            context: 4096,
+            batch: 512,
+            host_kv: false,
+            kv_q8: true,
+            host_ffn_layers: 0,
+            scratch_bytes: DEFAULT_SCRATCH_BYTES,
+            expansion_bytes: 0,
+            half_gemm: true,
+        };
+        let mut engine = Engine::new(hp, &files, &devs, settings, &|_, _, _| {}).expect("Engine::new");
+        engine
+            .configure_slots(2, SlotLayout::SharedPaged, 32)
+            .expect("configure SharedPaged");
+        engine.set_prefix_share(true);
+
+        // 1. Prefill Slot 0 to P1=512 (2 exact pages) and save snap_aligned, then extend to P2=600
+        //    (2 full pages + 88 fractional tail rows) and save snap_frac!
+        let p512: Vec<u32> = (0..512).map(|i| ((i * 7 + 13) % 1000 + 10) as u32).collect();
+        let p88: Vec<u32> = (0..88).map(|i| ((i * 11 + 29) % 1000 + 10) as u32).collect();
+        let cont: Vec<u32> = vec![42, 99, 123, 77];
+
+        engine.select_slot(0).unwrap();
+        let _ = engine.forward(&p512).expect("prefill 512");
+        let snap_aligned = engine.snapshot_at_with_base(512, None).expect("snap 512");
+        let _ = engine.forward(&p88).expect("prefill +88 -> 600");
+        let snap_frac = engine.snapshot_at_with_base(600, Some(&snap_aligned)).expect("snap 600");
+        // Snapshot Slot 0's own continuation logits BEFORE Slot 1 touches anything!
+        let slot0_base_logits = engine.forward(&cont).expect("slot0 baseline cont");
+        // Rewind Slot 0 back to 600? Keep Slot 0 at 604 (still >= 600, matching both snap_aligned and snap_frac!).
+        let unique_after_slot0 = engine.paged_pool.as_ref().unwrap().unique_materialized_pages();
+        assert_eq!(unique_after_slot0, 3, "slot 0 at pos=604 must use 3 physical pages");
+
+        // 2. Test BOTH aligned (P=512, 0 tail rows) and fractional (P=600, 88 tail rows) restores on Slot 1:
+        //    compare plain `restore` (sharing OFF) vs `restore_ring_and_tail_with_shared_full` (sharing ON) -> 0-ULP!
+        let mut plain_frac_logits = Vec::new();
+        for (label, snap, expected_shared_pages, expected_extra_unique) in [
+            ("aligned_512", &snap_aligned, 2usize, 0usize),
+            ("fractional_600", &snap_frac, 2usize, 1usize),
+        ] {
+            // Baseline: plain restore on Slot 1 (no sharing).
+            engine.select_slot(1).unwrap();
+            engine.reset();
+            engine.restore(snap).expect("plain restore");
+            let plain_logits = engine.forward(&cont).expect("plain cont");
+            if label == "fractional_600" {
+                plain_frac_logits = plain_logits.clone();
+            }
+
+            // Reset Slot 1, reclaim deferred pages so unique count is exact.
+            engine.reset();
+            engine.paged_pool.as_mut().unwrap().reclaim_all_synced();
+            let unique_before = engine.paged_pool.as_ref().unwrap().unique_materialized_pages();
+            assert_eq!(unique_before, unique_after_slot0);
+
+            // Shared restore via M3b!
+            let planned = engine.plan_prefix_share(1, snap, &[0]);
+            assert_eq!(planned, Some((0, expected_shared_pages)), "{label}: plan_prefix_share mismatch");
+            engine
+                .restore_ring_and_tail_with_shared_full(snap, 0, expected_shared_pages)
+                .expect("shared restore");
+            let unique_after_share = engine.paged_pool.as_ref().unwrap().unique_materialized_pages();
+            assert_eq!(
+                unique_after_share,
+                unique_before + expected_extra_unique,
+                "{label}: expected +{expected_extra_unique} unique physical pages, got +{}",
+                unique_after_share - unique_before
+            );
+
+            let shared_logits = engine.forward(&cont).expect("shared cont");
+            let max_ulp_diff = plain_logits
+                .iter()
+                .zip(&shared_logits)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(
+                max_ulp_diff, 0,
+                "{label}: prefix sharing diverged from plain restore ({max_ulp_diff} non-identical floats)!"
+            );
+            eprintln!(
+                "PASS {label}: 0-ULP identical logits ({} floats), saved {} full KV pages (unique {} -> {})",
+                plain_logits.len(),
+                expected_shared_pages,
+                unique_before,
+                unique_after_share
+            );
+        }
+
+        // 3. Stage M3a real-GPU 2-phase CoW failure injection on Slot 1 (currently sharing pages 0 & 1 with Slot 0):
+        //    On 2-GPU TP hosts, inject on shard 1 (countdown = 1) so shard 0 SUCCEEDS and shard 1 FAILS,
+        //    exercising true partial-shard abort recovery!
+        let fail_countdown = usize::from(engine.shards.len() > 1);
+        engine.select_slot(1).unwrap();
+        let pt_before = engine.paged_pool.as_ref().unwrap().build_host_page_table(1);
+        let unique_before_fail = engine.paged_pool.as_ref().unwrap().unique_materialized_pages();
+        let def_before_fail = engine.paged_pool.as_ref().unwrap().deferred_pages_count();
+        engine.inject_fail_cow_copy = Some(fail_countdown);
+        let copy_err = engine.ensure_paged_write(1, 0, 16);
+        assert!(copy_err.is_err(), "injected muse_kv_copy_page failure must propagate");
+        {
+            let pool = engine.paged_pool.as_ref().unwrap();
+            assert_eq!(pool.build_host_page_table(1), pt_before, "aborted CoW must not alter slot_pages");
+            assert_eq!(pool.unique_materialized_pages(), unique_before_fail);
+            assert!(pool.deferred_pages_count() > def_before_fail, "aborted dst page must enter deferred_free");
+            assert!(pool.is_table_dirty(1), "aborted CoW must set sticky table_dirty");
+            pool.verify_invariants().unwrap();
+        }
+
+        //    (b) Inject GPU page-table upload failure on shard 1 after shard 0 uploads provisional table.
+        let def_before_pt = engine.paged_pool.as_ref().unwrap().deferred_pages_count();
+        engine.inject_fail_pt_upload = Some(fail_countdown);
+        let pt_err = engine.ensure_paged_write(1, 0, 16);
+        assert!(pt_err.is_err(), "injected page-table upload failure must propagate");
+        {
+            let pool = engine.paged_pool.as_ref().unwrap();
+            assert_eq!(pool.build_host_page_table(1), pt_before, "aborted pt upload must not alter slot_pages");
+            assert!(pool.deferred_pages_count() > def_before_pt, "aborted dst page must enter deferred_free");
+            assert!(pool.is_table_dirty(1), "aborted pt upload must keep sticky table_dirty");
+            pool.verify_invariants().unwrap();
+        }
+
+        //    (c) Real CoW retry succeeds, splits page 0 privately, clears sticky table_dirty, and BOTH
+        //        Slot 1 (reading its newly CoW-copied page 0!) and Slot 0 remain 0-ULP identical!
+        engine.ensure_paged_write(1, 0, 16).expect("CoW retry must succeed");
+        {
+            let pool = engine.paged_pool.as_ref().unwrap();
+            assert!(!pool.is_table_dirty(1));
+            assert_ne!(pool.build_host_page_table(1)[0], pt_before[0], "page 0 must now be CoW-split");
+            assert_eq!(pool.page_refcount(pt_before[0] as u32), 1, "slot 0 keeps original page 0 privately");
+            pool.verify_invariants().unwrap();
+        }
+        // Verify Slot 1's newly CoW-copied GPU Full-KV page 0 content via in-place `snap_frac` restore
+        // (`prefix_intact == true`, zero Full-KV H2D!) and comparing `&cont` logits 0-ULP against `plain_frac_logits`!
+        engine.restore(&snap_frac).expect("slot1 in-place restore after cow");
+        let slot1_after_cow_logits = engine.forward(&cont).expect("slot1 forward reading CoW page 0");
+        let slot1_ulp_diff = plain_frac_logits
+            .iter()
+            .zip(&slot1_after_cow_logits)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(
+            slot1_ulp_diff, 0,
+            "Slot 1 CoW-copied page 0 diverged ({slot1_ulp_diff} non-identical floats)!"
+        );
+        // Verify Slot 0's GPU Full-KV pages are 0-ULP uncorrupted by restoring `snap_frac` in-place
+        // (`prefix_intact == true`, zero Full-KV H2D!) and re-running `&cont` against `slot0_base_logits`!
+        engine.select_slot(0).unwrap();
+        engine.restore(&snap_frac).expect("slot0 in-place prefix_intact restore");
+        let slot0_after_logits = engine.forward(&cont).expect("slot0 forward after cow");
+        let slot0_ulp_diff = slot0_base_logits
+            .iter()
+            .zip(&slot0_after_logits)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(
+            slot0_ulp_diff, 0,
+            "Slot 0 diverged after Slot 1 shared/aborted/CoW-split ({slot0_ulp_diff} non-identical floats)!"
+        );
+        let (hits, pages_saved) = engine.prefix_share_stats();
+        assert_eq!((hits, pages_saved), (2, 4));
+        eprintln!(
+            "PASS M3a+M3b real 30B GPU test (fail_shard={fail_countdown}): hits={hits}, pages_saved={pages_saved}, slot0_ulp_diff=0, slot1_cow_ulp_diff=0"
+        );
     }
 }

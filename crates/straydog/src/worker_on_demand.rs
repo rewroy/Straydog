@@ -2028,7 +2028,7 @@ fn start_active_task<'t, E: Engines>(
         // P1-3 (`SharedPaged`): check whether active slots leave enough physical KV pages BEFORE
         // acquiring or evicting any slot, cleanly requeueing instead of failing when pool is full.
         if served.model.slot_layout() == SlotLayout::SharedPaged
-            && !served.model.can_admit_paged(prepared.ids.len(), prepared.max_new)
+            && !served.model.can_admit_paged_tokens(&prepared.ids, prepared.max_new)
         {
             return StartTaskOutcome::Requeue(QueuedRun { id, body, prepared, cancel, started, kept_seconds });
         }
@@ -2062,7 +2062,7 @@ fn start_active_task<'t, E: Engines>(
                     // preserve any prior held state on `slot` and re-queue instead of failing.
                     if served.model.slot_layout() == SlotLayout::SharedPaged
                         && !combined_single
-                        && !served.model.can_admit_paged_for_slot(slot, fresh.ids.len(), fresh.max_new)
+                        && !served.model.can_admit_paged_for_slot_tokens(slot, &fresh.ids, fresh.max_new)
                     {
                         let keep_prior = !served.model.held_slot(slot).is_empty();
                         let _ = served.model.finish_slot(slot, keep_prior);
@@ -2100,7 +2100,9 @@ fn start_active_task<'t, E: Engines>(
         sampling,
         seed,
         initial_constraint,
-        ..
+        held_len,
+        held_digest,
+        needs_combined,
     } = prepared;
     let image_started = Instant::now();
     let held_prefix = if served.arch.uses_held_prefix_for_images() {
@@ -2133,6 +2135,42 @@ fn start_active_task<'t, E: Engines>(
     let control_tokens = served.arch.control_tokens(text, any_close);
     let places_kind = served.arch.places_kind(text, think_close, any_close);
     let close_ends = if thinking && served.arch.ends_on_second_close() { any_close } else { None };
+    let session_task = match served.model.start_task_on_slot(slot, &ids, max_new, &sampling, seed, &mut |_, _| {}) {
+        Ok(task) => task,
+        Err(err) => {
+            if !combined_single && err.contains("lacks free pages for admission") {
+                let keep_prior = !served.model.held_slot(slot).is_empty();
+                let _ = served.model.finish_slot(slot, keep_prior);
+                return StartTaskOutcome::Requeue(QueuedRun {
+                    id,
+                    body,
+                    prepared: PreparedRun {
+                        ids,
+                        spans,
+                        images,
+                        encode_seconds,
+                        thinking,
+                        max_new,
+                        sampling,
+                        seed,
+                        initial_constraint,
+                        held_len,
+                        held_digest,
+                        needs_combined,
+                    },
+                    cancel,
+                    started,
+                    kept_seconds,
+                });
+            }
+            if combined_single {
+                let _ = served.model.exit_combined_single();
+            } else {
+                let _ = served.model.finish_slot(slot, false);
+            }
+            return StartTaskOutcome::Failed(id, engine_failed(err, "start_task_on_slot"));
+        }
+    };
     let guarded = GuardedState::new(
         &ids,
         max_new,
@@ -2143,17 +2181,6 @@ fn start_active_task<'t, E: Engines>(
         initial_constraint,
     );
     let places = ReplyPlaces::new(places_kind);
-    let session_task = match served.model.start_task_on_slot(slot, &ids, max_new, &sampling, seed, &mut |_, _| {}) {
-        Ok(task) => task,
-        Err(err) => {
-            if combined_single {
-                let _ = served.model.exit_combined_single();
-            } else {
-                let _ = served.model.finish_slot(slot, false);
-            }
-            return StartTaskOutcome::Failed(id, engine_failed(err, "start_task_on_slot"));
-        }
-    };
     StartTaskOutcome::Started(ActiveTask {
         id,
         slot,
@@ -2426,7 +2453,7 @@ fn step_active_task<E: Engines>(
                 .model
                 .switch_slot(task.slot)
                 .map_err(|e| engine_failed(e, "void_pass_switch"))?;
-            served.model.reset_active_slot();
+            served.model.prepare_void_retry_active_slot();
             if task.guarded.reply.len() >= task.guarded.max_new {
                 return finish_active_stream(task, output);
             }
@@ -2855,7 +2882,7 @@ fn step_batch_decode_tasks<E: Engines>(
                             .model
                             .switch_slot(task.slot)
                             .and_then(|()| {
-                                served.model.reset_active_slot();
+                                served.model.prepare_void_retry_active_slot();
                                 served.model.start_task_on_slot(
                                     task.slot,
                                     &resume_prompt,
