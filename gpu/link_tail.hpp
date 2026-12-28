@@ -1,8 +1,10 @@
 // A tensor-parallel linked sum (device_link.hpp) folded into the end of the kernel that forms this
 // device's part of it, so that a decode step saves the sum's launch: each block, as it stores its
-// share of the part, also stores it into the other device's inbox at system scope (link_send),
-// waits for those stores (an agent-scope release) and counts itself in; the last block in raises
-// the other's flag with a system-scope release, waits for its own flag and adds the two parts:
+// share of the part, also stores it into the other device's inbox (at system scope via link_send /
+// link_send64, or via 16-byte non-temporal link_send128 on HIP), flushes those stores to L2/global
+// with an agent-scope release and counts itself in; the last block in issues `__threadfence_system()`
+// (flushing all blocks' L2/peer stores to system visibility) before raising the other's flag with a
+// system-scope release, then waits for its own flag and adds the two parts:
 // link_sum_kernel's steps and arithmetic, its count, flag and inbox slots. Included in the GPU TU
 // after peer.hpp (peer_load, peer_store, peer_clock).
 

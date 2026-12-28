@@ -5270,8 +5270,8 @@ template <> struct DenseUnit<23> { // IQ4_XS
 };
 
 // WAVES == 1 (32 threads = 16 rows/block) for narrow matrices (<= 1024 rows),
-// WAVES == 2 (64 threads = 32 rows/block) for medium matrices (1025..12287 rows),
-// WAVES == 4 (128 threads = 64 rows/block, A_ITERS = 1, 2x less L2 input traffic) for wide matrices (>= 12288 rows).
+// WAVES == 2 (64 threads = 32 rows/block) for medium matrices (1025..12287 rows; or 1025..4095 for Muse SoA 2..=16),
+// WAVES == 4 (128 threads = 64 rows/block, A_ITERS = 1, 2x less L2 input traffic) for wide matrices (>= 12288 rows, or >= 4096 for Muse SoA 2..=16).
 // STEPS_LE8 specializes 2 <= steps <= 8 (including default d5 = 6 rows): halves LDS to 2.3 KiB,
 // halves cooperative A-load iterations for WAVES=1,2, skips inactive (lane&15)>=8 LDS reads and half==1 epilogue.
 template <int kind, bool LINKED, int WAVES, bool STEPS_LE8, bool SOA = false>
@@ -5400,6 +5400,8 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
     float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;
     const bool row_ok = (n_row < it.rows) && (!STEPS_LE8 || half == 0u);
     const float b0 = (row_ok && lora.b && lora.rank == 1u) ? lora.b[n_row] : 0.0f;
+    const bool can_send128 = LINKED && ((it.rows & 3u) == 0u) && ((it.output_stride & 3u) == 0u) &&
+                             ((uintptr_t(peer_slot) & 15u) == 0u);
     const bool can_send64 = LINKED && ((it.rows & 1u) == 0u) && ((it.output_stride & 1u) == 0u) &&
                             ((uintptr_t(peer_slot) & 7u) == 0u);
     #pragma unroll
@@ -5422,13 +5424,20 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
             it.output[m_idx * it.output_stride + n_row] = val;
         }
         if constexpr (LINKED) {
-            const float odd_val = __shfl_xor(val, 1, 32);
+            const float v1 = __shfl_xor(val, 1, 32);
+            const float v2 = __shfl_xor(val, 2, 32);
+            const float v3 = __shfl_xor(val, 3, 32);
             if (active) {
                 const size_t out_idx = m_idx * it.output_stride + n_row;
-                if (can_send64) {
+                if (can_send128) {
+                    if ((lane & 3) == 0) {
+                        link_send128(peer_slot + out_idx, __float_as_uint(val), __float_as_uint(v1),
+                                     __float_as_uint(v2), __float_as_uint(v3));
+                    }
+                } else if (can_send64) {
                     if ((lane & 1) == 0) {
                         const uint64_t packed = uint64_t(__float_as_uint(val)) |
-                                                (uint64_t(__float_as_uint(odd_val)) << 32);
+                                                (uint64_t(__float_as_uint(v1)) << 32);
                         link_send64(peer_slot + out_idx, packed);
                     }
                 } else {
@@ -5561,6 +5570,8 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_multi_kernel(
     float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;
     const bool row_ok = (n_row < it.rows);
     const float b0 = (row_ok && lora.b && lora.rank == 1u) ? lora.b[n_row] : 0.0f;
+    const bool can_send128 = LINKED && ((it.rows & 3u) == 0u) && ((it.output_stride & 3u) == 0u) &&
+                             ((uintptr_t(peer_slot) & 15u) == 0u);
     const bool can_send64 = LINKED && ((it.rows & 1u) == 0u) && ((it.output_stride & 1u) == 0u) &&
                             ((uintptr_t(peer_slot) & 7u) == 0u);
     #pragma unroll
@@ -5585,13 +5596,20 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_multi_kernel(
                 it.output[m_idx * it.output_stride + n_row] = val;
             }
             if constexpr (LINKED) {
-                const float odd_val = __shfl_xor(val, 1, 32);
+                const float v1 = __shfl_xor(val, 1, 32);
+                const float v2 = __shfl_xor(val, 2, 32);
+                const float v3 = __shfl_xor(val, 3, 32);
                 if (active) {
                     const size_t out_idx = m_idx * it.output_stride + n_row;
-                    if (can_send64) {
+                    if (can_send128) {
+                        if ((lane & 3) == 0) {
+                            link_send128(peer_slot + out_idx, __float_as_uint(val), __float_as_uint(v1),
+                                         __float_as_uint(v2), __float_as_uint(v3));
+                        }
+                    } else if (can_send64) {
                         if ((lane & 1) == 0) {
                             const uint64_t packed = uint64_t(__float_as_uint(val)) |
-                                                    (uint64_t(__float_as_uint(odd_val)) << 32);
+                                                    (uint64_t(__float_as_uint(v1)) << 32);
                             link_send64(peer_slot + out_idx, packed);
                         }
                     } else {
@@ -5722,13 +5740,21 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_vec1_kernel(
         it.output[n_row] = val;
     }
     if constexpr (LINKED) {
-        const float odd_val = __shfl_xor(val, 1, 32);
+        const float v1 = __shfl_xor(val, 1, 32);
+        const float v2 = __shfl_xor(val, 2, 32);
+        const float v3 = __shfl_xor(val, 3, 32);
+        const bool can_send128 = ((it.rows & 3u) == 0u) && ((uintptr_t(peer_slot) & 15u) == 0u);
         const bool can_send64 = ((it.rows & 1u) == 0u) && ((uintptr_t(peer_slot) & 7u) == 0u);
         if (active) {
-            if (can_send64) {
+            if (can_send128) {
+                if ((lane & 3) == 0) {
+                    link_send128(peer_slot + n_row, __float_as_uint(val), __float_as_uint(v1),
+                                 __float_as_uint(v2), __float_as_uint(v3));
+                }
+            } else if (can_send64) {
                 if ((lane & 1) == 0) {
                     const uint64_t packed = uint64_t(__float_as_uint(val)) |
-                                            (uint64_t(__float_as_uint(odd_val)) << 32);
+                                            (uint64_t(__float_as_uint(v1)) << 32);
                     link_send64(peer_slot + n_row, packed);
                 }
             } else {
@@ -5739,6 +5765,217 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_vec1_kernel(
     }
 #else
     (void)list; (void)cols; (void)input; (void)tail; (void)lora;
+#endif
+}
+
+// 256-col full-superblock software-pipelined Q4_K SoA WMMA kernel (RDNA4, WAVES == 4, 2 <= steps <= 16).
+// Stages 256 contiguous FP16 input cols per barrier (4x fewer __syncthreads() than DW_BLOCK_K=64) while
+// preserving the exact p=0..15 WMMA order and FP16 conversion (0-ULP bitwise identical to dense_q_wmma_rdna4_kernel).
+// - STEPS_LE8 == true (2..=8): double-buffered 8.25 KiB LDS + register-staged a_reg[2] (measured VGPR=88..96, SCR=0 on gfx1201).
+// - STEPS_LE8 == false (9..=16, LINKED == true): double-buffered 16.5 KiB LDS + mid-loop stage_u (measured SCR=0 on gfx1201).
+template <bool LINKED, bool STEPS_LE8>
+__global__ void __launch_bounds__(128, STEPS_LE8 ? 4 : 2) dense_q4k_soa_pipelined_wmma_rdna4_kernel(
+    DenseWmmaList list,
+    size_t cols,
+    const float* __restrict__ input,
+    size_t input_stride,
+    size_t steps,
+    LinkTail tail,
+    LoraEpilogue lora) {
+    SD_KERNEL_ACQUIRE;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using Unit = DenseUnit<12>;
+    constexpr int SPAN = 256;
+    constexpr int LDS_STRIDE = 264;
+    constexpr int A_ROWS = STEPS_LE8 ? 8 : 16;
+    constexpr int ITERS = (A_ROWS * 32) / 128; // 2 (STEPS_LE8) or 4 (!STEPS_LE8)
+
+    const unsigned blk = blockIdx.x;
+    int mi = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (i < list.count && blk >= list.items[i].block_start && blk < list.items[i].block_end) {
+            mi = i;
+        }
+    }
+    const DenseWmmaItem it = list.items[mi];
+    const unsigned local_blk = blk - it.block_start;
+
+    const int t = threadIdx.x;
+    const int wave = t >> 5;
+    const int lane = t & 31;
+    const unsigned half = unsigned(lane >> 4);
+    const size_t n_row = size_t(local_blk) * 64 + size_t(wave) * 16 + size_t(lane & 15);
+    const size_t raw_tile = size_t(local_blk) * 4 + size_t(wave);
+    const size_t num_tiles = (it.rows + 15) / 16;
+    const size_t safe_tile = (raw_tile < num_tiles) ? raw_tile : (num_tiles - 1);
+
+    __shared__ __attribute__((aligned(16))) _Float16 lds_a[2][A_ROWS * LDS_STRIDE];
+    auto stage_u = [&](int u, int dst_buf) {
+        const size_t u_col = size_t(u) * SPAN;
+        #pragma unroll
+        for (int k = 0; k < ITERS; ++k) {
+            const int idx = k * 128 + t;
+            const int r = idx >> 5;
+            const int c8 = idx & 31;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (size_t(r) < steps) {
+                const float* src = input + size_t(r) * input_stride + u_col + size_t(c8) * 8;
+                const float4 f0 = *reinterpret_cast<const float4*>(src);
+                const float4 f1 = *reinterpret_cast<const float4*>(src + 4);
+                v = make_uint4(dw_pack(f0.x, f0.y), dw_pack(f0.z, f0.w),
+                               dw_pack(f1.x, f1.y), dw_pack(f1.z, f1.w));
+            }
+            *reinterpret_cast<uint4*>(&lds_a[dst_buf][r * LDS_STRIDE + c8 * 8]) = v;
+        }
+    };
+
+    const int total_units = int(cols / SPAN);
+    Unit cur_u, next_u;
+    cur_u.load_soa(it.data, safe_tile, 0, size_t(total_units), unsigned(lane));
+    stage_u(0, 0);
+    __syncthreads();
+
+    moe_float8 sum = {};
+    if constexpr (STEPS_LE8) {
+        uint4 a_reg[ITERS];
+        auto load_a_reg = [&](int u) {
+            const size_t u_col = size_t(u) * SPAN;
+            #pragma unroll
+            for (int k = 0; k < ITERS; ++k) {
+                const int idx = k * 128 + t;
+                const int r = idx >> 5;
+                const int c8 = idx & 31;
+                if (size_t(r) < steps) {
+                    const float* src = input + size_t(r) * input_stride + u_col + size_t(c8) * 8;
+                    const float4 f0 = *reinterpret_cast<const float4*>(src);
+                    const float4 f1 = *reinterpret_cast<const float4*>(src + 4);
+                    a_reg[k] = make_uint4(dw_pack(f0.x, f0.y), dw_pack(f0.z, f0.w),
+                                          dw_pack(f1.x, f1.y), dw_pack(f1.z, f1.w));
+                } else {
+                    a_reg[k] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        };
+        auto store_a_reg = [&](int dst_buf) {
+            #pragma unroll
+            for (int k = 0; k < ITERS; ++k) {
+                const int idx = k * 128 + t;
+                const int r = idx >> 5;
+                const int c8 = idx & 31;
+                *reinterpret_cast<uint4*>(&lds_a[dst_buf][r * LDS_STRIDE + c8 * 8]) = a_reg[k];
+            }
+        };
+        for (int u = 0; u < total_units; ++u) {
+            const int buf = u & 1;
+            if (u + 1 < total_units) {
+                load_a_reg(u + 1);
+                next_u.load_soa(it.data, safe_tile, size_t(u + 1), size_t(total_units), unsigned(lane));
+            }
+            const _Float16* xbase = &lds_a[buf][(lane & 15) * LDS_STRIDE + half * 128];
+            #pragma unroll
+            for (int p = 0; p < 16; ++p) {
+                uint32_t w4[4];
+                cur_u.decode(p, w4);
+                const moe_half8 b = __builtin_bit_cast(moe_half8, moe_word4{w4[0], w4[1], w4[2], w4[3]});
+                const moe_half8 x = ((lane & 15) < 8)
+                    ? *reinterpret_cast<const moe_half8*>(xbase + p * 8)
+                    : moe_half8{};
+                sum = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(x, b, sum);
+            }
+            if (u + 1 < total_units) {
+                store_a_reg(buf ^ 1);
+                __syncthreads();
+                cur_u = next_u;
+            }
+        }
+    } else {
+        for (int u = 0; u < total_units; ++u) {
+            const int buf = u & 1;
+            if (u + 1 < total_units) {
+                next_u.load_soa(it.data, safe_tile, size_t(u + 1), size_t(total_units), unsigned(lane));
+            }
+            const _Float16* xbase = &lds_a[buf][(lane & 15) * LDS_STRIDE + half * 128];
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                uint32_t w4[4];
+                cur_u.decode(p, w4);
+                const moe_half8 b = __builtin_bit_cast(moe_half8, moe_word4{w4[0], w4[1], w4[2], w4[3]});
+                const moe_half8 x = *reinterpret_cast<const moe_half8*>(xbase + p * 8);
+                sum = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(x, b, sum);
+            }
+            if (u + 1 < total_units) {
+                __builtin_amdgcn_sched_barrier(0);
+                stage_u(u + 1, buf ^ 1);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+            #pragma unroll
+            for (int p = 8; p < 16; ++p) {
+                uint32_t w4[4];
+                cur_u.decode(p, w4);
+                const moe_half8 b = __builtin_bit_cast(moe_half8, moe_word4{w4[0], w4[1], w4[2], w4[3]});
+                const moe_half8 x = *reinterpret_cast<const moe_half8*>(xbase + p * 8);
+                sum = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(x, b, sum);
+            }
+            if (u + 1 < total_units) {
+                __syncthreads();
+                cur_u = next_u;
+            }
+        }
+    }
+
+    float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;
+    const bool row_ok = (n_row < it.rows) && (!STEPS_LE8 || half == 0u);
+    const float b0 = (row_ok && lora.b && lora.rank == 1u) ? lora.b[n_row] : 0.0f;
+    const bool can_send128 = LINKED && ((it.rows & 3u) == 0u) && ((it.output_stride & 3u) == 0u) &&
+                             ((uintptr_t(peer_slot) & 15u) == 0u);
+    const bool can_send64 = LINKED && ((it.rows & 1u) == 0u) && ((it.output_stride & 1u) == 0u) &&
+                            ((uintptr_t(peer_slot) & 7u) == 0u);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const size_t m_idx = STEPS_LE8 ? size_t(i) : (size_t(half) * 8 + size_t(i));
+        const bool active = row_ok && (m_idx < steps);
+        float val = 0.0f;
+        if (active) {
+            val = sum[i];
+            if (lora.b) {
+                if (lora.rank == 1u) {
+                    val = fmaf(b0, lora.t[m_idx], val);
+                } else {
+                    const float* tm = lora.t + m_idx * lora.rank;
+                    for (uint32_t k = 0; k < lora.rank; ++k) {
+                        val = fmaf(lora.b[size_t(k) * lora.width + n_row], tm[k], val);
+                    }
+                }
+            }
+            it.output[m_idx * it.output_stride + n_row] = val;
+        }
+        if constexpr (LINKED) {
+            const float v1 = __shfl_xor(val, 1, 32);
+            const float v2 = __shfl_xor(val, 2, 32);
+            const float v3 = __shfl_xor(val, 3, 32);
+            if (active) {
+                const size_t out_idx = m_idx * it.output_stride + n_row;
+                if (can_send128) {
+                    if ((lane & 3) == 0) {
+                        link_send128(peer_slot + out_idx, __float_as_uint(val), __float_as_uint(v1),
+                                     __float_as_uint(v2), __float_as_uint(v3));
+                    }
+                } else if (can_send64) {
+                    if ((lane & 1) == 0) {
+                        const uint64_t packed = uint64_t(__float_as_uint(val)) |
+                                                (uint64_t(__float_as_uint(v1)) << 32);
+                        link_send64(peer_slot + out_idx, packed);
+                    }
+                } else {
+                    link_send(peer_slot + out_idx, val);
+                }
+            }
+        }
+    }
+    if constexpr (LINKED) link_tail(tail);
+#else
+    (void)list; (void)cols; (void)input; (void)input_stride; (void)steps; (void)tail; (void)lora;
 #endif
 }
 #include "q4k_soa.hpp"
@@ -6197,9 +6434,13 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
     }
     size_t total_rows = 0;
     for (int i = 0; i < list.count; ++i) total_rows += list.items[i].rows;
+    const bool muse_soa_multi = d.muse_q8_soa && steps >= 2 && steps <= 16 &&
+                                (all_q4k_soa || all_q8_soa || all_f16_soa);
     const int waves = (steps > 16)
         ? ((total_rows <= 1024) ? 1 : 2)
-        : ((total_rows <= 1024) ? 1 : (total_rows >= 12288 ? 4 : 2));
+        : (muse_soa_multi
+            ? ((total_rows <= 1024) ? 1 : (total_rows >= 4096 ? 4 : 2))
+            : ((total_rows <= 1024) ? 1 : (total_rows >= 12288 ? 4 : 2)));
     const size_t rpb = size_t(16 * waves);
     unsigned total_blocks = 0;
     for (int i = 0; i < list.count; ++i) {
@@ -6275,6 +6516,14 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
         }
     if (kind == 12 && all_q4k_soa) {
         if (steps == 1) { SD_DW_HIP_VEC1(12, true) }
+        else if (waves == 4 && muse_soa_multi && (cols % 256) == 0 && (steps <= 8 || tail != nullptr)) {
+            if (steps <= 8) {
+                if (tail) dense_q4k_soa_pipelined_wmma_rdna4_kernel<true, true><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora);
+                else dense_q4k_soa_pipelined_wmma_rdna4_kernel<false, true><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora);
+            } else {
+                dense_q4k_soa_pipelined_wmma_rdna4_kernel<true, false><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora);
+            }
+        }
         else if (waves == 1) { SD_DW_HIP_W_SOA(12, 1, 32, true) }
         else if (waves == 2) { SD_DW_HIP_W_SOA(12, 2, 64, true) }
         else { SD_DW_HIP_W_SOA(12, 4, 128, true) }
