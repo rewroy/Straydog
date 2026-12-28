@@ -38,6 +38,16 @@ __device__ __forceinline__ void link_send64(void* at, uint64_t value) {
 #endif
 }
 
+#if defined(__HIPCC__)
+// Sixteen bytes of a part into the other device's inbox (four floats per 16B non-temporal PCIe write).
+// Safe because every participating block finishes with `link_tail_blocks` (per-block agent release fence
+// + atomic block counter + last-block `__threadfence_system()` before raising `peer_flag`).
+using sd_link_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ void link_send128(void* at, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+    __builtin_nontemporal_store(sd_link_u32x4{w0, w1, w2, w3}, static_cast<sd_link_u32x4*>(at));
+}
+#endif
+
 // Without out, the tail only sends: the last block raises the other's flag (a part link's sum,
 // below, whose consumer adds the parts).
 struct LinkTail {

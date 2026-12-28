@@ -4328,3 +4328,272 @@ fn muse_gqa_shared_paged_prefill_decode_tree_compact_cow_match_contiguous() {
         );
     }
 }
+
+#[test]
+fn muse_p1_q4k_soa_pipelined_wmma_matches_row_major_to_bits() {
+    // Use two completely independent Backend instances: `ref_gpu` NEVER calls `muse_fast_vec1`
+    // (so `d.muse_q8_soa == false` and weights stay native row-major), while `soa_gpu` enables
+    // `muse_fast_vec1(true)` (repacking Q4_K/Q8_0 to SoA and dispatching WAVES=4 / SPAN=256 pipelined).
+    let mut ref_gpu = Backend::new(0, 1 << 30).expect("GPU device 0 (ref)");
+    ref_gpu.configure_gemm(2, true).expect("configure_gemm ref");
+    let ref_scratch = ref_gpu.buffer(16 << 20).unwrap();
+
+    let mut soa_gpu = Backend::new(0, 1 << 30).expect("GPU device 0 (soa)");
+    soa_gpu.configure_gemm(2, true).expect("configure_gemm soa");
+    soa_gpu.muse_fast_vec1(true).unwrap();
+    let soa_scratch = soa_gpu.buffer(16 << 20).unwrap();
+
+    let make_q4k = |seed: u64, rows: usize, cols: usize| -> Vec<u8> {
+        let mut s = seed;
+        let units = cols / 256;
+        let mut out = vec![0u8; rows * units * 144];
+        for r in 0..rows {
+            for u in 0..units {
+                let off = (r * units + u) * 144;
+                out[off..off + 2].copy_from_slice(&0x2c00u16.to_le_bytes()); // d = 1/16
+                out[off + 2..off + 4].copy_from_slice(&0x2800u16.to_le_bytes()); // dmin = 1/32
+                for i in 4..144 {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    out[off + i] = (s >> 56) as u8;
+                }
+            }
+        }
+        out
+    };
+    let make_q8 = |seed: u64, rows: usize, cols: usize| -> Vec<u8> {
+        let mut s = seed;
+        let blocks = cols / 32;
+        let mut out = vec![0u8; rows * blocks * 34];
+        for r in 0..rows {
+            for b in 0..blocks {
+                let off = (r * blocks + b) * 34;
+                out[off..off + 2].copy_from_slice(&0x2c00u16.to_le_bytes());
+                for i in 2..34 {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    out[off + i] = ((s >> 56) as i8).clamp(-60, 60) as u8;
+                }
+            }
+        }
+        out
+    };
+
+    // 1. Cover double-buffer wraparound (cols=768 = 3 units, cols=6656 = 26 units real Muse width),
+    //    partial tail block (rows=4112 not divisible by 64), and Q8_0 at rows=4096 (WAVES=4 threshold).
+    for &(kind, rows, cols, steps_list) in &[
+        (12u32, 4112usize, 768usize, &[2usize, 4, 8, 12, 16][..]),
+        (12u32, 4352usize, 6656usize, &[4usize, 8, 12][..]),
+        (8u32, 4096usize, 768usize, &[4usize, 12][..]),
+    ] {
+        let w_bytes = if kind == 12 { make_q4k(9101 + rows as u64, rows, cols) } else { make_q8(9151, rows, cols) };
+        let d_ref_w = ref_gpu.upload_bytes(&w_bytes).unwrap();
+        let d_soa_w = soa_gpu.upload_bytes(&w_bytes).unwrap();
+
+        for &steps in steps_list {
+            let x = det_vec(9110 + steps as u64, steps * cols, 0.4);
+            let d_x_ref = upload_f32(&mut ref_gpu, &x);
+            let d_x_soa = upload_f32(&mut soa_gpu, &x);
+            let d_out_ref = ref_gpu.buffer((steps * rows * 4) as u64).unwrap();
+            let d_out_soa = soa_gpu.buffer((steps * rows * 4) as u64).unwrap();
+
+            let ref_item = [crate::ops::Linear {
+                weights: d_ref_w,
+                kind,
+                rows: rows as u64,
+                cols: cols as u64,
+                first_row: 0,
+                input: d_x_ref.base(),
+                output: d_out_ref.base(),
+            }];
+            ref_gpu.muse_wmma_linears(&ref_item, steps as u64, cols as u64, rows as u64, &ref_scratch).unwrap();
+
+            let soa_item = [crate::ops::Linear {
+                weights: d_soa_w,
+                kind,
+                rows: rows as u64,
+                cols: cols as u64,
+                first_row: 0,
+                input: d_x_soa.base(),
+                output: d_out_soa.base(),
+            }];
+            soa_gpu.muse_wmma_linears(&soa_item, steps as u64, cols as u64, rows as u64, &soa_scratch).unwrap();
+
+            let out_ref = read_f32(&mut ref_gpu, &d_out_ref, steps * rows);
+            let out_soa = read_f32(&mut soa_gpu, &d_out_soa, steps * rows);
+            assert_eq!(
+                out_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                out_soa.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "Stage P1 kind={kind} rows={rows} cols={cols} steps={steps} diverged from row-major reference"
+            );
+        }
+
+        // Verify reference stayed untouched row-major, while candidate repacked in-place to SoA on HIP RDNA4.
+        let mut ref_check = vec![0u8; w_bytes.len()];
+        let mut soa_check = vec![0u8; w_bytes.len()];
+        ref_gpu.read_buffer(&d_ref_w, 0, &mut ref_check).unwrap();
+        soa_gpu.read_buffer(&d_soa_w, 0, &mut soa_check).unwrap();
+        assert_eq!(ref_check, w_bytes, "ref_gpu unexpectedly repacked weights (kind={kind})");
+        #[cfg(feature = "hip")]
+        if soa_gpu.muse_supports_batched_attn() {
+            assert_ne!(soa_check, w_bytes, "soa_gpu did not repack weights to SoA on HIP RDNA4 (kind={kind})");
+        }
+
+        // Exercise LoRA epilogue (rank=1 and rank=4): steps=4,8 hit pipelined SPAN=256; steps=12 hits WAVES=4 SoA.
+        if kind == 12 && rows == 4112 {
+            for &(steps, rank) in &[(4usize, 1usize), (8, 4), (12, 1)] {
+                let x = det_vec(9180 + steps as u64, steps * cols, 0.35);
+                let lora_b = det_vec(9190 + rank as u64, rank * rows, 0.15);
+                let lora_t = det_vec(9195 + steps as u64, steps * rank, 0.25);
+                let d_xr = upload_f32(&mut ref_gpu, &x);
+                let d_xs = upload_f32(&mut soa_gpu, &x);
+                let d_br = upload_f32(&mut ref_gpu, &lora_b);
+                let d_bs = upload_f32(&mut soa_gpu, &lora_b);
+                let d_tr = upload_f32(&mut ref_gpu, &lora_t);
+                let d_ts = upload_f32(&mut soa_gpu, &lora_t);
+                let d_or = ref_gpu.buffer((steps * rows * 4) as u64).unwrap();
+                let d_os = soa_gpu.buffer((steps * rows * 4) as u64).unwrap();
+                ref_gpu.muse_wmma_linear_lora(&d_ref_w, 12, rows as u64, cols as u64, d_xr.base(), steps as u64, d_or.base(), d_br.base(), d_tr.base(), rank as u64, &ref_scratch).unwrap();
+                soa_gpu.muse_wmma_linear_lora(&d_soa_w, 12, rows as u64, cols as u64, d_xs.base(), steps as u64, d_os.base(), d_bs.base(), d_ts.base(), rank as u64, &soa_scratch).unwrap();
+                let or = read_f32(&mut ref_gpu, &d_or, steps * rows);
+                let os = read_f32(&mut soa_gpu, &d_os, steps * rows);
+                assert_eq!(
+                    or.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    os.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "Stage P1 LoRA epilogue mismatch at steps={steps} rank={rank}"
+                );
+            }
+        }
+    }
+
+    // 1b. Exercise F16 SoA at rows=4096 (WAVES=4 threshold) against native row-major F16.
+    {
+        let f_rows = 4096usize;
+        let f_cols = 256usize;
+        let bf16_f32 = det_vec(9170, f_rows * f_cols, 0.45);
+        let mut bf16_bytes = Vec::with_capacity(f_rows * f_cols * 2);
+        for &v in &bf16_f32 {
+            let bits = (v.to_bits() >> 16) as u16;
+            bf16_bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+        let d_bf16_r = ref_gpu.upload_bytes(&bf16_bytes).unwrap();
+        let d_bf16_s = soa_gpu.upload_bytes(&bf16_bytes).unwrap();
+        let d_f16_r = ref_gpu.buffer((f_rows * f_cols * 2) as u64).unwrap();
+        let d_f16_s = soa_gpu.buffer((f_rows * f_cols * 2) as u64).unwrap();
+        ref_gpu.test_expand(&d_bf16_r, 30, f_rows as u64, f_cols as u64, &d_f16_r, true).unwrap();
+        soa_gpu.test_expand(&d_bf16_s, 30, f_rows as u64, f_cols as u64, &d_f16_s, false).unwrap();
+        for &steps in &[4usize, 12] {
+            let x = det_vec(9175 + steps as u64, steps * f_cols, 0.35);
+            let d_xr = upload_f32(&mut ref_gpu, &x);
+            let d_xs = upload_f32(&mut soa_gpu, &x);
+            let d_or = ref_gpu.buffer((steps * f_rows * 4) as u64).unwrap();
+            let d_os = soa_gpu.buffer((steps * f_rows * 4) as u64).unwrap();
+            let ir = [crate::ops::Linear { weights: d_f16_r, kind: 1, rows: f_rows as u64, cols: f_cols as u64, first_row: 0, input: d_xr.base(), output: d_or.base() }];
+            let is = [crate::ops::Linear { weights: d_f16_s, kind: 1, rows: f_rows as u64, cols: f_cols as u64, first_row: 0, input: d_xs.base(), output: d_os.base() }];
+            ref_gpu.muse_wmma_linears(&ir, steps as u64, f_cols as u64, f_rows as u64, &ref_scratch).unwrap();
+            soa_gpu.muse_wmma_linears(&is, steps as u64, f_cols as u64, f_rows as u64, &soa_scratch).unwrap();
+            let or = read_f32(&mut ref_gpu, &d_or, steps * f_rows);
+            let os = read_f32(&mut soa_gpu, &d_os, steps * f_rows);
+            assert_eq!(
+                or.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                os.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "Stage P1 F16 SoA WAVES=4 mismatch at steps={steps}"
+            );
+        }
+    }
+
+    // 2. Test PartLink fused send (`link_send128` + pipelined `!STEPS_LE8` + `vec1` + LoRA send) on 2-GPU hosts.
+    if let (Ok(mut gpu0), Ok(mut gpu1)) = (Backend::new(0, 1 << 30), Backend::new(1, 1 << 30)) {
+        gpu0.configure_gemm(2, true).unwrap();
+        gpu1.configure_gemm(2, true).unwrap();
+        let rows_p = 6656usize;
+        let cols_p = 768usize; // 3 superblocks -> exercises double-buffer wraparound
+        if Backend::link_parts(&mut gpu0, &mut gpu1, (16 * rows_p) as u64).is_ok() {
+            let w0_bytes = make_q4k(9201, rows_p, cols_p);
+            let w1_bytes = make_q4k(9202, rows_p, cols_p);
+            let d_w0 = gpu0.upload_bytes(&w0_bytes).unwrap();
+            let d_w1 = gpu1.upload_bytes(&w1_bytes).unwrap();
+            let d_w0_ref = ref_gpu.upload_bytes(&w0_bytes).unwrap();
+            let d_w1_ref = ref_gpu.upload_bytes(&w1_bytes).unwrap();
+            let scr0 = gpu0.buffer(16 << 20).unwrap();
+            let scr1 = gpu1.buffer(16 << 20).unwrap();
+
+            for &steps in &[1usize, 4, 8, 12, 16] {
+                gpu0.muse_fast_vec1(steps > 1).unwrap();
+                gpu1.muse_fast_vec1(steps > 1).unwrap();
+                let x = det_vec(9210 + steps as u64, steps * cols_p, 0.35);
+                let d_x0 = upload_f32(&mut gpu0, &x);
+                let d_x1 = upload_f32(&mut gpu1, &x);
+                let d_xr = upload_f32(&mut ref_gpu, &x);
+                let d_p0 = gpu0.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_p1 = gpu1.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_o0 = gpu0.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_o1 = gpu1.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_ref0 = ref_gpu.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_ref1 = ref_gpu.buffer((steps * rows_p * 4) as u64).unwrap();
+
+                let i0 = [crate::ops::Linear { weights: d_w0_ref, kind: 12, rows: rows_p as u64, cols: cols_p as u64, first_row: 0, input: d_xr.base(), output: d_ref0.base() }];
+                let i1 = [crate::ops::Linear { weights: d_w1_ref, kind: 12, rows: rows_p as u64, cols: cols_p as u64, first_row: 0, input: d_xr.base(), output: d_ref1.base() }];
+                ref_gpu.muse_wmma_linears(&i0, steps as u64, cols_p as u64, rows_p as u64, &ref_scratch).unwrap();
+                ref_gpu.muse_wmma_linears(&i1, steps as u64, cols_p as u64, rows_p as u64, &ref_scratch).unwrap();
+                let r0 = read_f32(&mut ref_gpu, &d_ref0, steps * rows_p);
+                let r1 = read_f32(&mut ref_gpu, &d_ref1, steps * rows_p);
+
+                gpu0.muse_wmma_linear_send(0, &d_w0, 12, rows_p as u64, cols_p as u64, d_x0.base(), steps as u64, d_p0.base()).unwrap();
+                gpu1.muse_wmma_linear_send(0, &d_w1, 12, rows_p as u64, cols_p as u64, d_x1.base(), steps as u64, d_p1.base()).unwrap();
+                gpu0.part_receive(0, d_p0.base() as *const std::ffi::c_void, (steps * rows_p) as u64, d_o0.base()).unwrap();
+                gpu1.part_receive(0, d_p1.base() as *const std::ffi::c_void, (steps * rows_p) as u64, d_o1.base()).unwrap();
+                let g0 = read_f32(&mut gpu0, &d_o0, steps * rows_p);
+                let g1 = read_f32(&mut gpu1, &d_o1, steps * rows_p);
+                let expected: Vec<u32> = r0.iter().zip(&r1).map(|(&a, &b)| (a + b).to_bits()).collect();
+                assert_eq!(g0.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected, "PartLink GPU0 mismatch at steps={steps}");
+                assert_eq!(g1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected, "PartLink GPU1 mismatch at steps={steps}");
+            }
+
+            // Exercise `muse_wmma_linear_send_lora` (LINKED=true + LoRA epilogue on both STEPS_LE8 and !STEPS_LE8 pipelined kernels).
+            gpu0.muse_fast_vec1(true).unwrap();
+            gpu1.muse_fast_vec1(true).unwrap();
+            for &(steps, rank) in &[(4usize, 1usize), (8, 4), (12, 1), (16, 4)] {
+                let x = det_vec(9250 + steps as u64, steps * cols_p, 0.35);
+                let b0 = det_vec(9260 + rank as u64, rank * rows_p, 0.12);
+                let b1 = det_vec(9265 + rank as u64, rank * rows_p, 0.12);
+                let t0 = det_vec(9270 + steps as u64, steps * rank, 0.2);
+                let t1 = det_vec(9275 + steps as u64, steps * rank, 0.2);
+                let d_x0 = upload_f32(&mut gpu0, &x);
+                let d_x1 = upload_f32(&mut gpu1, &x);
+                let d_xr = upload_f32(&mut ref_gpu, &x);
+                let d_b0 = upload_f32(&mut gpu0, &b0);
+                let d_b1 = upload_f32(&mut gpu1, &b1);
+                let d_b0r = upload_f32(&mut ref_gpu, &b0);
+                let d_b1r = upload_f32(&mut ref_gpu, &b1);
+                let d_t0 = upload_f32(&mut gpu0, &t0);
+                let d_t1 = upload_f32(&mut gpu1, &t1);
+                let d_t0r = upload_f32(&mut ref_gpu, &t0);
+                let d_t1r = upload_f32(&mut ref_gpu, &t1);
+                let d_p0 = gpu0.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_p1 = gpu1.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_o0 = gpu0.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_o1 = gpu1.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_ref0 = ref_gpu.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_ref1 = ref_gpu.buffer((steps * rows_p * 4) as u64).unwrap();
+
+                ref_gpu.muse_wmma_linear_lora(&d_w0_ref, 12, rows_p as u64, cols_p as u64, d_xr.base(), steps as u64, d_ref0.base(), d_b0r.base(), d_t0r.base(), rank as u64, &ref_scratch).unwrap();
+                ref_gpu.muse_wmma_linear_lora(&d_w1_ref, 12, rows_p as u64, cols_p as u64, d_xr.base(), steps as u64, d_ref1.base(), d_b1r.base(), d_t1r.base(), rank as u64, &ref_scratch).unwrap();
+                let r0 = read_f32(&mut ref_gpu, &d_ref0, steps * rows_p);
+                let r1 = read_f32(&mut ref_gpu, &d_ref1, steps * rows_p);
+
+                gpu0.muse_wmma_linear_send_lora(0, &d_w0, 12, rows_p as u64, cols_p as u64, d_x0.base(), steps as u64, d_p0.base(), d_b0.base(), d_t0.base(), rank as u64, &scr0).unwrap();
+                gpu1.muse_wmma_linear_send_lora(0, &d_w1, 12, rows_p as u64, cols_p as u64, d_x1.base(), steps as u64, d_p1.base(), d_b1.base(), d_t1.base(), rank as u64, &scr1).unwrap();
+                gpu0.part_receive(0, d_p0.base() as *const std::ffi::c_void, (steps * rows_p) as u64, d_o0.base()).unwrap();
+                gpu1.part_receive(0, d_p1.base() as *const std::ffi::c_void, (steps * rows_p) as u64, d_o1.base()).unwrap();
+                let g0 = read_f32(&mut gpu0, &d_o0, steps * rows_p);
+                let g1 = read_f32(&mut gpu1, &d_o1, steps * rows_p);
+                let expected: Vec<u32> = r0.iter().zip(&r1).map(|(&a, &b)| (a + b).to_bits()).collect();
+                assert_eq!(g0.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected, "PartLink LoRA GPU0 mismatch at steps={steps} rank={rank}");
+                assert_eq!(g1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected, "PartLink LoRA GPU1 mismatch at steps={steps} rank={rank}");
+            }
+        } else {
+            eprintln!("SKIP: PartLink 2-GPU sub-test (link_parts unavailable on this host)");
+        }
+    } else {
+        eprintln!("SKIP: PartLink 2-GPU sub-test (< 2 GPUs on this host)");
+    }
+}
