@@ -1119,7 +1119,8 @@ mod head_lora_gpu_tests {
         let shape = crate::shape::QWEN4;
         let h = shape.hidden;
         let s = shape.hc_width();
-        let vocab = 1024usize;
+        // Use vocab >= 16384 (split >= 8192) so `gemv_lanes` selects identical lanes-per-row for both full and split heads.
+        let vocab = 16384usize;
         let split = vocab / 2;
         let (hc_norm, hc_down, hc_up, head) = synthetic_head_operands(shape, vocab);
         let ops = make_hc_ops(shape, vocab, &hc_norm, &hc_down, &hc_up, &head);
