@@ -175,7 +175,13 @@ pub fn fetch_extras(root: &Path, id: bundle::Id, offline: bool, data_dir: Option
         }
         None => fetch_assets(root, id, offline, true, progress)?,
     }
-    print_trees(root, id, &data_dir, true, progress)
+    print_trees(root, id, &data_dir, true, progress)?;
+    if extras.vision {
+        if let Ok(source) = bundle::qwen_vision_source(id.model) {
+            ensure_qwen_vision_with(root, &source, offline, progress, fetch_qwen_vision_source)?;
+        }
+    }
+    Ok(())
 }
 
 /// Fetch or build only the vision encoder / projector for an on-demand bundle (DeepSeek-V4.1 or Inkling-2-Mini) and refresh its verity trees.
@@ -378,9 +384,89 @@ pub fn fetch_qwen_vision(root: &Path, model: &str, offline: bool, progress: Prog
     if offline && !target.is_file() {
         return Ok(None);
     }
-    let url = hf_url(&source.repository, &source.revision, &source.path);
-    assets::fetch_with(&http::agent(assets::TIMEOUT), root, &[(source.asset, url)], offline, true, progress).map_err(|error| error.to_string())?;
+    fetch_qwen_vision_source(root, &source, offline, progress)?;
     Ok(Some(target))
+}
+
+/// Check whether `directory` already holds an authenticated copy of `model`'s pinned Qwen vision projector
+/// (non-destructive: returns `Ok(None)` when missing or mismatched, `Ok(Some(path))` when size and SHA-256 match).
+pub fn existing_qwen_vision(directory: &Path, model: &str, progress: Progress) -> Result<Option<PathBuf>, String> {
+    let source = bundle::qwen_vision_source(model)?;
+    let path = directory.join(&source.asset.name);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let label = format!("authenticating {}", source.asset.name);
+    if assets::verify_file(&path, &source.asset, &label, progress).is_ok() {
+        Ok(Some(path))
+    } else {
+        Ok(None)
+    }
+}
+
+fn fetch_qwen_vision_source(directory: &Path, source: &bundle::Source, offline: bool, progress: Progress) -> Result<(), String> {
+    let url = hf_url(&source.repository, &source.revision, &source.path);
+    assets::fetch_with(&http::agent(assets::TIMEOUT), directory, &[(source.asset.clone(), url)], offline, true, progress)
+        .map_err(|error| error.to_string())
+}
+
+fn resolve_dir(root: &Path) -> PathBuf {
+    fs::canonicalize(root).unwrap_or_else(|_| {
+        if root.is_absolute() {
+            root.to_path_buf()
+        } else {
+            std::env::current_dir().map_or_else(|_| root.to_path_buf(), |cwd| cwd.join(root))
+        }
+    })
+}
+
+/// Ensure a `qwen4exp` model's pinned vision projector is available for a bundle in `root`,
+/// matching the server's `qwen_vision_in` search order (`root` first, then `root.parent()`).
+///
+/// - If `root/<name>` exists, authenticate it via `fetch_into` (mismatch is a hard error).
+/// - Else if `parent/<name>` exists and matches size + SHA-256, reuse it without re-downloading.
+///   An unrelated/mismatched file in `parent` is ignored (never fails the bundle fetch) and, when
+///   online, the pinned projector is fetched into `root`; when offline, a warning is printed because
+///   the server's auto-discovery would otherwise pick up that parent file.
+/// - Else fetch into `root` when online, or return `Ok(None)` when offline.
+fn ensure_qwen_vision_with<F>(
+    root: &Path,
+    source: &bundle::Source,
+    offline: bool,
+    progress: Progress,
+    mut fetch_into: F,
+) -> Result<Option<PathBuf>, String>
+where
+    F: FnMut(&Path, &bundle::Source, bool, Progress) -> Result<(), String>,
+{
+    let dir = resolve_dir(root);
+    let in_root = dir.join(&source.asset.name);
+    if in_root.is_file() {
+        fetch_into(&dir, source, offline, progress)?;
+        return Ok(Some(in_root));
+    }
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let in_parent = parent.join(&source.asset.name);
+        if in_parent.is_file() {
+            let label = format!("authenticating {}", source.asset.name);
+            if assets::verify_file(&in_parent, &source.asset, &label, progress).is_ok() {
+                println!("verified {}", in_parent.display());
+                return Ok(Some(in_parent));
+            }
+            if offline {
+                eprintln!(
+                    "Straydog warning: {} does not match the pinned vision encoder and was ignored while offline",
+                    in_parent.display()
+                );
+                return Ok(None);
+            }
+        }
+    }
+    if offline {
+        return Ok(None);
+    }
+    fetch_into(&dir, source, false, progress)?;
+    Ok(Some(in_root))
 }
 
 /// Build DeepSeek-V4.1's vision encoder file in `root` from the authenticated official tensors,
@@ -553,6 +639,93 @@ mod pins_tests {
                    "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/mmproj-BF16.gguf");
         assert_eq!(hf_base("Qwen/Qwen3.8-Flash-Next", "de4b8e4d43b917e7706784d8bb445c9af86a3540"),
                    "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/de4b8e4d43b917e7706784d8bb445c9af86a3540/");
+    }
+
+    /// Decides: `ensure_qwen_vision_with` follows the server's `root` -> `parent` -> fetch-into-`root`
+    /// priority, reuses a matching shared projector in `parent`, ignores an unrelated/mismatched
+    /// `parent` file without failing the bundle fetch, respects `offline`, and handles relative paths.
+    #[test]
+    fn qwen_vision_auto_fetch_respects_priority_parent_mismatch_and_offline() {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let payload = b"authentic-qwen4-mmproj-bytes";
+        let sha256 = format!("{:x}", Sha256::digest(payload));
+        let source = bundle::Source {
+            asset: bundle::Asset {
+                name: "mmproj-BF16.gguf".into(),
+                bytes: payload.len() as u64,
+                sha256,
+            },
+            repository: "unsloth/Qwen4-35B-A3B-GGUF".into(),
+            revision: "0000000000000000000000000000000000000000".into(),
+            path: "mmproj-BF16.gguf".into(),
+        };
+        let nop = |_: &str, _: u64, _: u64| {};
+
+        // 1. Offline with no files -> Ok(None), 0 fetches.
+        let s1 = Scratch::new("qwen-vis-1");
+        let root1 = s1.path().join("bundle");
+        fs::create_dir_all(&root1).unwrap();
+        let calls = AtomicUsize::new(0);
+        let got = ensure_qwen_vision_with(&root1, &source, true, &nop, |_, _, _, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, None);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // 2. Parent holds matching projector -> reused without fetching into root.
+        let parent_file = s1.path().join("mmproj-BF16.gguf");
+        fs::write(&parent_file, payload).unwrap();
+        let got = ensure_qwen_vision_with(&root1, &source, false, &nop, |_, _, _, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got.unwrap(), fs::canonicalize(&parent_file).unwrap());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // 3. Parent holds mismatched file -> ignored (no hard error), online fetches into root.
+        fs::write(&parent_file, b"unrelated-model-mmproj").unwrap();
+        let got = ensure_qwen_vision_with(&root1, &source, false, &nop, |dir, src, _, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            fs::write(dir.join(&src.asset.name), payload).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got.unwrap(), fs::canonicalize(&root1).unwrap().join("mmproj-BF16.gguf"));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // 4. Both root and parent exist -> root wins (same order as qwen_vision_in), verified via fetch_into.
+        fs::write(&parent_file, payload).unwrap();
+        let got = ensure_qwen_vision_with(&root1, &source, false, &nop, |dir, src, _, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(dir, fs::canonicalize(&root1).unwrap());
+            assert_eq!(fs::read(dir.join(&src.asset.name)).unwrap(), payload);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got.unwrap(), fs::canonicalize(&root1).unwrap().join("mmproj-BF16.gguf"));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // 5. Offline with mismatched parent and no root -> Ok(None) (does not fail offline fetch).
+        fs::remove_file(root1.join("mmproj-BF16.gguf")).unwrap();
+        fs::write(&parent_file, b"wrong-bytes").unwrap();
+        let got = ensure_qwen_vision_with(&root1, &source, true, &nop, |_, _, _, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, None);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // 6. Relative path root -> resolve_dir yields non-empty parent.
+        let rel = Path::new("nonexistent-relative-qwen-bundle-dir");
+        let resolved = resolve_dir(rel);
+        assert!(resolved.is_absolute());
+        assert!(resolved.parent().is_some_and(|p| !p.as_os_str().is_empty()));
     }
 }
 

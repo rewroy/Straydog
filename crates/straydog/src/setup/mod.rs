@@ -122,7 +122,8 @@ impl Provision for Pinned {
             dspark: extras.contains(&Extra::Dspark),
             dflash: extras.contains(&Extra::Dflash),
             mtp: extras.contains(&Extra::Mtp),
-            vision: extras.contains(&Extra::Vision),
+            // Non-on-demand Qwen vision is placed beside the bundle directory by `self.fetch_vision` below.
+            vision: entry.id.is_on_demand() && extras.contains(&Extra::Vision),
             table: entry.table.clone(),
         };
         straydog_provision::fetch_extras(&place.bundle, entry.id, offline, Some(&place.data), wanted, progress)?;
@@ -148,6 +149,12 @@ impl Provision for Pinned {
     fn fetch_vision(&self, place: &Place, entry: &Entry, offline: bool, progress: straydog_provision::Progress) -> Result<(), String> {
         if entry.id.is_on_demand() {
             return straydog_provision::fetch_on_demand_vision(&place.bundle, entry.id, offline, Some(&place.data), progress);
+        }
+        // Reuse an already authenticated projector inside `place.bundle` (e.g. placed by `straydog fetch`)
+        // instead of downloading a duplicate into `beside` (matches `present_bytes` accounting).
+        if let Some(path) = straydog_provision::existing_qwen_vision(&place.bundle, entry.id.model, progress)? {
+            println!("verified {}", path.display());
+            return Ok(());
         }
         // (one file for every quantization, beside their directories: a server finds it there)
         let beside = place.bundle.parent().unwrap_or(&place.bundle);
