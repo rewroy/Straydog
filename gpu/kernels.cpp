@@ -1394,22 +1394,39 @@ int sd_draft_vocabulary(void* handle, void* head, int kind, uint64_t vocabulary,
             throw std::runtime_error("invalid Straydog draft vocabulary");
         for (uint64_t i = 0; i < count; ++i)
             if (uint64_t(tokens[i]) < rows || uint64_t(tokens[i]) >= vocabulary) throw std::runtime_error("invalid Straydog draft token");
-        if (reset) d.draft_extra_count = 0;
-        d.draft_rows = size_t(rows);
+        const size_t base_count = reset ? 0 : d.draft_extra_count;
+        const size_t cap = d.draft_extras ? d.draft_extra_capacity : (rows ? draft_vocabulary_capacity : 0);
+        if (count && (!rows || base_count + count > cap))
+            throw std::runtime_error("the Straydog draft vocabulary is full");
+        bool fresh_alloc = false;
         if (rows && !d.draft_extras) {
             const size_t bytes = draft_vocabulary_capacity * (row_bytes + 4);
             if (bytes > budget_available(d)) throw std::runtime_error("the Straydog draft vocabulary exceeds the VRAM budget");
-            check(hipMalloc(reinterpret_cast<void**>(&d.draft_extras), draft_vocabulary_capacity * row_bytes));
-            check(hipMalloc(reinterpret_cast<void**>(&d.draft_extra_tokens), draft_vocabulary_capacity * 4));
-            check(hipMemset(d.draft_extras, 0, draft_vocabulary_capacity * row_bytes));
-            check(hipMemset(d.draft_extra_tokens, 0xff, draft_vocabulary_capacity * 4));
+            uint8_t* tmp_extras = nullptr;
+            int32_t* tmp_tokens = nullptr;
+            try {
+                check(hipMalloc(reinterpret_cast<void**>(&tmp_extras), draft_vocabulary_capacity * row_bytes));
+                check(hipMalloc(reinterpret_cast<void**>(&tmp_tokens), draft_vocabulary_capacity * 4));
+                check(hipMemset(tmp_extras, 0, draft_vocabulary_capacity * row_bytes));
+                check(hipMemset(tmp_tokens, 0xff, draft_vocabulary_capacity * 4));
+            } catch (...) {
+                if (tmp_tokens) cleanup(hipFree(tmp_tokens));
+                if (tmp_extras) cleanup(hipFree(tmp_extras));
+                throw;
+            }
+            d.draft_extras = tmp_extras;
+            d.draft_extra_tokens = tmp_tokens;
             d.used += bytes;
             d.draft_extra_capacity = draft_vocabulary_capacity; d.draft_extra_row_bytes = row_bytes;
-        } else if (reset && d.draft_extra_tokens) {
+            fresh_alloc = true;
+        }
+        // Commit state only after validation and allocation succeed so budget OOM leaves `d.draft_rows` intact.
+        d.draft_rows = size_t(rows);
+        d.draft_extra_count = base_count;
+        if (reset && d.draft_extra_tokens && !fresh_alloc) {
             check(hipMemsetAsync(d.draft_extra_tokens, 0xff, d.draft_extra_capacity * 4, d.stream));
         }
         if (!count) return 0;
-        if (d.draft_extra_count + count > d.draft_extra_capacity) throw std::runtime_error("the Straydog draft vocabulary is full");
         upload(d, d.draft_extra_tokens + d.draft_extra_count, tokens, size_t(count) * 4);
         const size_t hidden = with_qwen_model(d.qwen_model, [](auto m) { return decltype(m)::hidden; });
         const auto* head_bytes = static_cast<const uint8_t*>(head);
