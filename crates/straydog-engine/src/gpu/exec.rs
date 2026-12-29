@@ -346,6 +346,79 @@ impl Backend {
         Ok(output)
     }
 
+    /// Multi-request batched prefill span across 2..=8 VRAM-resident slots (Phase 4C).
+    pub fn prefill_layers_multi(
+        &mut self,
+        begin: usize,
+        end: usize,
+        slots: &[PrefillSlot],
+        values: Option<&[f32]>,
+        output_rows: u64,
+    ) -> Result<Vec<f32>> {
+        let total_steps: u64 = slots.iter().map(|s| u64::from(s.rows)).sum();
+        if begin >= end
+            || end > self.shape.layers
+            || end - begin > 4
+            || !(2..=8).contains(&slots.len())
+            || !(2..=self.prefill_capacity).contains(&total_steps)
+        {
+            return Err("invalid Straydog multi-slot prefill span".into());
+        }
+        if let Some(values) = values {
+            if values.len() as u64 != total_steps * self.width() as u64 || !values.iter().all(|v| v.is_finite()) {
+                return Err("invalid Straydog multi-slot prefill input".into());
+            }
+        }
+        let mut output = vec![0f32; output_rows as usize * self.width()];
+        let target = if output_rows > 0 { output.as_mut_ptr() } else { std::ptr::null_mut() };
+        // SAFETY: validated slots, optional values, and output buffer.
+        check(unsafe {
+            ffi::sd_prefill_span_multi(
+                self.handle,
+                begin as u64,
+                end as u64,
+                slots.as_ptr(),
+                slots.len() as u64,
+                values.map_or(std::ptr::null(), <[f32]>::as_ptr),
+                target,
+                output_rows,
+            )
+        })?;
+        Ok(output)
+    }
+
+    /// Multi-request batched prefill PLE in place on `layer`'s decoder workspace (Phase 4C).
+    pub fn prefill_ple_multi(
+        &mut self,
+        prefix: &str,
+        slots: &[PrefillSlot],
+        embeddings: &[f32],
+        operands: &[Operand],
+        layer: u64,
+    ) -> Result<()> {
+        let total_steps: usize = slots.iter().map(|s| s.rows as usize).sum();
+        if slots.len() < 2
+            || !(2..=self.prefill_capacity as usize).contains(&total_steps)
+            || embeddings.len() != total_steps * self.hidden()
+        {
+            return Err("invalid Straydog multi-slot prefill PLE".into());
+        }
+        let (pointers, kinds, _state) = self.ple_operands(prefix, operands)?;
+        // SAFETY: operands, slots, and embeddings validated above.
+        check(unsafe {
+            ffi::sd_prefill_ple_multi(
+                self.handle,
+                pointers.as_ptr(),
+                kinds.as_ptr(),
+                slots.as_ptr(),
+                slots.len() as u64,
+                embeddings.as_ptr(),
+                layer,
+            )
+        })?;
+        Ok(())
+    }
+
     /// [`Backend::prefill_layers`] with all `steps` rows written into `output` (`steps` rows of [`WIDTH`]) instead of a new vector: the
     /// layer-ordered prefill writes each layer's rows back where they were read from, and a fresh vector a chunk is every row's pages
     /// zeroed and faulted in again for each layer (32K rows: 1.2 GiB a layer, 16 million faults a prefill on Windows).

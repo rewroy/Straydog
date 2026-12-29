@@ -1708,6 +1708,21 @@ impl QwenTask {
         has_waiters: &dyn Fn() -> bool,
         progress: &mut dyn FnMut(usize, usize),
         emit: &mut dyn FnMut(u32),
+        constraint: Option<&mut Constraint>,
+    ) -> Result<StepOutcome> {
+        self.step_with_prefill_cap(model, budget, None, cancelled, has_waiters, progress, emit, constraint)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_prefill_cap(
+        &mut self,
+        model: &mut Model,
+        budget: StepBudget,
+        prefill_cap: Option<usize>,
+        cancelled: &dyn Fn() -> bool,
+        has_waiters: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(usize, usize),
+        emit: &mut dyn FnMut(u32),
         mut constraint: Option<&mut Constraint>,
     ) -> Result<StepOutcome> {
         if let Some(failure) = &model.recovery_failure {
@@ -1717,6 +1732,14 @@ impl QwenTask {
         model.sample_seed = self.seed;
         // Concurrent S1 timeslicing runs on the standard loop (pipeline stays exclusive to --parallel 1).
         model.pipeline_live_for(false)?;
+
+        let saved_batch = model.prefill_batch_size;
+        let saved_wide = model.wide_batch_size;
+        if let Some(cap) = prefill_cap {
+            let narrowed = saved_batch.min(cap).max(2);
+            model.prefill_batch_size = narrowed;
+            model.wide_batch_size = saved_wide.min(narrowed);
+        }
 
         let prefill_pass_limit = match budget {
             StepBudget::Passes(limit) => Some(limit.max(1)),
@@ -1761,6 +1784,8 @@ impl QwenTask {
         std::mem::swap(&mut model.pass_counts, &mut self.profile_state.partial.pass_counts);
         std::mem::swap(&mut model.ple_wait, &mut self.profile_state.ple_wait);
         std::mem::swap(&mut model.profile, &mut self.profile_state.profile);
+        model.prefill_batch_size = saved_batch;
+        model.wide_batch_size = saved_wide;
 
         let ple_after = model.weights.row_counts(PLE_TABLE).unwrap_or_default();
         self.profile_state.ple_acc.0 = self.profile_state.ple_acc.0.saturating_add(ple_after.0.saturating_sub(ple_before.0));
@@ -2222,6 +2247,117 @@ impl QwenTask {
             _ => false,
         }
     }
+
+    /// True if this task can participate in Phase 4C multi-request batched prefill (`prefill_span_multi`).
+    /// Vision prompts (3D M-RoPE) stay on single-slot prefill.
+    pub fn prefill_batch_eligible(&self, has_images: bool) -> bool {
+        if has_images {
+            return false;
+        }
+        matches!(&self.stage, QwenTaskStage::Prefill(p) if p.fed < p.tokens.len())
+    }
+}
+
+/// One active prefill task entry passed to [`Model::step_prefill_batch_tasks`] (Phase 4C).
+pub struct QwenPrefillBatchEntry<'a> {
+    pub task: &'a mut QwenTask,
+    pub cancelled: &'a dyn Fn() -> bool,
+    pub on_progress: &'a mut dyn FnMut(usize, usize),
+}
+
+/// Per-slot slice plan produced by [`plan_prefill_batch_slices`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrefillSliceChoice {
+    pub entry_idx: usize,
+    pub take: usize,
+    pub tap_rows: usize,
+    pub tap_off: usize,
+}
+
+/// Pure multi-request prefill batch planner (Phase 4C):
+/// - Caps participants to at most 8 slots (`candidates` holds `(entry_idx, fed, seg_end, total_len)`).
+/// - Enforces `sum(take) <= prefill_cap` and `sum(tap_rows) <= tap_cap` (when `dflash2` is active)
+///   with zero extra VRAM while packing short segments whole before proportionally capping longer ones.
+pub(crate) fn plan_prefill_batch_slices(
+    candidates: &[(usize, usize, usize, usize)],
+    prefill_cap: usize,
+    dflash2: bool,
+    tap_cap: usize,
+) -> Vec<PrefillSliceChoice> {
+    if candidates.len() < 2 || prefill_cap < 2 {
+        return Vec::new();
+    }
+    let k = candidates.len().min(8);
+    let chosen = &candidates[..k];
+    let seg_lens: Vec<usize> = chosen
+        .iter()
+        .map(|&(_, fed, seg_end, _)| seg_end.saturating_sub(fed))
+        .collect();
+    let mut takes = vec![0usize; k];
+    let mut rem_budget = prefill_cap;
+    let mut active: Vec<usize> = (0..k).filter(|&i| seg_lens[i] > 0).collect();
+    while !active.is_empty() && rem_budget > 0 {
+        let share = (rem_budget / active.len()).max(1);
+        let mut progressed = false;
+        let mut next_active = Vec::with_capacity(active.len());
+        for &i in &active {
+            if rem_budget == 0 {
+                break;
+            }
+            let left = seg_lens[i] - takes[i];
+            let add = left.min(share).min(rem_budget);
+            takes[i] += add;
+            rem_budget -= add;
+            if add > 0 {
+                progressed = true;
+            }
+            if takes[i] < seg_lens[i] {
+                next_active.push(i);
+            }
+        }
+        if !progressed {
+            break;
+        }
+        active = next_active;
+    }
+
+    let tap_for = |fed: usize, take: usize, total_len: usize| -> usize {
+        if !dflash2 || take == 0 {
+            return 0;
+        }
+        let win_start = total_len.saturating_sub(crate::dflash2::SLIDING_WINDOW);
+        let end = fed + take;
+        end.saturating_sub(fed.max(win_start))
+    };
+    if dflash2 {
+        let mut tap_used = 0usize;
+        for (i, &(_, fed, _, total_len)) in chosen.iter().enumerate() {
+            let t = tap_for(fed, takes[i], total_len);
+            if tap_used + t > tap_cap {
+                let allowed_tap = tap_cap.saturating_sub(tap_used);
+                let win_start = total_len.saturating_sub(crate::dflash2::SLIDING_WINDOW);
+                let pre_win = win_start.saturating_sub(fed);
+                takes[i] = takes[i].min(pre_win.saturating_add(allowed_tap));
+            }
+            tap_used += tap_for(fed, takes[i], total_len);
+        }
+    }
+
+    let mut out = Vec::with_capacity(k);
+    let mut tap_off = 0usize;
+    for (i, &(entry_idx, fed, _, total_len)) in chosen.iter().enumerate() {
+        let take = takes[i];
+        if take == 0 {
+            continue;
+        }
+        let tap_rows = tap_for(fed, take, total_len);
+        out.push(PrefillSliceChoice { entry_idx, take, tap_rows, tap_off });
+        tap_off += tap_rows;
+    }
+    if out.len() < 2 {
+        return Vec::new();
+    }
+    out
 }
 
 struct PreparedE2Slot {
@@ -2254,6 +2390,284 @@ impl Model {
             self.slot_meta.get(slot).map_or(&[][..], |m| &m.images[..])
         };
         qwen_vision::rope_delta(images, position)
+    }
+
+    /// Whether this model supports Phase 4C multi-request batched prefill (`prefill_span_multi`).
+    pub fn supports_prefill_batch(&self) -> bool {
+        self.supports_e2_batch() && !self.mtp_active()
+    }
+
+    /// Phase 4C: Execute one multi-request batched prefill pass across 2..=8 VRAM-resident slots.
+    /// Shares HC, dense projections, and Grouped MoE weights once across participating prompts while
+    /// updating each slot's own DeltaNet/PLE/Paged-KV/DFlash2 states.
+    /// Returns `Ok(true)` if a batched pass executed, `Ok(false)` to fall back cleanly to single-slot prefill.
+    pub fn step_prefill_batch_tasks(
+        &mut self,
+        entries: &mut [QwenPrefillBatchEntry<'_>],
+        active_decode_count: usize,
+    ) -> Result<bool> {
+        if !self.supports_prefill_batch() || entries.len() < 2 {
+            return Ok(false);
+        }
+        if let Some(failure) = &self.recovery_failure {
+            return Err(failure.clone());
+        }
+        if let Some(failure) = &self.bank_failure {
+            return Err(failure.clone());
+        }
+        self.pipeline_live_for(false)?;
+
+        let prefill_cap = if active_decode_count > 0 {
+            self.prefill_batch_size.min(1024).max(2)
+        } else {
+            self.prefill_batch_size.max(2)
+        };
+        let dflash2 = self.dflash2_active();
+        let tap_cap = crate::dflash2::SLIDING_WINDOW;
+
+        let mut raw_cands: Vec<(usize, usize, usize, usize)> = Vec::new();
+        let mut seen_slots = HashSet::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            if (entry.cancelled)() {
+                continue;
+            }
+            let slot = entry.task.slot;
+            if !self.slot_images_empty(slot) || !seen_slots.insert(slot) {
+                continue;
+            }
+            if let QwenTaskStage::Prefill(p) = &entry.task.stage {
+                if p.fed < p.tokens.len() {
+                    let next_stop = p
+                        .plan
+                        .iter()
+                        .map(|(at, _)| *at)
+                        .find(|&at| at > p.fed)
+                        .unwrap_or(p.tokens.len())
+                        .min(p.tokens.len());
+                    raw_cands.push((idx, p.fed, next_stop, p.tokens.len()));
+                }
+            }
+        }
+        if raw_cands.len() < 2 {
+            return Ok(false);
+        }
+
+        let choices = loop {
+            let planned = plan_prefill_batch_slices(&raw_cands, prefill_cap, dflash2, tap_cap);
+            if planned.len() < 2 {
+                return Ok(false);
+            }
+            if self.paged_kv.is_none() {
+                break planned;
+            }
+            let mut failed_entry = None;
+            for ch in &planned {
+                let slot = entries[ch.entry_idx].task.slot;
+                let QwenTaskStage::Prefill(p) = &entries[ch.entry_idx].task.stage else { continue };
+                let needed_end = (p.fed + ch.take).min(self.context);
+                if self.ensure_paged_slot_writable(slot, p.fed, needed_end).is_err() {
+                    failed_entry = Some(ch.entry_idx);
+                    break;
+                }
+            }
+            if let Some(drop_idx) = failed_entry {
+                raw_cands.retain(|&(eidx, _, _, _)| eidx != drop_idx);
+                if raw_cands.len() < 2 {
+                    return Ok(false);
+                }
+                continue;
+            }
+            break planned;
+        };
+
+        let began = Instant::now();
+        let total_steps: usize = choices.iter().map(|c| c.take).sum();
+        let hidden = self.weights.shape.hidden;
+        let width = self.weights.shape.hc_width();
+
+        let mut all_tokens = Vec::with_capacity(total_steps);
+        let mut all_ple = Vec::with_capacity(total_steps * hidden);
+        let mut prefill_slots = Vec::with_capacity(choices.len());
+        let mut wanted_outputs = 0u64;
+        let mut row_off = 0usize;
+
+        for ch in &choices {
+            let slot = entries[ch.entry_idx].task.slot;
+            self.switch_slot(slot)?;
+            let QwenTaskStage::Prefill(p) = &entries[ch.entry_idx].task.stage else {
+                return Err("Straydog prefill batch entry left Prefill stage unexpectedly".into());
+            };
+            let slice = &p.tokens[p.fed..p.fed + ch.take];
+            self.prefetch_ple(&p.tokens[..p.fed], slice)?;
+            let ple_emb = self.ple_embeddings(slice)?;
+            all_tokens.extend_from_slice(slice);
+            all_ple.extend_from_slice(&ple_emb);
+            let finishes = p.fed + ch.take == p.tokens.len();
+            if finishes {
+                wanted_outputs += 1;
+            }
+            prefill_slots.push(crate::gpu::PrefillSlot {
+                slot: slot as u32,
+                row_off: row_off as u32,
+                rows: ch.take as u32,
+                position: p.fed as u32,
+                tap_off: ch.tap_off as u32,
+                tap_rows: ch.tap_rows as u32,
+                want_output: u32::from(finishes),
+                reserved: 0,
+            });
+            row_off += ch.take;
+        }
+
+        let all_embeds = self.token_embeddings(&all_tokens)?;
+        let spans = prefill_spans(&self.group.decoder_spans(1), 4);
+        let layers = self.weights.shape.layers;
+
+        self.group
+            .prompt_scan(total_steps >= self.chunked_scan_from, total_steps >= self.hc_fused_from)?;
+        let run_res: Result<Vec<f32>> = (|| {
+            self.group.prefill_embed(0, &all_embeds)?;
+            let mut rows_out = Vec::new();
+            let mut previous: Option<usize> = None;
+            for (index, (first, last)) in spans.into_iter().enumerate() {
+                if let Some(prev) = previous {
+                    self.group.prefill_handoff(prev, first, total_steps as u64)?;
+                }
+                previous = Some(last - 1);
+                if index == 1 {
+                    self.with_operands(Model::ple_operands, |group, operands| {
+                        group.prefill_ple_multi("blk.1.", &prefill_slots, &all_ple, operands)
+                    })?;
+                }
+                let out_rows = if last == layers { wanted_outputs } else { 0 };
+                let out = self
+                    .group
+                    .prefill_layers_multi(first, last, &prefill_slots, None, out_rows)?;
+                if out_rows > 0 {
+                    rows_out = out;
+                }
+            }
+            if dflash2 && choices.iter().any(|c| c.tap_rows > 0) {
+                if self.group.parts() {
+                    self.group.dflash2_gather_prefill_parts_multi(&prefill_slots, total_steps)?;
+                }
+                for (ch, ps) in choices.iter().zip(&prefill_slots) {
+                    if ch.tap_rows > 0 {
+                        let base_pos = u64::from(ps.position) + u64::from(ps.rows) - (ch.tap_rows as u64);
+                        self.group
+                            .dflash2_ingest_prefill_slot(ps.slot as usize, ch.tap_off, base_pos, ch.tap_rows)?;
+                    }
+                }
+            }
+            Ok(rows_out)
+        })();
+        let clear_res = self.group.prompt_scan(false, false);
+        let final_rows = run_res?;
+        clear_res?;
+
+        let elapsed_secs = began.elapsed().as_secs_f64();
+
+        let mut out_idx = 0usize;
+        for ch in &choices {
+            let entry = &mut entries[ch.entry_idx];
+            let slot = entry.task.slot;
+            self.switch_slot(slot)?;
+            let is_cancelled = (entry.cancelled)();
+            let finished_row = if let QwenTaskStage::Prefill(p) = &entry.task.stage {
+                if p.fed + ch.take == p.tokens.len() {
+                    let slice = &final_rows[out_idx * width..(out_idx + 1) * width];
+                    out_idx += 1;
+                    Some(slice)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if is_cancelled {
+                entry.task.stage = QwenTaskStage::Done;
+                continue;
+            }
+            let QwenTaskStage::Prefill(mut prefill) = std::mem::replace(&mut entry.task.stage, QwenTaskStage::Done) else {
+                continue;
+            };
+            let slice_tokens = &prefill.tokens[prefill.fed..prefill.fed + ch.take];
+            self.history.extend_from_slice(slice_tokens);
+            self.draft_note(slice_tokens);
+            prefill.fed += ch.take;
+            prefill.prefill_seconds += elapsed_secs;
+            (entry.on_progress)(prefill.fed.min(prefill.tokens.len()), prefill.tokens.len());
+
+            let reached_ckpts: Vec<&'static str> = prefill
+                .plan
+                .iter()
+                .filter(|(at, _)| *at == prefill.fed)
+                .flat_map(|(_, kinds)| kinds.iter().copied())
+                .collect();
+            if !reached_ckpts.is_empty() {
+                if let Some(row) = finished_row {
+                    self.final_hidden = Some(row.to_vec());
+                }
+                for kind in reached_ckpts {
+                    self.save_checkpoint(kind)?;
+                }
+            }
+
+            if prefill.fed < prefill.tokens.len() {
+                prefill.plan.retain(|(pos, _)| *pos > prefill.fed);
+                entry.task.stage = QwenTaskStage::Prefill(prefill);
+                continue;
+            }
+
+            let row = finished_row.ok_or("Straydog prefill batch missing final hidden row")?;
+            self.final_hidden = Some(row.to_vec());
+            std::mem::swap(&mut self.last_metrics, &mut entry.task.metrics);
+            std::mem::swap(&mut self.mark_at, &mut entry.task.mark_at);
+            let transition_res: Result<()> = (|| {
+                if let Some((root, _)) = prefill.plan.iter().rev().find(|(_, kinds)| kinds.contains(&"root")) {
+                    self.last_metrics.insert("root_checkpoint".into(), json!(root));
+                    self.last_metrics
+                        .insert("root_digest".into(), json!(crate::prefix::tokens_digest(&prefill.tokens[..*root])));
+                }
+                let elapsed = prefill.prefill_seconds.max(1e-9);
+                self.last_metrics.insert("prefill_seconds".into(), json!(prefill.prefill_seconds));
+                self.last_metrics.insert(
+                    "prefill_tokens_per_second".into(),
+                    json!((prefill.tokens.len() - prefill.reused) as f64 / elapsed),
+                );
+                self.set_rope_delta(self.history.len())?;
+                let logits = self.head_logits(row, false)?;
+                self.assist_request();
+                self.mark_at = if entry.task.checkpoint && self.reply_marks {
+                    self.history.len() + MARK_EVERY
+                } else {
+                    usize::MAX
+                };
+                entry.task.stage = if self.speculative > 0 {
+                    QwenTaskStage::Decode(QwenDecodeInner::Speculative {
+                        logits: Some(logits),
+                        hand: None,
+                        ngrams: None,
+                        copy_policy: None,
+                    })
+                } else {
+                    QwenTaskStage::Decode(QwenDecodeInner::Plain(QwenPlainDecodeState {
+                        generated: Generated::new(VOCABULARY),
+                        logits,
+                        next_token: None,
+                        pending_emitted: false,
+                        produced: 0,
+                        pending_assist: None,
+                    }))
+                };
+                Ok(())
+            })();
+            std::mem::swap(&mut self.mark_at, &mut entry.task.mark_at);
+            std::mem::swap(&mut self.last_metrics, &mut entry.task.metrics);
+            transition_res?;
+        }
+
+        Ok(true)
     }
 
     /// Execute one E2 Continuous Slot Batching decode round across up to `VERIFY_ROWS` (= 8)
@@ -3332,6 +3746,29 @@ mod e2_unit_tests {
             select_e2_participants(&ten, 6, QWEN_VERIFY_MAX),
             vec![(6, 2), (7, 2), (8, 2), (9, 2), (0, 2), (1, 2), (2, 2), (3, 2)]
         );
+    }
+
+    #[test]
+    fn plan_prefill_batch_slices_respects_row_and_dflash2_tap_caps() {
+        let short8: Vec<(usize, usize, usize, usize)> = (0..8).map(|i| (i, 0, 150, 150)).collect();
+        let planned = plan_prefill_batch_slices(&short8, 4096, true, 2048);
+        assert_eq!(planned.len(), 8);
+        assert_eq!(planned.iter().map(|c| c.take).sum::<usize>(), 1200);
+        assert_eq!(planned.iter().map(|c| c.tap_rows).sum::<usize>(), 1200);
+        assert_eq!(planned[7].tap_off, 1050);
+
+        let long4: Vec<(usize, usize, usize, usize)> = (0..4).map(|i| (i, 0, 1000, 1000)).collect();
+        let capped = plan_prefill_batch_slices(&long4, 4096, true, 2048);
+        assert!(capped.iter().map(|c| c.tap_rows).sum::<usize>() <= 2048);
+        assert!(capped.len() >= 2);
+
+        let mixed = vec![(0, 0, 100, 100), (1, 0, 3000, 3000), (2, 0, 200, 200)];
+        let m = plan_prefill_batch_slices(&mixed, 1024, true, 2048);
+        assert_eq!(m.len(), 3);
+        assert_eq!(m[0].take, 100);
+        assert_eq!(m[2].take, 200);
+        assert_eq!(m[1].take, 724);
+        assert_eq!(m.iter().map(|c| c.take).sum::<usize>(), 1024);
     }
 
     #[test]

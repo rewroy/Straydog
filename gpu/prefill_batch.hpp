@@ -497,3 +497,251 @@ void qsa_prefill(Device& d, void* const* pointers, const int* kinds, void* kv_st
     phase(d, "qsa_proj_out");
     check(hipGetLastError());
 }
+
+// Phase 4C: 3-stage split multi-slot DeltaNet prefill:
+//   Stage A: shared FP16 input projections (`qkv`, `gate`, `beta`, `alpha`) across `total_steps` rows (1 weight read).
+//   Stage B: per-slot `[row_off .. row_off + slot_rows)` causal conv + recurrence updating each slot's own states.
+//   Stage C: shared FP16 output projection (`post -> branch`) across `total_steps` rows (1 weight read).
+template<class H>
+void gdn_prefill_multi(Device& d, const DecoderLayer& plan, const sd_prefill_slot* slots, size_t num_slots,
+                       size_t total_steps, size_t chunk, const float* mixed, float* branch, float* scratch,
+                       bool halves_ready = false) {
+    constexpr size_t W = H::hidden;
+    void* const* pointers = plan.pointers.data() + 4;
+    const int* kinds = plan.kinds.data() + 4;
+    const Matrix qkv_weights = batch_matrix(pointers, kinds, 0, H::channels, W), gate_weights = batch_matrix(pointers, kinds, 1, H::gate, W);
+    const Matrix beta_weights = batch_matrix(pointers, kinds, 2, H::value, W), alpha_weights = batch_matrix(pointers, kinds, 3, H::value, W);
+    const Matrix output_weights = batch_matrix(pointers, kinds, 4, W, H::gate);
+    float* qkv = scratch;
+    float* gate = qkv + total_steps * H::channels;
+    float* beta = gate + total_steps * H::gate;
+    float* alpha = beta + total_steps * H::value;
+    float* post = alpha + total_steps * H::value;
+    auto* half = reinterpret_cast<__half*>(post + total_steps * H::gate);
+    if (half != gdn_input_halves<H>(scratch, total_steps))
+        throw std::runtime_error("gdn_input_halves mismatch in gdn_prefill_multi");
+    const bool cast = batch_half(d, total_steps);
+    if (cast && !halves_ready) batch_cast(d, mixed, half, total_steps * W);
+    batch_project(d, qkv_weights, total_steps, mixed, half, qkv);
+    batch_project(d, gate_weights, total_steps, mixed, half, gate);
+    batch_project(d, beta_weights, total_steps, mixed, half, beta);
+    batch_project(d, alpha_weights, total_steps, mixed, half, alpha);
+    phase(d, "gdn_proj_in");
+
+    for (size_t s = 0; s < num_slots; ++s) {
+        const DecoderSlotState& st = plan.slot_states[slots[s].slot];
+        void* conv = st.states[0];
+        void* recurrent = st.states[1];
+        const size_t off = size_t(slots[s].row_off);
+        const size_t slot_rows = size_t(slots[s].rows);
+        for (size_t first = 0, count = 0; first < slot_rows; first += count) {
+            count = std::min(chunk, slot_rows - first);
+            const size_t row_base = off + first;
+            float* rows = qkv + row_base * H::channels;
+#if defined(__HIPCC__)
+            if (d.gdn_chunked && count > 1 && GdnChunkLayout<H>(count).total <= d.input_capacity) {
+                if (d.gdn_scan_form < 0) d.gdn_scan_form = gdn_scan_form_named(std::getenv("STRAYDOG_GDN_SCAN")) == 0 ? 0 : 1;
+                const bool use_half_scan = d.gdn_scan_form == 1;
+                gdn_chunk_prep<H><<<dim3(unsigned((count + gdn_chunk_tokens - 1) / gdn_chunk_tokens), unsigned(H::key)), gdn_chunk_prep_threads<H>, 0, d.stream>>>(
+                    rows, static_cast<const float*>(conv), static_cast<const float*>(pointers[5]),
+                    beta + row_base * H::value, alpha + row_base * H::value,
+                    static_cast<const float*>(pointers[6]), static_cast<const float*>(pointers[7]),
+                    count, d.input, use_half_scan);
+                if (use_half_scan)
+                    gdn_chunk_scan<H, true><<<unsigned(H::key * 8), gdn_chunk_scan_threads, 0, d.stream>>>(
+                        static_cast<float*>(recurrent), count, d.input, rows, static_cast<float*>(conv));
+                else
+                    gdn_chunk_scan<H, false><<<unsigned(H::key * 8), gdn_chunk_scan_threads, 0, d.stream>>>(
+                        static_cast<float*>(recurrent), count, d.input, rows, static_cast<float*>(conv));
+                gdn_post_rows<<<unsigned(count * H::value), 128, 0, d.stream>>>(
+                    rows, gate + row_base * H::gate, static_cast<const float*>(pointers[8]),
+                    post + row_base * H::gate);
+                continue;
+            }
+#else
+            if (d.gdn_chunked && count > 1 && GdnChunkLayout<H>(count).total <= d.input_capacity) {
+                gdn_chunk_prep<H><<<dim3(unsigned((count + gdn_chunk_tokens - 1) / gdn_chunk_tokens), unsigned(H::key)), gdn_chunk_prep_threads<H>, 0, d.stream>>>(
+                    rows, static_cast<const float*>(conv), static_cast<const float*>(pointers[5]),
+                    beta + row_base * H::value, alpha + row_base * H::value,
+                    static_cast<const float*>(pointers[6]), static_cast<const float*>(pointers[7]),
+                    count, d.input);
+                gdn_chunk_scan_cuda<H>(d, static_cast<float*>(recurrent), count, d.input, rows, static_cast<float*>(conv));
+                gdn_post<<<unsigned(count * H::value), 128, 0, d.stream>>>(
+                    rows, gate + row_base * H::gate, static_cast<const float*>(pointers[8]),
+                    post + row_base * H::gate);
+                continue;
+            }
+#endif
+            const unsigned columns = unsigned((H::channels + 255) / 256), runs = unsigned((count + gdn_conv_run - 1) / gdn_conv_run);
+            gdn_conv_edges<H><<<columns, 256, 0, d.stream>>>(rows, static_cast<float*>(conv), count, d.input);
+            gdn_conv_runs<H><<<dim3(columns, runs), 256, 0, d.stream>>>(rows, d.input, static_cast<const float*>(pointers[5]), count);
+            gdn_normalize_qk<H><<<unsigned(count * H::key), 128, 0, d.stream>>>(rows, count, d.input);
+            gdn_pack_values<H><<<unsigned((count * H::gate + 255) / 256), 256, 0, d.stream>>>(
+                rows, beta + row_base * H::value, alpha + row_base * H::value,
+                static_cast<const float*>(pointers[6]), static_cast<const float*>(pointers[7]), count, d.input);
+            if (d.rdna4 && count > 1)
+                delta_split_sequence<H><<<delta_split_blocks<H>(), delta_columns * 8, 0, d.stream>>>(
+                    static_cast<float*>(recurrent), count, d.input, rows);
+#if !defined(__HIPCC__)
+            else if (count > 1)
+                delta_register_sequence_ahead<<<unsigned(H::value), 128, 0, d.stream>>>(
+                    static_cast<float*>(recurrent), H::value, count, d.input, rows);
+#endif
+            else
+                delta_register_sequence<<<unsigned(H::value), 128, 0, d.stream>>>(
+                    static_cast<float*>(recurrent), H::value, count, d.input, rows);
+            gdn_post<<<unsigned(count * H::value), 128, 0, d.stream>>>(
+                rows, gate + row_base * H::gate, static_cast<const float*>(pointers[8]),
+                post + row_base * H::gate);
+        }
+    }
+    if (cast) batch_cast(d, post, half, total_steps * H::gate);
+    batch_project(d, output_weights, total_steps, post, half, branch);
+    phase(d, "gdn_proj_out");
+    check(hipGetLastError());
+}
+
+// Phase 4C: 3-stage split multi-slot QSA prefill:
+//   Stage A: shared FP16 input projections (`qgate`, `key`, `value`, `iq`, `ik`) across `total_steps` rows (1 weight read).
+//   Stage B: per-slot `[row_off .. row_off + slot_rows)` normalization, KV/indexer writes & Paged attention.
+//   Stage C: shared `qsa_gate` + FP16 output projection (`o_proj`) across `total_steps` rows (1 weight read).
+template<class H>
+void qsa_prefill_multi(Device& d, const DecoderLayer& plan, const sd_prefill_slot* slots, size_t num_slots,
+                       size_t total_steps, const float* mixed, float* branch, float* scratch, int part = -1,
+                       bool halves_ready = false) {
+    constexpr size_t Q = H::query * 256, K = H::kv * 256, W = H::hidden;
+    void* const* pointers = plan.pointers.data() + 4;
+    const int* kinds = plan.kinds.data() + 4;
+    const size_t rows[6] = {2 * Q, K, K, 512, 128, W}, cols[6] = {W, W, W, W, W, Q};
+    Matrix matrices[6];
+    for (size_t i = 0; i < 6; ++i) matrices[i] = batch_matrix(pointers, kinds, i, rows[i], cols[i]);
+    float* qgate = scratch;
+    float* key = qgate + total_steps * 2 * Q;
+    float* value = key + total_steps * K;
+    float* iq = value + total_steps * K;
+    float* ik = iq + total_steps * 512;
+    float* attended = ik + total_steps * 128;
+    auto* half = reinterpret_cast<__half*>(attended + total_steps * Q);
+    if (half != qsa_input_halves<H>(scratch, total_steps))
+        throw std::runtime_error("qsa_input_halves mismatch in qsa_prefill_multi");
+    float* targets[5] = {qgate, key, value, iq, ik};
+    const bool cast = batch_half(d, total_steps);
+    if (cast && !halves_ready) batch_cast(d, mixed, half, total_steps * W);
+    for (size_t i = 0; i < 5; ++i) batch_project(d, matrices[i], total_steps, mixed, half, targets[i]);
+    phase(d, "qsa_proj_in");
+
+    const size_t context = plan.context;
+    const size_t pool = context / 4 + 1;
+    const Device* peer = d.sums.peer;
+
+    for (size_t s = 0; s < num_slots; ++s) {
+        const DecoderSlotState& st = plan.slot_states[slots[s].slot];
+        void* kv_state = st.states[0];
+        void* index_state = st.states[1];
+        void* scores = st.states[2];
+        const size_t off = size_t(slots[s].row_off);
+        const size_t slot_rows = size_t(slots[s].rows);
+        const size_t base = size_t(slots[s].position);
+        const PagedKvDesc paged = paged_kv_desc_for(d, plan.paged_qsa_layer, st.paged_slot);
+        float* blocks = static_cast<float*>(index_state);
+        float* history_ov = paged_kv_history_for(d, plan.paged_qsa_layer, st.paged_slot, blocks, pool);
+        float* history = history_ov ? history_ov : blocks + pool * 128;
+
+        const bool batched = d.rdna4 && d.half_gemm && d.attention_scores && slot_rows > 1;
+        const bool sharing = H::parts == 2 && part >= 0 && batched && peer && peer->rdna4 && peer->half_gemm && peer->attention_scores &&
+                             context <= 262144 && d.sums.capacity % 8 == 0 && d.sums.capacity == peer->sums.capacity;
+        size_t iv_valid = 0;
+        for (size_t span = 0; span < slot_rows; span += 2048) {
+            const size_t span_rows = std::min<size_t>(2048, slot_rows - span);
+            const size_t groups = (span_rows + qsa_group - 1) / qsa_group;
+            const size_t chunks = (span_rows + 255) / 256;
+            const bool shared = sharing && chunks > 1 && span_rows * qsa_share_blocks * 2 <= d.sums.capacity * 4;
+            const size_t stride = (base + span + span_rows) / 4 + 1;
+            auto* marks = reinterpret_cast<uint32_t*>(d.attention_scores);
+            uint32_t* union_blocks = marks + groups * stride;
+            uint32_t* union_masks = union_blocks + groups * qsa_group_capacity;
+            uint32_t* union_counts = union_masks + groups * qsa_group_capacity;
+            const KvView kv = kv_for_prefill(d, kv_state, context, base + span, span_rows);
+            if (paged.page_table && (kv.staged || kv.mirror))
+                throw std::runtime_error("Paged KV cannot be combined with host KV staging or mirrors");
+            const bool per_token = batched && (kv.staged || !d.host_states.count(kv_state)) && base + span >= qsa_prompt_from;
+            if (batched && groups * (stride + 2 * qsa_group_capacity) + groups > attention_score_bytes / 4)
+                throw std::runtime_error("QSA multi-slot prefill marks exceed the attention scratch");
+            if (batched && !per_token) check(hipMemsetAsync(marks, 0, groups * stride * 4, d.stream));
+            for (size_t first = span; first < span + span_rows; first += 256) {
+                const size_t count = std::min<size_t>(256, span + span_rows - first);
+                const size_t position = base + first;
+                const size_t selected = std::min(position + count, size_t(2052));
+                const bool own = !shared || (first - span) / 256 % 2 == size_t(part);
+                const size_t rbase = off + first;
+                float* chunk_q = qgate + rbase * 2 * Q;
+                float* chunk_iq = iq + rbase * 512;
+                float* chunk_ik = ik + rbase * 128;
+                float* queries = per_token && !own ? attended + rbase * Q : d.input;
+                qsa_normalize<<<unsigned(count * H::query), 256, 0, d.stream>>>(
+                    chunk_q, static_cast<const float*>(pointers[6]), H::query, 256, 512, position, queries);
+                qsa_normalize<<<unsigned(count * H::kv), 256, 0, d.stream>>>(
+                    key + rbase * K, static_cast<const float*>(pointers[7]), H::kv, 256, 256, position, d.input + count * Q);
+                check(hipMemcpyAsync(d.input + count * (Q + K), value + rbase * K, count * K * 4, hipMemcpyDeviceToDevice, d.stream));
+                if (own) qsa_normalize<<<unsigned(count * 4), 128, 0, d.stream>>>(
+                    chunk_iq, static_cast<const float*>(pointers[8]), 4, 128, 128, position, chunk_iq);
+                const size_t completed = (position + count) / 4 - position / 4;
+                if (completed)
+                    qsa_pool<<<unsigned(completed), 128, 0, d.stream>>>(
+                        chunk_ik, history, static_cast<const float*>(pointers[9]), pool, position, blocks, paged);
+                qsa_save_history<<<unsigned((std::min(count, size_t(4)) * 128 + 255) / 256), 256, 0, d.stream>>>(
+                    chunk_ik, position, count, history);
+                if (own) qsa_index_chunk<H>(d, chunk_iq, blocks, pool, position, count, selected,
+                                            static_cast<float*>(scores), d.input, per_token, &iv_valid, paged);
+                write_attention_kv<H><<<unsigned((count * K + 255) / 256), 256, 0, d.stream>>>(
+                    d.kv_row, kv.kv, kv.capacity, position, count, d.input, nullptr, nullptr, kv.mirror, kv.mirror_rows, paged);
+                if (per_token) {
+                    if (own) {
+                        if (shared)
+                            qsa_send_blocks<H><<<unsigned(count), 128, 0, d.stream>>>(
+                                d.input, count, selected, first - span,
+                                reinterpret_cast<uint16_t*>(d.sums.peer_inbox), d.sums.state, d.sums.capacity * 2);
+                        qsa_prompt_chunk<H>(d, kv.kv, kv.capacity, position, count, selected, d.input, attended + rbase * Q, paged);
+                    }
+                } else if (batched) {
+                    cast_half<<<unsigned((count * Q + 255) / 256), 256, 0, d.stream>>>(d.input, half + rbase * Q, count * Q);
+                    if (!shared)
+                        qsa_mark_blocks<H><<<unsigned(count), 256, 0, d.stream>>>(d.input, count, selected, first - span, stride, marks);
+                    else if (own)
+                        qsa_mark_send<H><<<unsigned(count), 128, 0, d.stream>>>(
+                            d.input, count, selected, position, first - span, stride, marks,
+                            reinterpret_cast<uint16_t*>(d.sums.peer_inbox), d.sums.state, d.sums.capacity * 2);
+                } else {
+                    qsa_attention<H>(d, kv.kv, kv.capacity, position, count, selected, d.input, attended + rbase * Q,
+                                     nullptr, kv.mirror, kv.mirror_rows, paged);
+                }
+            }
+            if (shared) {
+                qsa_share_signal(d);
+                const size_t theirs = size_t(1 - part), turns = chunks > theirs ? (chunks - theirs + 1) / 2 : 0;
+                if (per_token)
+                    qsa_prompt_received<H>(d, kv.kv, kv.capacity, base + span, span_rows, theirs, turns, attended + (off + span) * Q,
+                                           reinterpret_cast<const uint16_t*>(d.sums.inbox), d.sums.state, d.sums.capacity * 2, paged);
+                else
+                    qsa_mark_received<<<dim3(256, unsigned(turns)), 128, 0, d.stream>>>(
+                        base + span, theirs, span_rows, stride, marks,
+                        reinterpret_cast<const uint16_t*>(d.sums.inbox), d.sums.state, d.sums.capacity * 2);
+            }
+#if defined(__HIPCC__)
+            if (batched && !per_token) {
+                constexpr unsigned qsa_flash_threads = qsa_flash_wmma_threads<H>;
+                qsa_union_blocks<H><<<unsigned(groups), 256, 0, d.stream>>>(marks, stride, base + span, span_rows, union_blocks, union_masks, union_counts);
+                qsa_flash_wmma<H><<<dim3(unsigned(groups), unsigned(H::kv)), qsa_flash_threads, 0, d.stream>>>(
+                    d.kv_row, kv.kv, kv.capacity, base + span, span_rows, half + (off + span) * Q, union_blocks,
+                    union_masks, union_counts, attended + (off + span) * Q, nullptr, 0, paged);
+            }
+#endif
+            kv_after_prefill(d, kv, kv_state, context, base + span, span_rows);
+        }
+    }
+    qsa_gate<<<unsigned((total_steps * Q + 255) / 256), 256, 0, d.stream>>>(attended, qgate, total_steps * Q);
+    if (cast) batch_cast(d, attended, half, total_steps * Q);
+    batch_project(d, matrices[5], total_steps, attended, half, branch);
+    phase(d, "qsa_proj_out");
+    check(hipGetLastError());
+}

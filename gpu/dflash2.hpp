@@ -154,6 +154,56 @@ void dflash2_tap_prefill(Device& d, size_t layer, const float* hidden, size_t po
     check(hipGetLastError());
 }
 
+// Phase 4C: per-slot DFlash2 tap windows during `prefill_span_multi` / `prefill_span_parts_multi`.
+void dflash2_tap_input_prefill_multi(Device& d, size_t layer, const float* mixed, size_t own_first, size_t own_count,
+                                     const sd_prefill_slot* slots, size_t num_slots) {
+    if (!d.dflash_prefill_tap || !d.dflash_shape || !d.dflash_shape->next_input || !own_count || layer == 0) return;
+    const int tap_slot = dflash2_tap_slot(d, layer - 1);
+    if (tap_slot < 0) return;
+    const DFlash2Shape& sh = *d.dflash_shape;
+    const size_t own_hi = own_first + own_count;
+    for (size_t s = 0; s < num_slots; ++s) {
+        const size_t tap_rows = size_t(slots[s].tap_rows);
+        if (!tap_rows) continue;
+        const size_t tap_src_lo = size_t(slots[s].row_off) + size_t(slots[s].rows) - tap_rows;
+        const size_t tap_src_hi = tap_src_lo + tap_rows;
+        const size_t lo = std::max(own_first, tap_src_lo);
+        const size_t hi = std::min(own_hi, tap_src_hi);
+        if (lo >= hi) continue;
+        const size_t count = hi - lo;
+        const size_t dst_row = size_t(slots[s].tap_off) + (lo - tap_src_lo);
+        dflash2_tap_copy_fp16_kernel<<<dim3(unsigned(sh.hidden / 256), unsigned(count)), 256, 0, d.stream>>>(
+            mixed + lo * sh.hidden, sh.hidden,
+            d.dflash_prefill_tap + dst_row * sh.feat() + size_t(tap_slot) * sh.hidden, sh.feat());
+    }
+    check(hipGetLastError());
+}
+
+void dflash2_tap_prefill_multi(Device& d, size_t layer, const float* hidden, size_t own_first, size_t own_count,
+                               const sd_prefill_slot* slots, size_t num_slots) {
+    if (!d.dflash_prefill_tap || !d.dflash_shape || d.dflash_shape->next_input || !own_count) return;
+    const int tap_slot = dflash2_tap_slot(d, layer);
+    if (tap_slot < 0) return;
+    const DFlash2Shape& sh = *d.dflash_shape;
+    const size_t own_hi = own_first + own_count;
+    for (size_t s = 0; s < num_slots; ++s) {
+        const size_t tap_rows = size_t(slots[s].tap_rows);
+        if (!tap_rows) continue;
+        const size_t tap_src_lo = size_t(slots[s].row_off) + size_t(slots[s].rows) - tap_rows;
+        const size_t tap_src_hi = tap_src_lo + tap_rows;
+        const size_t lo = std::max(own_first, tap_src_lo);
+        const size_t hi = std::min(own_hi, tap_src_hi);
+        if (lo >= hi) continue;
+        const size_t count = hi - lo;
+        const size_t dst_row = size_t(slots[s].tap_off) + (lo - tap_src_lo);
+        dflash2_tap_mean_fp16_kernel<<<dim3(unsigned(sh.hidden / 256), unsigned(count)), 256, 0, d.stream>>>(
+            hidden + lo * 4 * sh.hidden,
+            d.dflash_prefill_tap + dst_row * sh.feat() + size_t(tap_slot) * sh.hidden,
+            sh.feat(), sh.hidden);
+    }
+    check(hipGetLastError());
+}
+
 // ---- Core DFlash2 compute kernels ----
 
 __global__ void __launch_bounds__(256) dflash2_fp16_to_f32_kernel(const __half* src, float* dst, size_t count) { SD_KERNEL_ACQUIRE;
@@ -1889,7 +1939,7 @@ void dflash2_ingest(Device& d, int source_kind, const void* host_tap, size_t bas
     if (!rows) return;
     if (source_kind == 0 && (!d.dflash_tap || verify_row_off + rows > qwen_verify_max))
         throw std::runtime_error("invalid DFlash2 verify tap ingest");
-    if (source_kind == 1 && (!d.dflash_prefill_tap || rows > d.dflash_prefill_cap))
+    if (source_kind == 1 && (!d.dflash_prefill_tap || verify_row_off + rows > d.dflash_prefill_cap))
         throw std::runtime_error("invalid DFlash2 prefill tap ingest");
     if (source_kind == 2 && (!host_tap || rows > dflash2_window))
         throw std::runtime_error("invalid DFlash2 host tap ingest");
@@ -1916,7 +1966,7 @@ void dflash2_ingest(Device& d, int source_kind, const void* host_tap, size_t bas
         } else if (source_kind == 1) {
             const size_t n = rows * feat;
             dflash2_fp16_to_f32_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 4096)), 256, 0, d.stream>>>(
-                d.dflash_prefill_tap, tap_f32, n);
+                d.dflash_prefill_tap + verify_row_off * feat, tap_f32, n);
             tap_ptr = tap_f32;
         } else {
             upload(d, tap_f32, host_tap, rows * feat * sizeof(float));
@@ -1951,7 +2001,7 @@ void dflash2_ingest(Device& d, int source_kind, const void* host_tap, size_t bas
             const float* in_f32 = tap_f32;
             const __half* in_half = tap_half;
             if (source_kind == 1) {
-                const __half* src = d.dflash_prefill_tap + done * feat;
+                const __half* src = d.dflash_prefill_tap + (verify_row_off + done) * feat;
                 if (use_half) {
                     in_half = src;
                 } else {
@@ -2740,6 +2790,45 @@ int sd_dflash2_ingest_verify_slot(void* handle, uint64_t slot, uint64_t row_off,
             }
         } guard{d, s, size_t(slot), prev_slot};
         sdgpu::dflash2_ingest(d, 0, nullptr, size_t(base_pos), size_t(rows), size_t(row_off));
+        return 0;
+    } catch (const std::exception& e) { sdgpu::last_error = e.what(); return -1; }
+}
+
+int sd_dflash2_ingest_prefill_slot(void* handle, uint64_t slot, uint64_t tap_off, uint64_t base_pos, uint64_t rows) {
+    try {
+        sdgpu::Device& d = sdgpu::device(handle);
+        if (!d.dflash2) throw std::runtime_error("DFlash2 is not initialized on this device");
+        if (!rows) return 0;
+        if (slot >= d.dflash2_slots.size()) throw std::runtime_error("invalid DFlash2 VRAM slot");
+        sdgpu::DFlash2State& s = *d.dflash2;
+        if (d.active_vram_slot < d.dflash2_slots.size()) {
+            d.dflash2_slots[d.active_vram_slot].ring_begin = s.ring_begin;
+            d.dflash2_slots[d.active_vram_slot].ring_end = s.ring_end;
+        }
+        auto& target = d.dflash2_slots[size_t(slot)];
+        const size_t prev_slot = d.active_vram_slot;
+        s.k_ring = target.k_ring;
+        s.v_ring = target.v_ring;
+        s.ring_begin = target.ring_begin;
+        s.ring_end = target.ring_end;
+        struct RestoreGuard {
+            sdgpu::Device& dev;
+            sdgpu::DFlash2State& st;
+            size_t slot_idx;
+            size_t prev_idx;
+            ~RestoreGuard() {
+                dev.dflash2_slots[slot_idx].ring_begin = st.ring_begin;
+                dev.dflash2_slots[slot_idx].ring_end = st.ring_end;
+                if (prev_idx < dev.dflash2_slots.size()) {
+                    const auto& p = dev.dflash2_slots[prev_idx];
+                    st.k_ring = p.k_ring;
+                    st.v_ring = p.v_ring;
+                    st.ring_begin = p.ring_begin;
+                    st.ring_end = p.ring_end;
+                }
+            }
+        } guard{d, s, size_t(slot), prev_slot};
+        sdgpu::dflash2_ingest(d, 1, nullptr, size_t(base_pos), size_t(rows), size_t(tap_off));
         return 0;
     } catch (const std::exception& e) { sdgpu::last_error = e.what(); return -1; }
 }

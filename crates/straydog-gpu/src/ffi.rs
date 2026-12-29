@@ -2675,6 +2675,63 @@ unsafe extern "C" {
         rows: u64,
     ) -> ::std::os::raw::c_int;
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_prefill_slot {
+    pub slot: u32,
+    pub row_off: u32,
+    pub rows: u32,
+    pub position: u32,
+    pub tap_off: u32,
+    pub tap_rows: u32,
+    pub want_output: u32,
+    pub reserved: u32,
+}
+unsafe extern "C" {
+    pub fn sd_prefill_span_multi(
+        handle: *mut ::std::os::raw::c_void,
+        begin: u64,
+        end: u64,
+        slots: *const sd_prefill_slot,
+        num_slots: u64,
+        input: *const f32,
+        output: *mut f32,
+        output_rows: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_prefill_parts_multi(
+        first: *mut ::std::os::raw::c_void,
+        second: *mut ::std::os::raw::c_void,
+        begin: u64,
+        end: u64,
+        slots: *const sd_prefill_slot,
+        num_slots: u64,
+        input: *const f32,
+        output: *mut f32,
+        output_rows: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_prefill_ple_multi(
+        handle: *mut ::std::os::raw::c_void,
+        pointers: *const *mut ::std::os::raw::c_void,
+        kinds: *const ::std::os::raw::c_int,
+        slots: *const sd_prefill_slot,
+        num_slots: u64,
+        embeddings: *const f32,
+        layer: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_ingest_prefill_slot(
+        handle: *mut ::std::os::raw::c_void,
+        slot: u64,
+        tap_off: u64,
+        base_pos: u64,
+        rows: u64,
+    ) -> ::std::os::raw::c_int;
+}
 unsafe extern "C" {
     pub fn sd_draft_step(
         handle: *mut ::std::os::raw::c_void,

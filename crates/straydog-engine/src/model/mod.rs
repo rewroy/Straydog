@@ -3687,7 +3687,7 @@ pub mod ranking_qwen38;
 
 #[doc(hidden)]
 pub use generate::fail_next_e2_ple_for_test;
-pub use generate::{QwenBatchEntry, QwenBatchResult, QwenBatchTaskOutcome, QwenTask};
+pub use generate::{QwenBatchEntry, QwenBatchResult, QwenBatchTaskOutcome, QwenPrefillBatchEntry, QwenTask};
 
 #[cfg(all(test, feature = "prefill-observer", any(feature = "hip", feature = "cuda")))]
 #[path = "../layer_prefill_diagnostics.rs"]

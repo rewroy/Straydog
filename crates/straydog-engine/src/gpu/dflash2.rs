@@ -253,6 +253,22 @@ impl Backend {
         Ok(())
     }
 
+    /// Ingest `rows` prefill target features from `dflash_prefill_tap + tap_off * feat` into
+    /// VRAM slot `slot`'s DFlash2 sliding KV ring at `[base_pos, base_pos + rows)`.
+    pub fn dflash2_ingest_prefill_slot(&self, slot: usize, tap_off: usize, base_pos: u64, rows: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if tap_off + rows > SLIDING_WINDOW {
+            return Err("invalid Straydog DFlash2 prefill slot ingest rows".into());
+        }
+        // SAFETY: live device handle; slot and tap range validated by native code.
+        check(unsafe {
+            ffi::sd_dflash2_ingest_prefill_slot(self.handle, slot as u64, tap_off as u64, base_pos, rows as u64)
+        })?;
+        Ok(())
+    }
+
     /// Ingest `rows` (`1..=2048`) prefill target features directly from this GPU's FP16 prefill
     /// tap into the DFlash2 sliding KV ring at `[base_pos, base_pos + rows)`.
     pub fn dflash2_ingest_prefill(&self, base_pos: u64, rows: usize) -> Result<()> {

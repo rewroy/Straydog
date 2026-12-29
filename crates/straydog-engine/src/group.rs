@@ -1135,6 +1135,34 @@ impl Group {
         self.backends[owner].prefill_layers(begin, end, values, position, steps, output_rows)
     }
 
+    /// Multi-request batched prefill span across 2..=8 VRAM-resident slots (Phase 4C).
+    pub fn prefill_layers_multi(
+        &mut self,
+        begin: usize,
+        end: usize,
+        slots: &[crate::gpu::PrefillSlot],
+        values: Option<&[f32]>,
+        output_rows: u64,
+    ) -> Result<Vec<f32>> {
+        let total_steps: u64 = slots.iter().map(|s| u64::from(s.rows)).sum();
+        if self.in_parts(begin, end) {
+            if !(2..=crate::gpu::PREFILL_ROWS_MAX).contains(&total_steps) {
+                return Err("invalid Straydog multi-slot prefill span of parts".into());
+            }
+            return crate::gpu::prefill_parts_multi(
+                &self.backends[0],
+                &self.backends[1],
+                begin,
+                end,
+                slots,
+                values,
+                output_rows,
+            );
+        }
+        let owner = self.owner_of_span(begin, end)?;
+        self.backends[owner].prefill_layers_multi(begin, end, slots, values, output_rows)
+    }
+
     /// [`Group::prefill_layers`] with every row written into `output` (`steps` rows of the model's width) rather than a new vector
     /// ([`Backend::prefill_layers_into`]); a span of parts goes through [`Group::prefill_layers`] and is copied.
     pub fn prefill_layers_into(&mut self, begin: usize, end: usize, values: Option<&[f32]>, position: u64, steps: u64,
@@ -1310,6 +1338,19 @@ impl Group {
     pub fn prefill_ple(&mut self, prefix: &str, embeddings: &[f32], operands: &[Operand]) -> Result<()> {
         for index in self.ple_devices(prefix) {
             self.backends[index].prefill_ple(prefix, embeddings, operands, 1)?;
+        }
+        Ok(())
+    }
+
+    pub fn prefill_ple_multi(
+        &mut self,
+        prefix: &str,
+        slots: &[crate::gpu::PrefillSlot],
+        embeddings: &[f32],
+        operands: &[Operand],
+    ) -> Result<()> {
+        for index in self.ple_devices(prefix) {
+            self.backends[index].prefill_ple_multi(prefix, slots, embeddings, operands, 1)?;
         }
         Ok(())
     }
@@ -2059,6 +2100,66 @@ impl Group {
             }
         }
         Ok(())
+    }
+
+    /// Multi-slot counterpart of [`Self::dflash2_gather_prefill_parts`] for `prefill_span_parts_multi`.
+    pub fn dflash2_gather_prefill_parts_multi(
+        &self,
+        slots: &[crate::gpu::PrefillSlot],
+        total_steps: usize,
+    ) -> Result<()> {
+        if !self.parts || self.backends.len() != 2 || total_steps == 0 {
+            return Ok(());
+        }
+        let own0_count = total_steps.div_ceil(2);
+        for s in slots {
+            let tap_rows = s.tap_rows as usize;
+            if tap_rows == 0 {
+                continue;
+            }
+            let tap_src_lo = (s.row_off + s.rows) as usize - tap_rows;
+            let tap_src_hi = tap_src_lo + tap_rows;
+            // Device 0 rows [0, own0_count) -> Device 1
+            let lo0 = tap_src_lo.max(0);
+            let hi0 = tap_src_hi.min(own0_count);
+            if lo0 < hi0 {
+                let dst = s.tap_off as usize + (lo0 - tap_src_lo);
+                crate::gpu::dflash2_copy_tap(&self.backends[1], &self.backends[0], true, dst, dst, hi0 - lo0, 0x1f)?;
+            }
+            // Device 1 rows [own0_count, total_steps) -> Device 0 (when DFlash2 is TP=2)
+            if self.dflash2_parts() {
+                let lo1 = tap_src_lo.max(own0_count);
+                let hi1 = tap_src_hi.min(total_steps);
+                if lo1 < hi1 {
+                    let dst = s.tap_off as usize + (lo1 - tap_src_lo);
+                    crate::gpu::dflash2_copy_tap(&self.backends[0], &self.backends[1], true, dst, dst, hi1 - lo1, 0x1f)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ingest `rows` prefill target features from `dflash_prefill_tap + tap_off * feat` into `slot`'s DFlash2 ring.
+    pub fn dflash2_ingest_prefill_slot(&self, slot: usize, tap_off: usize, base_pos: u64, rows: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if self.dflash2_parts() {
+            for backend in &self.backends {
+                backend.dflash2_ingest_prefill_slot(slot, tap_off, base_pos, rows)?;
+            }
+            return Ok(());
+        }
+        let last = self.backends.len() - 1;
+        if !self.parts && self.backends.len() > 1 {
+            for index in 0..last {
+                let mask = self.dflash2_slot_mask(index);
+                if mask != 0 {
+                    crate::gpu::dflash2_copy_tap(&self.backends[last], &self.backends[index], true, tap_off, tap_off, rows, mask)?;
+                }
+            }
+        }
+        self.backends[last].dflash2_ingest_prefill_slot(slot, tap_off, base_pos, rows)
     }
 
     /// Ingest `rows` (`1..=2048`) prefill target features into DFlash2's sliding KV ring.

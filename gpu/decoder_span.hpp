@@ -677,4 +677,133 @@ void prefill_span(Device& d,size_t begin,size_t end,size_t position,size_t steps
     });
 }
 
+void dflash2_tap_input_prefill_multi(Device& d, size_t layer, const float* mixed, size_t own_first, size_t own_count,
+                                     const sd_prefill_slot* slots, size_t num_slots);
+void dflash2_tap_prefill_multi(Device& d, size_t layer, const float* hidden, size_t own_first, size_t own_count,
+                               const sd_prefill_slot* slots, size_t num_slots);
+template<class M>
+void dflash2_tap_input_prefill_multi(Device& d, size_t layer, const float* mixed, size_t own_first, size_t own_count,
+                                     const sd_prefill_slot* slots, size_t num_slots) {
+    if constexpr (std::is_same_v<M, Qwen38> || std::is_same_v<M, Qwen4>)
+        dflash2_tap_input_prefill_multi(d, layer, mixed, own_first, own_count, slots, num_slots);
+}
+template<class M>
+void dflash2_tap_prefill_multi(Device& d, size_t layer, const float* hidden, size_t own_first, size_t own_count,
+                               const sd_prefill_slot* slots, size_t num_slots) {
+    if constexpr (std::is_same_v<M, Qwen38> || std::is_same_v<M, Qwen4>)
+        dflash2_tap_prefill_multi(d, layer, hidden, own_first, own_count, slots, num_slots);
+}
+
+// Phase 4C: Single-GPU multi-request batched prefill span across 2..=8 VRAM-resident slots.
+template<class M>
+void prefill_span_multi(Device& d, size_t begin, size_t end, const sd_prefill_slot* slots, size_t num_slots,
+                        const float* input, float* output, size_t output_rows) {
+    constexpr size_t H = M::hidden, S = 4 * M::hidden;
+    if (begin >= end || end > M::layers || !slots || num_slots < 2 || num_slots > 8 || end - begin > 4 ||
+        (output_rows && !output))
+        throw std::runtime_error("invalid multi-slot prefill span");
+    size_t total_steps = 0, wanted_count = 0;
+    for (size_t s = 0; s < num_slots; ++s) {
+        if (!slots[s].rows || slots[s].row_off != total_steps || slots[s].tap_rows > slots[s].rows)
+            throw std::runtime_error("invalid multi-slot prefill slot layout");
+        if (slots[s].tap_rows && (!d.dflash_prefill_tap || size_t(slots[s].tap_off) + size_t(slots[s].tap_rows) > d.dflash_prefill_cap))
+            throw std::runtime_error("multi-slot prefill DFlash2 tap exceeds allocated capacity");
+        if (slots[s].want_output) ++wanted_count;
+        total_steps += slots[s].rows;
+    }
+    if (!total_steps || total_steps > 4096 || (output_rows && output_rows != wanted_count))
+        throw std::runtime_error("invalid multi-slot prefill total steps or output rows");
+    float* workspace = nullptr;
+    for (size_t layer = begin; layer < end; ++layer) {
+        auto found = d.decoder.find(layer);
+        if (found == d.decoder.end() || total_steps > found->second.capacity ||
+            (workspace && workspace != found->second.workspace) ||
+            d.resident.find(found->second.moe)->second->hybrid)
+            throw std::runtime_error("multi-slot prefill span has no compatible resident layer");
+        const DecoderLayer& plan = found->second;
+        workspace = plan.workspace;
+        for (size_t s = 0; s < num_slots; ++s) {
+            if (slots[s].slot >= plan.slot_states.size() ||
+                size_t(slots[s].position) + size_t(slots[s].rows) > plan.context)
+                throw std::runtime_error("multi-slot prefill slot out of range");
+        }
+    }
+    if (span_has_parts(d, begin, end))
+        throw std::runtime_error("multi-slot prefill does not support helper-thread expert parallelism");
+    float* hidden = workspace;
+    float* mixed = hidden + total_steps * S;
+    float* branch = mixed + total_steps * (H + 4);
+#if defined(__HIPCC__)
+    const bool fused = false;
+#else
+    const bool fused = batch_half(d, total_steps);
+#endif
+    bool normalized_ahead = false;
+    if (input) upload(d, hidden, input, total_steps * S * 4);
+    for (size_t layer = begin; layer < end; ++layer) {
+        const DecoderLayer& plan = d.decoder.find(layer)->second;
+        void* const* pointers = plan.pointers.data();
+        const int* kinds = plan.kinds.data();
+        const auto& experts = *d.resident.find(plan.moe)->second;
+        float* scratch = experts.workspace;
+        const auto held = d.allocations.find(experts.workspace);
+        const size_t workspace_floats = held != d.allocations.end() ? held->second / 4 : experts.capacity * 49302 + 65536;
+        if (total_steps * std::max({hc_batch_floats, gdn_batch_floats, qsa_batch_floats}) > workspace_floats)
+            throw std::runtime_error("multi-slot prefill batch exceeds resident expert workspace");
+        const bool linear = decoder_linear<M>(layer);
+        hc_prefill<M>(d, pointers, kinds, total_steps, hidden, mixed, scratch, normalized_ahead);
+        dflash2_tap_input_prefill_multi<M>(d, layer, mixed, 0, total_steps, slots, num_slots);
+        normalized_ahead = false;
+        if (linear) {
+            const size_t chunk = d.input_capacity >= 16 * 1024 * 1024 ? 512 : 128;
+            gdn_prefill_multi<QwenLayer<M>>(d, plan, slots, num_slots, total_steps, chunk, mixed, branch, scratch);
+        } else {
+            qsa_prefill_multi<QwenLayer<M>>(d, plan, slots, num_slots, total_steps, mixed, branch, scratch, -1, false);
+        }
+        if (fused)
+            hc_residual_normalize_half<M><<<unsigned(total_steps * 4), 256, 0, d.stream>>>(
+                hidden, mixed, branch, total_steps, static_cast<const float*>(pointers[4 + (linear ? 9 : 10)]),
+                hc_scratch_half<M>(scratch, total_steps), scratch);
+        else
+            decoder_batch_residual<M><<<unsigned((total_steps * S + 255) / 256), 256, 0, d.stream>>>(
+                hidden, mixed, branch, total_steps);
+        hc_prefill<M>(d, pointers + 4 + (linear ? 9 : 10), kinds + 4 + (linear ? 9 : 10),
+                      total_steps, hidden, mixed, scratch, fused);
+        resident_moe<M>(d, plan.moe, total_steps, mixed, branch, true);
+        if (fused && layer + 1 < end) {
+            const auto& next = d.decoder.find(layer + 1)->second;
+            hc_residual_normalize_half<M><<<unsigned(total_steps * 4), 256, 0, d.stream>>>(
+                hidden, mixed, branch, total_steps, static_cast<const float*>(next.pointers[0]),
+                hc_scratch_half<M>(d.resident.find(next.moe)->second->workspace, total_steps),
+                d.resident.find(next.moe)->second->workspace);
+            normalized_ahead = true;
+        } else {
+            decoder_batch_residual<M><<<unsigned((total_steps * S + 255) / 256), 256, 0, d.stream>>>(
+                hidden, mixed, branch, total_steps);
+        }
+        dflash2_tap_prefill_multi<M>(d, layer, hidden, 0, total_steps, slots, num_slots);
+    }
+    check(hipMemsetAsync(d.flags, 0, 4, d.stream));
+    decoder_nonfinite<<<256, 256, 0, d.stream>>>(hidden, total_steps * S, d.flags);
+    check(hipGetLastError());
+    unsigned flag = 0;
+    download(d, &flag, d.flags, 4);
+    if (output_rows) {
+        size_t out_i = 0;
+        for (size_t s = 0; s < num_slots; ++s) {
+            if (!slots[s].want_output) continue;
+            const size_t last_row = size_t(slots[s].row_off) + size_t(slots[s].rows) - 1;
+            download(d, output + out_i * S, hidden + last_row * S, S * 4);
+            ++out_i;
+        }
+    }
+    if (flag) throw std::runtime_error("Straydog GPU produced non-finite decoder state");
+}
+void prefill_span_multi(Device& d, size_t begin, size_t end, const sd_prefill_slot* slots, size_t num_slots,
+                        const float* input, float* output, size_t output_rows) {
+    with_qwen_model(d.qwen_model, [&](auto m) {
+        prefill_span_multi<decltype(m)>(d, begin, end, slots, num_slots, input, output, output_rows);
+    });
+}
+
 #undef SD_PREFILL_OBSERVE

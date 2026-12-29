@@ -58,6 +58,7 @@ use host_rows::*;
 
 pub use ledger::{Held, Parts};
 pub use straydog_gpu::ffi::sd_batch_slot as BatchSlot;
+pub use straydog_gpu::ffi::sd_prefill_slot as PrefillSlot;
 
 /// Per-VRAM-slot device state buffers owned by [`Backend`] when `vram_slots >= 2` (Design §3.1).
 /// Slot 1+ buffers are NOT inserted into `Backend.states` under `@delta:`/`@conv:`/`@ple:` keys
@@ -473,6 +474,39 @@ pub fn prefill_parts(first: &Backend, second: &Backend, begin: usize, end: usize
     check(unsafe {
         ffi::sd_prefill_parts(first.handle, second.handle, begin as u64, end as u64, position, steps,
                               input.map_or(std::ptr::null(), <[f32]>::as_ptr), target, output_rows)
+    })?;
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_parts_multi(
+    first: &Backend,
+    second: &Backend,
+    begin: usize,
+    end: usize,
+    slots: &[PrefillSlot],
+    input: Option<&[f32]>,
+    output_rows: u64,
+) -> Result<Vec<f32>> {
+    let total_steps: u64 = slots.iter().map(|s| u64::from(s.rows)).sum();
+    if input.is_some_and(|rows| rows.len() as u64 != total_steps * first.width() as u64) {
+        return Err("invalid Straydog multi-slot prefill span of parts".into());
+    }
+    let mut output = vec![0f32; output_rows as usize * first.width()];
+    let target = if output_rows > 0 { output.as_mut_ptr() } else { std::ptr::null_mut() };
+    // SAFETY: validated device handles, slots array, and output capacity.
+    check(unsafe {
+        ffi::sd_prefill_parts_multi(
+            first.handle,
+            second.handle,
+            begin as u64,
+            end as u64,
+            slots.as_ptr(),
+            slots.len() as u64,
+            input.map_or(std::ptr::null(), <[f32]>::as_ptr),
+            target,
+            output_rows,
+        )
     })?;
     Ok(output)
 }
