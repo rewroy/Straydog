@@ -142,8 +142,20 @@ pub fn fetch_extras(root: &Path, id: bundle::Id, offline: bool, data_dir: Option
     if id.is_on_demand() {
         let entries = assets::entries(id)?;
         let agent = http::agent(assets::TIMEOUT);
-        // The trees authenticate the files present: they are not hashed twice.
-        assets::fetch_with(&agent, root, &entries, offline, false, progress).map_err(|error| error.to_string())?;
+        // When online, if any shard lacks a valid matching verity tree (e.g. after a same-size
+        // model update), authenticate existing files so outdated shards are replaced cleanly;
+        // when all existing verity trees already match their pins, skip redundant hashing.
+        let authenticate_existing = !offline && bundle::verity_files_in(root, id)
+            .map(|pins| pins.iter().any(|(path, asset, digest)| {
+                path.is_file() && !matches!(
+                    straydog_engine::verity::parse_digest(digest),
+                    Ok(expected) if straydog_engine::verity::Verifier::open(
+                        &bundle::tree_path(&data_dir, asset), asset.bytes, &expected, straydog_engine::verity::BLOCK
+                    ).is_ok()
+                )
+            }))
+            .unwrap_or(false);
+        assets::fetch_with(&agent, root, &entries, offline, authenticate_existing, progress).map_err(|error| error.to_string())?;
         build_vision(root, id, offline || !extras.vision, progress).map_err(|error| error.to_string())?;
         for kind in bundle::SidecarKind::ALL {
             fetch_sidecar(root, id, kind, offline || !extras.includes(kind), progress).map_err(|error| error.to_string())?;
@@ -246,7 +258,13 @@ fn writable(directory: &Path) -> io::Result<()> {
 fn build_trees(root: &Path, id: bundle::Id, data_dir: &Path, missing_only: bool, progress: Progress) -> io::Result<Vec<String>> {
     let mut pins = bundle::verity_files_in(root, id).map_err(invalid)?;
     if missing_only {
-        pins.retain(|(_, asset, _)| !bundle::tree_path(data_dir, asset).is_file());
+        pins.retain(|(_, asset, digest)| {
+            let tree = bundle::tree_path(data_dir, asset);
+            !matches!(
+                straydog_engine::verity::parse_digest(digest),
+                Ok(expected) if straydog_engine::verity::Verifier::open(&tree, asset.bytes, &expected, straydog_engine::verity::BLOCK).is_ok()
+            )
+        });
     }
     let mut names = Vec::new();
     if pins.is_empty() {
@@ -255,7 +273,7 @@ fn build_trees(root: &Path, id: bundle::Id, data_dir: &Path, missing_only: bool,
     writable(&data_dir.join("verity"))?;
     for (path, asset, digest) in &pins {
         if fs::metadata(path).map_err(at(path))?.len() != asset.bytes {
-            return Err(invalid(format!("size mismatch: {}", asset.name)));
+            return Err(invalid(format!("size mismatch: {} (run `straydog fetch` or `straydog setup` to update the model)", asset.name)));
         }
         let file = fs::File::open(path).map_err(at(path))?;
         let tree = bundle::tree_path(data_dir, asset);
@@ -591,6 +609,13 @@ mod mark_tests {
         assert!(marked_as_checked(&File::open(&path).unwrap(), &tree), "then unhashed, as before");
         forget_stamp(&tree);
         assert!(!marked_as_checked(&File::open(&path).unwrap(), &tree), "no mark, no unhashed read");
+        // A stale verity tree (built from different bytes or size) is rejected by Verifier::open,
+        // which causes build_trees(..., missing_only: true) to rebuild it.
+        let stale_path = dir.join("stale.gguf");
+        std::fs::write(&stale_path, vec![0xABu8; 8192]).unwrap();
+        let stale_digest = build(&File::open(&stale_path).unwrap(), &tree, &|_| {}).unwrap();
+        assert_ne!(stale_digest, digest);
+        assert!(straydog_engine::verity::Verifier::open(&tree, size as u64, &digest, straydog_engine::verity::BLOCK).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

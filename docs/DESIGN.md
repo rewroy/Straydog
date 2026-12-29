@@ -2056,9 +2056,10 @@ Qwen4-35B-A3B is the same `qwen4exp` architecture at other sizes (`shape.rs`), s
 beside Qwen3.8's: 40 layers, a hidden width of 2048, 16 attention heads and 32 DeltaNet value heads, 256 experts of width 512 with
 8 routes, a HyperConnection rank of 256 and PLE rows of 128. It declares 1,048,576 tokens and is served at most 262,144, what the
 GPU library addresses; its state takes 23,936 bytes a token.
-- **Bundle.** Unsloth's UD-Q4_K_XL: two shards and the official tokenizer, template and config files. Its MTP layer is in its
-  own first GGUF (the updated one; a model fetched before the update is read against its own shard's pins), and its vision
-  encoder is pinned as Qwen3.8's is (§8.1). Its template renders the reasoning levels it takes. Setup offers it after Qwen3.8 (§9).
+- **Bundles.** Unsloth Dynamic 3.5 `UD-Q4_K_XL` (36.6 GB) and `UD-IQ2_XS` (24.5 GB, low-VRAM): each has two shards (sharing the
+  identical 11.52 GB `IQ4_NL` Engram second shard) and the official tokenizer, template and config files. The MTP layer is in the
+  first GGUF, and the vision encoder is pinned as Qwen3.8's is (§8.1). Other quantizations run unpinned (`LOCAL`). Its template
+  renders the reasoning levels it takes. Setup offers it after Qwen3.8 (§9).
 - **Drafts.** Its own MTP layer drafts unless `--model-draft` names a DFlash2 drafter, which then drafts from the next layer's
   attention input (that layer's HyperConnection mix of the normed streams), as it was trained. Greedy chains are cut at 0.35 (its
   passes are about 8.5 ms on two R9700), drawn drafts at 0.3.

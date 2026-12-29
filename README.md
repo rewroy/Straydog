@@ -136,7 +136,8 @@ recommended ahead of ISTA-DASLab bundles by `straydog setup`.
 | | ISTA-DASLab | `IQ3_XXS` | 75.8 GB | |
 | | ISTA-DASLab | `IQ2_XS` | 68.0 GB | |
 | | ISTA-DASLab | `Q2_0` | 66.4 GB | fastest |
-| Qwen4-35B-A3B | Unsloth | `UD-Q4_K_XL` | 36.2 GB | Apache-2.0; MTP layer in the model's GGUF (+0.9 GB vision projector) |
+| Qwen4-35B-A3B | Unsloth | `UD-Q4_K_XL` | 36.6 GB | Dynamic 3.5; Apache-2.0; MTP layer in the model's GGUF (+0.9 GB vision projector) |
+| | Unsloth | `UD-IQ2_XS` | 24.5 GB | Dynamic 3.5; low-VRAM (~4.2 GiB incl. margin, full VRAM on 16 GB Linux); shares Engram shard |
 | Muse-Glimmer-1.5-30B | Unsloth | `UD-Q4_K_XL` | 15.7 GB | Apache-2.0; DFlash2 (11 drafts default) + Vision + LoRA |
 | | Unsloth | `Q8_0` | 29.6 GB | Apache-2.0; DFlash2 (`Q8_0`) + Vision + LoRA |
 | NemoChonk-Nano-95B-A7B-Preview | Unsloth | `UD-Q4_K_XL` | 53.4 GB | 2 shards; reasoning (`[THINK]`) + tool calls + MTP (`Q8_0`) + Vision (`mmproj-F16.gguf`); up to 1M ctx |

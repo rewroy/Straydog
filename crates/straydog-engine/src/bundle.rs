@@ -62,7 +62,7 @@ pub const ISTA: &str = "ISTA-DASLab";
 pub const UNSLOTH: &str = "Unsloth";
 
 /// Every pinned bundle: Qwen3.8's, DeepSeek-V4.1's, Qwen4's, Inkling-2-Mini's, Muse-Glimmer-1.5-30B's, and NemoChonk's.
-pub const BUNDLES: [Id; 20] = [
+pub const BUNDLES: [Id; 21] = [
     Id { model: MODEL, provider: ISTA, quant: "Q2_0" },
     Id { model: MODEL, provider: ISTA, quant: "IQ2_XS" },
     Id { model: MODEL, provider: ISTA, quant: "IQ3_XXS" },
@@ -78,6 +78,7 @@ pub const BUNDLES: [Id; 20] = [
     Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XXS" },
     Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ1_M" },
     Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
+    Id { model: QWEN4, provider: UNSLOTH, quant: "UD-IQ2_XS" },
     Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
     Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q8_K_XL" },
     Id { model: MUSE_GLIMMER, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
@@ -694,10 +695,10 @@ pub fn table_source(table: &Table) -> Result<Source, String> {
                 path: text(&item["source_path"])? })
 }
 
-/// An earlier version of a shard that a bundle still opens: its provider re-published the shard under the same name (Qwen4-35B-A3B's
-/// first shard, its MTP layer updated on 2026-12-07), and a model fetched before keeps its file until a fetch brings the current one. The
-/// versions are told apart by one block of [`PROBE_BYTES`] at `probe_offset`, where they differ; the file is then checked against the
-/// version told, block by block, as ever.
+/// An earlier version of a shard that a bundle still opens when a provider re-publishes a
+/// same-size shard under the same name: a model fetched before keeps its file until a fetch brings
+/// the current one. The versions are told apart by one block of [`PROBE_BYTES`] at `probe_offset`,
+/// where they differ; the file is then checked against the version told, block by block, as ever.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Earlier {
     pub asset: Asset,
@@ -1633,70 +1634,28 @@ mod tests {
         std::fs::remove_dir_all(&temp).unwrap();
     }
 
-    /// Decides: a file whose block at the earlier version's probe is that version's (copied from the 12-04 file, STRAYDOG_QWEN4_EARLIER: its
-    /// path) into a sparse file of the shard's size is opened as the earlier version, its chunks and its tree checked against that version's
-    /// pins; the same file with that block changed by one byte is the current one. Skipped where the 12-04 file is not given.
+    /// Decides: Qwen4-35B-A3B UD 3.5 pins both `UD-Q4_K_XL` and `UD-IQ2_XS` cleanly (no legacy
+    /// `previous` fallback after full migration), sharing the identical Engram second shard, and
+    /// `installed_pins` returns current pins unchanged when no earlier versions exist.
     #[test]
-    fn a_file_is_told_the_earlier_version_by_its_probe_block_alone() {
-        let Some(source) = std::env::var_os("STRAYDOG_QWEN4_EARLIER") else {
-            eprintln!("skipped: STRAYDOG_QWEN4_EARLIER (the 12-04 first shard) is not set");
-            return;
-        };
-        let id = Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" };
-        let earlier = earlier_shards(id).unwrap().remove(0);
-        let block = probe_block(&std::fs::File::open(source).unwrap(), earlier.probe_offset).unwrap();
-        let root = std::env::temp_dir().join(format!("straydog-earlier-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join(&earlier.asset.name);
-        let write = |block: &[u8]| {
-            use std::io::{Seek, SeekFrom, Write};
-            let mut file = std::fs::File::create(&path).unwrap();
-            file.set_len(earlier.asset.bytes).unwrap();
-            file.seek(SeekFrom::Start(earlier.probe_offset)).unwrap();
-            file.write_all(block).unwrap();
-        };
-        write(&block);
-        let shards = installed_shards(id, &root, bundle(id).unwrap().shards).unwrap();
-        assert_eq!(shards[0], earlier.asset);
-        let pins = installed_pins(id, verity_pins(id).unwrap(), |name, offset| {
-            std::fs::File::open(root.join(name)).ok().and_then(|file| probe_block(&file, offset))
-        }).unwrap();
-        assert_eq!((&pins[0].0, Some(&pins[0].1)), (&earlier.asset, verity_digest(&earlier.asset.sha256).unwrap().as_ref()));
-        let mut changed = block.clone();
-        changed[100] ^= 1;
-        write(&changed);
-        assert_eq!(installed_shards(id, &root, bundle(id).unwrap().shards).unwrap(), bundle(id).unwrap().shards);
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// Decides: Qwen4-35B-A3B's first shard, re-published with its MTP layer updated (2026-12-07), keeps its earlier version openable: the
-    /// earlier version's size, chunk and verity pins are there beside the current one's, and a file is told the earlier version only by its
-    /// probe; a file not there, short of the probe, or whose block hashes otherwise is the current one.
-    #[test]
-    fn qwen4_s_first_shard_keeps_its_earlier_version_and_tells_it_only_by_its_probe() {
-        let id = Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" };
-        let earlier = earlier_shards(id).unwrap();
-        assert_eq!(earlier.len(), 1);
-        let current = bundle(id).unwrap().shards;
-        let first = &current[0];
-        assert_eq!((earlier[0].asset.name.as_str(), earlier[0].asset.bytes), (first.name.as_str(), first.bytes));
-        assert_ne!(earlier[0].asset.sha256, first.sha256);
-        for asset in [&earlier[0].asset, first] {
-            assert!(verity_digest(&asset.sha256).unwrap().is_some(), "{}", asset.sha256);
-            assert_eq!(chunk_digests(&asset.sha256).unwrap().map(|list| list.len()), Some(93));
+    fn qwen4_ud35_bundles_pin_current_shards_and_share_engram_table() {
+        let q4 = Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" };
+        let iq2 = Id { model: QWEN4, provider: UNSLOTH, quant: "UD-IQ2_XS" };
+        let q4_shards = bundle(q4).unwrap().shards;
+        let iq2_shards = bundle(iq2).unwrap().shards;
+        assert_eq!((q4_shards.len(), iq2_shards.len()), (2, 2));
+        assert_eq!(q4_shards[1].sha256, iq2_shards[1].sha256, "UD-Q4_K_XL and UD-IQ2_XS share the Engram shard");
+        for (id, expected_chunks) in [(q4, 94usize), (iq2, 49usize)] {
+            assert!(earlier_shards(id).unwrap().is_empty(), "{id}: full UD 3.5 cutover has no legacy previous");
+            let shards = bundle(id).unwrap().shards;
+            assert!(verity_digest(&shards[0].sha256).unwrap().is_some(), "{id} shard 1 verity");
+            assert!(verity_digest(&shards[1].sha256).unwrap().is_some(), "{id} shard 2 verity");
+            assert_eq!(chunk_digests(&shards[0].sha256).unwrap().map(|list| list.len()), Some(expected_chunks), "{id} shard 1 chunks");
+            let pins = verity_pins(id).unwrap();
+            for probe in [None, Some(vec![0u8; PROBE_BYTES])] {
+                assert_eq!(installed_pins(id, pins.clone(), |_, _| probe.clone()).unwrap(), pins);
+            }
         }
-        assert!(earlier[0].probe_offset < first.bytes && earlier[0].probe_offset % PROBE_BYTES as u64 == 0);
-        let pins = verity_pins(id).unwrap();
-        // (no file, a short one, another block: the current version)
-        for probe in [None, Some(vec![0u8; PROBE_BYTES])] {
-            let chosen = installed_pins(id, pins.clone(), |_, _| probe.clone()).unwrap();
-            assert_eq!(chosen, pins);
-        }
-        // (bundles without earlier versions are left as they are, whatever the probe says)
-        let other = Id::find(Some(MODEL), None, "IQ3_S").unwrap();
-        assert!(earlier_shards(other).unwrap().is_empty());
-        let pins = verity_pins(other).unwrap();
-        assert_eq!(installed_pins(other, pins.clone(), |_, _| Some(vec![1u8; PROBE_BYTES])).unwrap(), pins);
     }
 
     fn qw(quant: &str) -> Id {

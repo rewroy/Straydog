@@ -25,7 +25,7 @@ pub const DEFAULT_CONTEXT: u64 = 262_144;
 /// DeepSeek-V4.1-Flash-1214's UD-IQ1_M and UD-IQ2_XXS first, then DeepSeek-V4.1-Flash-1017's (retired, [`bundle::RETIRED`]: UD-IQ1_M,
 /// the size of ISTA-DASLab's IQ2_XXS, and UD-IQ2_XXS, then ISTA-DASLab's two); then Qwen3.8-Flash-Next's, Unsloth's and then
 /// ISTA-DASLab's, each from the most exact quantization to the smallest; then Qwen4-35B-A3B's ([`RECOMMENDED_LAST`]).
-pub const ORDER: [Id; 20] = [
+pub const ORDER: [Id; 21] = [
     Id { model: DEEPSEEK_1214, provider: UNSLOTH, quant: "UD-IQ1_M" },
     Id { model: DEEPSEEK_1214, provider: UNSLOTH, quant: "UD-IQ2_XXS" },
     Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ1_M" },
@@ -41,6 +41,7 @@ pub const ORDER: [Id; 20] = [
     Id { model: MODEL, provider: ISTA, quant: "IQ2_XS" },
     Id { model: MODEL, provider: ISTA, quant: "Q2_0" },
     Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
+    Id { model: QWEN4, provider: UNSLOTH, quant: "UD-IQ2_XS" },
     Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
     Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q8_K_XL" },
     Id { model: MUSE_GLIMMER, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
@@ -261,12 +262,18 @@ pub struct Place {
     pub drafter: PathBuf,
 }
 
-/// The bytes of `path` already on the disk: the file, else the part of it downloaded (at most `bytes`).
+/// The bytes of `path` already on the disk toward the current pin: `bytes` when the file matches
+/// the pinned size, else the `.part` downloaded so far (at most `bytes`). An outdated file of a
+/// different size counts as 0 because the new shard coexists beside it until atomic rename finishes.
 fn on_disk(path: &Path, bytes: u64) -> u64 {
     let size = |path: &Path| std::fs::metadata(path).map_or(0, |metadata| metadata.len());
     let mut part = path.as_os_str().to_os_string();
     part.push(".part");
-    if path.is_file() { size(path).min(bytes) } else { size(Path::new(&part)).min(bytes) }
+    if path.is_file() && size(path) == bytes {
+        bytes
+    } else {
+        size(Path::new(&part)).min(bytes)
+    }
 }
 
 impl Entry {
@@ -496,10 +503,15 @@ const PARTIAL_BATCH: u64 = 1024;
 /// bytes of the PLE layer's BF16 matrices: from their headers, and the pinned bytes Weights counted for UD-IQ1_S, UD-IQ1_M and
 /// UD-IQ2_XS (3802437120, 4014773760 and 4368668160).
 fn pinned_dense(entry: &Entry) -> u64 {
-    // (Qwen4's UD-Q4_K_XL: what Weights::dense_requirements counted of its 2763501056 dense bytes, its token embeddings and MTP layer
-    // left out)
+    // (Qwen4 UD 3.5: what Weights::dense_requirements counted of dense bytes, its host-kept token
+    // embeddings, MTP layer and BF16-narrowed F32 routers left out; for other/local Qwen4 quants,
+    // subtract the IQ4_NL embedding floor + MTP dense + narrowed routers.)
     if entry.id.model == QWEN4 {
-        return 2_375_594_496;
+        return match (entry.id.provider, entry.id.quant) {
+            (UNSLOTH, "UD-Q4_K_XL") => 2_498_761_216,
+            (UNSLOTH, "UD-IQ2_XS") => 1_970_582_016,
+            _ => entry.footprint.dense.saturating_sub(286_064_640 + 40_238_080 + 41_943_040),
+        };
     }
     if entry.id.model == MODEL && entry.id.provider == UNSLOTH {
         let embeddings = if entry.id.quant == "UD-IQ3_XXS" { 521_475_200 } else { 337_715_200 };
@@ -931,22 +943,28 @@ pub(crate) mod tests {
         let xxs = entry("GSQ-RCO-IQ2_XXS");
         let everything = [Extra::Dspark, Extra::Vision];
         assert_eq!(xxs.present_bytes(&place, &everything), 0);
-        // a part of a download counts for what arrived, a complete file for its size (a file larger than pinned for the pin)
+        // a part of a download counts for what arrived; an outdated file of a different size counts as 0 (only its .part counts)
         std::fs::write(place.bundle.join(format!("{}.part", xxs.files[1].name)), vec![0u8; 1000]).unwrap();
         assert_eq!(xxs.present_bytes(&place, &everything), 1000);
         std::fs::write(place.bundle.join(&xxs.files[0].name), vec![0u8; 5000]).unwrap();
-        assert_eq!(xxs.present_bytes(&place, &everything), 6000);
+        assert_eq!(xxs.present_bytes(&place, &everything), 1000, "outdated wrong-size shard counts as 0");
+        // a complete file matching its pinned size counts for its full pinned bytes
+        let f0 = std::fs::File::create(place.bundle.join(&xxs.files[0].name)).unwrap();
+        f0.set_len(xxs.files[0].bytes).unwrap();
+        assert_eq!(xxs.present_bytes(&place, &everything), xxs.files[0].bytes + 1000);
         // the DSpark drafter is found where the server looks: in the bundle's dspark folder or beside it
         let dspark = xxs.sidecar(Extra::Dspark).unwrap();
         std::fs::create_dir_all(root.join("dspark")).unwrap();
-        std::fs::write(root.join("dspark").join(&dspark.file), vec![0u8; 700]).unwrap();
-        assert_eq!(xxs.present_bytes(&place, &everything), 6700);
-        assert_eq!(xxs.present_bytes(&place, &[]), 6000);
-        // a verity tree built already
-        let tree = bundle::tree_path(&place.data, &Asset { name: xxs.files[0].name.clone(), bytes: 0, sha256: String::new() });
-        std::fs::create_dir_all(tree.parent().unwrap()).unwrap();
-        std::fs::write(&tree, vec![0u8; 300]).unwrap();
-        assert_eq!(xxs.present_bytes(&place, &[]), 6300);
+        let df = std::fs::File::create(root.join("dspark").join(&dspark.file)).unwrap();
+        df.set_len(dspark.kept).unwrap();
+        assert_eq!(xxs.present_bytes(&place, &everything), xxs.files[0].bytes + 1000 + dspark.kept);
+        assert_eq!(xxs.present_bytes(&place, &[]), xxs.files[0].bytes + 1000);
+        // a verity tree built already (matching expected tree size)
+        let tree_path = bundle::tree_path(&place.data, &Asset { name: xxs.files[0].name.clone(), bytes: 0, sha256: String::new() });
+        std::fs::create_dir_all(tree_path.parent().unwrap()).unwrap();
+        let tf = std::fs::File::create(&tree_path).unwrap();
+        tf.set_len(xxs.files[0].tree).unwrap();
+        assert_eq!(xxs.present_bytes(&place, &[]), xxs.files[0].bytes + 1000 + xxs.files[0].tree);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1240,18 +1258,18 @@ pub(crate) mod tests {
     fn the_recommendation_is_the_best_class_of_the_first_model_that_runs_well() {
         let entries = pinned_entries();
         // all DeepSeek on the drive, Qwen3.8 in RAM for one bundle and in VRAM for another: Qwen3.8's in VRAM
-        // (1214: 0..2; 1017: 2..6; Qwen3.8: 6..14; Qwen4: 14; Inkling: 15..17; Muse-Glimmer: 17..19; NemoChonk: 19)
+        // (1214: 0..2; 1017: 2..6; Qwen3.8: 6..14; Qwen4: 14..16; Inkling: 16..18; Muse-Glimmer: 18..20; NemoChonk: 20)
         let mut fits: Vec<Fit> = vec![Fit::Drive(5), Fit::Drive(5), Fit::Drive(5), Fit::Drive(5), Fit::Drive(4), Fit::Drive(3), Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram,
-                                      Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram, Fit::Drive(5), Fit::Drive(5), Fit::Drive(5), Fit::Drive(5), Fit::Drive(5), Fit::Drive(5)];
+                                      Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram, Fit::Drive(5), Fit::Drive(5), Fit::Drive(5), Fit::Drive(5), Fit::Drive(5), Fit::Drive(5), Fit::Drive(5)];
         assert_eq!(recommend(&entries, &fits), Some(8));
         // a retired model's bundles (DeepSeek-V4.1-Flash-1017's, Inkling-2-Mini's) never, however well they run
         fits[2] = Fit::Ram(1);
         fits[5] = Fit::Vram;
-        fits[15] = Fit::Vram;
+        fits[16] = Fit::Vram;
         assert_eq!(recommend(&entries, &fits), Some(8));
         let mut retired = vec![Fit::NoGpu; entries.len()];
         retired[2] = Fit::Vram;
-        retired[15] = Fit::Vram;
+        retired[16] = Fit::Vram;
         assert_eq!(recommend(&entries, &retired), None);
         // DeepSeek in RAM wins over Qwen3.8 in VRAM: the first model that runs well, its first bundle of the best class
         fits[0] = Fit::Ram(2);
@@ -1263,27 +1281,27 @@ pub(crate) mod tests {
         // nothing runs well: of the model reading least from the drive, the first bundle within a twentieth of its experts of that
         let bytes = |gib: u64| gib * GIB;
         let slow: Vec<Fit> = vec![Fit::Drive(bytes(20)), Fit::Drive(bytes(20)), Fit::Drive(bytes(20)), Fit::Drive(bytes(20)), Fit::Drive(bytes(19)), Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(11)),
-                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::Drive(0), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu];
+                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::Drive(0), Fit::Drive(0), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu];
         assert_eq!(recommend(&entries, &slow), Some(8));
         // ... or the one reading least, past that
         let wide: Vec<Fit> = vec![Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(16)),
-                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(10)), Fit::Ram(bytes(20)), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu];
+                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(10)), Fit::Ram(bytes(20)), Fit::Ram(bytes(10)), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu];
         assert_eq!(recommend(&entries, &wide), Some(13));
         // a model that reads least is chosen over the bundles of another, however near
         let other: Vec<Fit> = vec![Fit::Drive(bytes(11)), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(11)),
-                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu];
+                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu];
         assert_eq!(recommend(&entries, &other), Some(8));
         // Qwen4 (RECOMMENDED_LAST), in RAM or reading nothing from the drive, only where no other model runs
         let mut alone: Vec<Fit> = vec![Fit::NoGpu; 14];
-        alone.push(Fit::Drive(0));
+        alone.extend([Fit::Drive(0), Fit::NoGpu]);
         alone.extend(vec![Fit::NoGpu; 5]);
         assert_eq!(recommend(&entries, &alone), Some(14));
         alone[13] = Fit::Drive(bytes(40));
         assert_eq!(recommend(&entries, &alone), Some(13));
         // Muse-Glimmer-1.5-30B (RECOMMENDED_LAST) in VRAM, where nothing else runs
-        let mut muse: Vec<Fit> = vec![Fit::NoGpu; 17];
+        let mut muse: Vec<Fit> = vec![Fit::NoGpu; 18];
         muse.extend([Fit::Vram, Fit::Vram, Fit::NoGpu]);
-        assert_eq!(recommend(&entries, &muse), Some(17));
+        assert_eq!(recommend(&entries, &muse), Some(18));
     }
 
     /// Inkling-2-Mini runs whole in VRAM: a 16 GiB GPU under Windows is told what it needs for UD-Q4_K_XL (17 to 22 GiB with what
@@ -1352,5 +1370,12 @@ pub(crate) mod tests {
         let nemo_ram = fit_on(false, &nemo_q4, &machine(1, 16 * GIB, 64 * GIB), 32_768);
         assert!(matches!(nemo_ram, Fit::Ram(_)));
         assert!(nemo_ram.note(&nemo_q4).contains("move to the GPU") && !nemo_ram.note(&nemo_q4).contains("CPU computes"), "{}", nemo_ram.note(&nemo_q4));
+
+        // Qwen4 UD 3.5: UD-IQ2_XS needs less VRAM than UD-Q4_K_XL, runs on a 6 GB card, and fits whole in VRAM on 16 GiB Linux.
+        let q4_xl = Entry::of(Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" }).unwrap();
+        let q4_iq2 = Entry::of(Id { model: QWEN4, provider: UNSLOTH, quant: "UD-IQ2_XS" }).unwrap();
+        assert!(min_vram(&q4_iq2, 1, DEFAULT_CONTEXT) < min_vram(&q4_xl, 1, DEFAULT_CONTEXT));
+        assert!(fit_on(true, &q4_iq2, &windows_pc(6144, DESKTOP, RAM_32), DEFAULT_CONTEXT).runs());
+        assert_eq!(fit_on(false, &q4_iq2, &machine(1, 16 * GIB, 64 * GIB), DEFAULT_CONTEXT), Fit::Vram);
     }
 }

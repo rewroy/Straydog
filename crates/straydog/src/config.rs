@@ -105,7 +105,7 @@ pub struct Options {
     /// The bundle's provider, who quantized the model: ISTA-DASLab or Unsloth [default: detected from its files]
     #[arg(long, env = "STRAYDOG_PROVIDER", value_name = "NAME")]
     pub provider: Option<String>,
-    /// The bundle's quantization: Qwen3.8-Flash-Next's Q2_0, IQ2_XS, IQ3_XXS, IQ3_S (ISTA-DASLab) and UD-IQ1_M (Unsloth), DeepSeek-V4.1-Flash-1214's UD-IQ1_M and UD-IQ2_XXS (Unsloth), Qwen4-35B-A3B's UD-Q4_K_XL (Unsloth), and where installed DeepSeek-V4.1-Flash-1017's IQ2_XS, IQ2_XXS (ISTA-DASLab), UD-IQ2_XXS and UD-IQ1_M (Unsloth) [default: detected from its files]
+    /// The bundle's quantization: Qwen3.8-Flash-Next's Q2_0, IQ2_XS, IQ3_XXS, IQ3_S (ISTA-DASLab) and UD-IQ1_M/S, UD-IQ2_XS, UD-IQ3_XXS (Unsloth), DeepSeek-V4.1-Flash-1214's UD-IQ1_M and UD-IQ2_XXS (Unsloth), Qwen4-35B-A3B's UD-Q4_K_XL and UD-IQ2_XS (Unsloth), and where installed DeepSeek-V4.1-Flash-1017's IQ2_XS, IQ2_XXS (ISTA-DASLab), UD-IQ2_XXS and UD-IQ1_M (Unsloth) [default: detected from its files]
     #[arg(long, env = "STRAYDOG_QUANT", value_name = "NAME")]
     pub quant: Option<String>,
     /// Unsloth's Qwen3.8 bundles: the engram table to read, BF16, Q8_0, Q5_1 or IQ4_NL (the bundle's own), from the bundle's folder or an engram folder beside it [default: the bundle's own, else the most exact there]
@@ -1053,7 +1053,8 @@ mod tests {
                 std::fs::create_dir_all(tree.parent().unwrap()).unwrap();
                 std::fs::write(tree, b"").unwrap();
             }
-            assert!(!crate::runtime::missing_trees(&settings).unwrap());
+            // Empty/stale verity files do not verify against the pinned root digest, so missing_trees stays true.
+            assert!(crate::runtime::missing_trees(&settings).unwrap());
             let exposure = crate::runtime::exposure(&settings).unwrap();
             let verity = settings.data_dir.join("verity");
             assert!(exposure.directories.contains(&verity));

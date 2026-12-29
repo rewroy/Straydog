@@ -31,7 +31,20 @@ pub fn entries(id: bundle::Id) -> Result<Vec<(Asset, String)>, String> {
         .collect())
 }
 
+/// Whether `name` is a model-specific GGUF shard safe to auto-replace when its pin updates
+/// (excluding generic shared filenames like `tokenizer.json`, `config.json`, `chat_template.jinja`,
+/// `mmproj-*.gguf`, or `model.safetensors`).
+fn is_replaceable_shard(name: &str) -> bool {
+    name.ends_with(".gguf") && !name.starts_with("mmproj")
+}
+
 /// Fetch the files of `entries` into `root`, or with `offline` check the files there.
+///
+/// When online (`offline == false`), an existing model-specific GGUF shard whose size or (when
+/// `authenticate_existing`) SHA-256 no longer matches the current pin (for example after a bundle
+/// updates to a newer quantization/version) is replaced atomically once the new file is downloaded
+/// and verified, while files that still match their pins are kept untouched. Non-shard files
+/// (tokenizer/config/mmproj/etc.) remain strictly checked to avoid clobbering unrelated models.
 pub fn fetch_with(agent: &Agent, root: &Path, entries: &[(Asset, String)], offline: bool, authenticate_existing: bool,
                   progress: Progress) -> io::Result<()> {
     if offline {
@@ -41,19 +54,61 @@ pub fn fetch_with(agent: &Agent, root: &Path, entries: &[(Asset, String)], offli
     fs::create_dir_all(root).map_err(at(root))?;
     // Absolute and resolved: the sibling bundle directories are found from here.
     let root = fs::canonicalize(root).map_err(at(root))?;
-    let present: Vec<(PathBuf, &Asset)> = entries
-        .iter()
-        .map(|(asset, _)| (root.join(&asset.name), asset))
-        .filter(|(path, _)| path.exists())
-        .collect();
-    check_present(&present, authenticate_existing, progress)?;
+    let mut stale = std::collections::HashSet::new();
+    let mut sized_ok: Vec<(PathBuf, &Asset)> = Vec::new();
+    for (asset, _) in entries {
+        let path = root.join(&asset.name);
+        if !path.exists() {
+            continue;
+        }
+        if fs::metadata(&path).map_err(at(&path))?.len() != asset.bytes {
+            if is_replaceable_shard(&asset.name) {
+                stale.insert(asset.name.clone());
+            } else {
+                return Err(invalid(format!("size mismatch: {}", asset.name)));
+            }
+        } else {
+            sized_ok.push((path, asset));
+        }
+    }
+    if authenticate_existing && !sized_ok.is_empty() {
+        let opened = sized_ok.iter().map(|(path, _)| File::open(path).map_err(at(path))).collect::<io::Result<Vec<_>>>()?;
+        let label = format!("authenticating {} present file(s)", sized_ok.len());
+        let total = sized_ok.iter().map(|(_, asset)| asset.bytes).sum();
+        let done = AtomicU64::new(0);
+        progress(&label, 0, total);
+        let count = |bytes: u64| progress(&label, done.fetch_add(bytes, Ordering::Relaxed) + bytes, total);
+        let digests = digest::files_sha256(&opened.iter().collect::<Vec<_>>(), &count)?;
+        for ((_, asset), digest) in sized_ok.iter().zip(digests) {
+            if digest != asset.sha256 {
+                if is_replaceable_shard(&asset.name) {
+                    stale.insert(asset.name.clone());
+                } else {
+                    return Err(invalid(format!("SHA256 mismatch: {}", asset.name)));
+                }
+            } else {
+                println!("verified {}", asset.name);
+            }
+        }
+    } else {
+        for (_, asset) in &sized_ok {
+            println!("present {}", asset.name);
+        }
+    }
     for (asset, url) in entries {
         let target = root.join(&asset.name);
         let gguf = target.extension().is_some_and(|suffix| suffix == "gguf");
-        if target.exists() || (gguf && reuse(&target, asset, progress)?) {
+        let replacing = stale.contains(&asset.name);
+        if !replacing && (target.exists() || (gguf && reuse(&target, asset, progress)?)) {
             continue;
         }
-        download_resuming(agent, &target, asset, url, progress)?;
+        if replacing {
+            println!("replacing outdated {}", asset.name);
+            if gguf && reuse(&target, asset, progress)? {
+                continue;
+            }
+        }
+        download_resuming(agent, &target, asset, url, replacing, progress)?;
     }
     Ok(())
 }
@@ -67,13 +122,22 @@ fn dropped(error: &io::Error) -> bool {
 }
 
 /// A connection reset is no reason to give up many GB: the next try goes on from the partial file.
-fn download_resuming(agent: &Agent, target: &Path, asset: &Asset, url: &str, progress: Progress) -> io::Result<()> {
+fn download_resuming(agent: &Agent, target: &Path, asset: &Asset, url: &str, replacing: bool, progress: Progress) -> io::Result<()> {
     let mut resumes = 0;
+    let mut retried_stale_partial = false;
     loop {
-        match download(agent, target, asset, url, progress) {
+        let had_partial = partial_path(target).is_file();
+        match download(agent, target, asset, url, replacing, progress) {
             Err(error) if resumes < RESUMES && dropped(&error) => {
                 resumes += 1;
                 std::thread::sleep(std::time::Duration::from_millis(200 << resumes));
+            }
+            // If resuming from an older version's `.part` failed SHA-256 (download already removed it),
+            // retry once cleanly from byte 0 instead of making the user re-run.
+            Err(error) if had_partial && !retried_stale_partial && error.kind() == io::ErrorKind::InvalidData
+                && error.to_string().starts_with("SHA256 mismatch:") =>
+            {
+                retried_stale_partial = true;
             }
             result => return result,
         }
@@ -171,7 +235,7 @@ fn reuse(target: &Path, asset: &Asset, progress: Progress) -> io::Result<bool> {
 }
 
 /// Fetch (or resume) one pinned file, hashing the bytes as they arrive; publish it only if they match.
-fn download(agent: &Agent, target: &Path, asset: &Asset, url: &str, progress: Progress) -> io::Result<()> {
+fn download(agent: &Agent, target: &Path, asset: &Asset, url: &str, replacing: bool, progress: Progress) -> io::Result<()> {
     let partial = partial_path(target);
     let partial_name = partial.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let mut offset = match fs::metadata(&partial) {
@@ -180,7 +244,12 @@ fn download(agent: &Agent, target: &Path, asset: &Asset, url: &str, progress: Pr
         Err(error) => return Err(at(&partial)(error)),
     };
     if offset > asset.bytes {
-        return Err(invalid(format!("oversized partial asset: {}", partial.display())));
+        if replacing {
+            fs::remove_file(&partial).map_err(at(&partial))?;
+            offset = 0;
+        } else {
+            return Err(invalid(format!("oversized partial asset: {}", partial.display())));
+        }
     }
     let mut digest = Sha256::new();
     if offset > 0 {
@@ -478,9 +547,60 @@ mod tests {
         let scratch = Scratch::new("https");
         let asset = pinned("model", b"pinned");
         let url = format!("{}/model", server.url);
-        let message = failure(download(&http::agent(TIMEOUT), &scratch.path().join("model"), &asset, &url, &quiet));
+        let message = failure(download(&http::agent(TIMEOUT), &scratch.path().join("model"), &asset, &url, false, &quiet));
         assert_eq!(message, "non-HTTPS model redirect");
         assert!(server.requests().is_empty());
+    }
+
+    #[test]
+    fn online_fetch_replaces_outdated_shards_recovers_stale_partials_and_protects_generic_files() {
+        let shard1_new: &'static [u8] = b"new UD3.5 first shard (longer)";
+        let shard2: &'static [u8] = b"unchanged second shard";
+        let a1 = pinned("model-00001-of-00002.gguf", shard1_new);
+        let a2 = pinned("model-00002-of-00002.gguf", shard2);
+        let tok = pinned("tokenizer.json", b"{\"new\":true}");
+        let mmproj = pinned("mmproj-BF16.gguf", b"new projector");
+        let scratch = Scratch::new("replace-outdated");
+        let root = scratch.path().join("bundle");
+        fs::create_dir_all(&root).unwrap();
+        // Pre-populate with an older smaller shard1 and an up-to-date shard2.
+        fs::write(root.join(&a1.name), b"old shard1").unwrap();
+        fs::write(root.join(&a2.name), shard2).unwrap();
+        let server = Server::start(move |request| match request.path.as_str() {
+            "/resolve/model-00001-of-00002.gguf" => mock::ranged(shard1_new, request.range.as_deref()),
+            _ => mock::reply(500, &[], b""),
+        });
+        fetch(&server, &root, &[a1.clone(), a2.clone()], true).unwrap();
+        assert_eq!(fs::read(root.join(&a1.name)).unwrap(), shard1_new);
+        assert_eq!(fs::read(root.join(&a2.name)).unwrap(), shard2);
+        assert_eq!(server.requests().len(), 1, "only the outdated shard1 is fetched");
+
+        // Same-size different-hash shard is also replaced when authenticate_existing is true,
+        // and a stale .part from an earlier version auto-recovers from byte 0 in one run.
+        fs::write(root.join(&a1.name), vec![b'Z'; shard1_new.len()]).unwrap();
+        fs::write(root.join(format!("{}.part", a1.name)), b"stale old partial").unwrap();
+        fetch(&server, &root, &[a1.clone(), a2.clone()], true).unwrap();
+        assert_eq!(fs::read(root.join(&a1.name)).unwrap(), shard1_new);
+
+        // Replacing an outdated shard reuses a valid copy from a sibling directory without downloading.
+        let sibling = scratch.path().join("sibling");
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(sibling.join(&a1.name), shard1_new).unwrap();
+        fs::write(root.join(&a1.name), b"old shard1").unwrap();
+        let before_reuse = server.requests().len();
+        fetch(&server, &root, &[a1.clone()], true).unwrap();
+        assert_eq!(fs::read(root.join(&a1.name)).unwrap(), shard1_new);
+        assert_eq!(server.requests().len(), before_reuse, "reused sibling without HTTP fetch");
+
+        // Generic non-shard files (tokenizer.json, mmproj-BF16.gguf) are NEVER silently overwritten.
+        fs::write(root.join(&tok.name), b"{\"other_model\":true}").unwrap();
+        assert!(failure(fetch(&server, &root, &[tok.clone()], true)).contains("size mismatch: tokenizer.json"));
+        fs::write(root.join(&mmproj.name), b"other projector bytes").unwrap();
+        assert!(failure(fetch(&server, &root, &[mmproj.clone()], true)).contains("size mismatch: mmproj-BF16.gguf"));
+
+        // Offline still rejects an outdated shard.
+        fs::write(root.join(&a1.name), b"old shard1").unwrap();
+        assert!(failure(offline(&root, &a1, true)).contains("size mismatch"));
     }
 
     #[test]
@@ -494,7 +614,7 @@ mod tests {
         let started = std::time::Instant::now();
         let url = format!("{}/model", server.url);
         let message = failure(download(&http::plain(Duration::from_millis(300)), &scratch.path().join("model"), &asset,
-                                       &url, &quiet));
+                                       &url, false, &quiet));
         assert!(message.contains("timeout"), "{message}");
         assert!(started.elapsed() < Duration::from_secs(3));
     }

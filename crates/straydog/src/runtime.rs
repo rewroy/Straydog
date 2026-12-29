@@ -402,9 +402,17 @@ fn trees(settings: &Settings) -> Result<Vec<PathBuf>, String> {
     Ok(bundle::verity_pins_in(&settings.model, settings.bundle)?.iter().map(|(asset, _)| bundle::tree_path(&settings.data_dir, asset)).collect())
 }
 
-/// Whether verity trees are still to be built before the worker can start.
+/// Whether verity trees are still to be built (missing or stale/mismatched against the current
+/// pins) before the worker can start.
 pub fn missing_trees(settings: &Settings) -> Result<bool, String> {
-    Ok(trees(settings)?.iter().any(|tree| !tree.is_file()))
+    use straydog_engine::{bundle, verity};
+    Ok(bundle::verity_files_in(&settings.model, settings.bundle)?.iter().any(|(_, asset, digest)| {
+        let tree = bundle::tree_path(&settings.data_dir, asset);
+        !matches!(
+            verity::parse_digest(digest),
+            Ok(expected) if verity::Verifier::open(&tree, asset.bytes, &expected, verity::BLOCK).is_ok()
+        )
+    }))
 }
 
 /// `--check-model`: whether the model the settings name loads as it is, said in one line. Every
