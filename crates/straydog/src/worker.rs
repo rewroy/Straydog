@@ -4191,6 +4191,94 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                     if active_tasks.is_empty() {
                         continue;
                     }
+                    // Phase 4C: Immediately flush any tasks that finished prefill and already have
+                    // first-token logits ready (`needs_first_token_flush`). Each flush is pure CPU
+                    // sampling (< 0.1 ms, zero GPU work), emitting TTFT immediately and allowing all
+                    // freshly prefilled tasks to join the full N-seat E2 batch together without
+                    // serial E1 turns or transitional 2..N-1 graph captures.
+                    if active_tasks.len() > 1 {
+                        let mut flush_idx = 0usize;
+                        while flush_idx < active_tasks.len() {
+                            if !active_tasks[flush_idx].cancel.load(Ordering::SeqCst)
+                                && active_tasks[flush_idx].task.needs_first_token_flush()
+                            {
+                                let active_now = active_tasks.len();
+                                let has_waiters = || tracker.active_count() > active_now;
+                                let outcome = {
+                                    let mut eng = engine.lock().unwrap();
+                                    let _running = straydog_engine::banks::RequestRunning::begin();
+                                    step_qwen_active_task(
+                                        &mut eng,
+                                        &text,
+                                        &output,
+                                        &mut active_tasks[flush_idx],
+                                        StepBudget::Tokens(1),
+                                        None,
+                                        &has_waiters,
+                                    )
+                                };
+                                match outcome {
+                                    Ok(true) => {
+                                        let finished = active_tasks.remove(flush_idx);
+                                        let keep = !finished.cancel.load(Ordering::SeqCst);
+                                        let slot = finished.slot;
+                                        let id = finished.id.clone();
+                                        let (done_or_err, adm) = {
+                                            let mut eng = engine.lock().unwrap();
+                                            let done = build_qwen_active_done(&mut eng, finished, &output);
+                                            let _ = eng.model.finish_slot(slot, keep);
+                                            let adm = eng.model.admission_check(0);
+                                            (done, adm)
+                                        };
+                                        tracker.set_pressure_str(adm.pressure);
+                                        tracker.set_effective_parallel(adm.effective_parallel);
+                                        match done_or_err {
+                                            Ok(mut done) => {
+                                                done["pressure"] = adm.pressure.into();
+                                                done["effective_parallel"] = adm.effective_parallel.into();
+                                                tracker.finish(&id);
+                                                output.send(&done);
+                                            }
+                                            Err(failure) => {
+                                                let fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+                                                tracker.finish(&id);
+                                                output.send(&qwen_failure_event(&id, failure));
+                                                if fatal {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    Ok(false) => {}
+                                    Err(failure) => {
+                                        let fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+                                        let failed = active_tasks.remove(flush_idx);
+                                        let slot = failed.slot;
+                                        let id = failed.id;
+                                        {
+                                            let mut eng = engine.lock().unwrap();
+                                            let _ = eng.model.finish_slot(slot, false);
+                                            let adm = eng.model.admission_check(0);
+                                            tracker.set_pressure_str(adm.pressure);
+                                            tracker.set_effective_parallel(adm.effective_parallel);
+                                        }
+                                        tracker.finish(&id);
+                                        output.send(&qwen_failure_event(&id, failure));
+                                        if fatal {
+                                            return;
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            flush_idx += 1;
+                        }
+                        if active_tasks.is_empty() {
+                            rr_cursor = 0;
+                            continue;
+                        }
+                    }
                     rr_cursor %= active_tasks.len();
                     let mut idx = rr_cursor;
                     // E2 Continuous Slot Batching: when >= 2 VRAM-resident decode tasks are ready and the

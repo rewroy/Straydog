@@ -2248,6 +2248,17 @@ impl QwenTask {
         }
     }
 
+    /// True if this task has already computed its first-token logits after prefill and only needs
+    /// a zero-GPU CPU sample + SSE emission (`StepBudget::Tokens(1)`) to emit token 0 and become
+    /// E2-eligible (`hand: Some` / `next_token: Some`).
+    pub fn needs_first_token_flush(&self) -> bool {
+        match &self.stage {
+            QwenTaskStage::Decode(QwenDecodeInner::Speculative { logits: Some(_), hand: None, .. }) => true,
+            QwenTaskStage::Decode(QwenDecodeInner::Plain(st)) => st.next_token.is_none(),
+            _ => false,
+        }
+    }
+
     /// True if this task can participate in Phase 4C multi-request batched prefill (`prefill_span_multi`).
     /// Vision prompts (3D M-RoPE) stay on single-slot prefill.
     pub fn prefill_batch_eligible(&self, has_images: bool) -> bool {
