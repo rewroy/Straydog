@@ -516,12 +516,15 @@ impl PagedKvAllocator {
         if slot >= self.max_slots || !self.slot_active[slot] {
             return None;
         }
-        // Check if already identical prefix (fast no-op for tail beyond phys_pages).
+        let bind_len = phys_pages.len().min(self.max_pages_per_slot);
+        // Pin target pages BEFORE clearing the slot so any page already owned exclusively by
+        // `slot` never transiently drops to `Free` (and onto `free_list`).
+        for &phys in &phys_pages[..bind_len] {
+            self.promote_page_to_active(phys);
+        }
         let old_patch = self.clear_slot_pages(slot);
         let old_len = old_patch.as_ref().map_or(0, |p| p.phys_pages.len());
-        let bind_len = phys_pages.len().min(self.max_pages_per_slot);
         for (lp, &phys) in phys_pages[..bind_len].iter().enumerate() {
-            self.promote_page_to_active(phys);
             self.slot_tables[slot][lp] = phys as i32;
         }
         let patch_len = old_len.max(bind_len);
@@ -658,16 +661,18 @@ impl PagedKvAllocator {
             }
         }
 
-        // Commit admission atomically: release any prior Kept ownership on this slot if not reused,
-        // promote reused pages to Active, and record reservation + host park slab.
+        // Commit admission atomically: promote reused pages BEFORE releasing any prior Kept
+        // ownership on `slot` so pages reused from this slot never transiently fall to `Free`
+        // (and onto `free_list`), then populate the slot table and record reservation + slab.
+        let reuse_len = reused_phys.len().min(self.max_pages_per_slot);
+        for &phys in &reused_phys[..reuse_len] {
+            self.promote_page_to_active(phys);
+        }
         if self.slot_kept[slot] {
             self.release_kept_slot(slot);
         }
-        for (lp, &phys) in reused_phys.iter().enumerate() {
-            if lp < self.max_pages_per_slot {
-                self.promote_page_to_active(phys);
-                self.slot_tables[slot][lp] = phys as i32;
-            }
+        for (lp, &phys) in reused_phys[..reuse_len].iter().enumerate() {
+            self.slot_tables[slot][lp] = phys as i32;
         }
         self.slot_active[slot] = true;
         self.slot_reserved_pages[slot] = worst_pages;
@@ -942,11 +947,16 @@ impl PagedKvAllocator {
     }
 
     fn promote_page_to_active(&mut self, phys: u32) {
-        let meta = &mut self.pages[phys as usize];
-        let was_cached = meta.state() == PageState::Cached;
-        meta.active_refs += 1;
-        if was_cached {
-            self.lru_cached.retain(|&p| p != phys);
+        let prev_state = self.pages[phys as usize].state();
+        self.pages[phys as usize].active_refs += 1;
+        match prev_state {
+            PageState::Cached => {
+                self.lru_cached.retain(|&p| p != phys);
+            }
+            PageState::Free => {
+                self.free_list.retain(|&p| p != phys);
+            }
+            PageState::Active => {}
         }
     }
 
@@ -985,7 +995,10 @@ impl PagedKvAllocator {
     }
 
     fn alloc_one_page(&mut self, evictions: &mut EvictionPlan) -> Result<u32, String> {
-        if let Some(phys) = self.free_list.pop() {
+        while let Some(phys) = self.free_list.pop() {
+            if self.pages[phys as usize].state() != PageState::Free {
+                continue;
+            }
             self.pages[phys as usize].active_refs = 1;
             return Ok(phys);
         }
@@ -995,7 +1008,10 @@ impl PagedKvAllocator {
             }
             self.invalidate_inactive_owners_of(victim, evictions);
             // Invalidating all inactive owners pushed `victim` (and possibly sibling pages) onto `free_list`.
-            if let Some(phys) = self.free_list.pop() {
+            while let Some(phys) = self.free_list.pop() {
+                if self.pages[phys as usize].state() != PageState::Free {
+                    continue;
+                }
                 self.pages[phys as usize].active_refs = 1;
                 return Ok(phys);
             }
@@ -1218,5 +1234,36 @@ mod tests {
             alloc.try_admit(1, 512, 1024, 7, &[]).unwrap(),
             AdmitOutcome::Deferred { .. }
         ));
+    }
+
+    #[test]
+    fn reusing_kept_slot_and_rebind_never_duplicates_free_list_or_cow_self() {
+        let mut alloc = PagedKvAllocator::new(8, 4, 4096, 1_720_320, 70 << 20, 1 << 30);
+        // Slot 0 allocates 1 page [p0], registers a checkpoint, then transitions to Kept.
+        assert!(matches!(
+            alloc.try_admit(0, 100, 100, 7, &[]).unwrap(),
+            AdmitOutcome::Admitted { .. }
+        ));
+        alloc.ensure_slot_writable(0, 0, 100).unwrap();
+        let p0 = alloc.slot_table(0)[0] as u32;
+        alloc.complete_slot_to_kept(0);
+        assert_eq!(alloc.page_state(p0), PageState::Cached);
+
+        // Re-admit slot 0 reusing its own exclusive Kept page p0 (previously pushed p0 onto free_list!).
+        assert!(matches!(
+            alloc.try_admit(0, 150, 100, 7, &[p0]).unwrap(),
+            AdmitOutcome::Admitted { .. }
+        ));
+        assert_eq!(alloc.page_state(p0), PageState::Active);
+        assert!(!alloc.free_list.contains(&p0), "reused active page p0 must never remain in free_list");
+
+        // Register checkpoint on p0, rebind slot 0 to &[p0], then trigger CoW on slot 0 at token 100.
+        alloc.register_checkpoint("cp0", 0, 1).unwrap();
+        alloc.rebind_slot_pages(0, &[p0]);
+        assert!(!alloc.free_list.contains(&p0), "rebound active page p0 must never enter free_list");
+        let wp = alloc.ensure_slot_writable(0, 100, 120).unwrap();
+        assert_eq!(wp.cow_copies.len(), 1);
+        assert_ne!(wp.cow_copies[0].src_phys, wp.cow_copies[0].dst_phys, "CoW must never copy a page onto itself");
+        assert_eq!(wp.cow_copies[0].prefix_tokens, 100);
     }
 }
