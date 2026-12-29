@@ -1305,6 +1305,13 @@ for bit. A deliberate numerical change is checked against an F32-GEMM run, then 
     `@head_lora:b` (split half on GPU 0) and `@head_lora:at` (replicated on GPU 0) before sizing expert slots;
     `sd_set_head_lora` validates, allocates, and uploads atomically before swapping, drops cached `output-head*` graphs,
     and includes `(a, b, t)` in `output_head` graph dependencies.
+  - **Reduced draft vocabulary & DFlash2 width policy (`qwen4exp`).** Because >93–99.9% of Qwen4/Qwen3.8 Japanese/CJK
+    tokens sit past `QWEN4_DRAFT_ROWS` (`65,536` on multi-GPU split heads, `32,768` on single-GPU CUDA) and `DRAFT_ROWS`
+    (`100,000`), `Model::init_seeded_draft_vocabulary` pre-seeds kana, Japanese punctuation, single-char CJK, and lowest-ID
+    multi-char CJK tokens (`12,288` on HIP leaving `4,096` dynamic slots; `16,384` on CUDA leaving `8,192`) for both MTP
+    and DFlash2 across Qwen4 and Qwen3.8. `dflash2::Policy` separates pure verify latency `ema_ms[0..=7]` from the
+    already-spent drafter sunk cost `draft_ema_ms` so the linear regression slope is unskewed and `choose_drafts` minimizes
+    `(draft_ema_ms + verify_ms(k)) / (1 + E[accepted(k)])`.
   - A prompt batch streams each expert the slots do not hold over the bus, whatever its rows; the CPU computes a route at a time.
     So the experts with the fewest rows go to the CPU (`prompt_cpu_share`, `gpu/resident_moe.hpp`): while the bus streams the rest,
     the CPU computes their routes from the batch's rows (copied back as the experts go the other way), and their results reach their

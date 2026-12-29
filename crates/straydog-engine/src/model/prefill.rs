@@ -610,7 +610,15 @@ impl Model {
     }
 
     pub(crate) fn draft_rows(&self) -> u64 {
-        if self.weights.shape.model == crate::shape::QWEN4.model { QWEN4_DRAFT_ROWS } else { DRAFT_ROWS }
+        if self.weights.shape.model == crate::shape::QWEN4.model {
+            if self.group.backends.len() == 1 {
+                QWEN4_SINGLE_DRAFT_ROWS
+            } else {
+                QWEN4_DRAFT_ROWS
+            }
+        } else {
+            DRAFT_ROWS
+        }
     }
 
     /// Note the tokens past draft_rows() among `tokens` (entering the history) for the draft's vocabulary.
@@ -638,6 +646,44 @@ impl Model {
             }
         })?;
         Ok(())
+    }
+
+    /// Initialize reduced draft vocabulary seeded with Japanese kana/punctuation, single-character CJK
+    /// ideographs, and lowest-ID multi-character CJK tokens from `tokenizer.json` (used across both
+    /// Qwen4-35B-A3B and Qwen3.8-Flash-Next, MTP and DFlash2, HIP and multi-GPU CUDA, where >93–99.9%
+    /// of Japanese/CJK tokens sit past `draft_rows`).
+    pub(super) fn init_seeded_draft_vocabulary(&mut self, head: &Operand, draft_rows: u64, dflash2: bool) -> Result<()> {
+        let seed = self.weights.resources.get("tokenizer.json")
+            .and_then(|json| crate::text::Text::new(json).ok())
+            .map(|text| select_draft_seed_tokens(&text.token_bytes(), draft_rows, DRAFT_SEED_LIMIT))
+            .unwrap_or_default();
+        let res = if dflash2 {
+            self.group.draft_vocabulary_dflash2(head, draft_rows, &seed, true)
+        } else {
+            self.group.draft_vocabulary(head, draft_rows, &seed, true)
+        };
+        match res {
+            Ok(true) => {
+                if !dflash2 && self.group.backends.len() == 1 && self.weights.shape.model == crate::bundle::QWEN4 && cfg!(feature = "hip") {
+                    self.group.enable_single_draft_vocab(self.pipeline.frozen_slots())?;
+                }
+                self.draft_vocabulary = true;
+                self.draft_extras.clear();
+                self.draft_extras.extend(seed.iter().copied());
+                self.draft_seed = seed;
+                Ok(())
+            }
+            Ok(false) => {
+                self.draft_vocabulary = false;
+                Ok(())
+            }
+            Err(error) if error.contains("exceeds the VRAM budget") => {
+                eprintln!("Straydog draft vocabulary skipped ({error}); using full vocabulary");
+                self.draft_vocabulary = false;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Initialize single-GPU CUDA reduced draft vocabulary seeded with Japanese kana/punctuation, all single-character

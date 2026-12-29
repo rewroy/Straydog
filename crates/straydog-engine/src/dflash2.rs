@@ -362,6 +362,8 @@ pub struct Policy {
     ema_ms: [f64; BLOCK_SIZE],
     counts: [u32; BLOCK_SIZE],
     warmed: [bool; BLOCK_SIZE],
+    draft_ema_ms: f64,
+    draft_counts: u32,
     gamma: f64,
     last_probs: [f32; MAX_DRAFTS],
     last_len: usize,
@@ -388,6 +390,8 @@ impl Policy {
             ema_ms: [0.0; BLOCK_SIZE],
             counts: [0; BLOCK_SIZE],
             warmed: [false; BLOCK_SIZE],
+            draft_ema_ms: 0.0,
+            draft_counts: 0,
             // Mild initial power calibration: p=0.98 -> 0.968, p=0.85 -> 0.771, p=0.60 -> 0.442.
             gamma: 1.6,
             last_probs: [0.0; MAX_DRAFTS],
@@ -494,13 +498,15 @@ impl Policy {
     }
 
     /// Read-only variant of [`Policy::choose_drafts`] for E2 batched passes: computes the
-    /// optimal draft width from the learned latency curve without mutating `last_len`/`last_probs`.
+    /// optimal draft width from the learned pure-verify latency curve plus the already-spent
+    /// drafter sunk cost (`draft_ema_ms`), without mutating `last_len`/`last_probs`.
     pub fn choose_drafts_readonly(&self, step_probs: &[f32]) -> usize {
         let max_k = step_probs.len().min(MAX_DRAFTS);
         let curve = self.latency_curve();
+        let draft_sunk = self.draft_ema_ms;
         let gamma = self.gamma;
         let mut best_k = 0usize;
-        let mut best_ms_per_tok = curve[0];
+        let mut best_ms_per_tok = curve[0] + draft_sunk;
         let mut chain = 1.0f64;
         let mut expected_acc = 0.0f64;
         for k in 1..=max_k {
@@ -508,7 +514,7 @@ impl Policy {
             let q = if p > 0.0 { p.powf(gamma) } else { 0.0 };
             chain *= q;
             expected_acc += chain;
-            let ms_per_tok = curve[k] / (1.0 + expected_acc);
+            let ms_per_tok = (curve[k] + draft_sunk) / (1.0 + expected_acc);
             if ms_per_tok < best_ms_per_tok {
                 best_ms_per_tok = ms_per_tok;
                 best_k = k;
@@ -534,15 +540,28 @@ impl Policy {
     }
 
     /// Record a completed pass with the drafter's own duration separated out:
-    /// - When `drafts == 0`, subtracts `draft_seconds` before updating `ema_ms[0]` so a discarded
-    ///   draft pass does not inflate the 1-row baseline cost `T(0)`.
+    /// - Always subtracts `draft_seconds` before updating `ema_ms[k]` so the latency curve models
+    ///   pure verify latency across `k = 0..=MAX_DRAFTS` without a fixed-overhead jump at `k = 0 -> 1`,
+    ///   while `draft_ema_ms` tracks the fixed sunk draft cost separately.
     /// - Tracks realized net milliseconds saved on drafted rounds and pauses drafting with backoff
-    ///   when drafting is consistently slower than 1-row decoding.
+    ///   only when drafting is consistently slower than 1-row decoding.
     pub fn record_pass(&mut self, drafts: usize, accepted: usize, pass_seconds: f64, draft_seconds: f64) {
         let k = drafts.min(MAX_DRAFTS);
         let baseline_ms = self.latency_curve()[0];
         let total_ms = pass_seconds * 1e3;
-        let curve_ms = if k == 0 && draft_seconds > 0.0 {
+        let draft_ms = draft_seconds * 1e3;
+        if draft_ms.is_finite() && draft_ms > 0.05 && draft_ms < 100.0 {
+            let c = self.draft_counts;
+            if c == 0 {
+                self.draft_ema_ms = draft_ms;
+            } else {
+                let capped = draft_ms.min(2.0 * self.draft_ema_ms);
+                let alpha = if c < 4 { 1.0 / (c + 1) as f64 } else { 0.15 };
+                self.draft_ema_ms += alpha * (capped - self.draft_ema_ms);
+            }
+            self.draft_counts = c.saturating_add(1);
+        }
+        let curve_ms = if draft_seconds > 0.0 {
             (pass_seconds - draft_seconds).max(0.0) * 1e3
         } else {
             total_ms
@@ -588,9 +607,9 @@ impl Policy {
             if saved >= 0.0 {
                 self.unprofitable_streak = 0;
                 self.pause_len = Self::INITIAL_PAUSE;
-            } else if self.drafted_rounds >= 4 && self.net_saved_ema < -0.5 {
+            } else if self.drafted_rounds >= 4 && self.net_saved_ema < -1.2 {
                 self.unprofitable_streak = self.unprofitable_streak.saturating_add(1);
-                if self.unprofitable_streak >= 3 {
+                if self.unprofitable_streak >= 4 {
                     self.pause_left = self.pause_len;
                     self.pause_len = (self.pause_len * 2).min(Self::MAX_PAUSE);
                     self.unprofitable_streak = 0;
@@ -1007,6 +1026,26 @@ mod tests {
         // Profitable probe (2 accepted tokens in 15ms vs 30ms without drafting) resumes immediately.
         policy.record_pass(2, 2, 15.0 / 1e3, 3.0 / 1e3);
         assert!(policy.should_draft());
+    }
+
+    #[test]
+    fn policy_tracks_pure_verify_slope_and_sunk_draft_cost() {
+        let mut policy = Policy::new();
+        // R9700 Qwen4-like timings: pure verify = 6.6 + 0.8 * k ms, fixed draft cost = 1.2 ms.
+        for _ in 0..4 {
+            policy.record_pass(0, 0, 6.6 / 1e3, 0.0);
+            policy.record_pass(1, 1, (7.4 + 1.2) / 1e3, 1.2 / 1e3);
+            policy.record_pass(3, 2, (9.0 + 1.2) / 1e3, 1.2 / 1e3);
+            policy.record_pass(7, 4, (12.2 + 1.2) / 1e3, 1.2 / 1e3);
+        }
+        // Pure verify curve must NOT include the 1.2 ms draft cost at k >= 1.
+        assert!((policy.predict_ms(0) - 6.6).abs() < 0.3, "T(0)={}", policy.predict_ms(0));
+        assert!((policy.predict_ms(1) - 7.4).abs() < 0.3, "T(1)={}", policy.predict_ms(1));
+        assert!((policy.predict_ms(7) - 12.2).abs() < 0.4, "T(7)={}", policy.predict_ms(7));
+        // Marginal 1-draft with p=0.40 (q = 0.40^1.6 = 0.231):
+        //   sunk cost: (1.2 + 7.4) / 1.231 = 6.99 ms/tok < (1.2 + 6.6) / 1.0 = 7.80 ms/tok -> MUST keep 1 draft!
+        //   (old buggy policy compared 8.6 / 1.231 = 6.99 vs 6.60 -> discarded the already-computed draft!)
+        assert_eq!(policy.choose_drafts(&[0.40, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05]), 1);
     }
 
     #[test]
