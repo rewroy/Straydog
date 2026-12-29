@@ -2230,10 +2230,6 @@ impl Model {
     ) -> Result<QwenBatchResult> {
         let batch_started = Instant::now();
         let ple_before = self.weights.row_counts(PLE_TABLE).unwrap_or_default();
-        let gen_before: Vec<u64> = entries
-            .iter()
-            .map(|e| e.task.metrics.get("generated_tokens").and_then(|v| v.as_u64()).unwrap_or(0))
-            .collect();
         let saved_profile = self.profile.take();
         self.profile = saved_profile.as_ref().map(|p| Profile::new(p.every));
         let saved_ple_wait = std::mem::replace(&mut self.ple_wait, 0.0);
@@ -2250,28 +2246,15 @@ impl Model {
             ple_after.2.saturating_sub(ple_before.2),
         );
 
-        match &res {
-            Ok(batch) => {
-                if batch.ran_batch {
-                    let participants: Vec<(usize, u64)> = entries
-                        .iter()
-                        .zip(&batch.outcomes)
-                        .enumerate()
-                        .filter_map(|(i, (entry, outcome))| {
-                            if matches!(outcome, QwenBatchTaskOutcome::Skipped) {
-                                return None;
-                            }
-                            let gen_now = entry.task.metrics.get("generated_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let delta = gen_now.saturating_sub(gen_before[i]).max(1);
-                            Some((i, delta))
-                        })
-                        .collect();
-                    let total_weight: u64 = participants.iter().map(|&(_, w)| w).sum();
-                    if total_weight > 0 {
+        match res {
+            Ok((batch, participant_rows)) => {
+                if batch.ran_batch && !participant_rows.is_empty() {
+                    let total_rows: usize = participant_rows.iter().map(|&(_, r)| r).sum();
+                    if total_rows > 0 {
                         let (mut rem0, mut rem1, mut rem2) = ple_delta;
-                        let last_pos = participants.len() - 1;
-                        for (pos, &(idx, weight)) in participants.iter().enumerate() {
-                            let share = weight as f64 / total_weight as f64;
+                        let last_pos = participant_rows.len() - 1;
+                        for (pos, &(idx, rows_fed)) in participant_rows.iter().enumerate() {
+                            let share = rows_fed as f64 / total_rows as f64;
                             let state = &mut entries[idx].task.profile_state;
                             let (p0, p1, p2) = if pos == last_pos {
                                 (rem0, rem1, rem2)
@@ -2289,7 +2272,7 @@ impl Model {
                             state.ple_acc.2 = state.ple_acc.2.saturating_add(p2);
                             state.ple_wait += batch_ple_wait * share;
                             if let (Some(dst), Some(src)) = (state.profile.as_mut(), batch_profile.as_ref()) {
-                                dst.merge_scaled(src, weight as usize, batch_elapsed, share);
+                                dst.merge_scaled(src, rows_fed, batch_elapsed, share);
                             }
                         }
                     }
@@ -2301,28 +2284,29 @@ impl Model {
                         QwenBatchTaskOutcome::Skipped | QwenBatchTaskOutcome::Continue => {}
                     }
                 }
+                Ok(batch)
             }
-            Err(_) => {
+            Err(err) => {
                 for entry in entries.iter_mut() {
                     if matches!(entry.task.stage, QwenTaskStage::Done) {
                         entry.task.finalize_profile(self, false);
                     }
                 }
+                Err(err)
             }
         }
-        res
     }
 
     fn step_batch_tasks_inner(
         &mut self,
         entries: &mut [QwenBatchEntry<'_>],
         rr_cursor: usize,
-    ) -> Result<QwenBatchResult> {
+    ) -> Result<(QwenBatchResult, Vec<(usize, usize)>)> {
         let mut outcomes: Vec<QwenBatchTaskOutcome> = (0..entries.len())
             .map(|_| QwenBatchTaskOutcome::Skipped)
             .collect();
         if !self.supports_e2_batch() || entries.len() < 2 {
-            return Ok(QwenBatchResult { ran_batch: false, outcomes });
+            return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
         }
         if let Some(failure) = &self.recovery_failure {
             return Err(failure.clone());
@@ -2374,7 +2358,7 @@ impl Model {
             }
         }
         if eligible.len() < 2 {
-            return Ok(QwenBatchResult { ran_batch: false, outcomes });
+            return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
         }
 
         // Phase 1: Select up to VERIFY_ROWS participants, emit pending Plain tokens, and re-verify `>= 2`.
@@ -2418,7 +2402,7 @@ impl Model {
         }
         if surviving_indices.len() < 2 {
             // Any surviving Plain task keeps `pending_emitted = true` so E1 runs forward without re-emitting.
-            return Ok(QwenBatchResult { ran_batch: false, outcomes });
+            return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
         }
         let selected = select_e2_participants(&surviving_indices, rr_cursor);
 
@@ -2845,10 +2829,12 @@ impl Model {
                     entries[p.entry_idx].task.stage = QwenTaskStage::Done;
                     outcomes[p.entry_idx] = QwenBatchTaskOutcome::Failed(err.clone());
                 }
-                return Ok(QwenBatchResult { ran_batch: true, outcomes });
+                let participant_rows: Vec<(usize, usize)> = participants.iter().map(|p| (p.entry_idx, p.rows.len())).collect();
+                return Ok((QwenBatchResult { ran_batch: true, outcomes }, participant_rows));
             }
         };
         let batch_seconds = batch_started.elapsed().as_secs_f64();
+        let participant_rows: Vec<(usize, usize)> = participants.iter().map(|p| (p.entry_idx, p.rows.len())).collect();
 
         // Phase 4: Per-slot sampling, commit (or isolated single-slot abort), and state sync.
         let hc_w = self.weights.shape.hc_width();
@@ -3189,7 +3175,7 @@ impl Model {
             }
         }
 
-        Ok(QwenBatchResult { ran_batch: true, outcomes })
+        Ok((QwenBatchResult { ran_batch: true, outcomes }, participant_rows))
     }
 }
 

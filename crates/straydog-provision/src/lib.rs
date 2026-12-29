@@ -415,6 +415,70 @@ pub fn existing_qwen_vision(directory: &Path, model: &str, progress: Progress) -
     }
 }
 
+/// Repair a mismatched Qwen vision projector inside `root` by fetching and authenticating the pinned
+/// file into a temporary directory, backing up the existing mismatched file (never overwriting an
+/// existing `.bak`), and atomically replacing `root/<name>`.
+pub fn repair_qwen_vision(root: &Path, model: &str, offline: bool, progress: Progress) -> Result<PathBuf, String> {
+    let source = bundle::qwen_vision_source(model)?;
+    repair_qwen_vision_with(root, &source, offline, progress, fetch_qwen_vision_source)
+}
+
+fn backup_path_for(target: &Path) -> PathBuf {
+    let base = format!("{}.bak", target.display());
+    let first = PathBuf::from(&base);
+    if !first.exists() {
+        return first;
+    }
+    for n in 1u32.. {
+        let candidate = PathBuf::from(format!("{base}.{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn repair_qwen_vision_with<F>(
+    root: &Path,
+    source: &bundle::Source,
+    offline: bool,
+    progress: Progress,
+    mut fetch_into: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(&Path, &bundle::Source, bool, Progress) -> Result<(), String>,
+{
+    let target = root.join(&source.asset.name);
+    if offline {
+        return Err(format!(
+            "{} does not match the pinned vision encoder and cannot be repaired while offline (remove or replace it)",
+            target.display()
+        ));
+    }
+    let stage = root.join(format!(".straydog-vision-repair-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
+    let res = (|| -> Result<PathBuf, String> {
+        fetch_into(&stage, source, false, progress)?;
+        let staged = stage.join(&source.asset.name);
+        let label = format!("authenticating {}", source.asset.name);
+        assets::verify_file(&staged, &source.asset, &label, progress)
+            .map_err(|e| format!("{}: {e}", staged.display()))?;
+        if target.exists() {
+            let backup = backup_path_for(&target);
+            fs::rename(&target, &backup)
+                .map_err(|e| format!("failed to back up {} to {}: {e}", target.display(), backup.display()))?;
+            eprintln!("Straydog notice: backed up mismatched {} to {}", target.display(), backup.display());
+        }
+        if let Err(err) = fs::rename(&staged, &target) {
+            return Err(format!("failed to install repaired {}: {err}", target.display()));
+        }
+        Ok(target)
+    })();
+    let _ = fs::remove_dir_all(&stage);
+    res
+}
+
 fn fetch_qwen_vision_source(directory: &Path, source: &bundle::Source, offline: bool, progress: Progress) -> Result<(), String> {
     let url = hf_url(&source.repository, &source.revision, &source.path);
     assets::fetch_with(&http::agent(assets::TIMEOUT), directory, &[(source.asset.clone(), url)], offline, true, progress)
@@ -744,7 +808,26 @@ mod pins_tests {
         assert_eq!(existing_qwen_vision(&probe_dir, bundle::QWEN4, &nop).unwrap(), QwenVisionState::Missing);
         let corrupt = probe_dir.join("mmproj-BF16.gguf");
         fs::write(&corrupt, b"corrupt-mmproj").unwrap();
-        assert_eq!(existing_qwen_vision(&probe_dir, bundle::QWEN4, &nop).unwrap(), QwenVisionState::Invalid(corrupt));
+        assert_eq!(existing_qwen_vision(&probe_dir, bundle::QWEN4, &nop).unwrap(), QwenVisionState::Invalid(corrupt.clone()));
+
+        // 8. repair_qwen_vision_with refuses offline without touching the existing file, and when online
+        //    stages + verifies the new file, backs up the mismatched original, and replaces atomically.
+        assert!(repair_qwen_vision_with(&probe_dir, &source, true, &nop, |_, _, _, _| Ok(())).is_err());
+        assert_eq!(fs::read(&corrupt).unwrap(), b"corrupt-mmproj");
+
+        // A failed online fetch leaves the existing file untouched and cleans up the staging directory.
+        assert!(repair_qwen_vision_with(&probe_dir, &source, false, &nop, |_, _, _, _| Err("network down".into())).is_err());
+        assert_eq!(fs::read(&corrupt).unwrap(), b"corrupt-mmproj");
+        assert!(!probe_dir.join("mmproj-BF16.gguf.bak").exists());
+
+        // Successful online fetch verifies, backs up mismatched original to .bak, and installs pinned payload.
+        let installed = repair_qwen_vision_with(&probe_dir, &source, false, &nop, |dir, src, _, _| {
+            fs::write(dir.join(&src.asset.name), payload).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(installed, corrupt);
+        assert_eq!(fs::read(&corrupt).unwrap(), payload);
+        assert_eq!(fs::read(probe_dir.join("mmproj-BF16.gguf.bak")).unwrap(), b"corrupt-mmproj");
     }
 }
 

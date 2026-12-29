@@ -152,25 +152,43 @@ impl Provision for Pinned {
         }
         // Reuse an already authenticated projector inside `place.bundle` (e.g. placed by `straydog fetch`)
         // instead of downloading a duplicate into `beside` (matches `present_bytes` accounting).
-        // If a corrupt/mismatched file sits inside `place.bundle`, repair it in `place.bundle` because
-        // server auto-discovery (`qwen_vision_in`) checks `place.bundle` before `beside`.
+        // If a corrupt/mismatched file sits inside `place.bundle`, back it up and install the verified
+        // projector into `place.bundle` because server auto-discovery (`qwen_vision_in`) checks `place.bundle`
+        // before `beside`.
         match straydog_provision::existing_qwen_vision(&place.bundle, entry.id.model, progress)? {
             straydog_provision::QwenVisionState::Valid(path) => {
                 println!("verified {}", path.display());
                 return Ok(());
             }
             straydog_provision::QwenVisionState::Invalid(_) => {
-                if let Some(path) = straydog_provision::fetch_qwen_vision(&place.bundle, entry.id.model, offline, progress)? {
-                    println!("verified {}", path.display());
-                }
+                let path = straydog_provision::repair_qwen_vision(&place.bundle, entry.id.model, offline, progress)?;
+                println!("verified {}", path.display());
                 return Ok(());
             }
             straydog_provision::QwenVisionState::Missing => {}
         }
-        // (one file for every quantization, beside their directories: a server finds it there)
+        // (one file for every quantization, beside their directories: a server finds it there;
+        //  if `beside` holds a mismatched file, leave it untouched and fetch into `place.bundle` to shadow it)
         let beside = place.bundle.parent().unwrap_or(&place.bundle);
-        if let Some(path) = straydog_provision::fetch_qwen_vision(beside, entry.id.model, offline, progress)? {
-            println!("verified {}", path.display());
+        match straydog_provision::existing_qwen_vision(beside, entry.id.model, progress)? {
+            straydog_provision::QwenVisionState::Valid(path) => {
+                println!("verified {}", path.display());
+            }
+            straydog_provision::QwenVisionState::Missing => {
+                if let Some(path) = straydog_provision::fetch_qwen_vision(beside, entry.id.model, offline, progress)? {
+                    println!("verified {}", path.display());
+                }
+            }
+            straydog_provision::QwenVisionState::Invalid(path) => {
+                if offline {
+                    eprintln!(
+                        "Straydog warning: {} does not match the pinned vision encoder while offline (remove or replace it before starting the server, as auto-discovery checks that path)",
+                        path.display()
+                    );
+                } else if let Some(installed) = straydog_provision::fetch_qwen_vision(&place.bundle, entry.id.model, false, progress)? {
+                    println!("verified {}", installed.display());
+                }
+            }
         }
         Ok(())
     }
