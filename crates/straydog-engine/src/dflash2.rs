@@ -370,8 +370,6 @@ pub struct Policy {
     last_len: usize,
     /// Running mean of net milliseconds saved per drafted round (`(1 + accepted) * T(0) - pass_ms`).
     net_saved_ema: f64,
-    /// Running EMA of realized milliseconds per accepted token on drafted passes (for N-gram comparison).
-    ms_per_tok_ema: f64,
     drafted_rounds: u32,
     unprofitable_streak: u32,
     pause_left: u32,
@@ -401,7 +399,6 @@ impl Policy {
             last_probs: [0.0; MAX_DRAFTS],
             last_len: 0,
             net_saved_ema: 0.0,
-            ms_per_tok_ema: 0.0,
             drafted_rounds: 0,
             unprofitable_streak: 0,
             pause_left: 0,
@@ -432,16 +429,6 @@ impl Policy {
     #[inline]
     pub fn gamma(&self) -> f64 {
         self.gamma
-    }
-
-    /// Realized EMA milliseconds per generated token on DFlash2 drafted passes (for comparing
-    /// against zero-draft-cost N-gram copy proposals); falls back to baseline `T(0)` before warmup.
-    pub fn realized_ms_per_tok(&self) -> f64 {
-        if self.ms_per_tok_ema > 0.0 {
-            self.ms_per_tok_ema
-        } else {
-            self.latency_curve()[0]
-        }
     }
 
     /// Apply Andrew's lower convex hull to `curve[0..n]` and linearly interpolate between hull
@@ -679,13 +666,6 @@ impl Policy {
             }
         }
         if draft_seconds > 0.0 && total_ms.is_finite() && total_ms < 500.0 {
-            let realized_mpt = total_ms / (1 + accepted) as f64;
-            if self.ms_per_tok_ema == 0.0 {
-                self.ms_per_tok_ema = realized_mpt;
-            } else {
-                let capped = realized_mpt.min(2.5 * self.ms_per_tok_ema);
-                self.ms_per_tok_ema += 0.15 * (capped - self.ms_per_tok_ema);
-            }
             let saved = (1 + accepted) as f64 * baseline_ms - total_ms;
             self.drafted_rounds = self.drafted_rounds.saturating_add(1);
             let alpha = if self.drafted_rounds <= 4 { 1.0 / self.drafted_rounds as f64 } else { 0.25 };

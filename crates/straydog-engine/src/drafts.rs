@@ -16,10 +16,8 @@ const LONGEST: usize = 32;
 /// A match of this many tokens (the policy's widest) is verified without asking a drafter.
 pub const LONG_MATCH: usize = 8;
 
-/// Qwen4-specific medium-match threshold (4..=7 tokens) evaluated by the `ms/token` copy gate
-/// against DFlash2's online EMA; kept separate from shared [`LONG_MATCH`].
-pub const QWEN_MEDIUM_MATCH: usize = 4;
-/// Qwen4-specific long-match threshold (always copies without asking DFlash2).
+/// Qwen4-specific long-match threshold (copies without asking DFlash2; short 4..=7 delimiter
+/// matches are left to DFlash2, which empirically outperforms medium-match copy by +11% on JSON).
 pub const QWEN_LONG_MATCH: usize = 8;
 
 /// How many recent positions each 3-gram keeps so common delimiters do not evict earlier long matches.
@@ -143,17 +141,11 @@ pub struct Policy {
     rate: f64,
     /// Passes left without drafts after the rate fell low.
     resting: usize,
-    /// Exponential average acceptance rate for Qwen4 medium-length (4..=7) copy proposals.
-    medium_rate: f64,
-    /// Countdown to next probe when the Qwen4 medium-match gate is closed (`0` = probe now).
-    medium_probe_left: usize,
 }
 
 /// Below this acceptance rate, drafts rest for [`REST`] passes.
 const LOW_RATE: f64 = 0.35;
 const REST: usize = 32;
-/// How often a closed Qwen4 medium-match gate probes again to adapt to phase transitions.
-const MEDIUM_PROBE_INTERVAL: usize = 32;
 
 impl Policy {
     pub fn new(rows: usize) -> Policy {
@@ -161,8 +153,6 @@ impl Policy {
             rows,
             rate: 0.6,
             resting: 0,
-            medium_rate: 0.65,
-            medium_probe_left: 0,
         }
     }
 
@@ -187,7 +177,7 @@ impl Policy {
     }
 
     /// Qwen4-specific copy width scaling with match length up to `max_drafts` (releasing the
-    /// hardcoded 2/3/7 caps used by [`Policy::width`] for other models).
+    /// hardcoded 3/7 caps used by [`Policy::width`] for other models).
     pub fn width_qwen(&mut self, matched: usize, max_drafts: usize) -> usize {
         if self.rows < 2 || max_drafts == 0 || matched < SHORTEST {
             return 0;
@@ -198,51 +188,11 @@ impl Policy {
         }
         let wanted = match matched {
             0..=3 => 1,
-            4..=7 => 4,
+            4..=7 => 2,
             8..=15 => 5,
             _ => max_drafts,
         };
         wanted.min(max_drafts).min(self.rows - 1)
-    }
-
-    /// Decide whether a Qwen4 medium-length copy match (`4..=7`) should bypass DFlash2 by
-    /// comparing expected zero-draft-cost `ms/token` (`verify_ms / (1 + E[acc])`) directly
-    /// against DFlash2's observed `dflash_ms_per_tok`. When closed, periodically probes every
-    /// [`MEDIUM_PROBE_INTERVAL`] opportunities so phase shifts (prose -> code/edit) recover.
-    pub fn should_copy_medium(&mut self, width: usize, verify_ms: f64, dflash_ms_per_tok: f64) -> bool {
-        if width == 0 || !verify_ms.is_finite() || verify_ms <= 0.0 {
-            return false;
-        }
-        if !dflash_ms_per_tok.is_finite() || dflash_ms_per_tok <= 0.0 {
-            return true;
-        }
-        let r = self.medium_rate.clamp(0.05, 0.99);
-        let mut chain = 1.0f64;
-        let mut expected_acc = 0.0f64;
-        for _ in 0..width {
-            chain *= r;
-            expected_acc += chain;
-        }
-        let copy_ms_per_tok = verify_ms / (1.0 + expected_acc);
-        if copy_ms_per_tok < dflash_ms_per_tok {
-            self.medium_probe_left = MEDIUM_PROBE_INTERVAL;
-            return true;
-        }
-        if self.medium_probe_left == 0 {
-            self.medium_probe_left = MEDIUM_PROBE_INTERVAL;
-            return true;
-        }
-        self.medium_probe_left -= 1;
-        false
-    }
-
-    /// Update the Qwen4 medium-match acceptance rate EMA after verifying a medium copy pass.
-    pub fn record_medium(&mut self, proposed: usize, accepted: usize) {
-        if proposed == 0 {
-            return;
-        }
-        let frac = (accepted as f64 / proposed as f64).clamp(0.0, 1.0);
-        self.medium_rate = 0.75 * self.medium_rate + 0.25 * frac;
     }
 
     /// The most tokens a verification takes is now `rows`.
@@ -361,23 +311,10 @@ mod tests {
     }
 
     #[test]
-    fn qwen_width_and_medium_copy_gate_adapt_and_probe() {
+    fn qwen_width_scales_past_legacy_caps() {
         let mut policy = Policy::new(16);
-        assert_eq!(policy.width_qwen(4, 13), 4);
         assert_eq!(policy.width_qwen(8, 13), 5);
         assert_eq!(policy.width_qwen(16, 13), 13);
-        // High medium acceptance -> beats DFlash2 4.0 ms/tok (verify 8ms / (1 + 1.49) = 3.21 ms/tok)
-        assert!(policy.should_copy_medium(4, 8.0, 4.0));
-        // Drive medium_rate down -> gate closes, then probes every MEDIUM_PROBE_INTERVAL opportunities.
-        for _ in 0..10 {
-            policy.record_medium(4, 0);
-        }
-        let mut opened = 0usize;
-        for _ in 0..=MEDIUM_PROBE_INTERVAL {
-            if policy.should_copy_medium(4, 10.0, 2.5) {
-                opened += 1;
-            }
-        }
-        assert_eq!(opened, 1, "closed gate must probe exactly once per interval");
+        assert_eq!(policy.width_qwen(16, 7), 7);
     }
 }

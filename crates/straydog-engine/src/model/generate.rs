@@ -594,30 +594,20 @@ impl Model {
             };
             let copy_limit = if force_single_row || !open || plan.probe || self.pipeline.no_copy() { 0 } else { copy_most.min(max_new - produced - 1).min(self.context.saturating_sub(self.history.len() + 1)) };
             let (copy, matched) = ngrams.propose(copy_limit);
-            let (width, copied_medium) = if self.dflash2_active() {
+            let width = if self.dflash2_active() {
                 if matched >= crate::drafts::QWEN_LONG_MATCH {
-                    (policy.width_qwen(matched, copy_limit).min(copy.len()), false)
-                } else if matched >= crate::drafts::QWEN_MEDIUM_MATCH {
-                    let w = policy.width_qwen(matched, copy_limit).min(copy.len());
-                    let verify_ms = self.dflash2_policy.predict_ms(w);
-                    let dflash_mpt = self.dflash2_policy.realized_ms_per_tok();
-                    if w > 0 && policy.should_copy_medium(w, verify_ms, dflash_mpt) {
-                        (w, true)
-                    } else {
-                        (0, false)
-                    }
+                    policy.width_qwen(matched, copy_limit).min(copy.len())
                 } else {
-                    (0, false)
+                    0
                 }
             } else if matched >= LONG_MATCH {
-                (policy.width(matched).min(copy.len()), false)
+                policy.width(matched).min(copy.len())
             } else {
-                (0, false)
+                0
             };
             // (a copied token the request refuses could only be rejected: no row is spent on it)
             let width = held.as_deref().map_or(width, |held| held.allowed_prefix(&copy[..width]));
             let copied = width > 0 && self.forced_rows.is_none();
-            let copied_medium = copied && copied_medium;
             let suppression = held.as_deref().and_then(Constraint::suppression).cloned();
             let mut dflash2_draft_seconds = 0.0f64;
             let (drafts, proposed) = if let Some(forced) = self.forced_rows.as_ref() {
@@ -746,9 +736,6 @@ impl Model {
             generated.insert(following);
             if copied {
                 policy.record(drafts.len(), accepted);
-                if copied_medium {
-                    policy.record_medium(drafts.len(), accepted);
-                }
             }
             ngrams.extend(&drafts[..accepted]);
             let mut emitted: Vec<u32> = drafts[..accepted].iter().copied().chain([following]).collect();
@@ -2212,7 +2199,6 @@ struct PreparedE2Slot {
     drafts: Vec<u32>,
     proposed: Vec<Vec<(f32, u32)>>,
     copied: bool,
-    copied_medium: bool,
     is_plain: bool,
     ple_embeddings: Vec<f32>,
 }
@@ -2483,7 +2469,6 @@ impl Model {
                             drafts: Vec::new(),
                             proposed: Vec::new(),
                             copied: false,
-                            copied_medium: false,
                             is_plain: true,
                             ple_embeddings: Vec::new(),
                         }))
@@ -2520,29 +2505,19 @@ impl Model {
                             self.copy_drafts.min(rem_gen).min(rem_ctx).min(cap_drafts)
                         };
                         let (copy, matched) = ng.propose(copy_limit);
-                        let (width, copied_medium) = if self.dflash2_active() {
+                        let width = if self.dflash2_active() {
                             if matched >= crate::drafts::QWEN_LONG_MATCH {
-                                (pol.width_qwen(matched, copy_limit).min(copy.len()), false)
-                            } else if matched >= crate::drafts::QWEN_MEDIUM_MATCH {
-                                let w = pol.width_qwen(matched, copy_limit).min(copy.len());
-                                let verify_ms = self.dflash2_policy.predict_ms(w);
-                                let dflash_mpt = self.dflash2_policy.realized_ms_per_tok();
-                                if w > 0 && pol.should_copy_medium(w, verify_ms, dflash_mpt) {
-                                    (w, true)
-                                } else {
-                                    (0, false)
-                                }
+                                pol.width_qwen(matched, copy_limit).min(copy.len())
                             } else {
-                                (0, false)
+                                0
                             }
                         } else if matched >= LONG_MATCH {
-                            (pol.width(matched).min(copy.len()), false)
+                            pol.width(matched).min(copy.len())
                         } else {
-                            (0, false)
+                            0
                         };
                         let width = entry.constraint.as_deref().map_or(width, |h| h.allowed_prefix(&copy[..width]));
                         let copied = width > 0;
-                        let copied_medium = copied && copied_medium;
                         let suppression = entry.constraint.as_deref().and_then(Constraint::suppression).cloned();
 
                         if !copied && self.dflash2_active() {
@@ -2578,7 +2553,6 @@ impl Model {
                                 drafts: Vec::new(),
                                 proposed: Vec::new(),
                                 copied: false,
-                                copied_medium: false,
                                 is_plain: false,
                                 ple_embeddings: Vec::new(),
                             }));
@@ -2633,7 +2607,6 @@ impl Model {
                             drafts,
                             proposed,
                             copied,
-                            copied_medium,
                             is_plain: false,
                             ple_embeddings: Vec::new(),
                         }))
@@ -2733,7 +2706,6 @@ impl Model {
                             drafts,
                             proposed,
                             copied: false,
-                            copied_medium: false,
                             is_plain: false,
                             ple_embeddings: Vec::new(),
                         })
@@ -2796,7 +2768,6 @@ impl Model {
                             drafts,
                             proposed,
                             copied: false,
-                            copied_medium: false,
                             is_plain: false,
                             ple_embeddings: Vec::new(),
                         })
@@ -3158,9 +3129,6 @@ impl Model {
                         if p.copied {
                             if let Some(pol) = copy_policy.as_mut() {
                                 pol.record(p.drafts.len(), accepted);
-                                if p.copied_medium {
-                                    pol.record_medium(p.drafts.len(), accepted);
-                                }
                             }
                         }
                         if let Some(ng) = ngrams.as_mut() {
