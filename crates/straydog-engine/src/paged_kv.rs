@@ -422,7 +422,6 @@ impl PagedKvAllocator {
             expected_tokens
                 .div_ceil(PAGE_TOKENS)
                 .min(self.max_pages_per_slot)
-                .max(1)
         } else {
             expected_tokens
                 .div_ceil(PAGE_TOKENS)
@@ -637,10 +636,11 @@ impl PagedKvAllocator {
         let protected: HashSet<u32> = reused_phys.iter().copied().collect();
         let prompt_pages = prompt_len.div_ceil(PAGE_TOKENS).min(self.max_pages_per_slot);
         let is_first_active = self.active_order.is_empty();
-        // L1: Solo admission on a minimum-size pool only needs the prompt delta pages (at least 1);
-        // concurrent admissions keep a +2-page CoW/decode margin.
+        // L1: Solo admission on a minimum-size pool only needs the un-reused prompt delta pages
+        // (0 when the solo prompt reuses all pages on a minimum-size pool); concurrent admissions
+        // keep a +2-page CoW/decode margin.
         let initial_need = if is_first_active {
-            prompt_pages.saturating_sub(reused_phys.len()).max(1)
+            prompt_pages.saturating_sub(reused_phys.len())
         } else {
             prompt_pages.saturating_sub(reused_phys.len()) + 2
         };
@@ -752,6 +752,11 @@ impl PagedKvAllocator {
         for lp in 0..end_pages {
             let cur = self.slot_tables[slot][lp];
             if cur == UNALLOCATED_PAGE {
+                if lp < write_first_page {
+                    return Err(format!(
+                        "Paged KV invariant violation: logical page {lp} before write_from_pos {write_from_pos} is unallocated on slot {slot}"
+                    ));
+                }
                 let phys = self.alloc_one_page(&mut plan.evictions)?;
                 self.slot_tables[slot][lp] = phys as i32;
                 dirty_first.get_or_insert(lp);
@@ -1436,5 +1441,32 @@ mod tests {
         assert_ne!(wp.cow_copies[0].dst_phys, prefix_20k[78]);
         // Checkpoint "turn" must still hold the exact original 20K prefix pages intact.
         assert_eq!(alloc.checkpoint_pages("turn"), Some(prefix_20k.as_slice()));
+    }
+
+    #[test]
+    fn ensure_slot_writable_rejects_unallocated_prefix_page_before_write_from() {
+        let mut alloc = PagedKvAllocator::new(16, 4, 4096, 1_720_320, 70 << 20, 0);
+        // Slot 0 only reuses page 0 (256 tokens), leaving pages 1..3 unallocated.
+        assert!(matches!(alloc.try_admit(0, 1024, 64, 7, &[]).unwrap(), AdmitOutcome::Admitted { .. }));
+        alloc.ensure_slot_writable(0, 0, 256).unwrap();
+        // Attempting to write starting at token 1024 (page 4) while pages 1..3 are missing must fail.
+        let err = alloc.ensure_slot_writable(0, 1024, 1280).unwrap_err();
+        assert!(err.contains("unallocated"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn solo_full_context_reusing_all_pages_is_admitted_on_minimum_pool() {
+        // Pool has exactly 4 pages (= 1024 tokens); slot 0 fills all 4 pages then becomes Kept.
+        let mut alloc = PagedKvAllocator::new(4, 2, 1024, 1_720_320, 70 << 20, 0);
+        assert!(matches!(alloc.try_admit(0, 1024, 0, 7, &[]).unwrap(), AdmitOutcome::Admitted { .. }));
+        alloc.ensure_slot_writable(0, 0, 1024).unwrap();
+        let all_pages = alloc.allocated_phys_pages(0, 1024);
+        assert_eq!(all_pages.len(), 4);
+        alloc.complete_slot_to_kept(0);
+        // Re-admitting solo reusing all 4 pages must succeed (initial_need == 0 <= available_now == 0).
+        assert!(matches!(
+            alloc.try_admit(0, 1024, 0, 7, &all_pages).unwrap(),
+            AdmitOutcome::Admitted { .. }
+        ));
     }
 }

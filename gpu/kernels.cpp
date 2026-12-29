@@ -1908,6 +1908,10 @@ int sd_paged_kv_oob_check(void* handle, uint32_t* out_flag) {
         if (!d.paged_kv.active || !out_flag) throw std::runtime_error("invalid Straydog Paged KV OOB check");
         check(hipMemcpyAsync(out_flag, d.paged_kv.oob_flag_dev, sizeof(uint32_t), hipMemcpyDeviceToHost, d.stream));
         check(hipStreamSynchronize(d.stream));
+        if (*out_flag != 0) {
+            check(hipMemsetAsync(d.paged_kv.oob_flag_dev, 0, sizeof(uint32_t), d.stream));
+            check(hipStreamSynchronize(d.stream));
+        }
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }

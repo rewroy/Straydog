@@ -2100,6 +2100,26 @@ GPU library addresses; its state takes 23,936 bytes a token.
   on 12 prompts), and matches CUDA's `hc_decode_finish_q8_cuda` by restricting `inverse`, `norm`, `x`, and `hc_sigmoid(total)`
   loads/evaluations to `sub == 0` lanes (87.5% reduction). `resident_expert_down_kq8` skips `xs` accumulation when not required by
   Q6_K/Q8_0.
+- **Step B full optimization (SharedPaged KV, 16-row verify, 8-seat E2, batched prefill).**
+  - *Transport & lossless stopping.* HTTP listener enables `TCP_NODELAY`; `dflash2::Policy` builds a lower-convex predicted latency
+    curve `T(k)` (`StepStopper`) with greedy `top_prob` NaN guard and sequential pre-draw stopping so speculative acceptance remains
+    mathematically lossless.
+  - *Shared 256-token Paged KV (`SlotLayout::SharedPaged`).* Full-residency Qwen4 allocates a shared physical KV + sparse-indexer
+    page pool (`PAGE_TOKENS = 256`, `+256 B` GDDR6 channel pad, LDS `k_ptrs`/`v_ptrs` cache, strided 128-group scan, `SD_KERNEL_ACQUIRE`
+    device-scope coherence, OOB guard flag verified on slot completion) across up to 8 VRAM-resident seats (e.g., 8 seats / 2048 pages
+    on 2×R9700, 4 seats on 1×R9700). `PagedKvAllocator` tracks `Active`/`Cached`/`Free` states, atomic prefix CoW, per-slot
+    `pending_initial` reservation, and synchronized checkpoint renames/swaps (`root` ↔ `root_before`, `turn` → `prior`, `mark` →
+    `mark_before`), falling back cleanly to continuous KV if setup fails.
+  - *16-row verify & 8-seat meta-driven E2 batching.* GPU verify capacity expands to `qwen_verify_max = 16` across GEMV, HC, F16
+    `HeadLora`, PLE, MoE, QSA, and DFlash2. E2 decode uses split static/dynamic `E2StaticTable` + `E2BatchMeta` (`<= 1 KiB`), a
+    bounded 64-entry LRU graph cache (`hipStreamSynchronize` before destroy), `gdn_tokens_batch`, and max-4-row-group
+    `qsa_decode_attend_batch` (0 B `gfx1201` register spill), serving 2..=8 concurrent seats up to 16 total rows (5..=8 seats use
+    1-draft 16-row cap). Verbatim n-gram long matches (`QWEN_LONG_MATCH`) allow up to 13 copied drafts (`<= 14` rows), while DFlash2
+    stays locked at its empirically optimal trained `block_size = 8` (`7` drafts).
+  - *Multi-request batched prefill.* `prefill_span_multi` / `prefill_span_parts_multi` / `prefill_ple_multi` batch 2..=8 text
+    prefills in one 3-stage pass (shared FP16 input projections & Grouped MoE → per-slot DeltaNet/PLE/Paged QSA → shared FP16 output
+    projections), dynamically capping prefill chunks to `min(batch, 1024)` when decode is active, flushing ready first-token logits
+    immediately (`needs_first_token_flush`) before E2 entry, and isolating per-slot post-processing errors.
 - **CUDA.** The Q8_0 HyperConnection decode multiplies with dp4a.
 - **CPU.** A partially resident placement's experts (K-quants) on AVX2 and AVX-512; setup finds a 4 GiB GPU holds it on Linux.
 

@@ -3041,7 +3041,21 @@ fn start_qwen_active_task<'t>(
             }
         }
     }
-    let slot = match engine.model.acquire_slot(&ids, max_new) {
+    // Align prompt tokens against the peeked slot's held sequence BEFORE `acquire_slot` so
+    // SharedPaged KV preserves every reused prefix page (even when re-tokenization shifts
+    // boundaries) and reserves the exact aligned `agreed.len() + max_new` budget up front.
+    let peeked_slot = engine.model.peek_slot_for_prompt(&ids);
+    let pre_agreed = match align_for_slot(&engine.model, peeked_slot) {
+        Ok(aligned) => aligned,
+        Err(failure) => return Err(fail(failure)),
+    };
+    let (pre_agreed, pre_placed) = match images::spans_in(&spans, &ids, &pre_agreed) {
+        Some(placed) => (pre_agreed, placed),
+        None => (ids.clone(), spans.clone()),
+    };
+    let pre_max_new = max_new.min(context.saturating_sub(pre_agreed.len()));
+
+    let slot = match engine.model.acquire_slot(&pre_agreed, pre_max_new) {
         Ok(Some(slot)) => slot,
         Ok(None) if has_other_active => {
             // H1: Requeue instead of rejecting when SharedPaged KV pages or S1 slots are
@@ -3051,8 +3065,8 @@ fn start_qwen_active_task<'t>(
                 body,
                 cancel,
                 started,
-                prompt_len: ids.len(),
-                max_new,
+                prompt_len: pre_agreed.len(),
+                max_new: pre_max_new,
                 skip_kept,
                 kept_ready,
             }));
@@ -3070,27 +3084,17 @@ fn start_qwen_active_task<'t>(
                 body,
                 cancel,
                 started,
-                prompt_len: ids.len(),
-                max_new,
+                prompt_len: pre_agreed.len(),
+                max_new: pre_max_new,
                 skip_kept,
                 kept_ready,
             }));
         }
         return Err(fail(engine_failed(err, "switch_slot")));
     }
-    let _ = take_prefix(&mut engine.model, &ids);
-    let agreed = match align_for_slot(&engine.model, Some(slot)) {
-        Ok(agreed) => agreed,
-        Err(failure) => {
-            let _ = engine.model.finish_slot(slot, false);
-            return Err(fail(failure));
-        }
-    };
-    let (agreed, placed) = match images::spans_in(&spans, &ids, &agreed) {
-        Some(placed) => (agreed, placed),
-        None => (ids.clone(), spans.clone()),
-    };
-    let max_new = max_new.min(context - agreed.len());
+    let _ = take_prefix(&mut engine.model, &pre_agreed);
+    let (agreed, placed) = (pre_agreed, pre_placed);
+    let max_new = pre_max_new;
     let kept_seconds = kept_ready.and_then(|(kept_slot, arrived, requested_at)| {
         apply_kept_result(&mut engine.model, kept_slot, &agreed, arrived, requested_at)
     });
