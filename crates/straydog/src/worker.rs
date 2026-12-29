@@ -3715,6 +3715,11 @@ fn build_qwen_active_done(engine: &mut Engine, mut active: QwenActiveTask<'_>, o
         "stop"
     };
     let mut timings = active.first_metrics.take().unwrap_or_else(|| active.task.take_metrics());
+    if engine.model.weights.dflash2 {
+        timings.insert("engine_drafter".into(), json!("DFlash2"));
+    } else if engine.model.weights.drafter {
+        timings.insert("engine_drafter".into(), json!("MTP"));
+    }
     timings.insert("encode_seconds".into(), json!(active.encode_seconds));
     if active.image_count > 0 {
         timings.insert("images".into(), json!(active.image_count));
@@ -4722,6 +4727,11 @@ fn run(engine: &mut Engine, text: &Text, output: &Output, id: &str, body: &pyjso
         "stop"
     };
     let mut timings = engine.model.last_metrics.clone();
+    if engine.model.weights.dflash2 {
+        timings.insert("engine_drafter".into(), json!("DFlash2"));
+    } else if engine.model.weights.drafter {
+        timings.insert("engine_drafter".into(), json!("MTP"));
+    }
     timings.insert("encode_seconds".into(), json!(encode_seconds));
     if !spans.is_empty() {
         timings.insert("images".into(), json!(spans.len()));
