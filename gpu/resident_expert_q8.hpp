@@ -80,7 +80,7 @@ __device__ __forceinline__ ExpertQ8Unit expert_q8_unit(const uint8_t* data, uint
             return u;
         }
     }
-    if constexpr (kind == 18 || kind == 21 || kind == 22) {
+    if constexpr (kind == 17 || kind == 18 || kind == 21 || kind == 22) {
         if (layout) {
             Matrix m{};
             m.data = data; m.rows = rows; m.cols = cols;
@@ -173,7 +173,7 @@ __device__ __forceinline__ float expert_q8_factor(const ExpertQ8Unit& u) {
 // All in 32-bit arithmetic: a slice is far below 4 GiB.
 template<int kind>
 __device__ __forceinline__ void expert_q8_quad(const uint8_t* data, uint32_t rows, uint32_t count, uint32_t row16, uint32_t quad, ExpertQ8Unit (&u)[4]) {
-    static_assert(kind == 16 || kind == 18 || kind == 21 || kind == 22);
+    static_assert(kind == 16 || kind == 17 || kind == 18 || kind == 21 || kind == 22);
     const uint32_t at = quad * rows * 16 + row16, narrow = at / 4, block = ((quad / 2) * rows) * 2 + row16 / 8;
     const uint4 a = *reinterpret_cast<const uint4*>(data + at), b = *reinterpret_cast<const uint4*>(data + 4 * count + at);
     const uint32_t first[4] = {a.x, a.y, a.z, a.w}, second[4] = {b.x, b.y, b.z, b.w};
@@ -182,6 +182,11 @@ __device__ __forceinline__ void expert_q8_quad(const uint8_t* data, uint32_t row
         #pragma unroll
         for (int j = 0; j < 4; ++j) u[j] = ExpertQ8Unit{first[j], 0, second[j], 0, second[j] >> 28, d};
         (void)narrow;
+    } else if constexpr (kind == 17) {
+        const uint32_t scale = *reinterpret_cast<const uint32_t*>(data + 8 * count + narrow);
+        const uint32_t d = *reinterpret_cast<const uint16_t*>(data + 9 * count + block);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) u[j] = ExpertQ8Unit{first[j], second[j], 0, 0, (scale >> (8 * j)) & 255, d};
     } else if constexpr (kind == 22) {
         const uint32_t high = *reinterpret_cast<const uint32_t*>(data + 8 * count + narrow);
         const uint32_t scale = *reinterpret_cast<const uint32_t*>(data + 9 * count + narrow);
@@ -225,7 +230,7 @@ template<int kind, int V>
 __device__ __forceinline__ void expert_q8_lane(const uint8_t* data, uint32_t rows, uint32_t cols, uint32_t row_bytes, uint32_t layout, uint32_t row, uint32_t sub,
                                                uint32_t lanes, const uint8_t* table, const uint2* masks, const uint32_t* const (&rows_x)[4], float (&sums)[4]) {
     const uint32_t units = cols / 32, words = cols / 4;
-    if constexpr (kind == 16 || kind == 18 || kind == 21 || kind == 22) {
+    if constexpr (kind == 16 || kind == 17 || kind == 18 || kind == 21 || kind == 22) {
         // (a slot whose planes are not at a multiple of 16 bytes, or whose units are not whole quads, is read a unit at a time below)
         if (layout && reinterpret_cast<uintptr_t>(data) % 16 == 0 && units % 8 == 0) {
             const uint32_t count = rows * units, row16 = row * 16;
@@ -1134,6 +1139,128 @@ __global__ void __launch_bounds__(256) resident_down_kq8_fused(const uint8_t* __
     }
 }
 
+__host__ __device__ constexpr bool expert_down_iq_kind(int kind) { return kind == 18 || kind == 22; }
+
+template<int kind, int V, uint32_t LANES>
+__device__ __forceinline__ void expert_down_iq_eval_units(const uint8_t* __restrict__ row_ptr, uint32_t sub, uint32_t rows,
+                                                          uint32_t cols, uint32_t row_bytes,
+                                                          const uint8_t* __restrict__ table, const uint2* __restrict__ masks,
+                                                          const uint32_t* const (&xq_ptrs)[4],
+                                                          const float* const (&xd_ptrs)[4],
+                                                          bool is_q80, float (&sums)[4]) {
+    if (is_q80) {
+        const uint32_t n_groups = cols / 32u;
+        #pragma unroll 1
+        for (uint32_t g = sub; g < n_groups; g += LANES)
+            expert_kq8_q80_unit<V>(row_ptr, g, xq_ptrs, xd_ptrs, sums);
+        return;
+    }
+    const uint32_t n_units = cols / 32u;
+    #pragma unroll 1
+    for (uint32_t u = sub; u < n_units; u += LANES) {
+        const ExpertQ8Unit unit = expert_q8_unit<kind>(row_ptr, rows, cols, row_bytes, 0u, 0u, u);
+        uint32_t grid[8];
+        expert_q8_words<kind>(unit, table, masks, grid);
+        const float factor = expert_q8_factor<kind>(unit);
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            sums[v] = fmaf(float(expert_q8_sum<kind>(unit, grid, xq_ptrs[v] + u * 8u)), factor * xd_ptrs[v][u], sums[v]);
+        }
+    }
+}
+
+// CUDA INT8-activation routed (IQ3_XXS 18 / IQ2_S 22) + Q8_0 shared down with self-contained LDS grid & sign masks,
+// multi-row weight sharing (share <= 4 via resident_kq8_down_plan), and lanes=8.
+template<class M, int kind>
+__global__ void __launch_bounds__(256) resident_down_iq_q8_fused(const uint8_t* __restrict__ scratch, float* __restrict__ outputs,
+                                                                 size_t output_stride, uint32_t tokens, uint32_t routed_row_bytes,
+                                                                 const uint8_t* __restrict__ sh_down, uint32_t sh_row_bytes, uint32_t sh_is_q8) {
+    SD_KERNEL_ACQUIRE;
+    static_assert(expert_down_iq_kind(kind));
+    constexpr uint32_t K = uint32_t(M::top_k), F = uint32_t(M::ffn), H = uint32_t(M::hidden);
+    static_assert(F % 256 == 0);
+    constexpr uint32_t route_words = uint32_t(expert_q8_down_route_words(F)), G = F / 32u;
+    constexpr uint32_t grid_words = (kind == 22) ? 2048u : 256u;   // IQ2_S: 8 KiB, IQ3_XXS: 1 KiB
+    constexpr uint32_t mask_entries = (kind == 22) ? 256u : 128u;
+    const uint32_t routed_y = tokens * K;
+    const bool is_shared = blockIdx.y >= routed_y;
+    uint32_t count = 0u, base_v = 0u;
+    uint32_t users[4] = {}, flat_routes[4] = {};
+    const uint8_t* down_ptr = nullptr;
+    if (!is_shared) {
+        const uint32_t* entry = reinterpret_cast<const uint32_t*>(scratch + expert_q8_entries_at) + blockIdx.y * expert_q8_entry_words;
+        count = entry[0];
+        if (!count) return;
+        users[0] = entry[1]; users[1] = entry[2]; users[2] = entry[3]; users[3] = entry[4];
+        #pragma unroll
+        for (int v = 0; v < 4; ++v) flat_routes[v] = (users[v] / K) * (K + 1u) + (users[v] % K);
+        down_ptr = *reinterpret_cast<const uint8_t* const*>(entry + 6);
+    } else {
+        base_v = (blockIdx.y - routed_y) * expert_q8_share;
+        if (base_v >= tokens) return;
+        count = min(uint32_t(expert_q8_share), tokens - base_v);
+        #pragma unroll
+        for (uint32_t v = 0; v < 4; ++v) flat_routes[v] = (base_v + v) * (K + 1u) + K;
+        down_ptr = sh_down;
+    }
+
+    __shared__ __align__(16) uint32_t lds_grid[grid_words];
+    __shared__ __align__(16) uint2 lds_masks[mask_entries];
+    const bool is_q80 = is_shared && (sh_is_q8 != 0);
+    if (!is_q80) {
+        const uint32_t* src_grid = reinterpret_cast<const uint32_t*>(expert_q8_grid(kind));
+        for (uint32_t i = threadIdx.x; i < grid_words; i += blockDim.x) lds_grid[i] = src_grid[i];
+        if (threadIdx.x < mask_entries) {
+            const unsigned bits = (kind == 22) ? threadIdx.x : iq_signs(threadIdx.x);
+            lds_masks[threadIdx.x] = uint2{expert_q8_spread4(bits & 15u), expert_q8_spread4(bits >> 4)};
+        }
+        __syncthreads();
+    }
+
+    const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const uint32_t row_in_wave = lane >> 3, sub = lane & 7u;
+    const uint32_t matrix_row = blockIdx.x * 32u + wave * 4u + row_in_wave;
+    if (matrix_row >= H) return;
+
+    const uint32_t* rows_base = reinterpret_cast<const uint32_t*>(scratch + expert_q8_rows_at);
+    const uint32_t* xq_ptrs[4];
+    const float* xd_ptrs[4];
+    #pragma unroll
+    for (int v = 0; v < 4; ++v) {
+        const uint32_t* base = rows_base + size_t(flat_routes[v]) * route_words;
+        xq_ptrs[v] = base;
+        xd_ptrs[v] = reinterpret_cast<const float*>(base + F / 4u);
+    }
+
+    const uint32_t row_bytes = is_shared ? sh_row_bytes : routed_row_bytes;
+    const uint8_t* row_ptr = down_ptr + size_t(matrix_row) * row_bytes;
+    const uint8_t* table = reinterpret_cast<const uint8_t*>(lds_grid);
+    float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    switch (count) {
+        case 1: expert_down_iq_eval_units<kind, 1, 8u>(row_ptr, sub, H, F, row_bytes, table, lds_masks, xq_ptrs, xd_ptrs, is_q80, sums); break;
+        case 2: expert_down_iq_eval_units<kind, 2, 8u>(row_ptr, sub, H, F, row_bytes, table, lds_masks, xq_ptrs, xd_ptrs, is_q80, sums); break;
+        case 3: expert_down_iq_eval_units<kind, 3, 8u>(row_ptr, sub, H, F, row_bytes, table, lds_masks, xq_ptrs, xd_ptrs, is_q80, sums); break;
+        default: expert_down_iq_eval_units<kind, 4, 8u>(row_ptr, sub, H, F, row_bytes, table, lds_masks, xq_ptrs, xd_ptrs, is_q80, sums); break;
+    }
+
+    #pragma unroll
+    for (uint32_t v = 0; v < expert_q8_share; ++v) {
+        if (v >= count) break;
+        float val = sums[v];
+        val += __shfl_xor(val, 4, 32);
+        val += __shfl_xor(val, 2, 32);
+        val += __shfl_xor(val, 1, 32);
+        if (sub == 0u) {
+            if (!is_shared) {
+                const uint32_t p = users[v];
+                outputs[size_t(p / K) * output_stride + size_t(p % K) * H + matrix_row] = val;
+            } else {
+                outputs[size_t(base_v + v) * output_stride + size_t(K) * H + matrix_row] = val;
+            }
+        }
+    }
+}
+
 template<class M>
 bool resident_expert_down_kq8_takes(const Device& d, const ResidentMoe& plan, const float* input, size_t tokens,
                                     size_t input_stride, const uint8_t* assist_stage, uint64_t assist_slot_bytes, unsigned only) {
@@ -1154,9 +1281,14 @@ bool resident_expert_down_kq8_takes(const Device& d, const ResidentMoe& plan, co
 
     const Matrix& down = plan.weights[2];
     const int kind = down.kind;
-    if (!expert_kq8_kind(kind) || down.rows != H || down.cols != F || !expert_kq8_matrix_aligned(down)) return false;
+    const bool is_iq = expert_down_iq_kind(kind);
+    if ((!expert_kq8_kind(kind) && !is_iq) || down.rows != H || down.cols != F) return false;
+    const size_t align = is_iq ? 2u : (kind == 14) ? 4u : 16u;
+    auto aligned_matrix = [&](const Matrix& m) {
+        return is_iq ? (m.row_bytes % 2u == 0 && reinterpret_cast<uintptr_t>(m.data) % 2u == 0) : expert_kq8_matrix_aligned(m);
+    };
+    if (!aligned_matrix(down)) return false;
     if (allow_staged && only != 1) {
-        const size_t align = (kind == 14) ? 4u : 16u;
         const size_t offset = plan.host_bytes[0] + plan.host_bytes[1];
         if (reinterpret_cast<uintptr_t>(assist_stage) % align != 0 || assist_slot_bytes % align != 0 || offset % align != 0)
             return false;
@@ -1165,18 +1297,17 @@ bool resident_expert_down_kq8_takes(const Device& d, const ResidentMoe& plan, co
         const Matrix& sd = plan.weights[shared + 2];
         if (!sd.data || sd.rows != H || sd.cols != F) return false;
         if (sd.kind != 8 && sd.kind != kind) return false;
-        if (sd.kind != 8 && !expert_kq8_matrix_aligned(sd)) return false;
+        if (sd.kind != 8 && !aligned_matrix(sd)) return false;
         if (sd.kind == 8 && reinterpret_cast<uintptr_t>(sd.data) % 4 != 0) return false;
     }
     if (plan.hybrid) {
-        const size_t align = (kind == 14) ? 4u : 16u;
         if ((plan.host_bytes[0] + plan.host_bytes[1]) % align != 0) return false;
         if (d.slots.bytes && d.slots.bytes % align != 0) return false;
     }
     for (size_t e = 0; e < plan.experts; ++e) {
         const Matrix& dm = plan.weights[e * 3 + 2];
         if (!dm.data) continue;
-        if (!expert_kq8_matrix_aligned(dm)) return false;
+        if (!aligned_matrix(dm)) return false;
     }
     return true;
 }
@@ -1213,8 +1344,8 @@ bool resident_expert_down_kq8_launch(Device& d, const ResidentMoe& plan, const M
         static bool told_down[64] = {};
         if (!told_down[kind & 63]) {
             told_down[kind & 63] = true;
-            std::fprintf(stderr, "Straydog expert Q8: fused K-quant down of kind %d (lanes=8, share=%u, %zu rows at first)\n",
-                         kind, share, tokens);
+            std::fprintf(stderr, "Straydog expert Q8: fused %s down of kind %d (lanes=8, share=%u, %zu rows at first)\n",
+                         expert_down_iq_kind(kind) ? "IQ" : "K-quant", kind, share, tokens);
         }
         const uint8_t* sh_d = with_shared ? plan.weights[shared + 2].data : nullptr;
         const uint32_t sh_rb = with_shared ? uint32_t(plan.weights[shared + 2].row_bytes) : 0u;
@@ -1224,6 +1355,8 @@ bool resident_expert_down_kq8_launch(Device& d, const ResidentMoe& plan, const M
             case 12: resident_down_kq8_fused<M, 12><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
             case 13: resident_down_kq8_fused<M, 13><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
             case 14: resident_down_kq8_fused<M, 14><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
+            case 18: resident_down_iq_q8_fused<M, 18><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
+            case 22: resident_down_iq_q8_fused<M, 22><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
         }
         check(hipGetLastError());
         return true;
