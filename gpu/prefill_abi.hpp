@@ -624,3 +624,36 @@ int sd_prefill_ple_rows(void* handle,void* const* pointers,const int* kinds,void
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
+int sd_prefill_span_multi(void* handle, uint64_t begin, uint64_t end, const sd_prefill_slot* slots, uint64_t num_slots,
+                          const float* input, float* output, uint64_t output_rows) {
+    try {
+        Device& d = device(handle);
+        prefill_span_multi(d, size_t(begin), size_t(end), slots, size_t(num_slots), input, output, size_t(output_rows));
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+int sd_prefill_ple_multi(void* handle, void* const* pointers, const int* kinds, const sd_prefill_slot* slots,
+                         uint64_t num_slots, const float* embeddings, uint64_t layer) {
+    try {
+        Device& d = device(handle);
+        auto found = d.decoder.find(size_t(layer));
+        if (found == d.decoder.end() || !slots || num_slots < 2 || !embeddings)
+            throw std::runtime_error("multi-slot PLE has no compatible resident decoder workspace");
+        size_t total_steps = 0;
+        for (size_t s = 0; s < size_t(num_slots); ++s) {
+            if (!slots[s].rows || slots[s].row_off != total_steps)
+                throw std::runtime_error("invalid multi-slot PLE slot layout");
+            total_steps += slots[s].rows;
+        }
+        if (!total_steps || total_steps > found->second.capacity)
+            throw std::runtime_error("multi-slot PLE exceeds decoder workspace capacity");
+        const size_t width = prefill_hidden(d), row = 4 * width;
+        float* rows = found->second.workspace + total_steps * row;
+        stage_rows(d, d.ple_rows, rows, embeddings, total_steps * width);
+        with_qwen_model(d.qwen_model, [&](auto m) {
+            ple_prefill_multi<decltype(m)>(d, pointers, kinds, slots, size_t(num_slots), total_steps,
+                                           found->second.workspace, rows);
+        });
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}

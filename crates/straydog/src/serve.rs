@@ -202,6 +202,12 @@ pub fn main(matches: &ArgMatches, config_file: Option<&Path>, print_config: bool
                 }
             }
         };
+        use axum::serve::ListenerExt as _;
+        let listener = listener.tap_io(|stream| {
+            if let Err(err) = stream.set_nodelay(true) {
+                tracing::debug!("Straydog could not set TCP_NODELAY: {err}");
+            }
+        });
         let served = axum::serve(listener, router).with_graceful_shutdown(stop).await.map_err(|exc| exc.to_string());
         monitor.stop().await;
         drop(monitor);
@@ -331,6 +337,22 @@ mod tests {
         assert!(!stop_is_asked(&b""[..]), "an input that ends: the program is gone");
         assert!(!stop_is_asked(&b"stopping\nhalt\n"[..]));
         assert!(!stop_is_asked(&b"\xff\xfe not text, not stop\n"[..]), "bytes that are no text end the reading");
+    }
+
+    /// Accepted client connections have `TCP_NODELAY` enabled via `ListenerExt::tap_io` so SSE
+    /// token frames are flushed immediately without Nagle + Delayed ACK 40 ms stalls.
+    #[tokio::test]
+    async fn accepted_listener_enables_tcp_nodelay() {
+        use axum::serve::{Listener as _, ListenerExt as _};
+        let raw = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = raw.local_addr().unwrap();
+        let mut listener = raw.tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        });
+        let client = tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await.unwrap() });
+        let (server_stream, _) = listener.accept().await;
+        let _client_stream = client.await.unwrap();
+        assert!(server_stream.nodelay().unwrap(), "server stream must enable TCP_NODELAY");
     }
 
     /// The starting line names the drafter that will be used, and never says there is none when

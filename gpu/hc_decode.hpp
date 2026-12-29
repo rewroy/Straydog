@@ -1042,4 +1042,19 @@ void hc_decode(Device& d, const Matrix* matrices, bool has_inject, const float* 
         default: throw std::runtime_error("invalid Straydog HyperConnection vector count");
     }
 }
+// Qwen4 multi-row HyperConnection supporting up to 16 vectors (`qwen_verify_max`): vectors <= 8
+// dispatches directly to `hc_decode()`, while 9..=16 splits into 8 + (vectors - 8) with `copy`
+// executed once on the first chunk.
+template<class M>
+void hc_decode_qwen(Device& d, const Matrix* matrices, bool has_inject, const float* x, float* scratch, float* output,
+                    size_t vectors = 1, size_t output_stride = M::hidden + 4, const HcCopy& copy = {}) {
+    if (vectors <= 8) {
+        hc_decode<M>(d, matrices, has_inject, x, scratch, output, vectors, output_stride, copy);
+        return;
+    }
+    if (vectors > 16) throw std::runtime_error("invalid Straydog Qwen HyperConnection vector count");
+    hc_decode<M>(d, matrices, has_inject, x, scratch, output, 8, output_stride, copy);
+    hc_decode<M>(d, matrices, has_inject, x + 8 * 4 * M::hidden, scratch, output + 8 * output_stride,
+                 vectors - 8, output_stride, HcCopy{});
+}
 

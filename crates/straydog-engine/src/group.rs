@@ -871,6 +871,147 @@ impl Group {
         Ok(())
     }
 
+    /// Exact per-GPU VRAM bytes `verify_reserve()` will allocate for slot 0's DeltaNet layers
+    /// (max across GPUs), for measuring post-slot0-fixed free VRAM before sizing `SharedPaged`.
+    pub fn slot0_verify_reserve_bytes(&self, drafter: bool) -> u64 {
+        (0..self.backends.len())
+            .map(|i| {
+                let layers = self.owned_layers(i, drafter);
+                self.backends[i].slot0_verify_reserve_bytes(&layers)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Pre-allocate slot 0 PLE buffers on PLE-owning GPUs before measuring post-slot0-fixed VRAM.
+    pub fn ensure_ple_slot0_buffers(&mut self) -> Result<()> {
+        for index in self.ple_devices("blk.1.") {
+            self.backends[index].ensure_ple_slot0_buffers("blk.1.")?;
+        }
+        Ok(())
+    }
+
+    /// Create the shared 256-token Paged KV pool across all GPUs with atomic rollback on error.
+    pub fn create_paged_kv(
+        &mut self,
+        context: u64,
+        drafter: bool,
+        total_pages: u32,
+        max_slots: u32,
+    ) -> Result<()> {
+        let mut created = 0usize;
+        for index in 0..self.backends.len() {
+            let layers = self.owned_layers(index, drafter);
+            if let Err(err) = self.backends[index].create_paged_kv(context, &layers, total_pages, max_slots) {
+                for prev in &mut self.backends[..created] {
+                    let _ = prev.destroy_paged_kv();
+                }
+                return Err(err);
+            }
+            created += 1;
+        }
+        Ok(())
+    }
+
+    /// Destroy the shared Paged KV pool on all GPUs.
+    pub fn destroy_paged_kv(&mut self) -> Result<()> {
+        for backend in &mut self.backends {
+            backend.destroy_paged_kv()?;
+        }
+        Ok(())
+    }
+
+    /// Configure `total_slots` (`>= 2`) fixed non-KV VRAM slots sharing the active `PagedKvPool`
+    /// across all GPUs with atomic rollback on error.
+    pub fn configure_paged_vram_slots(&mut self, total_slots: usize) -> Result<()> {
+        if total_slots <= 1 {
+            return Ok(());
+        }
+        self.verify_reserve()?;
+        self.ensure_ple_slot0_buffers()?;
+        let mut configured = 0usize;
+        for backend in &mut self.backends {
+            if let Err(err) = backend.configure_paged_vram_slots(total_slots) {
+                for prev in &mut self.backends[..configured] {
+                    prev.rollback_vram_slots();
+                }
+                return Err(err);
+            }
+            configured += 1;
+        }
+        Ok(())
+    }
+
+    /// Apply a `PageTablePatch` across all GPUs with two-phase TP=2 rollback if a peer GPU fails.
+    pub fn paged_kv_apply_patch(
+        &mut self,
+        patch: &crate::paged_kv::PageTablePatch,
+        prev_table: &[i32],
+    ) -> Result<()> {
+        let mut applied = 0usize;
+        for backend in &mut self.backends {
+            if let Err(err) = backend.paged_kv_set_table(patch.slot, patch.first_page, &patch.phys_pages) {
+                let end = (patch.first_page + patch.phys_pages.len()).min(prev_table.len());
+                if patch.first_page < end {
+                    let restore = &prev_table[patch.first_page..end];
+                    for prev in &mut self.backends[..applied] {
+                        let _ = prev.paged_kv_set_table(patch.slot, patch.first_page, restore);
+                    }
+                }
+                return Err(err);
+            }
+            applied += 1;
+        }
+        Ok(())
+    }
+
+    /// Execute a [`WritePlan`](crate::paged_kv::WritePlan) (CoW D2D prefix copies followed by
+    /// page-table patches) across all GPUs with two-phase rollback on any GPU failure.
+    pub fn paged_kv_apply_write_plan(
+        &mut self,
+        plan: &crate::paged_kv::WritePlan,
+        prev_tables: &[Vec<i32>],
+    ) -> Result<()> {
+        for cow in &plan.cow_copies {
+            for backend in &self.backends {
+                backend.paged_kv_cow_copy(cow.src_phys, cow.dst_phys, cow.prefix_tokens as u32)?;
+            }
+        }
+        let mut applied_patches: Vec<&crate::paged_kv::PageTablePatch> = Vec::with_capacity(plan.table_patches.len());
+        for patch in &plan.table_patches {
+            let prev = prev_tables.get(patch.slot).map(Vec::as_slice).unwrap_or(&[]);
+            if let Err(err) = self.paged_kv_apply_patch(patch, prev) {
+                for done in applied_patches.into_iter().rev() {
+                    let p = prev_tables.get(done.slot).map(Vec::as_slice).unwrap_or(&[]);
+                    let end = (done.first_page + done.phys_pages.len()).min(p.len());
+                    if done.first_page < end {
+                        let restore = &p[done.first_page..end];
+                        for backend in &mut self.backends {
+                            let _ = backend.paged_kv_set_table(done.slot, done.first_page, restore);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+            applied_patches.push(patch);
+        }
+        Ok(())
+    }
+
+    /// Check the latched Paged KV OOB sentinel across all GPUs (`0` = clean).
+    pub fn paged_kv_oob_check(&self) -> Result<u32> {
+        let mut flag = 0u32;
+        for backend in &self.backends {
+            flag |= backend.paged_kv_oob_check()?;
+        }
+        Ok(flag)
+    }
+
+    /// Whether all GPUs have an active shared Paged KV pool.
+    pub fn paged_kv_active(&self) -> bool {
+        !self.backends.is_empty() && self.backends.iter().all(|b| b.paged_kv.is_some())
+    }
+
     /// Switch all GPUs to VRAM slot `slot` in O(1), rolling back earlier GPUs on peer error.
     pub fn select_vram_slot(&mut self, slot: usize) -> Result<()> {
         let prev = self.backends.first().map_or(0, |b| b.active_vram_slot);
@@ -992,6 +1133,34 @@ impl Group {
         }
         let owner = self.owner_of_span(begin, end)?;
         self.backends[owner].prefill_layers(begin, end, values, position, steps, output_rows)
+    }
+
+    /// Multi-request batched prefill span across 2..=8 VRAM-resident slots (Phase 4C).
+    pub fn prefill_layers_multi(
+        &mut self,
+        begin: usize,
+        end: usize,
+        slots: &[crate::gpu::PrefillSlot],
+        values: Option<&[f32]>,
+        output_rows: u64,
+    ) -> Result<Vec<f32>> {
+        let total_steps: u64 = slots.iter().map(|s| u64::from(s.rows)).sum();
+        if self.in_parts(begin, end) {
+            if !(2..=crate::gpu::PREFILL_ROWS_MAX).contains(&total_steps) {
+                return Err("invalid Straydog multi-slot prefill span of parts".into());
+            }
+            return crate::gpu::prefill_parts_multi(
+                &self.backends[0],
+                &self.backends[1],
+                begin,
+                end,
+                slots,
+                values,
+                output_rows,
+            );
+        }
+        let owner = self.owner_of_span(begin, end)?;
+        self.backends[owner].prefill_layers_multi(begin, end, slots, values, output_rows)
     }
 
     /// [`Group::prefill_layers`] with every row written into `output` (`steps` rows of the model's width) rather than a new vector
@@ -1169,6 +1338,19 @@ impl Group {
     pub fn prefill_ple(&mut self, prefix: &str, embeddings: &[f32], operands: &[Operand]) -> Result<()> {
         for index in self.ple_devices(prefix) {
             self.backends[index].prefill_ple(prefix, embeddings, operands, 1)?;
+        }
+        Ok(())
+    }
+
+    pub fn prefill_ple_multi(
+        &mut self,
+        prefix: &str,
+        slots: &[crate::gpu::PrefillSlot],
+        embeddings: &[f32],
+        operands: &[Operand],
+    ) -> Result<()> {
+        for index in self.ple_devices(prefix) {
+            self.backends[index].prefill_ple_multi(prefix, slots, embeddings, operands, 1)?;
         }
         Ok(())
     }
@@ -1920,6 +2102,66 @@ impl Group {
         Ok(())
     }
 
+    /// Multi-slot counterpart of [`Self::dflash2_gather_prefill_parts`] for `prefill_span_parts_multi`.
+    pub fn dflash2_gather_prefill_parts_multi(
+        &self,
+        slots: &[crate::gpu::PrefillSlot],
+        total_steps: usize,
+    ) -> Result<()> {
+        if !self.parts || self.backends.len() != 2 || total_steps == 0 {
+            return Ok(());
+        }
+        let own0_count = total_steps.div_ceil(2);
+        for s in slots {
+            let tap_rows = s.tap_rows as usize;
+            if tap_rows == 0 {
+                continue;
+            }
+            let tap_src_lo = (s.row_off + s.rows) as usize - tap_rows;
+            let tap_src_hi = tap_src_lo + tap_rows;
+            // Device 0 rows [0, own0_count) -> Device 1
+            let lo0 = tap_src_lo.max(0);
+            let hi0 = tap_src_hi.min(own0_count);
+            if lo0 < hi0 {
+                let dst = s.tap_off as usize + (lo0 - tap_src_lo);
+                crate::gpu::dflash2_copy_tap(&self.backends[1], &self.backends[0], true, dst, dst, hi0 - lo0, 0x1f)?;
+            }
+            // Device 1 rows [own0_count, total_steps) -> Device 0 (when DFlash2 is TP=2)
+            if self.dflash2_parts() {
+                let lo1 = tap_src_lo.max(own0_count);
+                let hi1 = tap_src_hi.min(total_steps);
+                if lo1 < hi1 {
+                    let dst = s.tap_off as usize + (lo1 - tap_src_lo);
+                    crate::gpu::dflash2_copy_tap(&self.backends[0], &self.backends[1], true, dst, dst, hi1 - lo1, 0x1f)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ingest `rows` prefill target features from `dflash_prefill_tap + tap_off * feat` into `slot`'s DFlash2 ring.
+    pub fn dflash2_ingest_prefill_slot(&self, slot: usize, tap_off: usize, base_pos: u64, rows: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if self.dflash2_parts() {
+            for backend in &self.backends {
+                backend.dflash2_ingest_prefill_slot(slot, tap_off, base_pos, rows)?;
+            }
+            return Ok(());
+        }
+        let last = self.backends.len() - 1;
+        if !self.parts && self.backends.len() > 1 {
+            for index in 0..last {
+                let mask = self.dflash2_slot_mask(index);
+                if mask != 0 {
+                    crate::gpu::dflash2_copy_tap(&self.backends[last], &self.backends[index], true, tap_off, tap_off, rows, mask)?;
+                }
+            }
+        }
+        self.backends[last].dflash2_ingest_prefill_slot(slot, tap_off, base_pos, rows)
+    }
+
     /// Ingest `rows` (`1..=2048`) prefill target features into DFlash2's sliding KV ring.
     pub fn dflash2_ingest_prefill(&self, base_pos: u64, rows: usize) -> Result<()> {
         if rows == 0 {
@@ -2340,9 +2582,13 @@ impl Group {
     /// Reserve each layer's state on its owner (and the MTP layer's) before accepting
     /// requests; under expert parallelism, link the GPUs with inboxes for a prefill batch.
     pub fn reserve_model_state(&mut self, context: u64, prefill: u64, drafter: bool, host_attention: bool) -> Result<()> {
+        self.reserve_model_state_ex(context, prefill, drafter, host_attention, false)
+    }
+
+    pub fn reserve_model_state_ex(&mut self, context: u64, prefill: u64, drafter: bool, host_attention: bool, skip_qsa_kv: bool) -> Result<()> {
         for index in 0..self.backends.len() {
             let layers = self.owned_layers(index, drafter);
-            self.backends[index].reserve_model_state(context, &layers, prefill, host_attention)?;
+            self.backends[index].reserve_model_state_ex(context, &layers, prefill, host_attention, skip_qsa_kv)?;
         }
         if self.expert_parallel()? && !self.linked {
             let (first, second) = self.backends.split_at_mut(1);
@@ -2352,6 +2598,16 @@ impl Group {
                 Backend::link_sums(&mut first[0], &mut second[0], sums_capacity(context, prefill))?;
             }
             self.linked = true;
+        }
+        Ok(())
+    }
+
+    /// Allocate continuous `@qsa:` and `@indexer:` states across all GPUs (fallback when deferred
+    /// `SharedPaged` planning declines).
+    pub fn reserve_continuous_qsa_kv(&mut self, context: u64, drafter: bool) -> Result<()> {
+        for index in 0..self.backends.len() {
+            let layers = self.owned_layers(index, drafter);
+            self.backends[index].reserve_continuous_qsa_kv(context, &layers)?;
         }
         Ok(())
     }

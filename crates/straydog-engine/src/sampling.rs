@@ -1661,6 +1661,25 @@ pub fn try_accept_top_keyed(drafts: &[u32], top: &[Vec<(f32, u32)>], vocabulary:
     Some((drafts.len(), bonus.draw(&mut key(drafts.len()))))
 }
 
+/// Probability of the top candidate token under [`draw_top`]'s filtered proposal distribution,
+/// computed strictly BEFORE drawing a token (for lossless sequential draft stopping).
+pub fn top_prob(row: &[(f32, u32)], sampling: &Sampling) -> f32 {
+    if row.is_empty() {
+        return 0.0;
+    }
+    if sampling.temperature <= 0.0 {
+        let peak = row[0].0;
+        let total: f64 = row
+            .iter()
+            .filter(|&&(logit, _)| logit.is_finite())
+            .map(|&(logit, _)| f64::from(logit - peak).exp())
+            .sum();
+        return if total > 0.0 { (1.0 / total) as f32 } else { 0.0 };
+    }
+    let proposal = cut(row.iter().map(|&(logit, token)| (f64::from(logit), token)).collect(), sampling);
+    proposal.probability(row[0].1) as f32
+}
+
 /// A draft drawn from a drafter's row of greatest logits (as [`accept_top`]'s `top`, at most [`Sampling::top_candidates`] of them),
 /// from the distribution the request's cuts leave of them, and the probability of that distribution's most likely token.
 pub fn draw_top(row: &[(f32, u32)], sampling: &Sampling, rng: &mut Rng) -> (u32, f32) {
@@ -3781,5 +3800,13 @@ mod tests {
         assert!(try_accept_top_p_sparse(&drafts, &sparse, &top_rows, &bad_totals, vocab, &sampling, &mut g_chk, &mut r_chk).is_none());
         assert_eq!(g_chk.0, g_ref.0);
         assert_eq!(r_chk.random().to_bits(), r_ref.random().to_bits());
+    }
+
+    #[test]
+    fn top_prob_handles_zero_temperature_with_penalties() {
+        let row = [(5.0f32, 10u32), (3.0, 20), (1.0, 30)];
+        let sampling = Sampling { temperature: 0.0, presence_penalty: 1.5, ..Sampling::GREEDY };
+        let p = top_prob(&row, &sampling);
+        assert!(p.is_finite() && p > 0.85 && p < 0.90, "expected ~0.867, got {p}");
     }
 }

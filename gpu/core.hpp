@@ -157,6 +157,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -484,6 +485,29 @@ struct ExpertSlots {
 struct DecoderSlotState {
     void* states[3]{};        // linear: [conv, recurrent, nullptr]; qsa: [kv, index, scratch]
     float* snapshot = nullptr; // linear only (slots 1..N allocate snapshot ONLY; projections shared)
+    uint32_t paged_slot = 0;   // qsa paged mode: logical slot index into Device::paged_kv
+};
+struct PagedKvDesc {
+    const int32_t* page_table = nullptr;
+    uint32_t* oob_flag = nullptr;
+    uint32_t layer_idx = 0;
+    uint32_t total_pages = 0;
+    uint32_t kv_planes = 0;
+    uint32_t max_pages = 0;
+};
+struct PagedKvPool {
+    bool active = false;
+    uint32_t qsa_layers = 0;
+    uint32_t total_pages = 0;
+    uint32_t max_slots = 0;
+    uint32_t max_pages_per_slot = 0;
+    uint32_t kv_planes = 0;
+    size_t active_slot = 0;
+    uint8_t* kv_pool = nullptr;
+    float* index_pool = nullptr;
+    int32_t* page_table_dev = nullptr;
+    float* history_dev = nullptr;
+    uint32_t* oob_flag_dev = nullptr;
 };
 struct PleSlotState {
     void* history = nullptr;
@@ -495,6 +519,48 @@ struct DFlash2SlotState {
     size_t ring_begin = 0;
     size_t ring_end = 0;
 };
+// Split Static/Dynamic E2 batch metadata (Phase 4B):
+// - `E2StaticTable` holds per-layer per-slot DeltaNet & QSA rolling-history pointers (uploaded once
+//   when VRAM slots are configured; immutable across passes so graphs stay 100% slot-independent).
+// - `E2BatchMeta` (<= 1 KiB) holds dynamic per-pass slot/row/group descriptors (H2D once before `run_graph_e2_lru`).
+struct E2GdnSlotPtrs {
+    float* conv;
+    float* recurrent;
+    float* snapshot;
+};
+struct E2StaticTable {
+    static constexpr size_t max_layers = 64;
+    static constexpr size_t max_slots = 8;
+    E2GdnSlotPtrs gdn[max_layers][max_slots];
+    float* qsa_history[max_layers][max_slots];
+};
+struct E2SlotMeta {
+    uint32_t slot_id;
+    uint32_t row_off;
+    uint32_t rows;
+    uint32_t position;
+    uint32_t rope_delta;
+};
+struct E2RowGroupMeta {
+    uint32_t slot_id;
+    uint32_t row_off;
+    uint32_t group_rows; // 1..=4
+    uint32_t slot_idx;
+};
+struct E2BatchMeta {
+    E2SlotMeta slots[8];         // 160 B
+    E2RowGroupMeta groups[12];   // 192 B
+    uint32_t row_to_slot[16];    // 64 B
+    uint32_t row_to_sidx[16];    // 64 B
+    uint32_t row_local_off[16];  // 64 B
+    uint32_t positions[16];      // 64 B
+    uint32_t ropes[16];          // 64 B
+    uint32_t num_slots;
+    uint32_t total_steps;
+    uint32_t total_groups;
+    uint32_t page_table_stride;
+};
+static_assert(sizeof(E2BatchMeta) <= 1024, "E2BatchMeta must fit within 1 KiB");
 struct DecoderLayer {
     std::vector<void*> pointers,dependencies;
     std::vector<int> kinds;
@@ -506,6 +572,8 @@ struct DecoderLayer {
     void* moe_rows=nullptr;
     float* workspace=nullptr;
     size_t context=0,index=0,capacity=0;
+    uint32_t paged_qsa_layer = UINT32_MAX;   // QSA layer index (0..qsa_layers-1) when Device::paged_kv.active
+    uint32_t active_paged_slot = 0;          // active slot index into Device::paged_kv
     float* snapshot=nullptr;      // speculative verification: DeltaNet states before the tokens
     float* projections=nullptr;   // and the tokens' DeltaNet projections for replay
     size_t verified=0;            // tokens of the last uncommitted verification
@@ -1164,6 +1232,7 @@ struct Device {
     std::map<std::pair<size_t,size_t>,std::pair<std::vector<uint8_t>,void*>> gdn_replays_alt;   // the other window's (sd_set_window)
     // E2 continuous slot batching state (`qwen4exp`, VRAM-resident slots):
     size_t active_vram_slot = 0;
+    PagedKvPool paged_kv;
     std::vector<PleSlotState> ple_slots;
     std::vector<DFlash2SlotState> dflash2_slots;
     uint64_t batch_pending_mask = 0;
@@ -1171,6 +1240,13 @@ struct Device {
     std::unordered_map<std::string, size_t> batch_graph_seen;
     std::unordered_set<std::string> batch_graph_registered;
     std::map<std::tuple<size_t,size_t,size_t,size_t>, std::pair<std::vector<uint8_t>, void*>> gdn_batch_replays;
+    // Phase 4B: split static/dynamic E2 batch metadata & bounded LRU E2 graph cache (`max_e2_graphs = 64`).
+    E2StaticTable* e2_static_dev = nullptr;
+    E2BatchMeta* e2_meta_dev = nullptr;
+    bool e2_static_dirty = true;
+    std::unordered_map<std::string, CachedGraph> e2_graphs;
+    std::list<std::string> e2_graph_lru;
+    std::unordered_map<std::string, std::list<std::string>::iterator> e2_graph_lru_pos;
     // The DFlash2 block-diffusion drafter's state and its target-layer taps (gpu/dflash2.hpp): the drafter's shape and the layers
     // tapped (set by sd_dflash2_enable_tap, from the target model).
     std::unique_ptr<DFlash2State> dflash2;
@@ -1357,6 +1433,15 @@ struct Device {
             cleanup(hipGraphExecDestroy(entry.second.executable));
             cleanup(hipGraphDestroy(entry.second.graph));
         }
+        for (auto& entry : e2_graphs) {
+            cleanup(hipGraphExecDestroy(entry.second.executable));
+            cleanup(hipGraphDestroy(entry.second.graph));
+        }
+        e2_graphs.clear();
+        e2_graph_lru.clear();
+        e2_graph_lru_pos.clear();
+        if (e2_static_dev) cleanup(hipFree(e2_static_dev));
+        if (e2_meta_dev) cleanup(hipFree(e2_meta_dev));
         for (auto& g : retired_graphs) {
             if (g.executable) cleanup(hipGraphExecDestroy(g.executable));
             if (g.graph) cleanup(hipGraphDestroy(g.graph));

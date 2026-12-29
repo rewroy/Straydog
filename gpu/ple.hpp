@@ -75,9 +75,9 @@ void ple(Device& d,void* const* pointers,const int* kinds,void* history,size_t s
     auto launches=[&]() {
         Matrix descriptors[2][max_batch]{};
         if (exact) {
-            if (steps>gemv_wide_vectors) throw std::runtime_error("invalid exact PLE rows");
-            gemv(d,&matrices[0],1,d.input,key,steps,H,S);
-            gemv(d,&matrices[1],1,d.input,value,steps,H,H);
+            if (steps>16) throw std::runtime_error("invalid exact PLE rows");
+            gemv_qwen(d,&matrices[0],1,d.input,key,steps,H,S);
+            gemv_qwen(d,&matrices[1],1,d.input,value,steps,H,H);
         } else {
             hc_project(d,matrices[0],steps,d.input,key,descriptors[0]);
             hc_project(d,matrices[1],steps,d.input,value,descriptors[1]);
@@ -103,4 +103,62 @@ void ple(Device& d,void* const* pointers,const int* kinds,void* history,size_t s
 #endif
     if (!resident) download(d,output,residual,steps*S*4);
     else if (wait) check(hipStreamSynchronize(d.stream));
+}
+
+// Multi-request batched prefill PLE: shares key/value projections, ple_gate, and hc_normalize across
+// 256-row chunks (reading PLE projection weights once across participating slots) and executes
+// `ple_convolve` per slot using each slot's own `d.ple_slots[slot].history`.
+template<class M>
+void ple_prefill_multi(Device& d, void* const* pointers, const int* kinds, const sd_prefill_slot* slots,
+                       size_t num_slots, size_t total_steps, float* workspace, const float* device_embeddings) {
+    constexpr size_t H = M::hidden, S = 4 * M::hidden;
+    if (!pointers || !kinds || !slots || num_slots < 2 || !total_steps || !workspace || !device_embeddings)
+        throw std::runtime_error("invalid multi-slot PLE geometry");
+    const size_t rows[6] = {S, H, 1, 1, 1, S}, cols[6] = {H, H, S, S, S, 4};
+    Matrix matrices[6]{};
+    for (size_t i = 0; i < 6; ++i) {
+        const size_t bytes = matrix_row_bytes(kinds[i], cols[i]);
+        auto found = d.allocations.find(pointers[i]);
+        if (found == d.allocations.end() || found->second != rows[i] * bytes || (i >= 2 && kinds[i] != 0))
+            throw std::runtime_error("invalid multi-slot PLE operand");
+        matrices[i] = {static_cast<const uint8_t*>(pointers[i]), bytes, rows[i], cols[i], 0, 0, 0, kinds[i]};
+    }
+    for (size_t s = 0; s < num_slots; ++s) {
+        if (slots[s].slot >= d.ple_slots.size() || !d.ple_slots[slots[s].slot].history)
+            throw std::runtime_error("multi-slot PLE slot history not registered");
+        auto st = d.allocations.find(d.ple_slots[slots[s].slot].history);
+        if (st == d.allocations.end() || st->second != 10 * S * 4)
+            throw std::runtime_error("invalid multi-slot PLE history state");
+    }
+    for (size_t c_off = 0; c_off < total_steps; c_off += 256) {
+        const size_t c_len = std::min<size_t>(256, total_steps - c_off);
+        if (c_len * (3 * S + H) > d.output_capacity || c_len * S > d.input_capacity)
+            throw std::runtime_error("multi-slot PLE chunk exceeds device arena");
+        check(hipMemcpyAsync(d.input, device_embeddings + c_off * H, c_len * H * 4, hipMemcpyDeviceToDevice, d.stream));
+        float* key = d.output;
+        float* value = key + c_len * S;
+        float* gated = value + c_len * H + c_len * S;
+        float* residual = workspace + c_off * S;
+        Matrix descriptors[2][max_batch]{};
+        hc_project(d, matrices[0], c_len, d.input, key, descriptors[0]);
+        hc_project(d, matrices[1], c_len, d.input, value, descriptors[1]);
+        ple_gate<M><<<unsigned(c_len * 4), 256, 0, d.stream>>>(
+            residual, key, value, static_cast<float*>(pointers[2]), static_cast<float*>(pointers[3]), gated);
+        hc_normalize<M><<<unsigned(c_len * 4), 256, 0, d.stream>>>(gated, static_cast<float*>(pointers[4]), d.input);
+        const size_t c_end = c_off + c_len;
+        for (size_t s = 0; s < num_slots; ++s) {
+            const size_t s_lo = size_t(slots[s].row_off);
+            const size_t s_hi = s_lo + size_t(slots[s].rows);
+            const size_t lo = std::max(c_off, s_lo);
+            const size_t hi = std::min(c_end, s_hi);
+            if (lo >= hi) continue;
+            const size_t local = lo - c_off;
+            const size_t span = hi - lo;
+            void* hist = d.ple_slots[slots[s].slot].history;
+            ple_convolve<M><<<unsigned((S + 255) / 256), 256, 0, d.stream>>>(
+                workspace + lo * S, gated + local * S, d.input + local * S,
+                static_cast<float*>(hist), static_cast<float*>(pointers[5]), span);
+        }
+        check(hipGetLastError());
+    }
 }

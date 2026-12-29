@@ -49,7 +49,8 @@ template<class H, unsigned W = 4, bool Q8 = true, bool Received = false>
 __global__ void __launch_bounds__(W * 32) qsa_prompt_attention(unsigned kv_row, const kv_t* state, size_t capacity, size_t base, size_t steps,
                                                                size_t selected, const float* packed, float* output,
                                                                const uint16_t* inbox = nullptr, const uint32_t* link = nullptr,
-                                                               size_t slot_halves = 0, size_t first_chunk = 0) {
+                                                               size_t slot_halves = 0, size_t first_chunk = 0,
+                                                               PagedKvDesc paged = {}) { SD_KERNEL_ACQUIRE;
 #if defined(__gfx1200__) || defined(__gfx1201__)
     constexpr unsigned G = unsigned(H::query / H::kv);
     static_assert(G <= 16, "the heads are the 16 columns of the products");
@@ -83,8 +84,6 @@ __global__ void __launch_bounds__(W * 32) qsa_prompt_attention(unsigned kv_row, 
     }
     __syncthreads();
     const _Float16* query_row = queries + n * query_stride + 16 * half;
-    const kv_t* keys = state + size_t(kv) * capacity * kv_row;
-    const kv_t* values = state + size_t(H::kv + kv) * capacity * kv_row;
     _Float16* tile = staging[wave];
     moe_float8 sums[16] = {};
     float maximum = -INFINITY, total = 0;
@@ -103,8 +102,8 @@ __global__ void __launch_bounds__(W * 32) qsa_prompt_attention(unsigned kv_row, 
         const bool live = raw >= 0 && raw <= limit && raw < bound;
         const size_t position = live ? size_t(raw) : 0;
         const uint32_t mask = __builtin_amdgcn_ballot_w32(live);
-        const kv_t* key = keys + position * kv_row;
-        const kv_t* value = values + position * kv_row;
+        const kv_t* key = paged_kv_row_const(state, capacity, kv_row, kv, position, paged);
+        const kv_t* value = paged_kv_row_const(state, capacity, kv_row, H::kv + kv, position, paged);
         uint4 k[8] = {}, v[8] = {}, key_scales = {}, value_scales = {};
         if constexpr (Q8) {
             #pragma unroll
@@ -221,16 +220,17 @@ constexpr size_t qsa_prompt_from = 8192;
 // A chunk's tokens attending their own selections: `base` is the first token's position, `selected` the selections' stride in `packed`.
 template<class H>
 void qsa_prompt_chunk(Device& d, const kv_t* state, size_t capacity, size_t base, size_t steps, size_t selected, const float* packed,
-                      float* output) {
+                      float* output, PagedKvDesc paged = {}) {
 #if defined(__HIPCC__)
     constexpr unsigned heads = H::kv;
     const dim3 grid(unsigned(steps), heads);
     if (d.kv_row == kv_row_q8)
-        qsa_prompt_attention<H, 4, true><<<grid, 128, 0, d.stream>>>(d.kv_row, state, capacity, base, steps, selected, packed, output);
+        qsa_prompt_attention<H, 4, true><<<grid, 128, 0, d.stream>>>(d.kv_row, state, capacity, base, steps, selected, packed, output, nullptr, nullptr, 0, 0, paged);
     else
-        qsa_prompt_attention<H, 4, false><<<grid, 128, 0, d.stream>>>(d.kv_row, state, capacity, base, steps, selected, packed, output);
+        qsa_prompt_attention<H, 4, false><<<grid, 128, 0, d.stream>>>(d.kv_row, state, capacity, base, steps, selected, packed, output, nullptr, nullptr, 0, 0, paged);
     check(hipGetLastError());
 #else
+    (void)d; (void)state; (void)capacity; (void)base; (void)steps; (void)selected; (void)packed; (void)output; (void)paged;
     throw std::runtime_error("QSA prompt attention needs RDNA4");
 #endif
 }
@@ -239,18 +239,19 @@ void qsa_prompt_chunk(Device& d, const kv_t* state, size_t capacity, size_t base
 // `base` is the span's first position, `rows` its rows, `turns` the chunks.
 template<class H>
 void qsa_prompt_received(Device& d, const kv_t* state, size_t capacity, size_t base, size_t rows, size_t first_chunk, size_t turns,
-                         float* queries, const uint16_t* inbox, const uint32_t* link, size_t slot_halves) {
+                         float* queries, const uint16_t* inbox, const uint32_t* link, size_t slot_halves, PagedKvDesc paged = {}) {
 #if defined(__HIPCC__)
     constexpr unsigned heads = H::kv;
     const dim3 grid(256, heads, unsigned(turns));
     if (d.kv_row == kv_row_q8)
         qsa_prompt_attention<H, 4, true, true><<<grid, 128, 0, d.stream>>>(d.kv_row, state, capacity, base, rows, 0, queries, queries, inbox,
-                                                                           link, slot_halves, first_chunk);
+                                                                           link, slot_halves, first_chunk, paged);
     else
         qsa_prompt_attention<H, 4, false, true><<<grid, 128, 0, d.stream>>>(d.kv_row, state, capacity, base, rows, 0, queries, queries, inbox,
-                                                                            link, slot_halves, first_chunk);
+                                                                            link, slot_halves, first_chunk, paged);
     check(hipGetLastError());
 #else
+    (void)d; (void)state; (void)capacity; (void)base; (void)rows; (void)first_chunk; (void)turns; (void)queries; (void)inbox; (void)link; (void)slot_halves; (void)paged;
     throw std::runtime_error("QSA prompt attention needs RDNA4");
 #endif
 }

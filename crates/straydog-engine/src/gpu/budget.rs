@@ -137,6 +137,8 @@ pub(super) fn moe_workspace_floats(rows: u64, parts: bool) -> u64 {
 /// Rows of the peer's batch one pass of expert-parallel help takes (see `@moe:helper`).
 pub(super) const HELP_ROWS: u64 = 2048;
 pub const VERIFY_MAX: usize = 8;
+/// Qwen4-35B-A3B expanded speculative/E2 verification capacity (up to 16 total rows, <= 14 per slot).
+pub const QWEN_VERIFY_MAX: usize = 16;
 pub const VOCABULARY: u64 = 248320;
 /// The floats after a decode head's logits that the device fills with its non-finite checks' verdicts.
 pub(super) const DECODE_HEAD_FLAGS: u64 = 64;

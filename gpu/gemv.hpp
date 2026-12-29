@@ -657,3 +657,33 @@ void gemv(Device& d, const Matrix* matrices, size_t count, const float* input, f
     }
     check(hipGetLastError());
 }
+
+// Qwen4 multi-row GEMV supporting up to 16 vectors (`qwen_verify_max`): vectors <= 8 dispatches
+// directly to `gemv()`, while 9..=16 splits cleanly into 8 + (vectors - 8) with shifted row bases
+// (shifting `Matrix::output_offset` by `8 * rows` when `output_stride == 0`, or `output` by `8 * output_stride`).
+void gemv_qwen(Device& d, const Matrix* matrices, size_t count, const float* input, float* output,
+               size_t vectors, size_t input_stride, size_t output_stride,
+               const GemvResidual& residual, unsigned min_lanes) {
+    if (vectors <= size_t(gemv_wide_vectors)) {
+        gemv(d, matrices, count, input, output, vectors, input_stride, output_stride, residual, min_lanes);
+        return;
+    }
+    if (vectors > 16 || !input_stride)
+        throw std::runtime_error("invalid Straydog Qwen GEMV launch");
+    constexpr size_t first = size_t(gemv_wide_vectors);
+    gemv(d, matrices, count, input, output, first, input_stride, output_stride, residual, min_lanes);
+    GemvResidual res2 = residual;
+    if (res2.hidden) {
+        res2.hidden += first * res2.hidden_stride;
+        res2.mix += first * res2.mix_stride;
+    }
+    if (res2.gate) res2.gate += first;
+    Matrix next_mats[gemv_fixed_items];
+    for (size_t i = 0; i < count; ++i) {
+        next_mats[i] = matrices[i];
+        if (!output_stride) next_mats[i].output_offset += first * matrices[i].rows;
+    }
+    gemv(d, next_mats, count, input + first * input_stride,
+         (output && output_stride) ? output + first * output_stride : output,
+         vectors - first, input_stride, output_stride, res2, min_lanes);
+}

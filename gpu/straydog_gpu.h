@@ -734,6 +734,26 @@ int sd_ple_replay_batch(void* handle, void* const* pointers, const int* kinds, u
 int sd_verify_batch_commit(void* handle, uint64_t begin, uint64_t end, uint64_t slot, uint64_t row_off, uint64_t rows_fed, uint64_t kept);
 int sd_verify_batch_abort(void* handle, uint64_t begin, uint64_t end, uint64_t slot);
 int sd_dflash2_ingest_verify_slot(void* handle, uint64_t slot, uint64_t row_off, uint64_t base_pos, uint64_t rows);
+
+/* Multi-request batched prefill (Phase 4C) */
+typedef struct {
+    uint32_t slot;
+    uint32_t row_off;
+    uint32_t rows;
+    uint32_t position;
+    uint32_t tap_off;
+    uint32_t tap_rows;
+    uint32_t want_output;
+    uint32_t reserved;
+} sd_prefill_slot;
+
+int sd_prefill_span_multi(void* handle, uint64_t begin, uint64_t end, const sd_prefill_slot* slots, uint64_t num_slots,
+                          const float* input, float* output, uint64_t output_rows);
+int sd_prefill_parts_multi(void* first, void* second, uint64_t begin, uint64_t end, const sd_prefill_slot* slots,
+                           uint64_t num_slots, const float* input, float* output, uint64_t output_rows);
+int sd_prefill_ple_multi(void* handle, void* const* pointers, const int* kinds, const sd_prefill_slot* slots,
+                         uint64_t num_slots, const float* embeddings, uint64_t layer);
+int sd_dflash2_ingest_prefill_slot(void* handle, uint64_t slot, uint64_t tap_off, uint64_t base_pos, uint64_t rows);
 int sd_draft_step(void* handle, void* const* mtp, const int* mtp_kinds, uint64_t layer, uint64_t position, uint64_t steps, const float* embeddings, const float* hidden, uint64_t previous, void* const* head, const int* head_kinds, uint64_t vocabulary, uint64_t split, void* peer_head, int32_t* token, float* confidence, uint64_t top, float* best);
 // A drafting step's MTP layer queued with nothing waited for (sd_draft_step without its head): on each device of a layer in
 // parts, the host queueing both before sd_draft_head.
@@ -1556,6 +1576,20 @@ int sd_op_muse_sum_half_finish(void* const* handles, float* const* outs,
 int sd_op_linear_relu2(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols,
                        const float* input, uint64_t input_stride, uint64_t steps,
                        float* output, uint64_t output_stride, float clamp);
+
+/* Shared 256-token Paged KV pool for qwen4exp full-resident VRAM-KV (SlotLayout::SharedPaged). */
+int sd_paged_kv_create(void* handle, uint32_t qsa_layers, uint32_t total_pages,
+                       uint32_t max_slots, uint32_t max_pages_per_slot, uint32_t kv_planes,
+                       void** kv_pool_out, void** index_pool_out);
+int sd_paged_kv_destroy(void* handle);
+int sd_paged_kv_set_table(void* handle, uint64_t slot, uint64_t first_page, uint64_t count,
+                          const int32_t* phys_pages);
+int sd_paged_kv_cow_copy(void* handle, uint32_t src_phys, uint32_t dst_phys, uint32_t prefix_tokens);
+int sd_paged_kv_copy_pages(void* handle, uint32_t qsa_layer_idx, const int32_t* phys_pages,
+                           uint64_t page_count, void* host_kv, float* host_idx, int to_device);
+int sd_paged_kv_copy_history(void* handle, uint64_t slot, uint32_t qsa_layer_idx,
+                             float* host_hist, int to_device);
+int sd_paged_kv_oob_check(void* handle, uint32_t* out_flag);
 
 #ifdef __cplusplus
 }

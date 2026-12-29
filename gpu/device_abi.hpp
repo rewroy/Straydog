@@ -144,7 +144,7 @@ int sd_set_head_lora(void* handle, const float* a_f32, const void* b_data, int b
             throw std::runtime_error("Straydog head LoRA allocation overflow");
         const size_t a_bytes = r * h * sizeof(float);
         const size_t b_bytes = r * bs * (b_f16 ? sizeof(__half) : sizeof(float));
-        const size_t t_bytes = verify_max * r * sizeof(float);
+        const size_t t_bytes = qwen_verify_max * r * sizeof(float);
         // Allocate and upload the replacement before disturbing the active LoRA or cached graphs so
         // a validation/allocation/upload failure leaves the previously attached LoRA intact.
         void* dev_a = nullptr;
@@ -905,6 +905,14 @@ int sd_release(void* handle, void* pointer) {
                 graph=value.graphs.erase(graph);
             } else ++graph;
         }
+        for (const auto& entry : value.e2_graphs) {
+            const auto& dependencies = entry.second.dependencies;
+            if (std::find(dependencies.begin(), dependencies.end(), pointer) != dependencies.end()) {
+                clear_e2_graphs(value);
+                value.e2_static_dirty = true;
+                break;
+            }
+        }
         if (value.kv_stage_owner == pointer) { value.kv_stage_owner = nullptr; value.kv_stage_valid = 0; }
         value.kv_mirrors.erase(pointer);
         if (value.kv_stage == pointer) {
@@ -1388,10 +1396,18 @@ static int kv_grow_layer(void* handle, uint64_t layer, uint64_t capacity, uint64
 }
 
 int sd_kv_grow(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, void** state, void** index_state) {
+    try {
+        if (device(handle).paged_kv.active)
+            throw std::runtime_error("sd_kv_grow is disabled in SharedPaged KV mode");
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
     return kv_grow_layer(handle, layer, capacity, valid, false, state, index_state);
 }
 
 int sd_kv_grow_to_host(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, void** state, void** index_state) {
+    try {
+        if (device(handle).paged_kv.active)
+            throw std::runtime_error("sd_kv_grow_to_host is disabled in SharedPaged KV mode");
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
     return kv_grow_layer(handle, layer, capacity, valid, true, state, index_state);
 }
 

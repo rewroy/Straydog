@@ -4,14 +4,14 @@ use straydog_gpu::ffi;
 
 use crate::dflash2::{LAYERS, SELECTOR_RANK, SLIDING_WINDOW};
 
-use super::{check, top_pairs, Backend, Operand, Result, VERIFY_MAX, VOCABULARY};
+use super::{check, top_pairs, Backend, Operand, Result, QWEN_VERIFY_MAX, VERIFY_MAX, VOCABULARY};
 
 pub use straydog_gpu::ffi::sd_dflash2_batch_slot as DFlash2BatchSlot;
 
-/// Maximum participating slots in one batched DFlash2 draft pass (E2 `VERIFY_ROWS = 8`).
-pub const DFLASH2_BATCH_MAX_SLOTS: usize = 4;
-/// Maximum attention row-pairs across participating slots (`(3,3,2)` / `(5,3)` -> 5 pairs).
-pub const DFLASH2_BATCH_MAX_PAIRS: usize = 5;
+/// Maximum participating slots in one batched DFlash2 draft pass (E2 `QWEN_VERIFY_MAX = 16`).
+pub const DFLASH2_BATCH_MAX_SLOTS: usize = 8;
+/// Maximum attention row-pairs across participating slots (`sum ceil(b_i / 2) <= 10` for `sum b_i <= 16`).
+pub const DFLASH2_BATCH_MAX_PAIRS: usize = 10;
 
 /// Active DFlash2 sliding KV ring snapshot saved across S1 slot switches.
 pub struct DFlash2RingSnapshot {
@@ -219,13 +219,17 @@ impl Backend {
         Ok(())
     }
 
-    /// Ingest `rows` (`1..=8`) committed verify-pass target features directly from this GPU's
+    fn dflash2_block_limit(&self) -> usize {
+        if self.shape.model == crate::bundle::QWEN4 { QWEN_VERIFY_MAX } else { VERIFY_MAX }
+    }
+
+    /// Ingest `rows` (`1..=16`) committed verify-pass target features directly from this GPU's
     /// verify tap into the DFlash2 sliding KV ring at `[base_pos, base_pos + rows)`.
     pub fn dflash2_ingest_verify(&self, base_pos: u64, rows: usize) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
-        if rows > VERIFY_MAX {
+        if rows > self.dflash2_block_limit() {
             return Err("invalid Straydog DFlash2 verify ingest rows".into());
         }
         // SAFETY: live device handle; `source_kind = 0` reads device-resident verify tap.
@@ -239,12 +243,28 @@ impl Backend {
         if rows == 0 {
             return Ok(());
         }
-        if row_off + rows > VERIFY_MAX {
+        if row_off + rows > self.dflash2_block_limit() {
             return Err("invalid Straydog DFlash2 verify slot ingest rows".into());
         }
         // SAFETY: live device handle; slot and row range validated by native code.
         check(unsafe {
             ffi::sd_dflash2_ingest_verify_slot(self.handle, slot as u64, row_off as u64, base_pos, rows as u64)
+        })?;
+        Ok(())
+    }
+
+    /// Ingest `rows` prefill target features from `dflash_prefill_tap + tap_off * feat` into
+    /// VRAM slot `slot`'s DFlash2 sliding KV ring at `[base_pos, base_pos + rows)`.
+    pub fn dflash2_ingest_prefill_slot(&self, slot: usize, tap_off: usize, base_pos: u64, rows: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if tap_off + rows > SLIDING_WINDOW {
+            return Err("invalid Straydog DFlash2 prefill slot ingest rows".into());
+        }
+        // SAFETY: live device handle; slot and tap range validated by native code.
+        check(unsafe {
+            ffi::sd_dflash2_ingest_prefill_slot(self.handle, slot as u64, tap_off as u64, base_pos, rows as u64)
         })?;
         Ok(())
     }
@@ -290,7 +310,7 @@ impl Backend {
         return_hidden: bool,
     ) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
         let (hidden_width, _) = self.dflash2_dims()?;
-        if !(2..=VERIFY_MAX).contains(&block_size) || noise_embeddings.len() != block_size * hidden_width {
+        if !(2..=self.dflash2_block_limit()).contains(&block_size) || noise_embeddings.len() != block_size * hidden_width {
             return Err("invalid Straydog DFlash2 draft inputs".into());
         }
         let gamma = block_size - 1;
@@ -315,7 +335,7 @@ impl Backend {
     /// work (matching `sd_dflash2_draft`'s host preconditions before TP=2 `on_both` dispatch).
     pub fn dflash2_validate_draft(&self, block_size: usize, noise_embeddings: &[f32]) -> Result<()> {
         let (hidden_width, _) = self.dflash2_dims()?;
-        if !(2..=VERIFY_MAX).contains(&block_size) || noise_embeddings.len() != block_size * hidden_width {
+        if !(2..=self.dflash2_block_limit()).contains(&block_size) || noise_embeddings.len() != block_size * hidden_width {
             return Err("invalid Straydog DFlash2 draft inputs".into());
         }
         Ok(())
@@ -331,7 +351,7 @@ impl Backend {
         noise_embeddings: &[f32],
     ) -> Result<()> {
         let (hidden_width, _) = self.dflash2_dims()?;
-        if !(2..=VERIFY_MAX).contains(&block_size) || noise_embeddings.len() != block_size * hidden_width {
+        if !(2..=self.dflash2_block_limit()).contains(&block_size) || noise_embeddings.len() != block_size * hidden_width {
             return Err("invalid Straydog DFlash2 draft inputs".into());
         }
         // SAFETY: live device handle; null outputs skip host download and retain h_proj on device.
@@ -354,6 +374,7 @@ impl Backend {
         noise_embeddings: Option<&[f32]>,
     ) -> Result<(usize, usize, usize)> {
         let (hidden_width, _) = self.dflash2_dims()?;
+        let limit = self.dflash2_block_limit();
         if !(2..=DFLASH2_BATCH_MAX_SLOTS).contains(&slots.len()) {
             return Err("invalid Straydog DFlash2 batch slot count".into());
         }
@@ -361,17 +382,17 @@ impl Backend {
         let mut total_pairs = 0usize;
         for s in slots {
             let bs = s.block_size as usize;
-            if !(2..=VERIFY_MAX).contains(&bs) {
+            if !(2..=limit).contains(&bs) {
                 return Err("invalid Straydog DFlash2 batch block_size".into());
             }
             total_rows += bs;
             total_pairs += bs.div_ceil(2);
         }
-        if total_rows > VERIFY_MAX || total_pairs > DFLASH2_BATCH_MAX_PAIRS {
+        if total_rows > limit || total_pairs > DFLASH2_BATCH_MAX_PAIRS {
             return Err("invalid Straydog DFlash2 batch total rows/pairs".into());
         }
         let total_gamma = total_rows - slots.len();
-        if total_gamma == 0 || total_gamma >= VERIFY_MAX {
+        if total_gamma == 0 || total_gamma >= limit {
             return Err("invalid Straydog DFlash2 batch gamma count".into());
         }
         if let Some(noise) = noise_embeddings {
@@ -493,7 +514,8 @@ impl Backend {
         fetch_h_proj: bool,
     ) -> Result<(Vec<Vec<(f32, u32)>>, Option<Vec<f32>>)> {
         let (hidden_width, _) = self.dflash2_dims()?;
-        if !(1..VERIFY_MAX).contains(&rows) || !(1..=64).contains(&top) || head_operand.cols != hidden_width as u64 {
+        let limit = self.dflash2_block_limit();
+        if !(1..limit).contains(&rows) || !(1..=64).contains(&top) || head_operand.cols != hidden_width as u64 {
             return Err("invalid Straydog DFlash2 head request".into());
         }
         let vocabulary = head_operand.rows;

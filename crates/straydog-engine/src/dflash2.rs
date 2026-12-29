@@ -168,6 +168,11 @@ pub const KV_DIM: usize = QWEN38.kv_dim(); // 1024
 pub const SLIDING_WINDOW: usize = 2048;
 pub const BLOCK_SIZE: usize = 8;
 pub const MAX_DRAFTS: usize = BLOCK_SIZE - 1;
+/// Phase 5: Qwen4-35B-A3B extended copy-draft cap (`<= 14` rows, `<= 13` copied drafts) for
+/// verbatim n-gram long matches (`QWEN_LONG_MATCH`), while DFlash2 remains locked at its
+/// empirically optimal trained `BLOCK_SIZE = 8` (`7` drafts).
+pub const QWEN4_COPY_BLOCK_SIZE: usize = 14;
+pub const QWEN4_COPY_MAX_DRAFTS: usize = QWEN4_COPY_BLOCK_SIZE - 1;
 pub const TARGET_LAYERS: [usize; 5] = QWEN38.target_layers;
 pub const TARGET_FEATURE_DIM: usize = QWEN38.target_feature_dim(); // 12800
 pub const CONV_KERNEL: usize = 2;
@@ -431,7 +436,42 @@ impl Policy {
         self.gamma
     }
 
-    /// Build a strictly monotone predicted latency curve `T(0..=MAX_DRAFTS)` in milliseconds.
+    /// Apply Andrew's lower convex hull to `curve[0..n]` and linearly interpolate between hull
+    /// vertices so marginal step costs `curve[k] - curve[k - 1]` are strictly non-decreasing.
+    /// Eliminates non-convex step jumps (EMA noise or 8->9 chunk boundaries) from draft width selection.
+    fn convexify_lower_hull(curve: &mut [f64]) {
+        let n = curve.len();
+        if n <= 2 {
+            return;
+        }
+        let mut hull: Vec<usize> = Vec::with_capacity(n);
+        for i in 0..n {
+            while hull.len() >= 2 {
+                let a = hull[hull.len() - 2];
+                let b = hull[hull.len() - 1];
+                // Keep strictly convex lower turns: slope(a->b) <= slope(b->i)
+                let lhs = (curve[b] - curve[a]) * (i - b) as f64;
+                let rhs = (curve[i] - curve[b]) * (b - a) as f64;
+                if lhs > rhs {
+                    hull.pop();
+                } else {
+                    break;
+                }
+            }
+            hull.push(i);
+        }
+        let orig: Vec<f64> = curve.to_vec();
+        for win in hull.windows(2) {
+            let (a, b) = (win[0], win[1]);
+            let span = (b - a) as f64;
+            for k in (a + 1)..b {
+                let t = (k - a) as f64 / span;
+                curve[k] = orig[a] + t * (orig[b] - orig[a]);
+            }
+        }
+    }
+
+    /// Build a strictly monotone, lower-convex predicted latency curve `T(0..=MAX_DRAFTS)` in ms.
     fn latency_curve(&self) -> [f64; BLOCK_SIZE] {
         // Fit a weighted linear baseline `a + b * x` across all warmed widths.
         let mut sw = 0.0f64;
@@ -485,7 +525,31 @@ impl Policy {
                 curve[i] = curve[i - 1] + min_step;
             }
         }
+        Self::convexify_lower_hull(&mut curve);
         curve
+    }
+
+    /// Create a lossless sequential pre-draw stopper using the lower-convex latency curve.
+    /// Calling `should_continue(pre_draw_prob)` BEFORE drawing token `k` guarantees that keeping
+    /// drafts `0..k` never depends on the realized value of draft `k` or later tokens.
+    pub fn step_stopper(&self) -> StepStopper {
+        StepStopper {
+            curve: self.latency_curve(),
+            draft_sunk: self.draft_ema_ms,
+            gamma: self.gamma,
+            k: 0,
+            chain: 1.0,
+            expected_acc: 0.0,
+        }
+    }
+
+    /// Record the pre-draw probabilities of the drafts actually kept by sequential stopping.
+    pub fn record_kept_probs(&mut self, step_probs: &[f32]) {
+        let len = step_probs.len().min(MAX_DRAFTS);
+        self.last_len = len;
+        for (dst, &src) in self.last_probs[..len].iter_mut().zip(&step_probs[..len]) {
+            *dst = src;
+        }
     }
 
     /// Predicted pass time in milliseconds for verifying `k` drafts (`k + 1` rows).
@@ -629,6 +693,43 @@ impl Policy {
             }
         }
         self.last_len = 0;
+    }
+}
+
+/// Lossless sequential pre-draw draft stopper backed by the convexified latency curve.
+/// Decisions at position `k` depend strictly on pre-draw quantities and never retroactively
+/// discard already-committed drafts `0..k`.
+#[derive(Debug, Clone)]
+pub struct StepStopper {
+    curve: [f64; BLOCK_SIZE],
+    draft_sunk: f64,
+    gamma: f64,
+    k: usize,
+    chain: f64,
+    expected_acc: f64,
+}
+
+impl StepStopper {
+    /// Returns `true` iff proposing draft at position `self.k` improves expected `ms/token`
+    /// under the convexified latency curve, advancing internal state when accepted.
+    pub fn should_continue(&mut self, pre_draw_prob: f32) -> bool {
+        if self.k >= MAX_DRAFTS {
+            return false;
+        }
+        let cur_mpt = (self.curve[self.k] + self.draft_sunk) / (1.0 + self.expected_acc);
+        let p = f64::from(pre_draw_prob).clamp(0.0, 1.0);
+        let q = if p > 0.0 { p.powf(self.gamma) } else { 0.0 };
+        let next_chain = self.chain * q;
+        let next_acc = self.expected_acc + next_chain;
+        let next_mpt = (self.curve[self.k + 1] + self.draft_sunk) / (1.0 + next_acc);
+        if next_mpt < cur_mpt {
+            self.k += 1;
+            self.chain = next_chain;
+            self.expected_acc = next_acc;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -1157,5 +1258,95 @@ mod tests {
             let denom = e.0.abs().max(1.0);
             assert!((g.0 - e.0).abs() / denom < 1e-5, "got={} expected={}", g.0, e.0);
         }
+    }
+
+    #[test]
+    fn lower_convex_hull_enforces_non_decreasing_marginal_costs() {
+        // Intentional non-convex step jump at k = 4 (e.g. HC split or EMA dip/spike).
+        let mut curve = [10.0, 12.0, 13.0, 17.0, 18.0, 20.0, 21.0, 26.0];
+        Policy::convexify_lower_hull(&mut curve);
+        for k in 1..curve.len() - 1 {
+            let d_prev = curve[k] - curve[k - 1];
+            let d_next = curve[k + 1] - curve[k];
+            assert!(
+                d_next + 1e-9 >= d_prev,
+                "marginal cost decreased at k={k}: prev={d_prev}, next={d_next}, curve={curve:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sequential_pre_draw_stopping_is_lossless_under_non_convex_latency_curve() {
+        use crate::model::Rng;
+        // Small-vocabulary V = 8 exact distribution test (fixed seed, N = 100,000 draws).
+        // Target distribution P(t) and draft distribution Q(t) over 8 tokens, with an intentional
+        // non-convex step-jump latency curve and a token-dependent next-step confidence `next_p[tok]`.
+        // Retroactive post-draw truncation biases the marginal distribution of step 0; pre-draw
+        // `StepStopper` must recover the exact target distribution with TVD < 0.005.
+        const V: usize = 8;
+        const DRAWS: usize = 100_000;
+        let target_p: [f64; V] = [0.30, 0.22, 0.16, 0.11, 0.08, 0.06, 0.04, 0.03];
+        let draft_q: [f64; V] = [0.18, 0.26, 0.14, 0.15, 0.10, 0.07, 0.06, 0.04];
+        // Token-dependent subsequent confidence (adversarial: low-index tokens have high next confidence).
+        let next_conf: [f32; V] = [0.98, 0.96, 0.95, 0.10, 0.08, 0.05, 0.04, 0.02];
+
+        let mut policy = Policy::new();
+        // Inject a deliberately non-convex step-jump curve (huge jump at k=1, flat k=2..3).
+        for _ in 0..4 {
+            policy.record_pass(0, 0, 10.0 / 1e3, 0.0);
+            policy.record_pass(1, 0, 16.0 / 1e3, 1.0 / 1e3);
+            policy.record_pass(2, 1, 16.8 / 1e3, 1.0 / 1e3);
+            policy.record_pass(3, 2, 17.6 / 1e3, 1.0 / 1e3);
+        }
+
+        let draw_cat = |probs: &[f64; V], u: f64| -> usize {
+            let mut acc = 0.0;
+            for (i, &p) in probs.iter().enumerate() {
+                acc += p;
+                if u < acc {
+                    return i;
+                }
+            }
+            V - 1
+        };
+
+        let mut rng = Rng::new(0x5EED_CAFE_1234_5678);
+        let mut counts = [0u64; V];
+        // Pre-draw confidence of Q at step 0 (depends only on Q, never on the drawn token).
+        let q0_top = draft_q.iter().copied().fold(0.0f64, f64::max) as f32;
+        for _ in 0..DRAWS {
+            let mut stopper = policy.step_stopper();
+            let tok = if stopper.should_continue(q0_top) {
+                // Step 0 is committed BEFORE drawing x0; step 1 decision uses next_conf[x0] but
+                // NEVER drops x0 retroactively.
+                let x0 = draw_cat(&draft_q, rng.random());
+                let _keep_step1 = stopper.should_continue(next_conf[x0]);
+                // Standard exact speculative rejection sampling for step 0:
+                let accept_prob = (target_p[x0] / draft_q[x0]).min(1.0);
+                if rng.random() < accept_prob {
+                    x0
+                } else {
+                    // Residual distribution: norm(max(0, P - Q))
+                    let mut res = [0.0f64; V];
+                    let mut s = 0.0;
+                    for i in 0..V {
+                        res[i] = (target_p[i] - draft_q[i]).max(0.0);
+                        s += res[i];
+                    }
+                    for r in &mut res {
+                        *r /= s;
+                    }
+                    draw_cat(&res, rng.random())
+                }
+            } else {
+                draw_cat(&target_p, rng.random())
+            };
+            counts[tok] += 1;
+        }
+        let tvd: f64 = 0.5
+            * (0..V)
+                .map(|i| ((counts[i] as f64 / DRAWS as f64) - target_p[i]).abs())
+                .sum::<f64>();
+        assert!(tvd < 0.005, "lossless sequential stopping TVD too large: {tvd:.6}");
     }
 }

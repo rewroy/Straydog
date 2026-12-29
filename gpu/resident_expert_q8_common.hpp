@@ -3,7 +3,7 @@
 // reach from kernels.cpp.
 // Words a row's quantized activations take: `cols` INT8 values and a scale to every 32.
 __host__ __device__ constexpr size_t expert_q8_row_words(size_t cols) { return cols / 4 + cols / 32; }
-constexpr unsigned expert_q8_rows_most = 8, expert_q8_share = 4;
+constexpr unsigned expert_q8_rows_most = 16, expert_q8_share = 4;
 // The device's scratch (bytes): the masks of eight sign bits, the masks of seven stored ones, a (row, route)'s entry of twelve words (how
 // many rows it evaluates, 0 for none; the rows, each row * top_k + route, itself the first; bit 0 and 1 set where its gate and up are in the
 // SoA layout; its gate's and its up's weights), then each row's activations (INT8 words, then a scale to every 32). Room for the most routes
