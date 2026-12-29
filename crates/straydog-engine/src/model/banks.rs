@@ -721,11 +721,20 @@ impl Model {
         }
         if self.paged_kv.is_some() {
             let active = self.active_slot;
+            let slot_is_served_active = self
+                .slots
+                .get(active)
+                .is_some_and(|m| m.status == SlotStatus::Active);
             let (snap, prev_table, patch) = {
                 let alloc = self.paged_kv.as_mut().unwrap();
                 let snap = alloc.snapshot();
                 let prev_table = alloc.slot_table(active).to_vec();
                 let patch = alloc.clear_slot_pages(active);
+                if !slot_is_served_active && alloc.is_slot_active(active) {
+                    // Warm-up or direct CLI call auto-admitted `active` outside `acquire_slot`;
+                    // release its active flag & reservation on reset so subsequent `acquire_slot` succeeds.
+                    alloc.cancel_active_slot(active);
+                }
                 (snap, prev_table, patch)
             };
             if let Some(patch) = patch {

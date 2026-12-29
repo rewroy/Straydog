@@ -1260,6 +1260,11 @@ impl Model {
                 let snap = alloc.snapshot();
                 let prev_table = alloc.slot_table(slot).to_vec();
                 let prev_alloc_len = prev_table.iter().rposition(|&p| p >= 0).map(|i| i + 1).unwrap_or(0);
+                // Slot is guaranteed `Free` or `Kept` in `self.slots`; clear any stale out-of-band
+                // auto-admission (e.g. cut-short startup warm-up) before admitting cleanly.
+                if alloc.is_slot_active(slot) {
+                    alloc.cancel_active_slot(slot);
+                }
                 let outcome = alloc.try_admit(slot, prompt.len(), 0, max_drafts, &reused_paged_phys)?;
                 let clear_tail = if matches!(outcome, crate::paged_kv::AdmitOutcome::Admitted { .. })
                     && prev_alloc_len > reused_paged_phys.len()
