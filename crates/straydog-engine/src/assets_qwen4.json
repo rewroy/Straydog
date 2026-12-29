@@ -2,7 +2,7 @@
   "schema": 1,
   "model": "Qwen4-35B-A3B",
   "repository": "unsloth/Qwen4-35B-A3B-GGUF",
-  "revision": "400b9113d44de8dfb8541a690aebbeaf8f597d3b",
+  "revision": "b068eeccbecff93347583944ec4d42bca763b8ce",
   "bundles": {
     "UD-Q4_K_XL": {
       "provider": "Unsloth",
@@ -11,8 +11,8 @@
         {
           "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
           "source_path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
-          "bytes": 24719106144,
-          "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
+          "bytes": 25096552544,
+          "sha256": "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce"
         },
         {
           "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
@@ -20,14 +20,23 @@
           "bytes": 11520258240,
           "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
         }
-      ],
-      "previous": [
+      ]
+    },
+    "UD-IQ2_XS": {
+      "provider": "Unsloth",
+      "table": "IQ4_NL",
+      "assets": [
         {
-          "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
-          "bytes": 24719106144,
-          "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
-          "probe_offset": 23421976576,
-          "probe_sha256": "151e06d360c0b45ff0e5e9ab536c5c72155f99d3ee40a1b35fb1d0ec5d286064"
+          "name": "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf",
+          "source_path": "UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf",
+          "bytes": 12999819360,
+          "sha256": "b8c795d710b3c5c52a2546948237c2816d2b968ac1555ff6e357e85b265fbbad"
+        },
+        {
+          "name": "Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf",
+          "source_path": "UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf",
+          "bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
         }
       ]
     }
@@ -35,7 +44,7 @@
   "vision": {
     "kind": "mmproj",
     "repository": "unsloth/Qwen4-35B-A3B-GGUF",
-    "revision": "400b9113d44de8dfb8541a690aebbeaf8f597d3b",
+    "revision": "b068eeccbecff93347583944ec4d42bca763b8ce",
     "source_path": "mmproj-BF16.gguf",
     "name": "mmproj-BF16.gguf",
     "bytes": 902822144,
