@@ -87,6 +87,7 @@ constexpr size_t qsa_history = 16;
 
 __global__ void qsa_pool(const float* incoming, const float* history, const float* norm,
                          size_t pool, size_t base, float* blocks, PagedKvDesc paged = {}) {
+    SD_KERNEL_ACQUIRE;
     const size_t block=base/4+blockIdx.x, column=threadIdx.x;
     const size_t begin=block*4;
     float x=0;
@@ -114,6 +115,7 @@ __global__ void qsa_pool(const float* incoming, const float* history, const floa
 __global__ void qsa_pool_axes(const float* incoming, const float* history, const float* norm,
                               size_t pool, size_t base, const uint32_t* axes, size_t first, float* blocks,
                               PagedKvDesc paged = {}) {
+    SD_KERNEL_ACQUIRE;
     const size_t block=base/4+blockIdx.x, column=threadIdx.x;
     const size_t begin=block*4;
     float x=0;
@@ -256,6 +258,7 @@ __global__ void qsa_select(const float* scores, size_t pool, size_t base, size_t
 __global__ void __launch_bounds__(256) qsa_block_scores_tiled(const float* queries, const float* blocks, size_t pool,
                                                               size_t base, size_t steps, float* scores, const unsigned* only = nullptr,
                                                               PagedKvDesc paged = {}) {
+    SD_KERNEL_ACQUIRE;
     const size_t first_token = size_t(blockIdx.y) * 32, first_block = size_t(blockIdx.x) * 128;
     const size_t complete = (base + std::min(steps, first_token + 32)) / 4;
     if (complete <= 512 || first_block >= complete) return;

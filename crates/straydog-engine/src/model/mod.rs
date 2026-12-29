@@ -2766,13 +2766,16 @@ impl Model {
                                     state: None,
                                 })
                                 .collect();
+                            // B2: Pass `host_park_budget_bytes = 0` until live Host Park preemption is
+                            // wired into the worker scheduler, preventing unsafe overcommit beyond
+                            // `total_pages` and deferring excess concurrent arrivals cleanly.
                             model.paged_kv = Some(crate::paged_kv::PagedKvAllocator::new(
                                 plan.total_pages,
                                 plan.seats,
                                 model.context,
                                 plan.page_bytes_per_gpu.saturating_mul(num_gpus),
                                 plan.fixed_slot_bytes_per_gpu.saturating_mul(num_gpus),
-                                model.park_budget,
+                                0,
                             ));
                             paged_ready = true;
                             eprintln!(
@@ -3697,7 +3700,10 @@ pub mod ranking_qwen38;
 
 #[doc(hidden)]
 pub use generate::fail_next_e2_ple_for_test;
-pub use generate::{QwenBatchEntry, QwenBatchResult, QwenBatchTaskOutcome, QwenPrefillBatchEntry, QwenTask};
+pub use generate::{
+    QwenBatchEntry, QwenBatchResult, QwenBatchTaskOutcome, QwenPrefillBatchEntry,
+    QwenPrefillBatchOutcome, QwenTask,
+};
 
 #[cfg(all(test, feature = "prefill-observer", any(feature = "hip", feature = "cuda")))]
 #[path = "../layer_prefill_diagnostics.rs"]

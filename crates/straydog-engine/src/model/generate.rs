@@ -1428,7 +1428,7 @@ impl Model {
                     }
                 }
             } else {
-                let _ = alloc.update_slot_reservation(slot, tokens.len(), max_new, max_drafts);
+                alloc.update_slot_reservation(slot, tokens.len(), max_new, max_drafts)?;
             }
         }
         let started = Instant::now();
@@ -2269,6 +2269,12 @@ impl QwenTask {
     }
 }
 
+/// Outcome of [`Model::step_prefill_batch_tasks`] with per-entry post-processing error isolation (M4).
+pub struct QwenPrefillBatchOutcome {
+    pub ran_batch: bool,
+    pub failed_entries: Vec<(usize, String)>,
+}
+
 /// One active prefill task entry passed to [`Model::step_prefill_batch_tasks`] (Phase 4C).
 pub struct QwenPrefillBatchEntry<'a> {
     pub task: &'a mut QwenTask,
@@ -2411,14 +2417,15 @@ impl Model {
     /// Phase 4C: Execute one multi-request batched prefill pass across 2..=8 VRAM-resident slots.
     /// Shares HC, dense projections, and Grouped MoE weights once across participating prompts while
     /// updating each slot's own DeltaNet/PLE/Paged-KV/DFlash2 states.
-    /// Returns `Ok(true)` if a batched pass executed, `Ok(false)` to fall back cleanly to single-slot prefill.
+    /// Returns `Ok(QwenPrefillBatchOutcome)` indicating whether a batched pass executed and any
+    /// per-slot post-processing errors (isolated so healthy sibling slots continue undisturbed).
     pub fn step_prefill_batch_tasks(
         &mut self,
         entries: &mut [QwenPrefillBatchEntry<'_>],
         active_decode_count: usize,
-    ) -> Result<bool> {
+    ) -> Result<QwenPrefillBatchOutcome> {
         if !self.supports_prefill_batch() || entries.len() < 2 {
-            return Ok(false);
+            return Ok(QwenPrefillBatchOutcome { ran_batch: false, failed_entries: Vec::new() });
         }
         if let Some(failure) = &self.recovery_failure {
             return Err(failure.clone());
@@ -2460,13 +2467,13 @@ impl Model {
             }
         }
         if raw_cands.len() < 2 {
-            return Ok(false);
+            return Ok(QwenPrefillBatchOutcome { ran_batch: false, failed_entries: Vec::new() });
         }
 
         let choices = loop {
             let planned = plan_prefill_batch_slices(&raw_cands, prefill_cap, dflash2, tap_cap);
             if planned.len() < 2 {
-                return Ok(false);
+                return Ok(QwenPrefillBatchOutcome { ran_batch: false, failed_entries: Vec::new() });
             }
             if self.paged_kv.is_none() {
                 break planned;
@@ -2484,7 +2491,7 @@ impl Model {
             if let Some(drop_idx) = failed_entry {
                 raw_cands.retain(|&(eidx, _, _, _)| eidx != drop_idx);
                 if raw_cands.len() < 2 {
-                    return Ok(false);
+                    return Ok(QwenPrefillBatchOutcome { ran_batch: false, failed_entries: Vec::new() });
                 }
                 continue;
             }
@@ -2579,11 +2586,10 @@ impl Model {
         let elapsed_secs = began.elapsed().as_secs_f64();
 
         let mut out_idx = 0usize;
+        let mut failed_entries: Vec<(usize, String)> = Vec::new();
         for ch in &choices {
             let entry = &mut entries[ch.entry_idx];
             let slot = entry.task.slot;
-            self.switch_slot(slot)?;
-            let is_cancelled = (entry.cancelled)();
             let finished_row = if let QwenTaskStage::Prefill(p) = &entry.task.stage {
                 if p.fed + ch.take == p.tokens.len() {
                     let slice = &final_rows[out_idx * width..(out_idx + 1) * width];
@@ -2595,6 +2601,12 @@ impl Model {
             } else {
                 None
             };
+            if let Err(err) = self.switch_slot(slot) {
+                entry.task.stage = QwenTaskStage::Done;
+                failed_entries.push((ch.entry_idx, err));
+                continue;
+            }
+            let is_cancelled = (entry.cancelled)();
             if is_cancelled {
                 entry.task.stage = QwenTaskStage::Done;
                 continue;
@@ -2619,8 +2631,16 @@ impl Model {
                 if let Some(row) = finished_row {
                     self.final_hidden = Some(row.to_vec());
                 }
+                let mut ckpt_err = None;
                 for kind in reached_ckpts {
-                    self.save_checkpoint(kind)?;
+                    if let Err(err) = self.save_checkpoint(kind) {
+                        ckpt_err = Some(err);
+                        break;
+                    }
+                }
+                if let Some(err) = ckpt_err {
+                    failed_entries.push((ch.entry_idx, err));
+                    continue;
                 }
             }
 
@@ -2630,7 +2650,10 @@ impl Model {
                 continue;
             }
 
-            let row = finished_row.ok_or("Straydog prefill batch missing final hidden row")?;
+            let Some(row) = finished_row else {
+                failed_entries.push((ch.entry_idx, "Straydog prefill batch missing final hidden row".into()));
+                continue;
+            };
             self.final_hidden = Some(row.to_vec());
             std::mem::swap(&mut self.last_metrics, &mut entry.task.metrics);
             std::mem::swap(&mut self.mark_at, &mut entry.task.mark_at);
@@ -2675,10 +2698,13 @@ impl Model {
             })();
             std::mem::swap(&mut self.mark_at, &mut entry.task.mark_at);
             std::mem::swap(&mut self.last_metrics, &mut entry.task.metrics);
-            transition_res?;
+            if let Err(err) = transition_res {
+                entry.task.stage = QwenTaskStage::Done;
+                failed_entries.push((ch.entry_idx, err));
+            }
         }
 
-        Ok(true)
+        Ok(QwenPrefillBatchOutcome { ran_batch: true, failed_entries })
     }
 
     /// Execute one E2 Continuous Slot Batching decode round across up to `VERIFY_ROWS` (= 8)

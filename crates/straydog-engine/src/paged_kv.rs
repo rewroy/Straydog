@@ -392,6 +392,19 @@ impl PagedKvAllocator {
         out
     }
 
+    /// Exact unallocated prompt-page commitments summed per active slot so one slot's decode
+    /// growth never masks another slot's still-unallocated prompt commitment (M1).
+    fn pending_initial_pages(&self) -> usize {
+        let mut pending = 0usize;
+        for s in 0..self.max_slots {
+            if self.slot_active[s] {
+                let alloc_s = self.slot_allocated_pages(s);
+                pending = pending.saturating_add(self.slot_initial_committed[s].saturating_sub(alloc_s));
+            }
+        }
+        pending
+    }
+
     /// Non-destructive check whether one more request of `expected_tokens` (`prompt + max_new`)
     /// can be safely admitted without violating VRAM or Host Park backing guarantees.
     pub fn can_admit_additional(&self, expected_tokens: usize, max_drafts: usize) -> bool {
@@ -403,9 +416,20 @@ impl PagedKvAllocator {
             .div_ceil(PAGE_TOKENS)
             .min(self.max_pages_per_slot)
             + 1;
-        let pending_initial = self.initial_committed_total.saturating_sub(self.active_pages());
+        let pending_initial = self.pending_initial_pages();
         let available_now = (self.free_list.len() + self.lru_cached.len()).saturating_sub(pending_initial);
-        if available_now < 2 {
+        let min_need = if self.active_order.is_empty() {
+            expected_tokens
+                .div_ceil(PAGE_TOKENS)
+                .min(self.max_pages_per_slot)
+                .max(1)
+        } else {
+            expected_tokens
+                .div_ceil(PAGE_TOKENS)
+                .min(self.max_pages_per_slot)
+                .max(2)
+        };
+        if available_now < min_need {
             return false;
         }
         if self.active_order.is_empty() {
@@ -416,7 +440,8 @@ impl PagedKvAllocator {
             return true;
         }
         let slab = self.worst_case_park_slab_bytes(expected_tokens, 0, max_drafts);
-        self.host_park_used_bytes.saturating_add(slab) <= self.host_park_budget_bytes
+        self.host_park_budget_bytes > 0
+            && self.host_park_used_bytes.saturating_add(slab) <= self.host_park_budget_bytes
     }
 
     /// Update an already-active slot's worst-case page reservation and Host Park slab once
@@ -611,7 +636,14 @@ impl PagedKvAllocator {
 
         let protected: HashSet<u32> = reused_phys.iter().copied().collect();
         let prompt_pages = prompt_len.div_ceil(PAGE_TOKENS).min(self.max_pages_per_slot);
-        let initial_need = prompt_pages.saturating_sub(reused_phys.len()) + 2; // prompt delta + decode/CoW margin
+        let is_first_active = self.active_order.is_empty();
+        // L1: Solo admission on a minimum-size pool only needs the prompt delta pages (at least 1);
+        // concurrent admissions keep a +2-page CoW/decode margin.
+        let initial_need = if is_first_active {
+            prompt_pages.saturating_sub(reused_phys.len()).max(1)
+        } else {
+            prompt_pages.saturating_sub(reused_phys.len()) + 2
+        };
         let worst_pages = (prompt_len
             .saturating_add(max_new)
             .saturating_add(max_drafts))
@@ -620,15 +652,14 @@ impl PagedKvAllocator {
             + 1;
 
         // Evictable cached pages EXCLUDING any cached pages this request itself is about to reuse!
-        // Also subtract already-admitted slots' unallocated initial prompt commitments so concurrent
-        // admissions never double-count the same physical pages, while still permitting Host-Park-
-        // backed overcommit of future `max_new` decode growth.
+        // Subtract exact per-slot unallocated initial prompt commitments so concurrent admissions
+        // never double-count physical pages and decode growth on one slot never masks another (M1).
         let evictable_cached = self
             .lru_cached
             .iter()
             .filter(|&&p| !protected.contains(&p))
             .count();
-        let pending_initial = self.initial_committed_total.saturating_sub(self.active_pages());
+        let pending_initial = self.pending_initial_pages();
         let available_now = (self.free_list.len() + evictable_cached).saturating_sub(pending_initial);
         if available_now < initial_need {
             return Ok(AdmitOutcome::Deferred {
@@ -636,7 +667,6 @@ impl PagedKvAllocator {
             });
         }
 
-        let is_first_active = self.active_order.is_empty();
         let projected_reserved = self.reserved_pages_total.saturating_add(worst_pages);
         let overcommits = projected_reserved > self.total_pages;
 
@@ -916,6 +946,69 @@ impl PagedKvAllocator {
                 self.lru_cached.retain(|&p| p != phys);
                 self.free_list.push(phys);
             }
+        }
+    }
+
+    /// Rename a tracked checkpoint (`from` -> `to`), replacing any existing `to` entry and
+    /// updating per-page `checkpoint_owners` cleanly without losing refcounts (B1).
+    pub fn rename_checkpoint(&mut self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        self.unregister_checkpoint(to);
+        let Some(phys_list) = self.checkpoints.remove(from) else {
+            return;
+        };
+        for &phys in &phys_list {
+            let meta = &mut self.pages[phys as usize];
+            if meta.checkpoint_owners.remove(from) {
+                meta.checkpoint_owners.insert(to.to_string());
+            }
+        }
+        self.checkpoints.insert(to.to_string(), phys_list);
+    }
+
+    /// Atomically swap two tracked checkpoints (`a` <-> `b`) and their per-page `checkpoint_owners`
+    /// so `root_resumed` (`root` <-> `root_before`) never mixes K/V pages across clients (B1).
+    pub fn swap_checkpoints(&mut self, a: &str, b: &str) {
+        if a == b {
+            return;
+        }
+        let list_a = self.checkpoints.remove(a);
+        let list_b = self.checkpoints.remove(b);
+        if let Some(ref pages_a) = list_a {
+            for &phys in pages_a {
+                let meta = &mut self.pages[phys as usize];
+                if meta.checkpoint_owners.remove(a) {
+                    meta.checkpoint_refs = meta.checkpoint_refs.saturating_sub(1);
+                }
+            }
+        }
+        if let Some(ref pages_b) = list_b {
+            for &phys in pages_b {
+                let meta = &mut self.pages[phys as usize];
+                if meta.checkpoint_owners.remove(b) {
+                    meta.checkpoint_refs = meta.checkpoint_refs.saturating_sub(1);
+                }
+            }
+        }
+        if let Some(pages_a) = list_a {
+            for &phys in &pages_a {
+                let meta = &mut self.pages[phys as usize];
+                if meta.checkpoint_owners.insert(b.to_string()) {
+                    meta.checkpoint_refs += 1;
+                }
+            }
+            self.checkpoints.insert(b.to_string(), pages_a);
+        }
+        if let Some(pages_b) = list_b {
+            for &phys in &pages_b {
+                let meta = &mut self.pages[phys as usize];
+                if meta.checkpoint_owners.insert(a.to_string()) {
+                    meta.checkpoint_refs += 1;
+                }
+            }
+            self.checkpoints.insert(a.to_string(), pages_b);
         }
     }
 
@@ -1265,5 +1358,83 @@ mod tests {
         assert_eq!(wp.cow_copies.len(), 1);
         assert_ne!(wp.cow_copies[0].src_phys, wp.cow_copies[0].dst_phys, "CoW must never copy a page onto itself");
         assert_eq!(wp.cow_copies[0].prefix_tokens, 100);
+    }
+
+    #[test]
+    fn root_and_root_before_rename_and_swap_preserves_exact_pages_and_refcounts() {
+        let mut alloc = PagedKvAllocator::new(16, 4, 4096, 1_720_320, 70 << 20, 0);
+        // Client 1 saves R1 as "root" on slot 0.
+        assert!(matches!(alloc.try_admit(0, 512, 64, 7, &[]).unwrap(), AdmitOutcome::Admitted { .. }));
+        alloc.ensure_slot_writable(0, 0, 512).unwrap();
+        let r1 = alloc.allocated_phys_pages(0, 512);
+        alloc.register_checkpoint("root", 0, 2).unwrap();
+        alloc.complete_slot_to_kept(0);
+
+        // Client 2 saves R2 as "root" on slot 1: "root" -> "root_before" first, then "root" = R2.
+        assert!(matches!(alloc.try_admit(1, 512, 64, 7, &[]).unwrap(), AdmitOutcome::Admitted { .. }));
+        alloc.ensure_slot_writable(1, 0, 512).unwrap();
+        let r2 = alloc.allocated_phys_pages(1, 512);
+        assert_ne!(r1, r2);
+        alloc.rename_checkpoint("root", "root_before");
+        alloc.register_checkpoint("root", 1, 2).unwrap();
+        assert_eq!(alloc.checkpoint_pages("root_before"), Some(r1.as_slice()));
+        assert_eq!(alloc.checkpoint_pages("root"), Some(r2.as_slice()));
+        alloc.complete_slot_to_kept(1);
+
+        // Client 1 resumes from "root_before" (R1) -> swaps "root" <-> "root_before".
+        alloc.swap_checkpoints("root", "root_before");
+        assert_eq!(alloc.checkpoint_pages("root"), Some(r1.as_slice()));
+        assert_eq!(alloc.checkpoint_pages("root_before"), Some(r2.as_slice()));
+
+        // Unregistering both must cleanly drop all checkpoint refs and return pages to Free once kept released.
+        alloc.release_kept_slot(0);
+        alloc.release_kept_slot(1);
+        alloc.unregister_checkpoint("root");
+        alloc.unregister_checkpoint("root_before");
+        assert_eq!(alloc.free_pages(), 16);
+    }
+
+    #[test]
+    fn per_slot_pending_initial_never_masks_sibling_prompt_commitment() {
+        let mut alloc = PagedKvAllocator::new(12, 4, 3072, 1_720_320, 70 << 20, 1 << 30);
+        // Slot 0 admits 1-page prompt (initial=1) + 4-page decode, grows to 4 allocated pages.
+        assert!(matches!(alloc.try_admit(0, 256, 1024, 7, &[]).unwrap(), AdmitOutcome::Admitted { .. }));
+        alloc.ensure_slot_writable(0, 0, 1024).unwrap();
+        assert_eq!(alloc.slot_allocated_pages(0), 4);
+        // Slot 1 admits 2-page prompt (`slot_initial_committed = 2 + 1 = 3`) without allocating pages yet.
+        assert!(matches!(alloc.try_admit(1, 512, 256, 7, &[]).unwrap(), AdmitOutcome::Admitted { .. }));
+        // Exact pending_initial must still reflect slot 1's 3 unallocated initial pages (not masked by slot 0's +3 decode growth).
+        assert_eq!(alloc.pending_initial_pages(), 3);
+        assert_eq!(alloc.free_pages(), 8);
+        // Only 8 - 3 = 5 pages truly unencumbered, so a 4-page (+2 margin = 6) third request must be deferred.
+        assert!(matches!(
+            alloc.try_admit(2, 1024, 0, 7, &[]).unwrap(),
+            AdmitOutcome::Deferred { .. }
+        ));
+    }
+
+    #[test]
+    fn branch_at_prefix_on_kept_slot_preserves_checkpoint_and_reuses_common_pages() {
+        let mut alloc = PagedKvAllocator::new(256, 4, 32768, 1_720_320, 70 << 20, 0);
+        // Conversation reaches 30K tokens (118 pages), saving a checkpoint at 20K tokens (79 pages).
+        assert!(matches!(alloc.try_admit(0, 30_000, 256, 7, &[]).unwrap(), AdmitOutcome::Admitted { .. }));
+        alloc.ensure_slot_writable(0, 0, 30_000).unwrap();
+        let prefix_20k = alloc.allocated_phys_pages(0, 20_000);
+        assert_eq!(prefix_20k.len(), 79);
+        alloc.register_checkpoint("turn", 0, prefix_20k.len()).unwrap();
+        alloc.complete_slot_to_kept(0);
+
+        // Branch at 20K on the same slot: reuses the 79 prefix pages; tail pages 79..118 are released.
+        assert!(matches!(
+            alloc.try_admit(0, 24_000, 256, 7, &prefix_20k).unwrap(),
+            AdmitOutcome::Admitted { .. }
+        ));
+        // Writing past 20K triggers CoW on boundary page 78 (20000 % 256 != 0) without mutating checkpoint page 78.
+        let wp = alloc.ensure_slot_writable(0, 20_000, 24_000).unwrap();
+        assert_eq!(wp.cow_copies.len(), 1);
+        assert_eq!(wp.cow_copies[0].src_phys, prefix_20k[78]);
+        assert_ne!(wp.cow_copies[0].dst_phys, prefix_20k[78]);
+        // Checkpoint "turn" must still hold the exact original 20K prefix pages intact.
+        assert_eq!(alloc.checkpoint_pages("turn"), Some(prefix_20k.as_slice()));
     }
 }

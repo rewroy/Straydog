@@ -660,7 +660,7 @@ void gemv(Device& d, const Matrix* matrices, size_t count, const float* input, f
 
 // Qwen4 multi-row GEMV supporting up to 16 vectors (`qwen_verify_max`): vectors <= 8 dispatches
 // directly to `gemv()`, while 9..=16 splits cleanly into 8 + (vectors - 8) with shifted row bases
-// and invariant `Matrix::output_offset`.
+// (shifting `Matrix::output_offset` by `8 * rows` when `output_stride == 0`, or `output` by `8 * output_stride`).
 void gemv_qwen(Device& d, const Matrix* matrices, size_t count, const float* input, float* output,
                size_t vectors, size_t input_stride, size_t output_stride,
                const GemvResidual& residual, unsigned min_lanes) {

@@ -3041,8 +3041,22 @@ fn start_qwen_active_task<'t>(
             }
         }
     }
-    let slot = match engine.model.acquire_slot(&ids) {
+    let slot = match engine.model.acquire_slot(&ids, max_new) {
         Ok(Some(slot)) => slot,
+        Ok(None) if has_other_active => {
+            // H1: Requeue instead of rejecting when SharedPaged KV pages or S1 slots are
+            // temporarily occupied by other active requests.
+            return Ok(QwenStartOutcome::Requeue(QwenQueuedRun {
+                id,
+                body,
+                cancel,
+                started,
+                prompt_len: ids.len(),
+                max_new,
+                skip_kept,
+                kept_ready,
+            }));
+        }
         Ok(None) => return Err(fail(refused("no free S1 slot available"))),
         Err(err) => return Err(fail(engine_failed(err, "acquire_slot"))),
     };
@@ -3338,8 +3352,6 @@ fn handle_qwen_loop_restart(
     Ok(true)
 }
 
-/// Run one E2 Continuous Slot Batching round across all eligible decode tasks in `active_tasks`.
-/// Returns `(fatal_exit, ran_batch)` so `serve_qwen_multi` can either continue or fall back to E1.
 /// Phase 4C: Run one shared multi-request batched prefill pass across all eligible prefill tasks.
 /// Returns `(fatal_exit, ran_batch)`.
 fn step_qwen_prefill_batch(
@@ -3355,7 +3367,12 @@ fn step_qwen_prefill_batch(
         .iter()
         .map(|a| !a.cancel.load(Ordering::SeqCst) && a.task.prefill_batch_eligible(!a.image_spans.is_empty()))
         .collect();
-    if eligible_mask.iter().filter(|&&e| e).count() < 2 {
+    let eligible_indices: Vec<usize> = eligible_mask
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &ok)| ok.then_some(idx))
+        .collect();
+    if eligible_indices.len() < 2 {
         return (false, false);
     }
 
@@ -3363,8 +3380,8 @@ fn step_qwen_prefill_batch(
         let mut eng = engine.lock().unwrap();
         let _running = straydog_engine::banks::RequestRunning::begin();
         let mut callbacks: Vec<(Box<dyn Fn() -> bool + '_>, Box<dyn FnMut(usize, usize) + '_>)> =
-            Vec::with_capacity(active_tasks.len());
-        let mut task_refs: Vec<&mut straydog_engine::model::QwenTask> = Vec::with_capacity(active_tasks.len());
+            Vec::with_capacity(eligible_indices.len());
+        let mut task_refs: Vec<&mut straydog_engine::model::QwenTask> = Vec::with_capacity(eligible_indices.len());
 
         for (active, &eligible) in active_tasks.iter_mut().zip(eligible_mask.iter()) {
             if !eligible {
@@ -3401,22 +3418,50 @@ fn step_qwen_prefill_batch(
     };
 
     match res {
-        Ok(ran) => {
-            let mut i = 0;
-            while i < active_tasks.len() {
-                if active_tasks[i].task.phase().is_none() {
-                    let finished = active_tasks.remove(i);
+        Ok(outcome) => {
+            let ran = outcome.ran_batch;
+            let mut failed_by_active: std::collections::HashMap<usize, String> = outcome
+                .failed_entries
+                .into_iter()
+                .filter_map(|(entry_idx, msg)| eligible_indices.get(entry_idx).copied().map(|ai| (ai, msg)))
+                .collect();
+            let mut fatal_exit = false;
+            for idx in (0..active_tasks.len()).rev() {
+                if let Some(err_msg) = failed_by_active.remove(&idx) {
+                    let failure = engine_failed(err_msg, concat!(file!(), ":", line!(), " model.step_prefill_batch_tasks"));
+                    let mut fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+                    let failed = active_tasks.remove(idx);
+                    let slot = failed.slot;
+                    let id = failed.id;
+                    {
+                        let mut eng = engine.lock().unwrap();
+                        if let Err(exc) = eng.model.finish_slot(slot, false) {
+                            eprintln!("Straydog could not release slot {slot} after prefill post-process error: {exc}");
+                            fatal = true;
+                        }
+                        let adm = eng.model.admission_check(0);
+                        tracker.set_pressure_str(adm.pressure);
+                        tracker.set_effective_parallel(adm.effective_parallel);
+                    }
+                    tracker.finish(&id);
+                    output.send(&qwen_failure_event(&id, failure));
+                    if fatal {
+                        fatal_exit = true;
+                    }
+                    continue;
+                }
+                if active_tasks[idx].task.phase().is_none() {
+                    let finished = active_tasks.remove(idx);
                     let keep = !finished.cancel.load(Ordering::SeqCst);
                     let slot = finished.slot;
                     let id = finished.id.clone();
-                    let done_res = {
+                    let (done_or_err, adm) = {
                         let mut eng = engine.lock().unwrap();
                         let done = build_qwen_active_done(&mut eng, finished, output);
                         let _ = eng.model.finish_slot(slot, keep);
                         let adm = eng.model.admission_check(0);
                         (done, adm)
                     };
-                    let (done_or_err, adm) = done_res;
                     tracker.set_pressure_str(adm.pressure);
                     tracker.set_effective_parallel(adm.effective_parallel);
                     match done_or_err {
@@ -3431,15 +3476,13 @@ fn step_qwen_prefill_batch(
                             tracker.finish(&id);
                             output.send(&qwen_failure_event(&id, failure));
                             if fatal {
-                                return (true, ran);
+                                fatal_exit = true;
                             }
                         }
                     }
-                } else {
-                    i += 1;
                 }
             }
-            (false, ran)
+            (fatal_exit, ran)
         }
         Err(message) => {
             let failure = engine_failed(message, concat!(file!(), ":", line!(), " model.step_prefill_batch_tasks"));
@@ -3499,6 +3542,8 @@ fn step_qwen_prefill_batch(
     }
 }
 
+/// Run one E2 Continuous Slot Batching round across all eligible decode tasks in `active_tasks`.
+/// Returns `(fatal_exit, ran_batch)` so `serve_qwen_multi` can either continue or fall back to E1.
 fn step_qwen_e2_batch(
     engine: &Arc<Mutex<Engine>>,
     text: &Text,
@@ -4601,6 +4646,9 @@ pub(crate) fn engine_failed(message: impl Into<String>, site: &str) -> Failure {
         && !message.ends_with(straydog_engine::model::IMAGE_REFUSED)
         && !message.ends_with("exceeds the allocated context")
         && !message.ends_with("lacks free pages for admission")
+        && !message.contains("Paged KV physical page pool exhausted")
+        && !message.contains("insufficient host park RAM budget")
+        && !message.contains("SharedPaged KV")
         && !message.ends_with("constraint left no token to choose");
     let class = if fatal { ErrorClass::EngineLost } else { ErrorClass::SessionLost };
     Failure { message: format!("{site}: {message}"), class, fatal, kind: None }

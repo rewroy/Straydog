@@ -27,8 +27,17 @@ impl Model {
                                        captured_history: Option<crate::group::Positions>) -> Result<usize> {
         let tokens = self.history[..length].to_vec();
         if kind == "root" {
+            let had_different_root = self
+                .checkpoints
+                .get("root")
+                .is_some_and(|root| root.tokens[..] != tokens[..]);
             if let Some(given_up) = keep_root_before(&mut self.checkpoints, |checkpoint| &checkpoint.tokens, &tokens) {
                 self.release_checkpoint(given_up)?;
+            }
+            if had_different_root {
+                if let Some(alloc) = self.paged_kv.as_mut() {
+                    alloc.rename_checkpoint("root", ROOT_BEFORE);
+                }
             }
         }
         if kind == "turn" {
@@ -37,18 +46,29 @@ impl Model {
                     self.release_checkpoint(prior)?;
                 }
                 self.checkpoints.insert("prior", turn);
+                if let Some(alloc) = self.paged_kv.as_mut() {
+                    alloc.rename_checkpoint("turn", "prior");
+                }
             }
         }
         if kind == "mark" {
             // (the last mark becomes the one before it where the sequence still goes on from it; one the sequence has left is given up)
             if let Some(mark) = self.checkpoints.shift_remove("mark") {
                 let before = self.checkpoints.shift_remove(MARK_BEFORE);
-                let (kept, given_up) = if tokens.starts_with(&mark.tokens) { (Some(mark), before) } else { (before, Some(mark)) };
+                let extends_mark = tokens.starts_with(&mark.tokens);
+                let (kept, given_up) = if extends_mark { (Some(mark), before) } else { (before, Some(mark)) };
                 if let Some(given_up) = given_up {
                     self.release_checkpoint(given_up)?;
                 }
                 if let Some(kept) = kept {
                     self.checkpoints.insert(MARK_BEFORE, kept);
+                }
+                if let Some(alloc) = self.paged_kv.as_mut() {
+                    if extends_mark {
+                        alloc.rename_checkpoint("mark", MARK_BEFORE);
+                    } else {
+                        alloc.unregister_checkpoint("mark");
+                    }
                 }
             }
         }
@@ -272,7 +292,13 @@ impl Model {
     }
 
     /// Whether parking the live sequence from `from` fits the host budget.
+    /// Disabled under `SharedPaged` KV (B3): multi-slot VRAM + CoW refcounted checkpoints already
+    /// preserve concurrent conversations and prefixes, whereas legacy continuous-KV `depart`/`park`
+    /// would snapshot newly overwritten tail pages after `acquire_slot` released the old tail.
     pub(super) fn parkable(&self, from: usize) -> bool {
+        if self.paged_kv.is_some() {
+            return false;
+        }
         let count = self.history.len().saturating_sub(from);
         count >= PARK_MINIMUM && count as u64 * self.group.position_bytes() <= self.park_budget
     }
@@ -424,7 +450,12 @@ impl Model {
                 let (snap, prev_table, patch) = {
                     let alloc = self.paged_kv.as_mut().unwrap();
                     if !alloc.is_slot_active(active) {
-                        let _ = alloc.try_admit(active, target_len, 0, self.drafts.max(self.copy_drafts), &[]);
+                        match alloc.try_admit(active, target_len, 0, self.drafts.max(self.copy_drafts), &[])? {
+                            crate::paged_kv::AdmitOutcome::Admitted { .. } => {}
+                            crate::paged_kv::AdmitOutcome::Deferred { reason } => {
+                                return Err(format!("Straydog SharedPaged KV checkpoint resume deferred: {reason}"));
+                            }
+                        }
                     }
                     let snap = alloc.snapshot();
                     let prev_table = alloc.slot_table(active).to_vec();
@@ -453,6 +484,11 @@ impl Model {
             self.reset_dflash2(self.history.len())?;
         }
         root_resumed(&mut self.checkpoints, kind);
+        if kind == ROOT_BEFORE {
+            if let Some(alloc) = self.paged_kv.as_mut() {
+                alloc.swap_checkpoints("root", ROOT_BEFORE);
+            }
+        }
         Ok(self.history.len())
     }
 
@@ -1235,8 +1271,9 @@ impl Model {
         pick_qwen_slot_candidate(&views, self.last_kept_slot, prompt)
     }
 
-    /// Acquire an S1 slot (`Free` / `Kept` -> `Active`), returning `Ok(None)` when all slots are `Active`.
-    pub fn acquire_slot(&mut self, prompt: &[u32]) -> Result<Option<usize>> {
+    /// Acquire an S1 slot (`Free` / `Kept` -> `Active`), returning `Ok(None)` when all slots are
+    /// `Active` or Paged KV admission is temporarily deferred for `prompt + max_new`.
+    pub fn acquire_slot(&mut self, prompt: &[u32], max_new: usize) -> Result<Option<usize>> {
         let Some(slot) = self.peek_slot_for_prompt(prompt) else {
             return Ok(None);
         };
@@ -1265,7 +1302,7 @@ impl Model {
                 if alloc.is_slot_active(slot) {
                     alloc.cancel_active_slot(slot);
                 }
-                let outcome = alloc.try_admit(slot, prompt.len(), 0, max_drafts, &reused_paged_phys)?;
+                let outcome = alloc.try_admit(slot, prompt.len(), max_new, max_drafts, &reused_paged_phys)?;
                 let clear_tail = if matches!(outcome, crate::paged_kv::AdmitOutcome::Admitted { .. })
                     && prev_alloc_len > reused_paged_phys.len()
                 {
@@ -1303,6 +1340,19 @@ impl Model {
             return Ok(());
         }
         self.slots[slot].planned_tokens = 0;
+        let mut keep = keep;
+        if self.paged_kv.is_some() {
+            match self.group.paged_kv_oob_check() {
+                Ok(0) => {}
+                Ok(flag) => {
+                    eprintln!("ERROR Straydog SharedPaged KV detected out-of-bounds page access (flag={flag:#x}) on slot {slot}; forcing release");
+                    keep = false;
+                }
+                Err(err) => {
+                    eprintln!("WARN Straydog SharedPaged KV OOB check failed on slot {slot}: {err}");
+                }
+            }
+        }
         if keep {
             if let Some(alloc) = self.paged_kv.as_mut() {
                 alloc.complete_slot_to_kept(slot);

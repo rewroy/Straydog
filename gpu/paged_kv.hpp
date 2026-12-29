@@ -144,6 +144,7 @@ inline void paged_kv_destroy_inner(Device& d) {
     p = d.paged_kv.history_dev; free_tracked(p); d.paged_kv.history_dev = nullptr;
     p = d.paged_kv.oob_flag_dev; free_tracked(p); d.paged_kv.oob_flag_dev = nullptr;
     d.paged_kv = PagedKvPool{};
+    d.decoder.clear();
 }
 
 inline void paged_kv_create_inner(Device& d, uint32_t qsa_layers, uint32_t total_pages,

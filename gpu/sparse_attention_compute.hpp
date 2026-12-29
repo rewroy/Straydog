@@ -370,6 +370,7 @@ template<class H>
 __global__ void __launch_bounds__(256) qsa_flash(unsigned kv_row,const kv_t* state,size_t context,size_t base,size_t steps,
                                                  size_t selected,const float* input,float* output,size_t first_token=0,
                                                  PagedKvDesc paged={}) {
+    SD_KERNEL_ACQUIRE;
     constexpr size_t G=qsa_group_heads<H>;
     static_assert(G<=16,"eight waves take the heads' statistics in at most two rounds");
     const size_t token=first_token+blockIdx.x,kv=blockIdx.y,t=threadIdx.x,lane=t%32,wave=t/32;
@@ -479,6 +480,7 @@ template<class H,bool Q8=true>
 __global__ void __launch_bounds__(256) qsa_flash_wide(unsigned kv_row,const kv_t* state,size_t context,size_t base,size_t steps,
                                                  size_t selected,const float* input,float* output,size_t first_token=0,
                                                  PagedKvDesc paged={}) {
+    SD_KERNEL_ACQUIRE;
     constexpr size_t G=qsa_group_heads<H>;
     static_assert(G<=16,"eight waves take the heads' statistics in at most two rounds");
     const size_t token=first_token+blockIdx.x,kv=blockIdx.y,t=threadIdx.x,lane=t%32,wave=t/32;
@@ -612,6 +614,7 @@ template<class H>
 __global__ void __launch_bounds__(128) qsa_flash_mma(unsigned kv_row, const kv_t* state, size_t context, size_t base, size_t steps,
                                                     size_t selected, const float* input, float* output, size_t first_token = 0,
                                                     PagedKvDesc paged = {}) {
+    SD_KERNEL_ACQUIRE;
     constexpr unsigned G = unsigned(qsa_group_heads<H>);
     static_assert(G <= 16, "the heads are the 16 rows of the m-fragments");
     const unsigned t = threadIdx.x, lane = t & 31, wave = t >> 5, gid = lane >> 2, tig = lane & 3;
@@ -1389,6 +1392,7 @@ __global__ void __launch_bounds__(qsa_flash_wmma_threads<H>) qsa_flash_wmma(unsi
                                                                  const uint32_t* places = nullptr, unsigned first_group = 0,
                                                                  PagedKvDesc paged = {}) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
+    SD_KERNEL_ACQUIRE;
     constexpr unsigned G = unsigned(qsa_group_heads<H>);
     constexpr unsigned threads = qsa_flash_wmma_threads<H>, keys_per_tile = qsa_flash_blocks * 4, loads = keys_per_tile * 64;
     const unsigned group = first_group + blockIdx.x, kv = blockIdx.y, t = threadIdx.x, lane = t % 32, half = lane / 16;

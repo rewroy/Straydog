@@ -181,6 +181,7 @@ impl Backend {
         check(unsafe { ffi::sd_paged_kv_destroy(self.handle) })?;
         self.paged_kv = None;
         self.paged_slot_tables.clear();
+        self.decoder_layers.clear();
         self.states
             .retain(|k, _| !k.starts_with("@qsa:") && !k.starts_with("@indexer:"));
         self.charge(ledger::STATE);
