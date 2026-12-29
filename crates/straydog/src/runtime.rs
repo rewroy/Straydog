@@ -145,10 +145,12 @@ struct Activity {
 }
 
 /// What a request's speculation did, whichever worker ran it: the drafts it verified and the
-/// drafts it kept, and by drafter (those that made any) the same. The Qwen3.8 worker reports its
-/// MTP drafter's as `drafted_tokens` and `accepted_tokens`; the worker of a model read on demand
-/// reports all the drafts as `draft_tokens` and `accepted_drafts`, of which DSpark's are
-/// `engine_draft_tokens` and `accepted_engine_drafts` and the rest prompt lookup's.
+/// drafts it kept, and by drafter (those that made any) the same. The Qwen (`qwen4exp`) worker
+/// reports its drafter's counts as `drafted_tokens` and `accepted_tokens` (with `engine_drafter`
+/// naming `"DFlash2"` or `"MTP"`, defaulting to `"mtp"` for backward compatibility); the worker of
+/// a model read on demand reports all the drafts as `draft_tokens` and `accepted_drafts`, of which
+/// the engine drafter's are `engine_draft_tokens` and `accepted_engine_drafts` and the rest prompt
+/// lookup's.
 fn speculation(timings: &Value) -> (u64, u64, Value) {
     let count = |key: &str| timings[key].as_u64().unwrap_or(0);
     let mut drafters = Vec::new();
@@ -166,20 +168,27 @@ fn speculation(timings: &Value) -> (u64, u64, Value) {
         (drafted, accepted)
     } else {
         let (drafted, accepted) = (count("drafted_tokens"), count("accepted_tokens"));
-        add("mtp", drafted, accepted);
+        let kind = timings["engine_drafter"].as_str().unwrap_or("mtp").to_ascii_lowercase();
+        add(&kind, drafted, accepted);
         (drafted, accepted)
     };
     (drafted, accepted, Value::Array(drafters))
 }
 
-/// The passes a reply's decode took: counted by the worker of a model read on demand, by rows by that of a partially resident one;
-/// null from a worker that says neither.
+/// The passes a reply's decode took: counted by the worker of a model read on demand (`decode_passes`),
+/// by rows by that of a partially resident `qwen4exp` model (`partial_detail.passes`), or by
+/// `speculative_passes` on a fully resident `qwen4exp` model; null when none is reported or zero.
 fn decode_passes(timings: &Value) -> Value {
     if timings["decode_passes"].is_u64() {
         return timings["decode_passes"].clone();
     }
-    timings["partial_detail"]["passes"].as_array()
-        .map_or(Value::Null, |passes| passes.iter().filter_map(Value::as_u64).sum::<u64>().into())
+    if let Some(passes) = timings["partial_detail"]["passes"].as_array() {
+        return passes.iter().filter_map(Value::as_u64).sum::<u64>().into();
+    }
+    match timings["speculative_passes"].as_u64() {
+        Some(passes) if passes > 0 => passes.into(),
+        _ => Value::Null,
+    }
 }
 
 /// Where a generated token's experts were computed or found, whichever worker ran it, and what of its time went to them. A partially
@@ -3793,6 +3802,8 @@ mod tests {
         // NemoChonk MTP and Muse-Glimmer DFlash2 report engine_drafter
         activity.record(&json!({"usage": {}, "timings": {"draft_tokens": 20, "accepted_drafts": 14, "engine_draft_tokens": 18, "accepted_engine_drafts": 13, "engine_drafter": "MTP"}}));
         activity.record(&json!({"usage": {}, "timings": {"draft_tokens": 12, "accepted_drafts": 8, "engine_draft_tokens": 12, "accepted_engine_drafts": 8, "engine_drafter": "DFlash2"}}));
+        // Qwen4 / Qwen3.8 with DFlash2 reports drafted_tokens + engine_drafter: "DFlash2"
+        activity.record(&json!({"usage": {}, "timings": {"drafted_tokens": 50, "accepted_tokens": 35, "engine_drafter": "DFlash2"}}));
         let seen: Vec<(Value, Value, Value)> = activity.recent.iter()
             .map(|entry| (entry["drafted_tokens"].clone(), entry["accepted_tokens"].clone(), entry["drafters"].clone())).collect();
         assert_eq!(seen[0], (json!(40), json!(31), json!([{"kind": "dspark", "drafted": 25, "accepted": 18},
@@ -3803,6 +3814,7 @@ mod tests {
         assert_eq!(seen[4], (json!(20), json!(14), json!([{"kind": "mtp", "drafted": 18, "accepted": 13},
                                                           {"kind": "lookup", "drafted": 2, "accepted": 1}])));
         assert_eq!(seen[5], (json!(12), json!(8), json!([{"kind": "dflash2", "drafted": 12, "accepted": 8}])));
+        assert_eq!(seen[6], (json!(50), json!(35), json!([{"kind": "dflash2", "drafted": 50, "accepted": 35}])));
     }
 
     /// Where a token's experts came from and how many passes a reply took are said the same way of both workers.
@@ -3816,12 +3828,16 @@ mod tests {
         // (a model without experts counts none, and a cancelled request may say nothing)
         activity.record(&json!({"usage": {}, "timings": {"decode_passes": 9, "experts_per_token": {"vram": 0.0, "host": 0.0, "drive": 0.0, "cpu": 0.0}}}));
         activity.record(&json!({"usage": {}, "timings": {}}));
+        // Fully resident Qwen4 / Qwen3.8 reports `speculative_passes` (0 -> null, >0 -> count).
+        activity.record(&json!({"usage": {}, "timings": {"speculative_passes": 210}}));
+        activity.record(&json!({"usage": {}, "timings": {"speculative_passes": 0}}));
         let seen = |entry: usize, key: &str| activity.recent[entry][key].clone();
         assert_eq!(seen(0, "experts"), json!({"vram": 300.0, "assist": 20.0, "cpu": 40.0, "swaps": 3.0, "wait_ms": 8.0, "cpu_ms": 6.0}));
         assert_eq!((seen(0, "decode_passes"), seen(0, "decode_seconds"), seen(0, "resume_seconds")), (json!(14), json!(2.5), json!(0.2)));
         assert_eq!(seen(1, "experts"), json!({"vram": 230.0, "host": 12.0, "drive": 1.5, "cpu": 0.0}));
         assert_eq!((seen(1, "decode_passes"), seen(1, "prefill_experts")), (json!(9), json!({"vram": 5, "host": 4, "drive": 3})));
         assert_eq!((seen(2, "experts"), seen(3, "experts"), seen(3, "decode_passes")), (Value::Null, Value::Null, Value::Null));
+        assert_eq!((seen(4, "decode_passes"), seen(5, "decode_passes")), (json!(210), Value::Null));
     }
 
     /// A worker's overview is taken off its frames: a ready frame's replaces an earlier worker's, a request's adds to it.
