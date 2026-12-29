@@ -2164,8 +2164,13 @@ impl Model {
         if settings.prefill_batch_size != DERIVED_BATCH && !(1..=4096).contains(&settings.prefill_batch_size) {
             return Err("Straydog prefill batch must be between 1 and 4096".into());
         }
-        if settings.speculative > MAX_DRAFTS {
-            return Err(format!("Straydog speculative drafts must be between 0 and {MAX_DRAFTS}"));
+        let max_spec = if weights.shape.model == crate::bundle::QWEN4 {
+            crate::dflash2::QWEN4_MAX_DRAFTS
+        } else {
+            MAX_DRAFTS
+        };
+        if settings.speculative > max_spec {
+            return Err(format!("Straydog speculative drafts must be between 0 and {max_spec}"));
         }
         if group.shape() != weights.shape {
             return Err(format!("Straydog GPUs were made for {}, not the {} weights", group.shape().model, weights.shape.model));
