@@ -1091,6 +1091,28 @@ impl Backend {
         check(unsafe { ffi::sd_write(self.handle, upload.pointer, data.as_ptr().cast(), data.len() as u64) }).map(drop)
     }
 
+    /// Mark a completed deferred weight allocation as immutable uploaded weight data using its exact
+    /// GPU allocation size so in-place RDNA4 SoA repacking can safely transform it.
+    pub fn mark_uploaded(&mut self, pointer: *mut c_void) -> Result<()> {
+        // SAFETY: the library verifies `pointer` is a live allocation on this device.
+        check(unsafe { ffi::sd_mark_uploaded(self.handle, pointer.cast_const()) }).map(drop)
+    }
+
+    /// In-place 16-row SoA repack of a cached `Q8_0` weight tensor on RDNA4 (no-op on CUDA / non-RDNA4 / non-Q8_0).
+    /// Returns `Ok(Some(true))` when repacked, `Ok(Some(false))` when eligible Q8_0 was skipped, or `Ok(None)` when not eligible.
+    pub fn repack_q8_soa_key(&mut self, key: &str) -> Result<Option<bool>> {
+        let Some(&entry) = self.cache.get(key) else {
+            return Ok(None);
+        };
+        if entry.kind != 8 || entry.rows < 16 || entry.rows % 16 != 0 || entry.cols == 0 || entry.cols % 256 != 0 {
+            return Ok(None);
+        }
+        // SAFETY: `entry.pointer` is a live pinned weight allocation of `(entry.rows, entry.cols)` Q8_0.
+        let rc = unsafe { ffi::sd_repack_q8_soa(self.handle, entry.pointer.cast_const(), entry.rows, entry.cols) };
+        check(rc.min(0))?;
+        Ok(Some(rc == 1))
+    }
+
     /// Prepare operands and pin them for the life of the placement.
     pub(super) fn operands(&mut self, operands: &[Operand]) -> Result<(Vec<*mut c_void>, Vec<c_int>)> {
         let mut pointers = Vec::with_capacity(operands.len());

@@ -200,7 +200,7 @@ __global__ void __launch_bounds__(256) resident_expert_pairs(const MoeGroup* gro
     const Matrix& matrix=groups[selected[route]].weights[group<half ? 0 : 1];
     if (!matrix.data) return;
     float sum;
-    if constexpr (routed==16 || routed==18 || routed==21 || routed==22) {
+    if constexpr (routed==16 || routed==17 || routed==18 || routed==21 || routed==22) {
         if (matrix.layout) sum=resident_pair_sum<routed,true>(matrix,row,sub,lanes,input);
         else sum=resident_pair_sum<routed,false>(matrix,row,sub,lanes,input);
     } else sum=resident_pair_sum<routed,false>(matrix,row,sub,lanes,input);
@@ -235,6 +235,10 @@ __device__ __forceinline__ void expert_pairs_q8_words(const ExpertQ8Unit& u, con
         } else if constexpr (kind == 16) {
             g = reinterpret_cast<const uint2*>(table)[(u.q0 >> (8 * l)) & 255];
             s = iq_signs((u.signs >> (7 * l)) & 127);
+        } else if constexpr (kind == 17) {
+            const unsigned code = ((l < 2 ? u.q0 : u.q1) >> (16 * (l & 1))) & 0xffffu;
+            g = reinterpret_cast<const uint2*>(table)[code & 511];
+            s = iq_signs(code >> 9);
         } else if constexpr (kind == 18) {
             const uint32_t pair = (l < 2 ? u.q0 : u.q1) >> (16 * (l & 1));
             const uint32_t* grid = reinterpret_cast<const uint32_t*>(table);
@@ -279,7 +283,7 @@ template<class M, int routed>
 __global__ void __launch_bounds__(256) resident_expert_pairs_q8(const MoeGroup* groups, const int32_t* selected,
                                                                 const uint32_t* q8_rows, const float* gate_up,
                                                                 float* product, size_t shared_cols) { SD_KERNEL_ACQUIRE;
-    static_assert(routed == 16 || routed == 18 || routed == 21 || routed == 22);
+    static_assert(routed == 16 || routed == 17 || routed == 18 || routed == 21 || routed == 22);
     constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
     constexpr uint32_t lanes = 2, half = 32 / lanes / 2;   // half = 8 rows/wave -> 64 rows/block
     static_assert(F % (8 * half) == 0 && H % 128 == 0, "whole blocks of a route's rows; whole quads of a row");
@@ -330,13 +334,13 @@ __global__ void __launch_bounds__(256) resident_expert_pairs_q8(const MoeGroup* 
     if (group < half && sub == 0) products[route * F + row] = sum * hc_sigmoid(sum) * up;
 }
 
-// RDNA4 zero-spill INT8-activation MoE Down kernel for IQ4_NL (20) and Q2_0 (42) routed experts + Q8_0 shared expert.
+// RDNA4 zero-spill INT8-activation MoE Down kernel for IQ4_NL (20), Q2_0 (42), IQ3_XXS (18), IQ2_S (22) routed experts + Q8_0 shared expert.
 // Block = 256 threads (8 waves), lanes = 2 (16 rows/wave = 128 rows/block -> hidden / 128 blocks/route; Qwen3.8 20, 220 blocks/token).
-// Remote routes exit on instruction #1 before touching LDS; active blocks stage (Qwen3.8) 720 B of per-32-group Q8 product in LDS.
+// Remote routes exit on instruction #1 before touching LDS; active blocks stage per-32-group Q8 product in LDS.
 template<class M, int routed>
 __global__ void __launch_bounds__(256) resident_expert_down_q8(const MoeGroup* groups, const int32_t* selected,
                                                                size_t experts, const float* product, float* outputs) { SD_KERNEL_ACQUIRE;
-    static_assert(routed == 20 || routed == 42);
+    static_assert(routed == 20 || routed == 42 || routed == 18 || routed == 22);
     constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
     constexpr uint32_t blocks_per_route = uint32_t(H / 128);
     static_assert(H % 128 == 0 && F % 64 == 0, "whole blocks of a route's output rows; whole Q2_0 blocks of a row");
@@ -363,7 +367,17 @@ __global__ void __launch_bounds__(256) resident_expert_down_q8(const MoeGroup* g
     float sum = 0.0f;
 
     if (route < K) {
-        if constexpr (routed == 20) {
+        if constexpr (routed == 18 || routed == 22) {
+            // Native IQ3_XXS (18) / IQ2_S (22): ffn / 32 units of 32 values (Qwen4 F=512 -> 16 units, 8 units/lane).
+            const uint8_t* table = expert_q8_grid(routed);
+            #pragma unroll 1
+            for (uint32_t u = sub; u < uint32_t(F / 32); u += 2u) {
+                const ExpertQ8Unit unit = expert_q8_unit<routed>(row_ptr, uint32_t(H), uint32_t(F), uint32_t(m.row_bytes), 0u, 0u, u);
+                uint32_t w[8];
+                expert_pairs_q8_words<routed>(unit, table, w);
+                sum = fmaf(float(expert_q8_sum<routed>(unit, w, xq + u * 8u)), expert_q8_factor<routed>(unit) * xd[u], sum);
+            }
+        } else if constexpr (routed == 20) {
             // IQ4_NL: ffn / 32 blocks of 32 values (18 bytes/block; Qwen3.8 20, exact 10 blocks/lane).
             #pragma unroll 1
             for (uint32_t u = sub; u < uint32_t(F / 32); u += 2u) {
@@ -1825,7 +1839,7 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
     // (the K-quants, 12 and 13, in their GGUF layout: resident_expert_pairs_kq8; the IQ kinds in the SoA layout: resident_expert_pairs_q8)
     const bool k_quant = routed==12 || routed==13;
     bool pairs_q8 = paired && expert_pairs_q8_enabled() && d.expert_q8_scratch && tokens <= expert_q8_rows_most &&
-        (routed==16 || routed==18 || routed==21 || routed==22 || k_quant) &&
+        (routed==16 || routed==17 || routed==18 || routed==21 || routed==22 || k_quant) &&
         plan.weights[0].rows==F && plan.weights[0].cols==H;
     if (pairs_q8) {
         bool found_held = false;
@@ -1919,6 +1933,7 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
             const dim3 kq_grid(unsigned(K * F / 32) + shared_blocks, unsigned(tokens));
             switch (routed) {
                 case 16: resident_expert_pairs_q8<M,16><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
+                case 17: resident_expert_pairs_q8<M,17><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
                 case 18: resident_expert_pairs_q8<M,18><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
                 case 21: resident_expert_pairs_q8<M,21><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
                 case 22: resident_expert_pairs_q8<M,22><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
@@ -1968,13 +1983,16 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
                              (!sh_down.data || reinterpret_cast<uintptr_t>(sh_down.data) % 16 == 0))) &&
                             sh_down.rows == H && (sh_down.cols == F / 2 || sh_down.cols == F);
     const bool down_q8 = together && d.rdna4 && d.q8_wide && expert_down_q8_enabled() &&
-        !plan.mapped[2] && (down_kind == 20 || down_kind == 42 || ((down_kind == 13 || down_kind == 14) && F % 256 == 0)) && down_aligned &&
+        !plan.mapped[2] && (down_kind == 20 || down_kind == 42 ||
+                            ((down_kind == 13 || down_kind == 14 || down_kind == 18 || down_kind == 22) && F % 256 == 0)) && down_aligned &&
         plan.weights[2].rows == H && plan.weights[2].cols == F && sh_down_ok;
     if (down_q8) {
         const dim3 grid(unsigned((K + 1) * (H / 128)), unsigned(tokens));
         switch (down_kind) {
             case 20: resident_expert_down_q8<M,20><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs); break;
             case 42: resident_expert_down_q8<M,42><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs); break;
+            case 18: resident_expert_down_q8<M,18><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs); break;
+            case 22: resident_expert_down_q8<M,22><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs); break;
             default:
                 // (a K-quant's rows are whole blocks of 256: not Qwen3.8's experts, whose 640 columns no K-quant down has)
                 if constexpr (F % 256 == 0) {
