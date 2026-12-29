@@ -93,7 +93,7 @@ const QWEN4_DRAFT_CUT: f32 = 0.35;
 /// Qwen4-35B-A3B multi-GPU draft vocabulary rows (first 65,536 + seeded Japanese/CJK extras + dynamic context extras).
 /// On 2×R9700, 65,536 + 12,288 = 77,824 splits evenly at 38,912 rows/GPU, covering English/code/math (<64K) and CJK seeds.
 const QWEN4_DRAFT_ROWS: u64 = 65_536;
-/// Single-GPU CUDA Qwen4 draft vocabulary rows (first 32,768 + 16,384 seeded JP/CJK + 8,192 dynamic extras).
+/// Single-GPU Qwen4 draft vocabulary rows (first 32,768 + seeded JP/CJK + dynamic context extras on both CUDA and HIP).
 const QWEN4_SINGLE_DRAFT_ROWS: u64 = 32_768;
 /// [`DRAFT_CUT`] of a partially resident model: its pass costs 17 ms with a second row at 23, nearly all of it the row's CPU experts,
 /// so a draft pays from about 0.35. At 0.3 (IQ2_XS, 12 GiB) a token took 13.9 ms, against 14.3 at 0.6.
@@ -2616,11 +2616,10 @@ impl Model {
             // before the slots take the rest (34 MB: 17 slots of 17855).
             let draft_rows = model.draft_rows();
             if drafting && model.weights.drafter && cfg!(feature = "cuda") {
-                if model.group.backends.len() == 1 && model.weights.shape.model == crate::bundle::QWEN4 {
-                    if single_cuda_draft_vocab_enabled() {
-                        model.init_single_cuda_draft_vocabulary(&head, draft_rows)?;
-                    }
-                } else {
+                if model.group.backends.len() != 1
+                    || model.weights.shape.model != crate::bundle::QWEN4
+                    || single_cuda_draft_vocab_enabled()
+                {
                     model.init_seeded_draft_vocabulary(&head, draft_rows, false)?;
                 }
             } else if dflash2_requested && model.weights.dflash2 {
@@ -2645,11 +2644,11 @@ impl Model {
         }
         let draft_rows = model.draft_rows();
         if drafting && model.resident && model.weights.drafter {
-            if cfg!(feature = "cuda") && model.group.backends.len() == 1 && model.weights.shape.model == crate::bundle::QWEN4 {
-                if single_cuda_draft_vocab_enabled() {
-                    model.init_single_cuda_draft_vocabulary(&head, draft_rows)?;
-                }
-            } else {
+            if !cfg!(feature = "cuda")
+                || model.group.backends.len() != 1
+                || model.weights.shape.model != crate::bundle::QWEN4
+                || single_cuda_draft_vocab_enabled()
+            {
                 model.init_seeded_draft_vocabulary(&head, draft_rows, false)?;
             }
         } else if dflash2_requested && model.resident && model.weights.dflash2 {

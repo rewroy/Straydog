@@ -1306,12 +1306,15 @@ for bit. A deliberate numerical change is checked against an F32-GEMM run, then 
     `sd_set_head_lora` validates, allocates, and uploads atomically before swapping, drops cached `output-head*` graphs,
     and includes `(a, b, t)` in `output_head` graph dependencies.
   - **Reduced draft vocabulary & DFlash2 width policy (`qwen4exp`).** Because >93–99.9% of Qwen4/Qwen3.8 Japanese/CJK
-    tokens sit past `QWEN4_DRAFT_ROWS` (`65,536` on multi-GPU split heads, `32,768` on single-GPU CUDA) and `DRAFT_ROWS`
+    tokens sit past `QWEN4_DRAFT_ROWS` (`65,536` on multi-GPU split heads, `32,768` on single-GPU Qwen4) and `DRAFT_ROWS`
     (`100,000`), `Model::init_seeded_draft_vocabulary` pre-seeds kana, Japanese punctuation, single-char CJK, and lowest-ID
     multi-char CJK tokens (`12,288` on HIP leaving `4,096` dynamic slots; `16,384` on CUDA leaving `8,192`) for both MTP
-    and DFlash2 across Qwen4 and Qwen3.8. `dflash2::Policy` separates pure verify latency `ema_ms[0..=7]` from the
-    already-spent drafter sunk cost `draft_ema_ms` so the linear regression slope is unskewed and `choose_drafts` minimizes
-    `(draft_ema_ms + verify_ms(k)) / (1 + E[accepted(k)])`.
+    and DFlash2 across Qwen4 and Qwen3.8, leaving half the dynamic capacity free on overflow reset to avoid thrashing.
+    `sd_draft_vocabulary` commits `draft_rows` only after VRAM budget checks and allocations succeed so budget-exceeded
+    fallback cleanly preserves full-vocabulary drafting. `dflash2::Policy` skips the cold first draft pass (`draft_warmed`),
+    separates pure verify latency `ema_ms[0..=7]` from the already-spent drafter sunk cost `draft_ema_ms` so the linear
+    regression slope is unskewed and `choose_drafts` minimizes `(draft_ema_ms + verify_ms(k)) / (1 + E[accepted(k)])`, and
+    scales its unprofitable-pause threshold proportionally to `draft_ema_ms`.
   - A prompt batch streams each expert the slots do not hold over the bus, whatever its rows; the CPU computes a route at a time.
     So the experts with the fewest rows go to the CPU (`prompt_cpu_share`, `gpu/resident_moe.hpp`): while the bus streams the rest,
     the CPU computes their routes from the batch's rows (copied back as the experts go the other way), and their results reach their
@@ -1790,20 +1793,13 @@ pass or a prompt batch at once, each its part, a half-size Qwen3.8 layer (`QwenH
   second launch (four more blocks), and at one or two rows stage one takes 24-row blocks of 768 threads
   (two a WGP: all 56 run at once, where 44 blocks of 1024 threads took two rounds of 32): a pass 1-2%
   shorter, bit for bit.
-- **A draft's vocabulary.** A draft's head reads the head's first 100000 rows, split between the
-  GPUs, and the rows of the tokens past them that the sequence has held, copied on the second GPU
-  (`sd_draft_vocabulary`, at most 16384; 34 MB). The first 100000 tokens are English, code and the
-  common CJK characters (every token of the served cases' replies); past them are multi-character
-  CJK words and other scripts (a Japanese text's tokens: 82% below 100000, 97-99.6% with the tokens
-  of the text before it). A draft step reads 40% of the head's rows: the same drafts and 141.5 to
-  146.6 tok/s on English at 20K, 127.9 to 132.0 at 60K; on Japanese 125.9 to 126.8 (fewer drafts
-  accepted, 73.5 to 69.5%, outweighed by shorter passes). Verification reads the whole head.
-  A partially resident model on CUDA uses it too
-  (its head is split across the two GPUs the same way, and the 34 MB are taken before the expert slots
-  are sized): on two RTX 4090 at IQ3_S, 900 tokens of code, a draft step took 2.26 ms of which the head
-  1.90 ms of GPU time, and 1.07 ms with the head's 0.72 (50000 rows: 0.72 ms and 0.37); the draft's share of a
-  generated token 1.1-1.5 to 0.65-0.72 ms, and the share of drafts accepted 0.875-0.929 (7 runs) to
-  0.877-0.924 (7 runs). With the launches above, served at real
+- **A draft's vocabulary.** A draft's head reads the head's base rows (`100,000` on Qwen3.8, `65,536` on
+  multi-GPU Qwen4, `32,768` on single-GPU Qwen4), split between the GPUs, plus pre-seeded Japanese/CJK tokens
+  (`12,288` on HIP / `16,384` on CUDA) and dynamic in-context tokens past the base rows (`sd_draft_vocabulary`,
+  total extras cap `16,384` on HIP / `24,576` on CUDA). Verification reads the whole head.
+  In the original Qwen3.8 unseeded 100,000-row rollout (34 MB on HIP), a draft step read 40% of the head's rows:
+  141.5 to 146.6 tok/s on English at 20K, 127.9 to 132.0 at 60K, and on two RTX 4090 at IQ3_S, 900 tokens of code,
+  a draft step took 2.26 ms of which the head 1.90 ms of GPU time, down to 1.07 ms (head 0.72 ms). With the launches above, served at real
   use a pass of 1 / 2 / 3 / 4 rows at 20K 12.95 / 16.07 / 19.26 / 21.45 to 12.24 / 15.05 / 17.90 /
   19.87 ms, at 60K 13.91 / 17.28 / 20.98 / 23.15 to 13.14 / 16.22 / 19.67 / 21.50.
 - **Measured** greedy in-process at IQ3_S, 20K tokens: a pass of 1 / 2 / 3 / 4 rows 14.83 / 17.28 /

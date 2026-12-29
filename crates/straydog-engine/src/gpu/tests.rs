@@ -1413,4 +1413,25 @@ mod head_lora_gpu_tests {
             }
         }
     }
+
+    #[test]
+    fn draft_vocabulary_oom_leaves_full_vocabulary_intact() {
+        // Tight budget (24 MiB) holds a small synthetic Q8_0 head (~2.2 MiB) but cannot hold the
+        // 16384/24576-row draft extras buffer (~36-54 MiB). `draft_vocabulary` MUST fail with budget
+        // exceeded and leave `draft_rows == 0` so callers fall back to full vocabulary cleanly.
+        let Ok(mut gpu) = Backend::new(0, 24 << 20) else {
+            eprintln!("SKIPPED: draft_vocabulary_oom requires a CUDA/HIP GPU");
+            return;
+        };
+        let shape = crate::shape::QWEN4;
+        gpu.set_shape(shape).unwrap();
+        let vocab = 1024usize;
+        let (_, _, _, head_bytes) = synthetic_head_operands(shape, vocab);
+        let head_op = Operand::bytes("oom.head", &head_bytes, 8, vocab as u64, shape.hidden as u64);
+        gpu.pin(std::slice::from_ref(&head_op)).unwrap();
+        let err = gpu.draft_vocabulary(&head_op, 512, &[700, 800], true).unwrap_err();
+        assert!(err.contains("exceeds the VRAM budget"), "expected VRAM budget error, got: {err}");
+        let (rows, extras, _) = gpu.draft_vocabulary_info(vocab as u64, 16).unwrap();
+        assert_eq!((rows, extras), (0, 0), "OOM in sd_draft_vocabulary must leave draft_rows=0 and extras=0");
+    }
 }

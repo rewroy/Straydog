@@ -130,6 +130,10 @@ impl PipelineConfig {
         self.pass_log
     }
 
+    pub(crate) fn head_share(&self) -> bool {
+        self.head_share
+    }
+
     /// The assist level the tuner is not there to choose (the pipeline and `freeze` hold it): STRAYDOG_PIPELINE_ASSIST, else the
     /// pipeline's [`PIPELINE_ASSIST`] (`freeze` then leaves it to STRAYDOG_ASSIST or the tuner's start).
     pub(super) fn assist(&self) -> Option<u32> {

@@ -610,15 +610,7 @@ impl Model {
     }
 
     pub(crate) fn draft_rows(&self) -> u64 {
-        if self.weights.shape.model == crate::shape::QWEN4.model {
-            if self.group.backends.len() == 1 {
-                QWEN4_SINGLE_DRAFT_ROWS
-            } else {
-                QWEN4_DRAFT_ROWS
-            }
-        } else {
-            DRAFT_ROWS
-        }
+        draft_rows_for(self.weights.shape.model, self.group.backends.len())
     }
 
     /// Note the tokens past draft_rows() among `tokens` (entering the history) for the draft's vocabulary.
@@ -650,13 +642,23 @@ impl Model {
 
     /// Initialize reduced draft vocabulary seeded with Japanese kana/punctuation, single-character CJK
     /// ideographs, and lowest-ID multi-character CJK tokens from `tokenizer.json` (used across both
-    /// Qwen4-35B-A3B and Qwen3.8-Flash-Next, MTP and DFlash2, HIP and multi-GPU CUDA, where >93–99.9%
-    /// of Japanese/CJK tokens sit past `draft_rows`).
+    /// Qwen4-35B-A3B and Qwen3.8-Flash-Next, MTP and DFlash2, HIP and CUDA, single-GPU and multi-GPU).
+    /// Falls back cleanly to full-vocabulary drafting if VRAM budget cannot fit the extra buffer.
     pub(super) fn init_seeded_draft_vocabulary(&mut self, head: &Operand, draft_rows: u64, dflash2: bool) -> Result<()> {
-        let seed = self.weights.resources.get("tokenizer.json")
-            .and_then(|json| crate::text::Text::new(json).ok())
-            .map(|text| select_draft_seed_tokens(&text.token_bytes(), draft_rows, DRAFT_SEED_LIMIT))
-            .unwrap_or_default();
+        if !self.group.supports_draft_vocabulary(dflash2)? {
+            self.draft_vocabulary = false;
+            return Ok(());
+        }
+        // Opt-in `STRAYDOG_PIPELINE_HEAD_SHARE=1` requires `extras == 0` on MTP head sharing.
+        let skip_seed = !dflash2 && self.pipeline.head_share();
+        let seed = if skip_seed {
+            Vec::new()
+        } else {
+            self.weights.resources.get("tokenizer.json")
+                .and_then(|json| crate::text::Text::new(json).ok())
+                .map(|text| select_draft_seed_tokens(&text.token_bytes(), draft_rows, DRAFT_SEED_LIMIT))
+                .unwrap_or_default()
+        };
         let res = if dflash2 {
             self.group.draft_vocabulary_dflash2(head, draft_rows, &seed, true)
         } else {
@@ -664,13 +666,16 @@ impl Model {
         };
         match res {
             Ok(true) => {
-                if !dflash2 && self.group.backends.len() == 1 && self.weights.shape.model == crate::bundle::QWEN4 && cfg!(feature = "hip") {
+                if !dflash2 && self.group.backends.len() == 1 && self.weights.shape.model == crate::bundle::QWEN4 {
                     self.group.enable_single_draft_vocab(self.pipeline.frozen_slots())?;
                 }
                 self.draft_vocabulary = true;
                 self.draft_extras.clear();
                 self.draft_extras.extend(seed.iter().copied());
                 self.draft_seed = seed;
+                if self.group.backends.len() == 1 && self.weights.shape.model == crate::bundle::QWEN4 && !self.draft_seed.is_empty() {
+                    eprintln!("Straydog draft vocabulary: {draft_rows} base + {} seeded extras (cap {DRAFT_EXTRAS})", self.draft_seed.len());
+                }
                 Ok(())
             }
             Ok(false) => {
@@ -686,33 +691,6 @@ impl Model {
         }
     }
 
-    /// Initialize single-GPU CUDA reduced draft vocabulary seeded with Japanese kana/punctuation, all single-character
-    /// kanji, and the lowest-ID (most frequent BPE) multi-character CJK tokens from `tokenizer.json`.
-    /// Falls back cleanly to full-vocabulary drafting if VRAM budget cannot fit the extra buffer.
-    pub(super) fn init_single_cuda_draft_vocabulary(&mut self, head: &Operand, draft_rows: u64) -> Result<()> {
-        let seed = self.weights.resources.get("tokenizer.json")
-            .and_then(|json| crate::text::Text::new(json).ok())
-            .map(|text| select_draft_seed_tokens(&text.token_bytes(), draft_rows, DRAFT_SEED_LIMIT))
-            .unwrap_or_default();
-        match self.group.draft_vocabulary(head, draft_rows, &seed, true) {
-            Ok(true) => {
-                self.group.enable_single_draft_vocab(self.pipeline.frozen_slots())?;
-                self.draft_vocabulary = true;
-                self.draft_extras.clear();
-                self.draft_extras.extend(seed.iter().copied());
-                self.draft_seed = seed;
-                eprintln!("Straydog draft vocabulary: {draft_rows} base + {} seeded extras (cap {DRAFT_EXTRAS})", self.draft_seed.len());
-                Ok(())
-            }
-            Ok(false) => Ok(()),
-            Err(error) if error.contains("exceeds the VRAM budget") => {
-                eprintln!("Straydog draft vocabulary skipped ({error}); using full vocabulary");
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
-    }
-
     /// The tokens noted since the last update and whether the vocabulary starts again from the history's (taken: noted no more), or none.
     pub(super) fn draft_vocabulary_pending(&mut self) -> Option<(Vec<u32>, bool)> {
         if self.draft_pending.is_empty() {
@@ -721,26 +699,9 @@ impl Model {
         let rows = self.draft_rows();
         let reset = self.draft_extras.len() > DRAFT_EXTRAS;
         if reset {
-            self.draft_extras.clear();
-            self.draft_pending.clear();
-            for &token in &self.draft_seed {
-                if self.draft_extras.insert(token) {
-                    self.draft_pending.push(token);
-                    if self.draft_pending.len() == DRAFT_EXTRAS {
-                        break;
-                    }
-                }
-            }
-            if self.draft_pending.len() < DRAFT_EXTRAS {
-                for &token in self.history.iter().rev() {
-                    if u64::from(token) >= rows && (token as usize) < VOCABULARY && self.draft_extras.insert(token) {
-                        self.draft_pending.push(token);
-                        if self.draft_pending.len() == DRAFT_EXTRAS {
-                            break;
-                        }
-                    }
-                }
-            }
+            let (rebuilt, extras) = rebuild_draft_extras(&self.draft_seed, &self.history, rows, DRAFT_EXTRAS);
+            self.draft_extras = extras;
+            self.draft_pending = rebuilt;
         }
         Some((std::mem::take(&mut self.draft_pending), reset))
     }
@@ -2334,9 +2295,70 @@ pub(super) fn select_draft_seed_tokens(token_bytes: &crate::constraint::TokenByt
     out
 }
 
+/// Base draft vocabulary rows by target model and device count.
+pub(super) fn draft_rows_for(model: &str, devices: usize) -> u64 {
+    if model == crate::shape::QWEN4.model {
+        if devices == 1 { QWEN4_SINGLE_DRAFT_ROWS } else { QWEN4_DRAFT_ROWS }
+    } else {
+        DRAFT_ROWS
+    }
+}
+
+/// Rebuild the draft vocabulary extras after overflow: restore all `seed` tokens first, then backfill
+/// the most recent dynamic tokens from `history` up to `cap - dynamic_headroom` (leaving half the
+/// non-seed dynamic capacity free so long multilingual contexts do not reset on every new token).
+pub(super) fn rebuild_draft_extras(seed: &[u32], history: &[u32], rows: u64, cap: usize) -> (Vec<u32>, HashSet<u32>) {
+    let mut extras = HashSet::with_capacity(cap);
+    let mut pending = Vec::with_capacity(cap);
+    for &token in seed {
+        if extras.insert(token) {
+            pending.push(token);
+            if pending.len() == cap {
+                break;
+            }
+        }
+    }
+    let dynamic_budget = cap.saturating_sub(pending.len());
+    let refill_target = pending.len() + dynamic_budget / 2;
+    if pending.len() < refill_target {
+        for &token in history.iter().rev() {
+            if u64::from(token) >= rows && (token as usize) < VOCABULARY && extras.insert(token) {
+                pending.push(token);
+                if pending.len() == refill_target {
+                    break;
+                }
+            }
+        }
+    }
+    (pending, extras)
+}
+
 #[cfg(test)]
 mod draft_seed_tests {
-    use super::select_draft_seed_tokens;
+    use super::{draft_rows_for, rebuild_draft_extras, select_draft_seed_tokens, DRAFT_ROWS, QWEN4_DRAFT_ROWS, QWEN4_SINGLE_DRAFT_ROWS};
+
+    #[test]
+    fn draft_rows_match_model_and_device_count() {
+        assert_eq!(draft_rows_for(crate::shape::QWEN4.model, 1), QWEN4_SINGLE_DRAFT_ROWS);
+        assert_eq!(draft_rows_for(crate::shape::QWEN4.model, 2), QWEN4_DRAFT_ROWS);
+        assert_eq!(draft_rows_for(crate::shape::QWEN38.model, 1), DRAFT_ROWS);
+        assert_eq!(draft_rows_for(crate::shape::QWEN38.model, 2), DRAFT_ROWS);
+    }
+
+    #[test]
+    fn draft_reset_preserves_seeds_and_leaves_dynamic_headroom() {
+        let seed = vec![100_000, 100_001, 100_002, 100_003];
+        let history: Vec<u32> = (110_000..110_020).collect();
+        // cap = 12, seed = 4 -> dynamic_budget = 8 -> refills 4 latest history tokens (total 8, leaving 4 free slots!).
+        let (pending, extras) = rebuild_draft_extras(&seed, &history, 65_536, 12);
+        assert_eq!(pending.len(), 8);
+        assert_eq!(extras.len(), 8);
+        for &s in &seed {
+            assert!(extras.contains(&s), "seed token {s} must survive reset");
+        }
+        // Most recent history tokens come first after seeds.
+        assert_eq!(&pending[4..], &[110_019, 110_018, 110_017, 110_016]);
+    }
 
     #[test]
     fn seed_tokens_prioritize_kana_then_single_kanji_then_low_id_multi_kanji() {

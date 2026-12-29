@@ -1687,6 +1687,17 @@ impl Group {
         Ok(())
     }
 
+    /// Whether [`Group::draft_vocabulary`] or [`Group::draft_vocabulary_dflash2`] is active on this placement.
+    pub(crate) fn supports_draft_vocabulary(&self, dflash2: bool) -> Result<bool> {
+        if dflash2 {
+            return Ok(true);
+        }
+        if self.backends.len() == 1 && self.shape.model == crate::bundle::QWEN4 {
+            return Ok(cfg!(feature = "hip") || cfg!(feature = "cuda"));
+        }
+        Ok(self.expert_parallel()? && self.linked)
+    }
+
     /// Enable or update a draft's reduced vocabulary on the head device (works on both single-GPU
     /// and 2-GPU split-head placements; used by DFlash2's shared `lm_head`).
     pub fn draft_vocabulary_dflash2(&mut self, head: &Operand, rows: u64, tokens: &[u32], reset: bool) -> Result<bool> {

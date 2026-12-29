@@ -364,6 +364,7 @@ pub struct Policy {
     warmed: [bool; BLOCK_SIZE],
     draft_ema_ms: f64,
     draft_counts: u32,
+    draft_warmed: bool,
     gamma: f64,
     last_probs: [f32; MAX_DRAFTS],
     last_len: usize,
@@ -392,6 +393,7 @@ impl Policy {
             warmed: [false; BLOCK_SIZE],
             draft_ema_ms: 0.0,
             draft_counts: 0,
+            draft_warmed: false,
             // Mild initial power calibration: p=0.98 -> 0.968, p=0.85 -> 0.771, p=0.60 -> 0.442.
             gamma: 1.6,
             last_probs: [0.0; MAX_DRAFTS],
@@ -551,15 +553,20 @@ impl Policy {
         let total_ms = pass_seconds * 1e3;
         let draft_ms = draft_seconds * 1e3;
         if draft_ms.is_finite() && draft_ms > 0.05 && draft_ms < 100.0 {
-            let c = self.draft_counts;
-            if c == 0 {
-                self.draft_ema_ms = draft_ms;
+            if !self.draft_warmed {
+                // Skip the first drafted pass because it includes cold CUDA/HIP graph capture.
+                self.draft_warmed = true;
             } else {
-                let capped = draft_ms.min(2.0 * self.draft_ema_ms);
-                let alpha = if c < 4 { 1.0 / (c + 1) as f64 } else { 0.15 };
-                self.draft_ema_ms += alpha * (capped - self.draft_ema_ms);
+                let c = self.draft_counts;
+                if c == 0 {
+                    self.draft_ema_ms = draft_ms;
+                } else {
+                    let capped = draft_ms.min(2.0 * self.draft_ema_ms);
+                    let alpha = if c < 4 { 1.0 / (c + 1) as f64 } else { 0.15 };
+                    self.draft_ema_ms += alpha * (capped - self.draft_ema_ms);
+                }
+                self.draft_counts = c.saturating_add(1);
             }
-            self.draft_counts = c.saturating_add(1);
         }
         let curve_ms = if draft_seconds > 0.0 {
             (pass_seconds - draft_seconds).max(0.0) * 1e3
@@ -604,10 +611,15 @@ impl Policy {
             self.drafted_rounds = self.drafted_rounds.saturating_add(1);
             let alpha = if self.drafted_rounds <= 4 { 1.0 / self.drafted_rounds as f64 } else { 0.25 };
             self.net_saved_ema += alpha * (saved - self.net_saved_ema);
+            let pause_threshold = if self.draft_counts > 0 {
+                -(0.5 * self.draft_ema_ms).clamp(0.35, 1.2)
+            } else {
+                -0.5
+            };
             if saved >= 0.0 {
                 self.unprofitable_streak = 0;
                 self.pause_len = Self::INITIAL_PAUSE;
-            } else if self.drafted_rounds >= 4 && self.net_saved_ema < -1.2 {
+            } else if self.drafted_rounds >= 4 && self.net_saved_ema < pause_threshold {
                 self.unprofitable_streak = self.unprofitable_streak.saturating_add(1);
                 if self.unprofitable_streak >= 4 {
                     self.pause_left = self.pause_len;
@@ -1046,6 +1058,30 @@ mod tests {
         //   sunk cost: (1.2 + 7.4) / 1.231 = 6.99 ms/tok < (1.2 + 6.6) / 1.0 = 7.80 ms/tok -> MUST keep 1 draft!
         //   (old buggy policy compared 8.6 / 1.231 = 6.99 vs 6.60 -> discarded the already-computed draft!)
         assert_eq!(policy.choose_drafts(&[0.40, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05]), 1);
+    }
+
+    #[test]
+    fn policy_ignores_cold_first_draft_spike_and_pauses_at_sub_millisecond_draft_cost() {
+        // 1) A 45 ms cold first draft pass (graph capture) must NOT pollute `draft_ema_ms`.
+        let mut policy = Policy::new();
+        policy.record_pass(1, 1, (7.4 + 45.0) / 1e3, 45.0 / 1e3);
+        assert_eq!(policy.draft_counts, 0, "first cold draft pass must be skipped");
+        for _ in 0..4 {
+            policy.record_pass(0, 0, 6.6 / 1e3, 0.0);
+            policy.record_pass(1, 1, (7.4 + 0.9) / 1e3, 0.9 / 1e3);
+        }
+        assert!((policy.draft_ema_ms - 0.9).abs() < 0.05, "draft_ema_ms polluted: {}", policy.draft_ema_ms);
+
+        // 2) Even when `draft_ms = 0.9 ms` (< 1.2 ms), 100% discarded drafts must still trigger pause!
+        let mut paused = false;
+        for _ in 0..16 {
+            if !policy.should_draft() {
+                paused = true;
+                break;
+            }
+            policy.record_pass(0, 0, (6.6 + 0.9) / 1e3, 0.9 / 1e3);
+        }
+        assert!(paused, "sub-millisecond unprofitable drafting must still enter pause");
     }
 
     #[test]
