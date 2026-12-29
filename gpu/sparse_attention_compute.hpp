@@ -856,6 +856,259 @@ void qsa_attention_rows(Device& d,void* kv,size_t context,size_t steps,size_t se
     qsa_decode_merge<H><<<dim3(unsigned(H::query),unsigned(steps)),256,0,d.stream>>>(d.attention_scores,chunks,selected,input,output,steps,
                                                                                    gates,gate_stride);
 }
+// E2 batched QSA decode flash-decoding parts kernel: resolves per-row `limit` and Paged KV `slot_id`
+// from `E2BatchMeta` so all participating slots attend in one launch (bit-exact with `qsa_decode_parts`).
+template<class H>
+__global__ void qsa_decode_parts_batch(unsigned kv_row,const kv_t* state,size_t context,size_t selected,size_t chunks,
+                                       const float* input,float* partial,const E2BatchMeta* __restrict__ meta,
+                                       size_t steps,PagedKvDesc paged_base) { SD_KERNEL_ACQUIRE;
+    constexpr size_t G=qsa_group_heads<H>;
+    static_assert(G<=16,"eight waves take the heads' statistics in at most two rounds");
+    const size_t chunk=blockIdx.x,kv=blockIdx.y,row=blockIdx.z,t=threadIdx.x,lane=t%32,wave=t/32;
+    const size_t index_start=steps*H::packed;
+    const size_t count=size_t(input[index_start+steps*selected+row]);
+    const size_t first=chunk*qsa_decode_chunk;
+    if (first>=count) return;
+    const size_t limit=size_t(meta->positions[row]);
+    const uint32_t slot_id=meta->row_to_slot[row];
+    const int32_t* pt=paged_base.page_table+size_t(slot_id)*size_t(paged_base.max_pages);
+    partial+=row*H::query*chunks*258;
+    __shared__ float query[G*256],sums[8*G*32],probabilities[G*32];
+    __shared__ const kv_t* k_ptrs[qsa_decode_chunk];
+    __shared__ const kv_t* v_ptrs[qsa_decode_chunk];
+    #pragma unroll
+    for (size_t i=t;i<G*256;i+=256) query[i]=input[(row*H::query+kv*G)*256+i];
+    if (t<qsa_decode_chunk) {
+        const size_t slot=first+t;
+        int token=-1;
+        if (slot<count && slot<selected) {
+            const float raw=input[index_start+row*selected+slot];
+            if (raw>=0 && raw<=float(limit) && raw<float(context)) token=int(raw);
+        }
+        const kv_t* kp=nullptr;
+        const kv_t* vp=nullptr;
+        if (token>=0) {
+            const uint32_t lp=uint32_t(size_t(token)>>paged_kv_page_shift);
+            int32_t phys=lp<paged_base.max_pages ? pt[lp] : -1;
+            if (phys<0) {
+                if (paged_base.oob_flag) *paged_base.oob_flag=1u;
+                phys=0;
+            }
+            const size_t pbase=(size_t(paged_base.layer_idx)*size_t(paged_base.total_pages)+size_t(phys))*size_t(paged_base.kv_planes);
+            const size_t roff=size_t(token)&size_t(paged_kv_page_mask);
+            kp=state+((pbase+kv)*size_t(paged_kv_page_tokens)+roff)*size_t(kv_row);
+            vp=state+((pbase+H::kv+kv)*size_t(paged_kv_page_tokens)+roff)*size_t(kv_row);
+        }
+        k_ptrs[t]=kp;
+        v_ptrs[t]=vp;
+    }
+    __syncthreads();
+    {
+        const kv_t* krow=k_ptrs[lane];
+        float accumulator[G]={};
+        if (krow) {
+            float k[32];
+            kv_load32(krow,wave*32,kv_row,k);
+            #pragma unroll
+            for (size_t d=0;d<32;++d) {
+                #pragma unroll
+                for (size_t h=0;h<G;++h) accumulator[h]=fmaf(k[d],query[h*256+wave*32+d],accumulator[h]);
+            }
+        }
+        #pragma unroll
+        for (size_t h=0;h<G;++h) sums[(wave*G+h)*32+lane]=accumulator[h];
+    }
+    __syncthreads();
+    for (size_t h=wave;h<G;h+=8) {
+        float score=-INFINITY;
+        if (k_ptrs[lane]) {
+            score=0;
+            #pragma unroll
+            for (size_t part=0;part<8;++part) score+=sums[(part*G+h)*32+lane];
+            score*=0.0625f;
+        }
+        float maximum=score;
+        for (unsigned offset=16;offset;offset/=2) maximum=fmaxf(maximum,__shfl_xor(maximum,offset,32));
+        const float probability=score==-INFINITY ? 0.0f : expf(score-maximum);
+        float total=probability;
+        for (unsigned offset=16;offset;offset/=2) total+=__shfl_xor(total,offset,32);
+        probabilities[h*32+lane]=probability;
+        if (lane==0) {
+            float* target=partial+((kv*G+h)*chunks+chunk)*258;
+            target[256]=maximum; target[257]=total;
+        }
+    }
+    __syncthreads();
+    float accumulator[G]={};
+    float v[qsa_decode_chunk];
+    #pragma unroll
+    for (size_t key=0;key<qsa_decode_chunk;++key) {
+        const kv_t* vrow=v_ptrs[key];
+        v[key]=vrow ? kv_load(vrow,t,kv_row) : 0.0f;
+    }
+    #pragma unroll
+    for (size_t key=0;key<qsa_decode_chunk;++key) {
+        #pragma unroll
+        for (size_t h=0;h<G;++h) accumulator[h]=fmaf(probabilities[h*32+key],v[key],accumulator[h]);
+    }
+    #pragma unroll
+    for (size_t h=0;h<G;++h) partial[((kv*G+h)*chunks+chunk)*258+t]=accumulator[h];
+}
+#if !defined(__HIPCC__)
+template<bool Q8,class H>
+__global__ void __launch_bounds__(256) qsa_decode_parts_staged_batch(
+    const kv_t* state,size_t context,size_t selected,size_t chunks,
+    const float* input,float* partial,const E2BatchMeta* __restrict__ meta,
+    size_t steps,PagedKvDesc paged_base) { SD_KERNEL_ACQUIRE;
+    constexpr size_t G=qsa_group_heads<H>;
+    constexpr unsigned kv_row=Q8 ? kv_row_q8 : kv_row_f16;
+    constexpr unsigned pieces=kv_row/16;
+    constexpr unsigned total_pieces=qsa_decode_chunk*pieces;
+    constexpr unsigned per_thread=(total_pieces+255)/256;
+    static_assert(G<=16,"eight waves take the heads' statistics in at most two rounds");
+    const size_t row=blockIdx.x,kv=blockIdx.y,chunk=blockIdx.z,t=threadIdx.x,lane=t%32,wave=t/32;
+    const size_t index_start=steps*H::packed;
+    const size_t count=size_t(input[index_start+steps*selected+row]);
+    const size_t first=chunk*qsa_decode_chunk;
+    if (first>=count) return;
+    const size_t limit=size_t(meta->positions[row]);
+    const uint32_t slot_id=meta->row_to_slot[row];
+    const int32_t* pt=paged_base.page_table+size_t(slot_id)*size_t(paged_base.max_pages);
+    partial+=row*H::query*chunks*258;
+    __shared__ SD_ALIGN(16) float query[G*256];
+    __shared__ SD_ALIGN(16) uint4 kv_stage[total_pieces];
+    __shared__ SD_ALIGN(16) float sums[8*G*32];
+    __shared__ SD_ALIGN(16) float probabilities[G*32];
+    __shared__ const kv_t* k_ptrs[qsa_decode_chunk];
+    __shared__ const kv_t* v_ptrs[qsa_decode_chunk];
+    #pragma unroll
+    for (size_t i=t;i<G*256;i+=256) query[i]=input[(row*H::query+kv*G)*256+i];
+    if (t<qsa_decode_chunk) {
+        const size_t slot=first+t;
+        int token=-1;
+        if (slot<count && slot<selected) {
+            const float raw=input[index_start+row*selected+slot];
+            if (raw>=0 && raw<=float(limit) && raw<float(context)) token=int(raw);
+        }
+        const kv_t* kp=nullptr;
+        const kv_t* vp=nullptr;
+        if (token>=0) {
+            const uint32_t lp=uint32_t(size_t(token)>>paged_kv_page_shift);
+            int32_t phys=lp<paged_base.max_pages ? pt[lp] : -1;
+            if (phys<0) {
+                if (paged_base.oob_flag) *paged_base.oob_flag=1u;
+                phys=0;
+            }
+            const size_t pbase=(size_t(paged_base.layer_idx)*size_t(paged_base.total_pages)+size_t(phys))*size_t(paged_base.kv_planes);
+            const size_t roff=size_t(token)&size_t(paged_kv_page_mask);
+            kp=state+((pbase+kv)*size_t(paged_kv_page_tokens)+roff)*size_t(kv_row);
+            vp=state+((pbase+H::kv+kv)*size_t(paged_kv_page_tokens)+roff)*size_t(kv_row);
+        }
+        k_ptrs[t]=kp;
+        v_ptrs[t]=vp;
+    }
+    __syncthreads();
+    {
+        uint4 ktmp[per_thread];
+        #pragma unroll
+        for (unsigned j=0;j<per_thread;++j) {
+            const unsigned idx=unsigned(t)+j*256u;
+            if (idx<total_pieces) {
+                const unsigned key=idx/pieces,piece=idx%pieces;
+                const kv_t* row_ptr=k_ptrs[key];
+                if (row_ptr) ktmp[j]=reinterpret_cast<const uint4*>(row_ptr)[piece];
+            }
+        }
+        #pragma unroll
+        for (unsigned j=0;j<per_thread;++j) {
+            const unsigned idx=unsigned(t)+j*256u;
+            if (idx<total_pieces) kv_stage[idx]=ktmp[j];
+        }
+    }
+    __syncthreads();
+    {
+        const kv_t* krow=k_ptrs[lane];
+        float accumulator[G]={};
+        if (krow) {
+            float k[32];
+            kv_load32c<Q8>(reinterpret_cast<const kv_t*>(kv_stage+lane*pieces),wave*32,k);
+            #pragma unroll
+            for (size_t d=0;d<32;++d) {
+                #pragma unroll
+                for (size_t h=0;h<G;++h) accumulator[h]=fmaf(k[d],query[h*256+wave*32+d],accumulator[h]);
+            }
+        }
+        #pragma unroll
+        for (size_t h=0;h<G;++h) sums[(wave*G+h)*32+lane]=accumulator[h];
+    }
+    __syncthreads();
+    uint4 vtmp[per_thread];
+    #pragma unroll
+    for (unsigned j=0;j<per_thread;++j) {
+        const unsigned idx=unsigned(t)+j*256u;
+        if (idx<total_pieces) {
+            const unsigned key=idx/pieces,piece=idx%pieces;
+            const kv_t* row_ptr=v_ptrs[key];
+            if (row_ptr) vtmp[j]=reinterpret_cast<const uint4*>(row_ptr)[piece];
+        }
+    }
+    for (size_t h=wave;h<G;h+=8) {
+        float score=-INFINITY;
+        if (k_ptrs[lane]) {
+            score=0;
+            #pragma unroll
+            for (size_t part=0;part<8;++part) score+=sums[(part*G+h)*32+lane];
+            score*=0.0625f;
+        }
+        float maximum=score;
+        for (unsigned offset=16;offset;offset/=2) maximum=fmaxf(maximum,__shfl_xor(maximum,offset,32));
+        const float probability=score==-INFINITY ? 0.0f : expf(score-maximum);
+        float total=probability;
+        for (unsigned offset=16;offset;offset/=2) total+=__shfl_xor(total,offset,32);
+        probabilities[h*32+lane]=probability;
+        if (lane==0) {
+            float* target=partial+((kv*G+h)*chunks+chunk)*258;
+            target[256]=maximum; target[257]=total;
+        }
+    }
+    #pragma unroll
+    for (unsigned j=0;j<per_thread;++j) {
+        const unsigned idx=unsigned(t)+j*256u;
+        if (idx<total_pieces) kv_stage[idx]=vtmp[j];
+    }
+    __syncthreads();
+    float accumulator[G]={};
+    #pragma unroll
+    for (size_t key=0;key<qsa_decode_chunk;++key) {
+        const float v=v_ptrs[key] ? kv_loadc<Q8>(reinterpret_cast<const kv_t*>(kv_stage+key*pieces),t) : 0.0f;
+        #pragma unroll
+        for (size_t h=0;h<G;++h) accumulator[h]=fmaf(probabilities[h*32+key],v,accumulator[h]);
+    }
+    #pragma unroll
+    for (size_t h=0;h<G;++h) partial[((kv*G+h)*chunks+chunk)*258+t]=accumulator[h];
+}
+#endif
+template<class H>
+void qsa_attention_rows_batch(Device& d,void* kv,size_t context,size_t steps,size_t selected,
+                              const float* input,float* output,const E2BatchMeta* meta,
+                              const float* gates,size_t gate_stride,PagedKvDesc paged_base) {
+    const size_t chunks=(selected+qsa_decode_chunk-1)/qsa_decode_chunk;
+    if (chunks>256 || steps*H::query*chunks*258*4>attention_score_bytes)
+        throw std::runtime_error("QSA decode selection exceeds the merge capacity");
+#if !defined(__HIPCC__)
+    if (d.kv_row==kv_row_q8)
+        qsa_decode_parts_staged_batch<true,H><<<dim3(unsigned(steps),unsigned(H::kv),unsigned(chunks)),256,0,d.stream>>>(
+            static_cast<const kv_t*>(kv),context,selected,chunks,input,d.attention_scores,meta,steps,paged_base);
+    else if (d.kv_row==kv_row_f16)
+        qsa_decode_parts_staged_batch<false,H><<<dim3(unsigned(steps),unsigned(H::kv),unsigned(chunks)),256,0,d.stream>>>(
+            static_cast<const kv_t*>(kv),context,selected,chunks,input,d.attention_scores,meta,steps,paged_base);
+    else
+#endif
+    qsa_decode_parts_batch<H><<<dim3(unsigned(chunks),unsigned(H::kv),unsigned(steps)),256,0,d.stream>>>(
+        d.kv_row,static_cast<const kv_t*>(kv),context,selected,chunks,input,d.attention_scores,meta,steps,paged_base);
+    qsa_decode_merge<H><<<dim3(unsigned(H::query),unsigned(steps)),256,0,d.stream>>>(d.attention_scores,chunks,selected,input,output,steps,
+                                                                                   gates,gate_stride);
+}
 
 // Exclusive prefix sum over a block of `waves` waves of 32 lanes; `total` receives the sum.
 template <unsigned waves>

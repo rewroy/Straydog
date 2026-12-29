@@ -905,6 +905,14 @@ int sd_release(void* handle, void* pointer) {
                 graph=value.graphs.erase(graph);
             } else ++graph;
         }
+        for (const auto& entry : value.e2_graphs) {
+            const auto& dependencies = entry.second.dependencies;
+            if (std::find(dependencies.begin(), dependencies.end(), pointer) != dependencies.end()) {
+                clear_e2_graphs(value);
+                value.e2_static_dirty = true;
+                break;
+            }
+        }
         if (value.kv_stage_owner == pointer) { value.kv_stage_owner = nullptr; value.kv_stage_valid = 0; }
         value.kv_mirrors.erase(pointer);
         if (value.kv_stage == pointer) {

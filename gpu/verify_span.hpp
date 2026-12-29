@@ -126,7 +126,8 @@ void gdn_verify(Device& d, const DecoderLayer& plan, size_t steps, bool replay, 
 // A layer's part on a device of two (qwen_parts.hpp).
 template<class M> void verify_layer_part(Device& d, DecoderLayer& plan, size_t steps, const VerifyLayout& v, const DecoderLayer* next = nullptr);
 template<class M> void verify_layer_part_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slots, size_t num_slots,
-                                               size_t total_steps, const VerifyLayout& v, const DecoderLayer* next = nullptr);
+                                               size_t total_steps, const VerifyLayout& v, const DecoderLayer* next = nullptr,
+                                               bool use_e2_meta = false, size_t total_groups = 0);
 
 // The layout's rows from `first` on (an interleaved verification's second group): the same buffers, `first` rows in.
 template<class M>
@@ -196,7 +197,7 @@ void verify_layer(Device& d, DecoderLayer& plan, size_t steps, const VerifyLayou
 // Single-GPU E2 continuous-batched counterpart of `verify_layer`.
 template<class M>
 void verify_layer_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slots, size_t num_slots,
-                        size_t total_steps, const VerifyLayout& v) {
+                        size_t total_steps, const VerifyLayout& v, bool use_e2_meta = false, size_t total_groups = 0) {
     using L = QwenLayer<M>;
     constexpr size_t H = M::hidden;
     void* const* pointers = plan.pointers.data(); const int* kinds = plan.kinds.data();
@@ -218,18 +219,22 @@ void verify_layer_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slot
         }
         gemv_qwen(d, m, 4, v.mixed, plan.projections, total_steps, H + 4, verify_projection<M>);
         void* const* p = pointers + 4;
-        for (size_t s = 0; s < num_slots; ++s) {
-            const DecoderSlotState& st = plan.slot_states[slots[s].slot];
-            const size_t off = slots[s].row_off;
-            const size_t n_i = slots[s].rows;
-            auto* conv = static_cast<float*>(st.states[0]);
-            auto* recurrent = static_cast<float*>(st.states[1]);
-            const float* history_in = gdn_history_snapshot_kernel<M>(d, conv, 1);
-            gdn_tokens<L><<<unsigned(L::value), gdn_threads, 0, d.stream>>>(
-                recurrent, history_in, recurrent, conv,
-                static_cast<const float*>(p[5]), static_cast<const float*>(p[6]), static_cast<const float*>(p[7]),
-                static_cast<const float*>(p[8]), plan.projections + off * verify_projection<M>, verify_projection<M>,
-                n_i, st.snapshot, v.post + off * L::gate);
+        if (use_e2_meta) {
+            gdn_tokens_batch<M, L>(d, uint32_t(plan.index), 1, num_slots, p, plan.projections, verify_projection<M>, v.post);
+        } else {
+            for (size_t s = 0; s < num_slots; ++s) {
+                const DecoderSlotState& st = plan.slot_states[slots[s].slot];
+                const size_t off = slots[s].row_off;
+                const size_t n_i = slots[s].rows;
+                auto* conv = static_cast<float*>(st.states[0]);
+                auto* recurrent = static_cast<float*>(st.states[1]);
+                const float* history_in = gdn_history_snapshot_kernel<M>(d, conv, 1);
+                gdn_tokens<L><<<unsigned(L::value), gdn_threads, 0, d.stream>>>(
+                    recurrent, history_in, recurrent, conv,
+                    static_cast<const float*>(p[5]), static_cast<const float*>(p[6]), static_cast<const float*>(p[7]),
+                    static_cast<const float*>(p[8]), plan.projections + off * verify_projection<M>, verify_projection<M>,
+                    n_i, st.snapshot, v.post + off * L::gate);
+            }
         }
         gemv_qwen(d, &m[4], 1, v.post, nullptr, total_steps, L::gate, 0, residual);
     } else {
@@ -238,17 +243,23 @@ void verify_layer_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slot
         size_t offset = 0;
         for (size_t i = 0; i < 5; ++i) { m[i].output_offset = offset; offset += m[i].rows; }
         gemv_qwen(d, m, 5, v.mixed, v.qsa, total_steps, H + 4, verify_qsa<M>);
-        for (size_t s = 0; s < num_slots; ++s) {
-            const DecoderSlotState& st = plan.slot_states[slots[s].slot];
-            const size_t off = slots[s].row_off;
-            const size_t n_i = slots[s].rows;
-            qsa_decode_attend_rows<L>(d, pointers + 4, st.states[0], st.states[1], st.states[2], plan.context,
-                                      v.positions + off, v.positions + verify_ropes_for<M>() + off,
-                                      v.qsa + off * verify_qsa<M>, verify_qsa<M>,
-                                      v.attended + off * L::query * 256, n_i,
-                                      paged_kv_desc_for(d, plan.paged_qsa_layer, st.paged_slot),
-                                      paged_kv_history_for(d, plan.paged_qsa_layer, st.paged_slot,
-                                                           static_cast<float*>(st.states[1]), plan.context / 4 + 1));
+        if (use_e2_meta) {
+            qsa_decode_attend_batch<L>(d, uint32_t(plan.index), plan.paged_qsa_layer, pointers + 4,
+                                       d.paged_kv.kv_pool, d.paged_kv.index_pool, plan.states[2], plan.context,
+                                       v.qsa, verify_qsa<M>, v.attended, total_steps, total_groups);
+        } else {
+            for (size_t s = 0; s < num_slots; ++s) {
+                const DecoderSlotState& st = plan.slot_states[slots[s].slot];
+                const size_t off = slots[s].row_off;
+                const size_t n_i = slots[s].rows;
+                qsa_decode_attend_rows<L>(d, pointers + 4, st.states[0], st.states[1], st.states[2], plan.context,
+                                          v.positions + off, v.positions + verify_ropes_for<M>() + off,
+                                          v.qsa + off * verify_qsa<M>, verify_qsa<M>,
+                                          v.attended + off * L::query * 256, n_i,
+                                          paged_kv_desc_for(d, plan.paged_qsa_layer, st.paged_slot),
+                                          paged_kv_history_for(d, plan.paged_qsa_layer, st.paged_slot,
+                                                               static_cast<float*>(st.states[1]), plan.context / 4 + 1));
+            }
         }
         gemv_qwen(d, &m[5], 1, v.attended, nullptr, total_steps, L::query * 256, 0, residual);
     }
@@ -727,6 +738,34 @@ inline bool batch_slots_equal(const std::vector<sd_batch_slot>& a, const sd_batc
     return true;
 }
 
+// Uploads the static per-layer/per-slot DeltaNet & QSA rolling-history pointer table once after
+// VRAM slot registration (never inside graph capture).
+inline void e2_ensure_static_table(Device& d) {
+    if (!d.e2_static_dev) check(hipMalloc(reinterpret_cast<void**>(&d.e2_static_dev), sizeof(E2StaticTable)));
+    if (!d.e2_meta_dev) check(hipMalloc(reinterpret_cast<void**>(&d.e2_meta_dev), sizeof(E2BatchMeta)));
+    if (!d.e2_static_dirty) return;
+    E2StaticTable host{};
+    for (const auto& entry : d.decoder) {
+        const size_t layer = entry.first;
+        const DecoderLayer& plan = entry.second;
+        if (layer >= E2StaticTable::max_layers) continue;
+        const bool linear = decoder_linear(d, layer);
+        const size_t nslots = std::min(plan.slot_states.size(), E2StaticTable::max_slots);
+        for (size_t s = 0; s < nslots; ++s) {
+            const DecoderSlotState& st = plan.slot_states[s];
+            if (linear) {
+                host.gdn[layer][s] = {static_cast<float*>(st.states[0]), static_cast<float*>(st.states[1]), st.snapshot};
+            } else {
+                host.qsa_history[layer][s] = paged_kv_history_for(
+                    d, plan.paged_qsa_layer, st.paged_slot,
+                    static_cast<float*>(st.states[1]), plan.context / 4 + 1);
+            }
+        }
+    }
+    upload(d, d.e2_static_dev, &host, sizeof(host));
+    d.e2_static_dirty = false;
+}
+
 // E2 continuous-batched verification span queue across 2..=verify_max canonically sorted (ascending slot)
 // VRAM slots. Supports both single-GPU (`parts == 1`) and 2-GPU TP (`parts == 2`) fully resident placements.
 template<class M>
@@ -739,11 +778,13 @@ void verify_batch_queue(Device& d, size_t begin, size_t end, const sd_batch_slot
         throw std::runtime_error("invalid E2 batch verification span");
     size_t total_steps = 0;
     uint64_t mask = 0;
+    bool all_slots_within_e2 = num_slots <= E2StaticTable::max_slots;
     for (size_t s = 0; s < num_slots; ++s) {
         if (slots[s].slot >= 64 || !slots[s].rows || slots[s].row_off != total_steps)
             throw std::runtime_error("invalid E2 batch slot layout");
         if (s > 0 && slots[s].slot <= slots[s - 1].slot)
             throw std::runtime_error("E2 batch slots must be strictly ascending");
+        if (slots[s].slot >= E2StaticTable::max_slots) all_slots_within_e2 = false;
         mask |= (uint64_t(1) << slots[s].slot);
         total_steps += slots[s].rows;
     }
@@ -786,92 +827,178 @@ void verify_batch_queue(Device& d, size_t begin, size_t end, const sd_batch_slot
 
     const VerifyLayout v = verify_layout<M>(workspace);
     if (input) upload(d, v.hidden, input, total_steps * S * 4);
-    uint32_t positions[VMAX + VROPES]{};
-    for (size_t s = 0; s < num_slots; ++s) {
-        for (size_t k = 0; k < slots[s].rows; ++k) {
-            const size_t r = slots[s].row_off + k;
-            positions[r] = uint32_t(slots[s].position + k);
-            positions[VROPES + r] = positions[r] - slots[s].rope_delta;
-        }
-    }
-    upload(d, v.positions, positions, sizeof(positions));
 
-    // Build canonical ascending `(slot:rows,...)` pattern key; capture after 1 eager run up to 32 unique patterns.
-    std::string pat;
-    for (size_t s = 0; s < num_slots; ++s) {
-        if (s > 0) pat.push_back(',');
-        pat += std::to_string(slots[s].slot);
-        pat.push_back(':');
-        pat += std::to_string(slots[s].rows);
-    }
-    bool use_graph = false;
-    if (d.batch_graph_registered.count(pat)) {
-        use_graph = true;
-    } else if (begin == 0) {
-        size_t& seen = d.batch_graph_seen[pat];
-        if (seen >= 1 && d.batch_graph_registered.size() < max_batch_graph_patterns) {
-            d.batch_graph_registered.insert(pat);
-            use_graph = true;
-        } else {
-            ++seen;
-        }
-    }
+    // Phase 4B: split static/dynamic meta-driven E2 batching + bounded LRU graph cache (`max_e2_graphs = 64`).
+    // Engaged whenever SharedPaged KV is active and all participating slots fit `E2StaticTable::max_slots` (<= 8).
+    const bool use_e2_meta = d.paged_kv.active && d.qsa_hist != nullptr && all_slots_within_e2
+                          && end <= E2StaticTable::max_layers && total_steps <= qsa_two_rows;
 
-    // Build batch-specific dependencies strictly from static layer pointers + participating slots only
-    // (never copy `plan.dependencies`, which embeds whichever single slot is currently selected).
-    auto build_chunk_deps = [&](size_t first, size_t last) {
-        std::vector<void*> deps;
-        deps.push_back(d.input);
-        deps.push_back(d.output);
-        if (d.dflash_tap) deps.push_back(d.dflash_tap);
-        for (size_t layer = first; layer < last; ++layer) {
-            const DecoderLayer& plan = d.decoder.find(layer)->second;
-            deps.push_back(plan.workspace);
-            deps.push_back(plan.moe);
-            if (plan.projections) deps.push_back(plan.projections);
-            for (void* p : plan.pointers) if (p) deps.push_back(p);
-            for (size_t s = 0; s < num_slots; ++s) {
-                const DecoderSlotState& st = plan.slot_states[slots[s].slot];
-                for (int k = 0; k < 3; ++k) if (st.states[k]) deps.push_back(st.states[k]);
-                if (st.snapshot) deps.push_back(st.snapshot);
+    if (use_e2_meta) {
+        e2_ensure_static_table(d);
+        E2BatchMeta host_meta{};
+        host_meta.num_slots = uint32_t(num_slots);
+        host_meta.total_steps = uint32_t(total_steps);
+        host_meta.page_table_stride = d.paged_kv.max_pages_per_slot;
+        uint32_t total_groups = 0;
+        for (size_t s = 0; s < num_slots; ++s) {
+            host_meta.slots[s] = {slots[s].slot, slots[s].row_off, slots[s].rows, slots[s].position, slots[s].rope_delta};
+            for (size_t k = 0; k < slots[s].rows; ++k) {
+                const size_t r = slots[s].row_off + k;
+                host_meta.row_to_slot[r] = slots[s].slot;
+                host_meta.row_to_sidx[r] = uint32_t(s);
+                host_meta.row_local_off[r] = uint32_t(k);
+                host_meta.positions[r] = uint32_t(slots[s].position + k);
+                host_meta.ropes[r] = host_meta.positions[r] - slots[s].rope_delta;
+            }
+            uint32_t rem = slots[s].rows, off = slots[s].row_off;
+            while (rem > 0) {
+                const uint32_t take = std::min<uint32_t>(rem, 4u);
+                if (total_groups >= 12u) throw std::runtime_error("E2 batch exceeds 12 QSA row groups");
+                host_meta.groups[total_groups++] = {slots[s].slot, off, take, uint32_t(s)};
+                off += take;
+                rem -= take;
             }
         }
-        return deps;
-    };
+        host_meta.total_groups = total_groups;
+        upload(d, d.e2_meta_dev, &host_meta, sizeof(host_meta));
 
-    if (layer_parts == 2) {
-        for (size_t first = begin; first < end;) {
-            const size_t last = std::min(end, first + (first == begin ? 2 : 20));
-            auto run_chunk = [&]() {
-                for (size_t layer = first; layer < last; ++layer) {
-                    const DecoderLayer* next = layer + 1 < last ? &d.decoder.find(layer + 1)->second : nullptr;
-                    verify_layer_part_batch<M>(d, d.decoder.find(layer)->second, slots, num_slots, total_steps, v,
-                                               next && next->parts == 2 ? next : nullptr);
+        // Slot-independent static dependencies so graphs hit across arbitrary active slot subsets.
+        auto build_e2_static_deps = [&](size_t first, size_t last) {
+            std::vector<void*> deps;
+            deps.push_back(d.e2_static_dev);
+            deps.push_back(d.e2_meta_dev);
+            deps.push_back(d.paged_kv.kv_pool);
+            deps.push_back(d.paged_kv.index_pool);
+            deps.push_back(d.paged_kv.page_table_dev);
+            deps.push_back(d.paged_kv.history_dev);
+            deps.push_back(d.input);
+            deps.push_back(d.output);
+            if (d.dflash_tap) deps.push_back(d.dflash_tap);
+            for (size_t layer = first; layer < last; ++layer) {
+                const DecoderLayer& plan = d.decoder.find(layer)->second;
+                deps.push_back(plan.workspace);
+                deps.push_back(plan.moe);
+                if (plan.projections) deps.push_back(plan.projections);
+                if (!decoder_linear<M>(layer) && plan.states[2]) deps.push_back(plan.states[2]);
+                for (void* p : plan.pointers) if (p) deps.push_back(p);
+            }
+            return deps;
+        };
+
+        auto variant_for = [&](size_t first, size_t last) -> size_t {
+            return ((((first * 64 + last) * 32 + total_steps) * 16 + num_slots) * 16) + size_t(total_groups);
+        };
+
+        if (layer_parts == 2) {
+            for (size_t first = begin; first < end;) {
+                const size_t last = std::min(end, first + (first == begin ? 2 : 20));
+                std::vector<void*> deps = build_e2_static_deps(first, last);
+                run_graph_e2_lru(d, "verify-e2-meta", deps.data(), deps.size(), variant_for(first, last), [&]() {
+                    for (size_t layer = first; layer < last; ++layer) {
+                        const DecoderLayer* next = layer + 1 < last ? &d.decoder.find(layer + 1)->second : nullptr;
+                        verify_layer_part_batch<M>(d, d.decoder.find(layer)->second, slots, num_slots, total_steps, v,
+                                                   next && next->parts == 2 ? next : nullptr, true, size_t(total_groups));
+                    }
+                    check(hipGetLastError());
+                });
+                first = last;
+            }
+        } else {
+            std::vector<void*> deps = build_e2_static_deps(begin, end);
+            run_graph_e2_lru(d, "verify-e2-meta", deps.data(), deps.size(), variant_for(begin, end), [&]() {
+                for (size_t layer = begin; layer < end; ++layer) {
+                    verify_layer_batch<M>(d, d.decoder.find(layer)->second, slots, num_slots, total_steps, v, true,
+                                          size_t(total_groups));
+                }
+                check(hipGetLastError());
+            });
+        }
+    } else {
+        uint32_t positions[VMAX + VROPES]{};
+        for (size_t s = 0; s < num_slots; ++s) {
+            for (size_t k = 0; k < slots[s].rows; ++k) {
+                const size_t r = slots[s].row_off + k;
+                positions[r] = uint32_t(slots[s].position + k);
+                positions[VROPES + r] = positions[r] - slots[s].rope_delta;
+            }
+        }
+        upload(d, v.positions, positions, sizeof(positions));
+
+        // Build canonical ascending `(slot:rows,...)` pattern key; capture after 1 eager run up to 32 unique patterns.
+        std::string pat;
+        for (size_t s = 0; s < num_slots; ++s) {
+            if (s > 0) pat.push_back(',');
+            pat += std::to_string(slots[s].slot);
+            pat.push_back(':');
+            pat += std::to_string(slots[s].rows);
+        }
+        bool use_graph = false;
+        if (d.batch_graph_registered.count(pat)) {
+            use_graph = true;
+        } else if (begin == 0) {
+            size_t& seen = d.batch_graph_seen[pat];
+            if (seen >= 1 && d.batch_graph_registered.size() < max_batch_graph_patterns) {
+                d.batch_graph_registered.insert(pat);
+                use_graph = true;
+            } else {
+                ++seen;
+            }
+        }
+
+        auto build_chunk_deps = [&](size_t first, size_t last) {
+            std::vector<void*> deps;
+            deps.push_back(d.input);
+            deps.push_back(d.output);
+            if (d.dflash_tap) deps.push_back(d.dflash_tap);
+            for (size_t layer = first; layer < last; ++layer) {
+                const DecoderLayer& plan = d.decoder.find(layer)->second;
+                deps.push_back(plan.workspace);
+                deps.push_back(plan.moe);
+                if (plan.projections) deps.push_back(plan.projections);
+                for (void* p : plan.pointers) if (p) deps.push_back(p);
+                for (size_t s = 0; s < num_slots; ++s) {
+                    const DecoderSlotState& st = plan.slot_states[slots[s].slot];
+                    for (int k = 0; k < 3; ++k) if (st.states[k]) deps.push_back(st.states[k]);
+                    if (st.snapshot) deps.push_back(st.snapshot);
+                }
+            }
+            return deps;
+        };
+
+        if (layer_parts == 2) {
+            for (size_t first = begin; first < end;) {
+                const size_t last = std::min(end, first + (first == begin ? 2 : 20));
+                auto run_chunk = [&]() {
+                    for (size_t layer = first; layer < last; ++layer) {
+                        const DecoderLayer* next = layer + 1 < last ? &d.decoder.find(layer + 1)->second : nullptr;
+                        verify_layer_part_batch<M>(d, d.decoder.find(layer)->second, slots, num_slots, total_steps, v,
+                                                   next && next->parts == 2 ? next : nullptr);
+                    }
+                    check(hipGetLastError());
+                };
+                if (use_graph) {
+                    std::vector<void*> deps = build_chunk_deps(first, last);
+                    const std::string tag = "verify-batch:" + std::to_string(first) + "-" + std::to_string(last) + ":" + pat;
+                    run_graph(d, tag.c_str(), deps.data(), deps.size(), total_steps, run_chunk);
+                } else {
+                    run_chunk();
+                }
+                first = last;
+            }
+        } else {
+            auto run_span = [&]() {
+                for (size_t layer = begin; layer < end; ++layer) {
+                    verify_layer_batch<M>(d, d.decoder.find(layer)->second, slots, num_slots, total_steps, v);
                 }
                 check(hipGetLastError());
             };
             if (use_graph) {
-                std::vector<void*> deps = build_chunk_deps(first, last);
-                const std::string tag = "verify-batch:" + std::to_string(first) + "-" + std::to_string(last) + ":" + pat;
-                run_graph(d, tag.c_str(), deps.data(), deps.size(), total_steps, run_chunk);
+                std::vector<void*> deps = build_chunk_deps(begin, end);
+                const std::string tag = "verify-batch:" + std::to_string(begin) + "-" + std::to_string(end) + ":" + pat;
+                run_graph(d, tag.c_str(), deps.data(), deps.size(), total_steps, run_span);
             } else {
-                run_chunk();
+                run_span();
             }
-            first = last;
-        }
-    } else {
-        auto run_span = [&]() {
-            for (size_t layer = begin; layer < end; ++layer) {
-                verify_layer_batch<M>(d, d.decoder.find(layer)->second, slots, num_slots, total_steps, v);
-            }
-            check(hipGetLastError());
-        };
-        if (use_graph) {
-            std::vector<void*> deps = build_chunk_deps(begin, end);
-            const std::string tag = "verify-batch:" + std::to_string(begin) + "-" + std::to_string(end) + ":" + pat;
-            run_graph(d, tag.c_str(), deps.data(), deps.size(), total_steps, run_span);
-        } else {
-            run_span();
         }
     }
 

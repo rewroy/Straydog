@@ -2403,4 +2403,234 @@ mod head_lora_gpu_tests {
         }
         assert_eq!(gpu_multi.paged_kv_oob_check().unwrap(), 0);
     }
+
+    #[test]
+    fn qwen4_e2_batch_8slots_16rows_matches_single_slot_bit_for_bit() {
+        use super::wave4_gpu_tests::random_blocks;
+        let shape = crate::shape::QWEN4;
+        let h = shape.hidden;
+        let s = 4 * h;
+        let r = shape.hc_rank;
+        let q_heads = shape.heads;
+        let kv_heads = 2usize;
+        let w = shape.expert_width;
+        let context = 10240u64;
+        let pages_per_slot = (context as usize) / 256; // 40
+        let total_slots = 8usize;
+        let total_pages = (total_slots * pages_per_slot) as u32; // 320
+        let prefill_cap = 512u64;
+        let vocab = 1024usize;
+        let experts = 16usize;
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let bank_gate = random_blocks(&mut seed, 8, experts * w * h);
+        let bank_up = random_blocks(&mut seed, 8, experts * w * h);
+        let bank_down = random_blocks(&mut seed, 8, experts * h * w);
+        let sh_gate = random_blocks(&mut seed, 8, w * h);
+        let sh_up = random_blocks(&mut seed, 8, w * h);
+        let sh_down = random_blocks(&mut seed, 8, h * w);
+        let router_f32: Vec<f32> = (0..experts * h).map(|i| (((i * 29 + 3) % 17) as f32 - 8.0) * 0.03125).collect();
+        let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "e2b.router").unwrap();
+        let mix_f32 = vec![0.25f32; h];
+        let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "e2b.mix").unwrap();
+
+        let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+        let hc_down_q = random_blocks(&mut seed, 8, r * s);
+        let hc_up_q = random_blocks(&mut seed, 8, s * r);
+        let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
+
+        // Non-trivial DeltaNet weights for layers 0..3.
+        let gd_qkv = random_blocks(&mut seed, 8, shape.delta_channels() * h);
+        let gd_gate = random_blocks(&mut seed, 8, shape.delta_value_heads * 128 * h);
+        let gd_beta_f32: Vec<f32> = (0..shape.delta_value_heads * h).map(|i| (((i * 13 + 7) % 19) as f32 - 9.0) * 0.0078125).collect();
+        let gd_beta = super::narrow_bf16(bytemuck_bytes(&gd_beta_f32), "e2b.beta").unwrap();
+        let gd_alpha_f32: Vec<f32> = (0..shape.delta_value_heads * h).map(|i| (((i * 17 + 5) % 23) as f32 - 11.0) * 0.0078125).collect();
+        let gd_alpha = super::narrow_bf16(bytemuck_bytes(&gd_alpha_f32), "e2b.alpha").unwrap();
+        let gd_out = random_blocks(&mut seed, 8, h * shape.delta_value_heads * 128);
+        let gd_conv_f32: Vec<f32> = (0..shape.delta_channels() * 4).map(|i| (((i * 11 + 1) % 15) as f32 - 7.0) * 0.01).collect();
+        let gd_conv = bytemuck_bytes(&gd_conv_f32).to_vec();
+        let gd_a = bytemuck_bytes(&vec![-4.0f32; shape.delta_value_heads]).to_vec();
+        let gd_dt = bytemuck_bytes(&vec![0.5f32; shape.delta_value_heads]).to_vec();
+        let gd_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+
+        // Non-trivial QSA weights for layer 3.
+        let w_q = random_blocks(&mut seed, 8, q_heads * 512 * h);
+        let w_k = random_blocks(&mut seed, 8, kv_heads * 256 * h);
+        let w_v = random_blocks(&mut seed, 8, kv_heads * 256 * h);
+        let w_iq = random_blocks(&mut seed, 8, 512 * h);
+        let w_ik = random_blocks(&mut seed, 8, 128 * h);
+        let w_o = random_blocks(&mut seed, 8, h * q_heads * 256);
+        let norm256 = bytemuck_bytes(&vec![1.0f32; 256]).to_vec();
+        let norm128 = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+        let w_head = random_blocks(&mut seed, 8, vocab * h);
+
+        let moe_ops = [
+            Operand::bytes("e2b.gate", &bank_gate, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("e2b.up", &bank_up, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("e2b.down", &bank_down, 8, (experts * h) as u64, w as u64),
+            Operand::bytes("e2b.sh_gate", &sh_gate, 8, w as u64, h as u64),
+            Operand::bytes("e2b.sh_up", &sh_up, 8, w as u64, h as u64),
+            Operand::bytes("e2b.sh_down", &sh_down, 8, h as u64, w as u64),
+            Operand::bytes("e2b.router", &router_bf16, 30, experts as u64, h as u64),
+            Operand::bytes("e2b.mix", &mix_bf16, 30, 1, h as u64),
+        ];
+        let hc_ops = [
+            Operand::bytes("e2b.hc_norm", &ones_s, 0, 1, s as u64),
+            Operand::bytes("e2b.hc_down", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("e2b.hc_up", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("e2b.hc_bias", &hc_bias, 0, 4, s as u64),
+        ];
+        let linear_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("e2b.qkv", &gd_qkv, 8, shape.delta_channels() as u64, h as u64),
+            Operand::bytes("e2b.z", &gd_gate, 8, (shape.delta_value_heads * 128) as u64, h as u64),
+            Operand::bytes("e2b.beta", &gd_beta, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("e2b.alpha", &gd_alpha, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("e2b.out", &gd_out, 8, h as u64, (shape.delta_value_heads * 128) as u64),
+            Operand::bytes("e2b.conv", &gd_conv, 0, shape.delta_channels() as u64, 4),
+            Operand::bytes("e2b.dt", &gd_dt, 0, 1, shape.delta_value_heads as u64),
+            Operand::bytes("e2b.a", &gd_a, 0, 1, shape.delta_value_heads as u64),
+            Operand::bytes("e2b.gnorm", &gd_norm, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+        let qsa_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("e2b.q", &w_q, 8, (q_heads * 512) as u64, h as u64),
+            Operand::bytes("e2b.k", &w_k, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("e2b.v", &w_v, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("e2b.iq", &w_iq, 8, 512, h as u64),
+            Operand::bytes("e2b.ik", &w_ik, 8, 128, h as u64),
+            Operand::bytes("e2b.o", &w_o, 8, h as u64, (q_heads * 256) as u64),
+            Operand::bytes("e2b.qnorm", &norm256, 0, 1, 256),
+            Operand::bytes("e2b.knorm", &norm256, 0, 1, 256),
+            Operand::bytes("e2b.iqnorm", &norm128, 0, 1, 128),
+            Operand::bytes("e2b.iknorm", &norm128, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+        let head_ops = [
+            hc_ops[0].clone(),
+            hc_ops[1].clone(),
+            hc_ops[2].clone(),
+            Operand::bytes("e2b.head", &w_head, 8, vocab as u64, h as u64),
+        ];
+
+        let make_backend = || -> Backend {
+            let mut b = Backend::new(0, 6 << 30).unwrap();
+            b.set_shape(shape).unwrap();
+            b.wide_q8_decode().unwrap();
+            b.configure_gemm(2, true).unwrap();
+            b.reserve_model_state_ex(context, &[0, 1, 2, 3], prefill_cap, false, true).unwrap();
+            for l in 0..4 {
+                b.register_resident_moe(&format!("blk.{l}."), &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+            }
+            b.experts_finalize().unwrap();
+            b.create_paged_kv(context, &[3], total_pages, total_slots as u32).unwrap();
+            for l in 0..3 {
+                b.register_decoder_layer(l, &linear_ops, context).unwrap();
+            }
+            b.register_decoder_layer(3, &qsa_ops, context).unwrap();
+            b.verify_reserve().unwrap();
+            b.configure_paged_vram_slots(total_slots).unwrap();
+            // Assign disjoint shuffled physical pages to all 8 slots.
+            for slot in 0..total_slots {
+                let table: Vec<i32> = (0..pages_per_slot)
+                    .map(|p| (slot * pages_per_slot + (p * 7 + 3) % pages_per_slot) as i32)
+                    .collect();
+                b.paged_kv_set_table(slot, 0, &table).unwrap();
+            }
+            b
+        };
+
+        let mut gpu_batch = make_backend();
+        let mut gpu_single = make_backend();
+
+        let make_rows = |slot: usize, start: usize, count: usize| -> Vec<f32> {
+            (0..count * s)
+                .map(|i| {
+                    let pos = start + i / s;
+                    let col = i % s;
+                    (((pos.wrapping_mul(97) ^ col.wrapping_mul(19) ^ slot.wrapping_mul(53)) % 31) as f32 - 15.0) * 0.01
+                })
+                .collect()
+        };
+
+        // Prefill each slot to a distinct length covering all 3 QSA branches:
+        // - slots 0..6: small context (complete <= 512)
+        // - slot 6: medium context (512 < complete <= 2048 -> qsa_select_row_small_pos radix path)
+        // - slot 7: large context (complete > 2048 -> qsa_block_scores_hist_batch + qsa_select_finish_u16_batch u16 hist path)
+        let mut slot_pos = [12usize, 16, 20, 24, 28, 32, 2100, 8240];
+        for slot in 0..total_slots {
+            gpu_batch.select_vram_slot(slot).unwrap();
+            gpu_single.select_vram_slot(slot).unwrap();
+            let total = slot_pos[slot];
+            let mut off = 0usize;
+            while off < total {
+                let chunk = (total - off).min(prefill_cap as usize);
+                let rows = make_rows(slot, off, chunk);
+                gpu_batch.prefill_layers(0, 4, Some(&rows), off as u64, chunk as u64, 1).unwrap();
+                gpu_single.prefill_layers(0, 4, Some(&rows), off as u64, chunk as u64, 1).unwrap();
+                off += chunk;
+            }
+        }
+
+        // Helper to run one E2 batch round and assert 0-ULP bit-exact parity vs per-slot verify_span.
+        let run_round = |gpu_batch: &mut Backend,
+                         gpu_single: &mut Backend,
+                         slot_pos: &mut [usize; 8],
+                         plan: &[(usize, usize, usize)]| {
+            let mut batch_slots = Vec::with_capacity(plan.len());
+            let mut batch_in = Vec::new();
+            let mut single_out = Vec::new();
+            let mut row_off = 0usize;
+            for &(slot, nrows, kept) in plan {
+                let pos = slot_pos[slot];
+                let rows = make_rows(slot, pos, nrows);
+                batch_slots.push(BatchSlot {
+                    slot: slot as u32,
+                    row_off: row_off as u32,
+                    rows: nrows as u32,
+                    position: pos as u32,
+                    rope_delta: 0,
+                });
+                batch_in.extend_from_slice(&rows);
+                row_off += nrows;
+
+                gpu_single.select_vram_slot(slot).unwrap();
+                let out = gpu_single.verify_span(0, 4, &rows, pos as u64).unwrap();
+                gpu_single.verify_commit(0, 4, kept as u64).unwrap();
+                single_out.extend_from_slice(&out);
+            }
+            let total_rows = row_off;
+            gpu_batch.verify_batch_queue(0, 4, &batch_slots, Some(&batch_in)).unwrap();
+            let (_head, batch_out) = gpu_batch
+                .output_head_rows(&head_ops, Rows::Layer(3), total_rows, false, 0, false, None, None, None)
+                .unwrap();
+            for (&(slot, nrows, kept), bs) in plan.iter().zip(&batch_slots) {
+                gpu_batch.verify_batch_commit(0, 4, slot, bs.row_off as usize, nrows, kept).unwrap();
+                slot_pos[slot] += kept;
+            }
+            assert_eq!(
+                batch_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                single_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "E2 meta-driven batch must match single-slot verify_span bit-for-bit (0-ULP)"
+            );
+        };
+
+        // Round 1: 8 slots x 2 rows = 16 rows (all 3 QSA branches + partial DeltaNet rollback on odd slots).
+        let plan_8x2: Vec<(usize, usize, usize)> = (0..8).map(|sl| (sl, 2, if sl % 2 == 0 { 2 } else { 1 })).collect();
+        run_round(&mut gpu_batch, &mut gpu_single, &mut slot_pos, &plan_8x2);
+
+        // Round 2: 2 slots x 8 rows = 16 rows (full 4-row groups + post-rollback DeltaNet continuation + >2048 hist).
+        run_round(&mut gpu_batch, &mut gpu_single, &mut slot_pos, &[(1, 8, 5), (7, 8, 6)]);
+
+        // Round 3: Repeat 8 slots x 2 rows = 16 rows to verify bounded LRU E2 graph cache hit & replay bit-exactness.
+        let replays_before = gpu_batch.info().unwrap()["graph_replays"].as_u64().unwrap();
+        run_round(&mut gpu_batch, &mut gpu_single, &mut slot_pos, &plan_8x2);
+        let replays_after = gpu_batch.info().unwrap()["graph_replays"].as_u64().unwrap();
+        assert!(
+            replays_after > replays_before,
+            "expected E2 LRU graph cache replay on repeated (8 slots, 16 rows) shape: before={replays_before}, after={replays_after}"
+        );
+        assert_eq!(gpu_batch.paged_kv_oob_check().unwrap(), 0);
+    }
 }

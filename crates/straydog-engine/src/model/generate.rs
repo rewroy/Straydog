@@ -2113,22 +2113,40 @@ pub struct QwenBatchResult {
     pub outcomes: Vec<QwenBatchTaskOutcome>,
 }
 
-/// Pure fair round-robin participant selector and row-cap allocator for E2 (`VERIFY_ROWS = 8`).
-/// Rotates `eligible` starting at the first index `>= rr_cursor` (wrapping around), caps to
-/// `VERIFY_ROWS` participants, and distributes `VERIFY_ROWS` fairly (`base + 1` to the first
-/// `rem` participants in round-robin order).
-pub(crate) fn select_e2_participants(eligible: &[usize], rr_cursor: usize) -> Vec<(usize, usize)> {
+/// Pure fair round-robin participant selector and row-cap allocator for E2.
+/// Rotates `eligible` starting at the first index `>= rr_cursor` (wrapping around) and caps to
+/// `VERIFY_ROWS` (8) participants.
+/// - For `max_rows == 16` (Qwen4 full-resident 16-row E2):
+///   - `A = 2` -> `8 + 8` (`total = 16`)
+///   - `A = 3..=4` -> `4` each (`total = 12` or `16`)
+///   - `A = 5..=8` -> `2` each (`1-draft 16-row`) when `allow_5to8_draft`, else `1` each (`plain 8-row`)
+/// - For `max_rows == 8` (default): distributes `8` fairly (`base + 1` to the first `rem` participants).
+pub(crate) fn select_e2_participants(
+    eligible: &[usize],
+    rr_cursor: usize,
+    max_rows: usize,
+    allow_5to8_draft: bool,
+) -> Vec<(usize, usize)> {
     if eligible.len() < 2 {
         return Vec::new();
     }
     let start = eligible.iter().position(|&idx| idx >= rr_cursor).unwrap_or(0);
-    let mut ordered = Vec::with_capacity(eligible.len().min(VERIFY_ROWS));
-    for offset in 0..eligible.len().min(VERIFY_ROWS) {
+    let max_participants = VERIFY_ROWS.min(max_rows);
+    let mut ordered = Vec::with_capacity(eligible.len().min(max_participants));
+    for offset in 0..eligible.len().min(max_participants) {
         ordered.push(eligible[(start + offset) % eligible.len()]);
     }
     let k = ordered.len();
-    let base = VERIFY_ROWS / k;
-    let rem = VERIFY_ROWS % k;
+    if max_rows >= QWEN_VERIFY_MAX {
+        let cap = match k {
+            2 => 8,
+            3 | 4 => 4,
+            _ => if allow_5to8_draft { 2 } else { 1 },
+        };
+        return ordered.into_iter().map(|idx| (idx, cap)).collect();
+    }
+    let base = max_rows / k;
+    let rem = max_rows % k;
     ordered
         .into_iter()
         .enumerate()
@@ -2389,8 +2407,11 @@ impl Model {
             return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
         }
 
-        // Phase 1: Select up to VERIFY_ROWS participants, emit pending Plain tokens, and re-verify `>= 2`.
-        let initial_selected = select_e2_participants(&eligible, rr_cursor);
+        let e2_max_rows = self.e2_verify_rows();
+        let allow_5to8_draft = std::env::var("STRAYDOG_E2_5TO8_DRAFT").ok().as_deref() != Some("0");
+
+        // Phase 1: Select up to 8 participants, emit pending Plain tokens, and re-verify `>= 2`.
+        let initial_selected = select_e2_participants(&eligible, rr_cursor, e2_max_rows, allow_5to8_draft);
         let mut surviving_indices = Vec::with_capacity(initial_selected.len());
         for &(idx, _) in &initial_selected {
             let entry = &mut entries[idx];
@@ -2436,7 +2457,7 @@ impl Model {
         // `slot_cap` on re-selection, so loop until every selected participant's CoW & page
         // allocation succeeds (never failing the whole E2 batch for one pressured slot).
         let selected = loop {
-            let candidate = select_e2_participants(&surviving_indices, rr_cursor);
+            let candidate = select_e2_participants(&surviving_indices, rr_cursor, e2_max_rows, allow_5to8_draft);
             if candidate.len() < 2 {
                 return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
             }
@@ -2832,7 +2853,7 @@ impl Model {
         participants.sort_by_key(|p| p.slot);
         let mut total_rows = 0usize;
         let mut batch_slots = Vec::with_capacity(participants.len());
-        let mut all_tokens = Vec::with_capacity(VERIFY_ROWS);
+        let mut all_tokens = Vec::with_capacity(e2_max_rows);
         for p in &mut participants {
             p.row_off = total_rows;
             batch_slots.push(crate::gpu::BatchSlot {
@@ -3292,18 +3313,31 @@ mod e2_unit_tests {
 
     #[test]
     fn select_e2_participants_fair_cap_and_rr_rotation() {
-        assert!(select_e2_participants(&[0], 0).is_empty());
-        assert_eq!(select_e2_participants(&[0, 1], 0), vec![(0, 4), (1, 4)]);
-        assert_eq!(select_e2_participants(&[0, 1], 1), vec![(1, 4), (0, 4)]);
+        assert!(select_e2_participants(&[0], 0, VERIFY_ROWS, true).is_empty());
+        assert_eq!(select_e2_participants(&[0, 1], 0, VERIFY_ROWS, true), vec![(0, 4), (1, 4)]);
+        assert_eq!(select_e2_participants(&[0, 1], 1, VERIFY_ROWS, true), vec![(1, 4), (0, 4)]);
         // 3 participants -> 3 + 3 + 2 = 8, rotating who gets 2.
-        assert_eq!(select_e2_participants(&[0, 1, 2], 0), vec![(0, 3), (1, 3), (2, 2)]);
-        assert_eq!(select_e2_participants(&[0, 1, 2], 1), vec![(1, 3), (2, 3), (0, 2)]);
-        assert_eq!(select_e2_participants(&[0, 1, 2], 2), vec![(2, 3), (0, 3), (1, 2)]);
+        assert_eq!(select_e2_participants(&[0, 1, 2], 0, VERIFY_ROWS, true), vec![(0, 3), (1, 3), (2, 2)]);
+        assert_eq!(select_e2_participants(&[0, 1, 2], 1, VERIFY_ROWS, true), vec![(1, 3), (2, 3), (0, 2)]);
+        assert_eq!(select_e2_participants(&[0, 1, 2], 2, VERIFY_ROWS, true), vec![(2, 3), (0, 3), (1, 2)]);
         // > 8 participants -> cap at 8, each gets 1, starting from rr_cursor.
         let ten: Vec<usize> = (0..10).collect();
-        let chosen = select_e2_participants(&ten, 7);
+        let chosen = select_e2_participants(&ten, 7, VERIFY_ROWS, true);
         assert_eq!(chosen.len(), VERIFY_ROWS);
         assert_eq!(chosen, vec![(7, 1), (8, 1), (9, 1), (0, 1), (1, 1), (2, 1), (3, 1), (4, 1)]);
+
+        // 16-row Qwen4 E2 caps: A=2 -> 8+8, A=3..4 -> 4 each, A=5..8 -> 2 each (or 1 each when disabled).
+        assert_eq!(select_e2_participants(&[0, 1], 0, QWEN_VERIFY_MAX, true), vec![(0, 8), (1, 8)]);
+        assert_eq!(select_e2_participants(&[0, 1, 2], 1, QWEN_VERIFY_MAX, true), vec![(1, 4), (2, 4), (0, 4)]);
+        assert_eq!(select_e2_participants(&[0, 1, 2, 3], 0, QWEN_VERIFY_MAX, true), vec![(0, 4), (1, 4), (2, 4), (3, 4)]);
+        assert_eq!(
+            select_e2_participants(&ten, 6, QWEN_VERIFY_MAX, true),
+            vec![(6, 2), (7, 2), (8, 2), (9, 2), (0, 2), (1, 2), (2, 2), (3, 2)]
+        );
+        assert_eq!(
+            select_e2_participants(&ten, 6, QWEN_VERIFY_MAX, false),
+            vec![(6, 1), (7, 1), (8, 1), (9, 1), (0, 1), (1, 1), (2, 1), (3, 1)]
+        );
     }
 
     #[test]

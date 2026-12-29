@@ -155,6 +155,70 @@ void qsa_decode_attend_rows(Device& d,void* const* pointers,void* kv,void* index
     }
     qsa_attention_rows<H>(d,kv,context,steps,selected,d.input,attended,positions,view.mirror,view.mirror_rows,projections,stride,paged);
 }
+// E2 batched QSA normalization + K/V write + per-slot Indexer pooling across all participating slots
+// in a single launch (`blockIdx.y = row` for Q/K/IQ; `block == H::query + H::kv + 4 && row < num_slots`
+// runs each slot's `qsa_pool_rows_block` in parallel).
+template<class H>
+__global__ void qsa_normalize_rows_batch(
+    float* projections, size_t stride, const float* qnorm, const float* knorm, const float* iqnorm,
+    float* target, size_t total_steps, const E2StaticTable* __restrict__ stat, const E2BatchMeta* __restrict__ meta,
+    uint32_t layer_idx, unsigned kv_row, kv_t* state, size_t context,
+    const float* pool_norm, size_t pool, float* blocks, PagedKvDesc paged_base) {
+    SD_KERNEL_ACQUIRE;
+    constexpr size_t keys = H::query * 512, values = keys + H::kv * 256, index = keys + H::kv * 512;
+    const size_t block = blockIdx.x, row = blockIdx.y;
+    float* own = projections + row * stride;
+    if (block < H::query) {
+        qsa_normalize_block(own, qnorm, block, 256, 512, size_t(meta->ropes[row]), target + row * H::query * 256, 256);
+    } else if (block < H::query + H::kv) {
+        const size_t head = block - H::query, column = threadIdx.x;
+        const size_t pos = size_t(meta->positions[row]), rope = size_t(meta->ropes[row]);
+        const uint32_t slot_id = meta->row_to_slot[row];
+        PagedKvDesc paged = paged_base;
+        paged.page_table = paged_base.page_table + size_t(slot_id) * size_t(paged_base.max_pages);
+        float* normalized = target + total_steps * H::query * 256 + row * H::kv * 256;
+        qsa_normalize_block(own + keys, knorm, head, 256, 256, rope, normalized, 256);
+        const KvValue key = kv_encode(normalized[head * 256 + column], kv_row), value = kv_encode(own[values + head * 256 + column], kv_row);
+        kv_put(paged_kv_row_mut(state, context, kv_row, head, pos, paged), column, key, kv_row);
+        kv_put(paged_kv_row_mut(state, context, kv_row, H::kv + head, pos, paged), column, value, kv_row);
+    } else if (block < H::query + H::kv + 4) {
+        qsa_normalize_block(own + index, iqnorm, block - H::query - H::kv, 128, 128, size_t(meta->ropes[row]), own + index, 128);
+    } else if (row < size_t(meta->num_slots)) {
+        const E2SlotMeta sm = meta->slots[row];
+        PagedKvDesc paged = paged_base;
+        paged.page_table = paged_base.page_table + size_t(sm.slot_id) * size_t(paged_base.max_pages);
+        float* history = stat->qsa_history[layer_idx][sm.slot_id];
+        qsa_pool_rows_block(projections + size_t(sm.row_off) * stride + index + 512, stride, pool_norm, pool,
+                            meta->positions + sm.row_off, meta->ropes + sm.row_off, size_t(sm.rows),
+                            blocks, history, paged);
+    }
+}
+// E2 batched QSA decode attention for `total_steps <= 16` across up to 8 Paged KV slots in 5 total launches
+// (independent of slot count, cutting ~350 launches/pass across 10 QSA layers).
+template<class H>
+void qsa_decode_attend_batch(Device& d, uint32_t layer_idx, uint32_t qsa_layer_idx, void* const* pointers,
+                             void* kv, void* index, void* scratch, size_t context,
+                             float* projections, size_t stride, float* attended,
+                             size_t total_steps, size_t total_groups) {
+    constexpr size_t selected = 2052, queries = H::query * 512 + H::kv * 512;
+    const size_t pool = context / 4 + 1;
+    auto* blocks = static_cast<float*>(index);
+    const PagedKvDesc paged_base = paged_kv_desc_for(d, qsa_layer_idx, 0);
+    qsa_normalize_rows_batch<H><<<dim3(unsigned(H::query + H::kv + 5), unsigned(total_steps)), 256, 0, d.stream>>>(
+        projections, stride,
+        static_cast<const float*>(pointers[6]), static_cast<const float*>(pointers[7]), static_cast<const float*>(pointers[8]),
+        d.input, total_steps, d.e2_static_dev, d.e2_meta_dev, layer_idx,
+        d.kv_row, static_cast<kv_t*>(kv), context,
+        static_cast<const float*>(pointers[9]), pool, blocks, paged_base);
+    if (!d.qsa_hist || total_steps > qsa_two_rows)
+        throw std::runtime_error("QSA E2 batch requires qsa_hist and total_steps <= qsa_two_rows");
+    qsa_block_scores_hist_batch<<<dim3(qsa_u16_slices, unsigned(total_groups)), 256, 0, d.stream>>>(
+        projections + queries, blocks, pool, stride, static_cast<float*>(scratch), d.qsa_hist, d.e2_meta_dev, paged_base);
+    qsa_select_finish_u16_batch<H><<<unsigned(total_steps), 1024, 0, d.stream>>>(
+        static_cast<float*>(scratch), pool, total_steps, selected, d.input, d.e2_meta_dev, d.qsa_hist);
+    qsa_attention_rows_batch<H>(d, kv, context, total_steps, selected, d.input, attended, d.e2_meta_dev,
+                                projections, stride, paged_base);
+}
 // A whole layer's attention operands (M): the query | gate, key, value, index query and index key projections, then the output projection.
 template<class M>
 void qsa_operands(void* const* pointers,const int* kinds,Matrix (&matrices)[6]) {

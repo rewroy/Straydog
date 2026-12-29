@@ -662,11 +662,12 @@ void verify_layer_part(Device& d, DecoderLayer& plan, size_t steps, const Verify
 }
 
 // E2 continuous-batched counterpart of `verify_layer_part`: shares HyperConnection, dense projections,
-// SumLink reductions, and Routed+Shared MoE across all `total_steps` rows while running per-slot
-// DeltaNet recurrence (with kernel-copied conv history for RDNA4 direct_replay) or QSA attention.
+// SumLink reductions, and Routed+Shared MoE across all `total_steps` rows while running batched
+// meta-driven (Paged KV) or per-slot DeltaNet recurrence / QSA attention.
 template<class M>
 void verify_layer_part_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slots, size_t num_slots,
-                             size_t total_steps, const VerifyLayout& v, const DecoderLayer* next) {
+                             size_t total_steps, const VerifyLayout& v, const DecoderLayer* next,
+                             bool use_e2_meta, size_t total_groups) {
     using H = QwenHeads<M, 2>;
     constexpr size_t W = M::hidden;
     void* const* pointers = plan.pointers.data(); const int* kinds = plan.kinds.data();
@@ -683,35 +684,45 @@ void verify_layer_part_batch(Device& d, DecoderLayer& plan, const sd_batch_slot*
         for (size_t i = 0; i < 4; ++i) { m[i].output_offset = offset; offset += m[i].rows; }
         gemv_qwen(d, m, 4, v.mixed, plan.projections, total_steps, W + 4, H::projection);
         void* const* p = pointers + 4;
-        for (size_t s = 0; s < num_slots; ++s) {
-            const DecoderSlotState& st = plan.slot_states[slots[s].slot];
-            const size_t off = slots[s].row_off;
-            const size_t n_i = slots[s].rows;
-            auto* conv = static_cast<float*>(st.states[0]);
-            auto* recurrent = static_cast<float*>(st.states[1]);
-            const float* history_in = gdn_history_snapshot_kernel<M>(d, conv, 2);
-            gdn_tokens<H><<<unsigned(H::value), gdn_threads, 0, d.stream>>>(
-                recurrent, history_in, recurrent, conv,
-                static_cast<const float*>(p[5]), static_cast<const float*>(p[6]), static_cast<const float*>(p[7]),
-                static_cast<const float*>(p[8]), plan.projections + off * H::projection, H::projection,
-                n_i, st.snapshot, v.post + off * H::gate);
+        if (use_e2_meta) {
+            gdn_tokens_batch<M, H>(d, uint32_t(plan.index), 2, num_slots, p, plan.projections, H::projection, v.post);
+        } else {
+            for (size_t s = 0; s < num_slots; ++s) {
+                const DecoderSlotState& st = plan.slot_states[slots[s].slot];
+                const size_t off = slots[s].row_off;
+                const size_t n_i = slots[s].rows;
+                auto* conv = static_cast<float*>(st.states[0]);
+                auto* recurrent = static_cast<float*>(st.states[1]);
+                const float* history_in = gdn_history_snapshot_kernel<M>(d, conv, 2);
+                gdn_tokens<H><<<unsigned(H::value), gdn_threads, 0, d.stream>>>(
+                    recurrent, history_in, recurrent, conv,
+                    static_cast<const float*>(p[5]), static_cast<const float*>(p[6]), static_cast<const float*>(p[7]),
+                    static_cast<const float*>(p[8]), plan.projections + off * H::projection, H::projection,
+                    n_i, st.snapshot, v.post + off * H::gate);
+            }
         }
         gemv_qwen(d, &m[4], 1, v.post, v.branch, total_steps, H::gate, W);
     } else {
         size_t offset = 0;
         for (size_t i = 0; i < 5; ++i) { m[i].output_offset = offset; offset += m[i].rows; }
         gemv_qwen(d, m, 5, v.mixed, v.qsa, total_steps, W + 4, verify_qsa<M>);
-        for (size_t s = 0; s < num_slots; ++s) {
-            const DecoderSlotState& st = plan.slot_states[slots[s].slot];
-            const size_t off = slots[s].row_off;
-            const size_t n_i = slots[s].rows;
-            qsa_decode_attend_rows<H>(d, pointers + 4, st.states[0], st.states[1], st.states[2], plan.context,
-                                      v.positions + off, v.positions + verify_ropes_for<M>() + off,
-                                      v.qsa + off * verify_qsa<M>, verify_qsa<M>,
-                                      v.attended + off * H::query * 256, n_i,
-                                      paged_kv_desc_for(d, plan.paged_qsa_layer, st.paged_slot),
-                                      paged_kv_history_for(d, plan.paged_qsa_layer, st.paged_slot,
-                                                           static_cast<float*>(st.states[1]), plan.context / 4 + 1));
+        if (use_e2_meta) {
+            qsa_decode_attend_batch<H>(d, uint32_t(plan.index), plan.paged_qsa_layer, pointers + 4,
+                                       d.paged_kv.kv_pool, d.paged_kv.index_pool, plan.states[2], plan.context,
+                                       v.qsa, verify_qsa<M>, v.attended, total_steps, total_groups);
+        } else {
+            for (size_t s = 0; s < num_slots; ++s) {
+                const DecoderSlotState& st = plan.slot_states[slots[s].slot];
+                const size_t off = slots[s].row_off;
+                const size_t n_i = slots[s].rows;
+                qsa_decode_attend_rows<H>(d, pointers + 4, st.states[0], st.states[1], st.states[2], plan.context,
+                                          v.positions + off, v.positions + verify_ropes_for<M>() + off,
+                                          v.qsa + off * verify_qsa<M>, verify_qsa<M>,
+                                          v.attended + off * H::query * 256, n_i,
+                                          paged_kv_desc_for(d, plan.paged_qsa_layer, st.paged_slot),
+                                          paged_kv_history_for(d, plan.paged_qsa_layer, st.paged_slot,
+                                                               static_cast<float*>(st.states[1]), plan.context / 4 + 1));
+            }
         }
         gemv_qwen(d, &m[5], 1, v.attended, v.branch, total_steps, H::query * 256, W);
     }

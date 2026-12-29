@@ -1193,6 +1193,8 @@ int sd_qwen_register_slot(void* handle, uint64_t slot, uint64_t layer, void* s0,
         st.snapshot = static_cast<float*>(snapshot);
         st.paged_slot = size_t(slot);
         plan.slot_states[size_t(slot)] = st;
+        d.e2_static_dirty = true;
+        clear_e2_graphs(d);
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
@@ -1311,6 +1313,8 @@ int sd_qwen_clear_vram_slots(void* handle) {
         d.batch_graph_seen.clear();
         d.batch_graph_registered.clear();
         d.gdn_batch_replays.clear();
+        d.e2_static_dirty = true;
+        clear_e2_graphs(d);
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }

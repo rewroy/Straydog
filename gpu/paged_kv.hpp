@@ -121,7 +121,11 @@ __global__ void __launch_bounds__(256) paged_kv_cow_copy_kernel(
     }
 }
 
+inline void clear_e2_graphs(Device& d);
+
 inline void paged_kv_destroy_inner(Device& d) {
+    d.e2_static_dirty = true;
+    clear_e2_graphs(d);
     if (!d.paged_kv.active && !d.paged_kv.kv_pool) return;
     if (d.stream) check(hipStreamSynchronize(d.stream));
     auto free_tracked = [&](void*& ptr) {
