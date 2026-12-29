@@ -1473,7 +1473,9 @@ impl Model {
         }
         // (the touches of the head's pages are done, or nearly: the upload's copies read pages that are in the working set)
         if let Some(touch) = self.head_touch.take() { let _ = touch.join(); }
-        let head = self.with_operands(Model::head_operands, Group::pin);
+        let head = self
+            .with_operands(Model::head_operands, Group::pin)
+            .and_then(|()| self.group.repack_head_q8_soa());
         let cache = self.end_long_prefill();
         self.metric_add("prefill_restore_seconds", restoring.elapsed().as_secs_f64());
         drop(trace_restore);

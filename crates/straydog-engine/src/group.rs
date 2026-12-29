@@ -185,6 +185,8 @@ pub struct Group {
     prestage: u64,
     /// The model's sizes: its layers (the MTP layer after them), its experts and their width.
     shape: Shape,
+    /// Whether INT8-activation decode projections (`STRAYDOG_Q8 != 0`) are enabled on this group.
+    q8_enabled: bool,
     /// The thread beside the caller's in [`Group::on_both`], made at its first call.
     queuer: Option<Queuer>,
 }
@@ -233,7 +235,8 @@ impl Group {
         }
         // A decode row's projections take INT8 activations + bitwise-exact lanes-wave INT8 WMMA
         // for 5..=16-vector verify/head GEMVs (STRAYDOG_Q8=0 keeps them F32; STRAYDOG_Q8_WMMA=0 disables WMMA).
-        if std::env::var("STRAYDOG_Q8").map_or(true, |value| value != "0") {
+        let q8_enabled = std::env::var("STRAYDOG_Q8").map_or(true, |value| value != "0");
+        if q8_enabled {
             let wmma = std::env::var("STRAYDOG_Q8_WMMA").map_or(true, |value| value != "0");
             for backend in &backends {
                 if wmma {
@@ -246,7 +249,7 @@ impl Group {
         let baseline = backends.iter().map(|backend| backend.memory().map(|(used, _)| used)).collect::<Result<_>>()?;
         // An even split until the weights are balanced.
         let starts = (0..devices.len()).map(|index| (index * shape.layers).div_ceil(devices.len())).collect();
-        let mut group = Group { backends, starts, baseline, split_mode, linked: false, parts: false, mtp_parts: false, experts_both: false, prestage: 0, shape, queuer: None };
+        let mut group = Group { backends, starts, baseline, split_mode, linked: false, parts: false, mtp_parts: false, experts_both: false, prestage: 0, shape, q8_enabled, queuer: None };
         group.assign_roles()?;
         Ok(group)
     }
@@ -1379,6 +1382,26 @@ impl Group {
                                    split, head.cols);
         self.backends[0].pin(std::slice::from_ref(&lower))?;
         Ok(Some((split, self.backends[0].prepare(&lower)?.pointer)))
+    }
+
+    /// In-place 16-row SoA repack of `Q8_0` vocabulary heads (`output.weight` on the last GPU and,
+    /// in two-GPU split mode, `output.weight:rows0` on GPU 0) on RDNA4 when Q8 decode is enabled.
+    pub fn repack_head_q8_soa(&mut self) -> Result<()> {
+        if !cfg!(feature = "hip") || !self.q8_enabled {
+            return Ok(());
+        }
+        let last = self.backends.len() - 1;
+        let repacked_main = self.backends[last].repack_q8_soa_key("output.weight")?;
+        if matches!(repacked_main, Some(false)) && self.backends[last].hybrid_supported().unwrap_or(false) {
+            eprintln!("Straydog warning: output.weight Q8_0 SoA repack was skipped on GPU {last}");
+        }
+        if self.backends.len() >= 2 {
+            let repacked_low = self.backends[0].repack_q8_soa_key("output.weight:rows0")?;
+            if matches!(repacked_low, Some(false)) && self.backends[0].hybrid_supported().unwrap_or(false) {
+                eprintln!("Straydog warning: output.weight:rows0 Q8_0 SoA repack was skipped on GPU 0");
+            }
+        }
+        Ok(())
     }
 
     /// The MTP layer's K/V and indexer gone with a dropped drafter (see [`Backend::drop_mtp_layer_state`]).

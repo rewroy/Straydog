@@ -160,9 +160,21 @@ bool gemv_q8_wmma_try(Device& d, const FixedGemv& list, const float* input, size
 template<int V>
 bool gemv_q8_launch(Device& d, const FixedGemv& list_in, const float* input, float* output, const LinkTail* tail) {
 #if defined(__HIPCC__)
-    if (d.rdna4 && (d.q8_decode || d.q8_wide) && list_in.count && list_in.items[0].matrix.kind == 8 &&
-        !d.q8_soa.empty() && q8_gemv_soa_try(d, list_in, input, size_t(V), output, tail)) {
-        return true;
+    if (!d.q8_soa.empty() && list_in.count) {
+        bool has_soa_ptr = false;
+        for (unsigned i = 0; i < list_in.count; ++i) {
+            if (q8_ptr_in_soa(d, list_in.items[i].matrix.data)) {
+                has_soa_ptr = true;
+                break;
+            }
+        }
+        if (has_soa_ptr) {
+            if (d.rdna4 && (d.q8_decode || d.q8_wide) && list_in.items[0].matrix.kind == 8 &&
+                q8_gemv_soa_try(d, list_in, input, size_t(V), output, tail)) {
+                return true;
+            }
+            throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major Q8 GEMV");
+        }
     }
 #endif
     if constexpr (V >= 5) {
@@ -540,12 +552,17 @@ void gemv(Device& d, const Matrix* matrices, size_t count, const float* input, f
 #if defined(__HIPCC__)
     bool any_q8_soa = false;
     bool all_q8_soa = (count > 0);
-    if (d.rdna4 && (d.q8_decode || d.q8_wide) && !d.q8_soa.empty()) {
+    if (!d.q8_soa.empty()) {
         for (size_t i = 0; i < count; ++i) {
             const Matrix& m = list.items[i].matrix;
-            const bool is_q8 = m.kind == 8 && q8_is_soa_range(d, m.data, m.rows, m.cols);
-            any_q8_soa |= is_q8;
-            all_q8_soa &= is_q8;
+            if (q8_ptr_in_soa(d, m.data)) {
+                if (!d.rdna4 || (!d.q8_decode && !d.q8_wide) || m.kind != 8 || !q8_is_soa_range(d, m.data, m.rows, m.cols)) {
+                    throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major GEMV");
+                }
+                any_q8_soa = true;
+            } else {
+                all_q8_soa = false;
+            }
         }
     } else {
         all_q8_soa = false;

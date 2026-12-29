@@ -2509,6 +2509,7 @@ impl Model {
         crate::load::load(loading, &mut model.group, pending, &keep, progress)?;
         load_seconds.push(("read", lap(&mut clock)));
         model.group.experts_finalize()?;
+        model.group.repack_head_q8_soa()?;
         load_seconds.push(("expert layout", lap(&mut clock)));
         crate::host::commit_note("read");
         // Apply opt-in Qwen3.8 routed expert pruning (`--expert-keep` / `STRAYDOG_EXPERT_KEEP`).

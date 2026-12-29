@@ -2434,7 +2434,20 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
 
     HeadRows rows_of{split, split, vocabulary, 0, nullptr, nullptr};
     if (d.draft_rows && d.draft_rows < vocabulary) {
-        const size_t low = std::min({split, (d.draft_rows + d.draft_extra_count) / 2, d.draft_rows - 1});
+        size_t low = std::min({split, (d.draft_rows + d.draft_extra_count) / 2, d.draft_rows - 1});
+        const bool head_soa = head_kind == 8 && (
+            q8_ptr_in_soa(d, static_cast<const uint8_t*>(head_weight)) ||
+            q8_ptr_in_soa(*peer, static_cast<const uint8_t*>(peer_head)));
+        if (head_soa) {
+            if (d.draft_rows < 2 * Q8_SOA_TILE_ROWS || (d.draft_rows % Q8_SOA_TILE_ROWS) != 0 || split < Q8_SOA_TILE_ROWS) {
+                throw std::runtime_error("Q8_0 SoA split DFlash2 head requires 16-row-aligned draft_rows");
+            }
+            const size_t max_low = std::min(split & ~size_t(Q8_SOA_TILE_ROWS - 1), d.draft_rows - Q8_SOA_TILE_ROWS);
+            low = std::clamp<size_t>(low & ~size_t(Q8_SOA_TILE_ROWS - 1), Q8_SOA_TILE_ROWS, max_low);
+            if ((low % Q8_SOA_TILE_ROWS) != 0 || ((d.draft_rows - low) % Q8_SOA_TILE_ROWS) != 0) {
+                throw std::runtime_error("Q8_0 SoA split DFlash2 head alignment invariant violated");
+            }
+        }
         rows_of = {low, low, d.draft_rows, d.draft_extra_count, d.draft_extras, d.draft_extra_tokens};
     }
     const size_t low_rows = rows_of.low;

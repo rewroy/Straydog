@@ -319,6 +319,8 @@ void expand_device(const Device& d, const Matrix& item, float* output, hipStream
         launch_expand_q4k_soa(item, output, stream, half);
     } else if (item.kind == 8 && q8_is_soa_range(d, item.data, item.rows, item.cols)) {
         launch_expand_q8_soa(item, output, stream, half);
+    } else if (item.kind == 8 && q8_ptr_in_soa(d, item.data)) {
+        throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major expand");
     } else {
         expand(item, output, stream, half);
     }
@@ -1338,6 +1340,41 @@ __global__ void draft_gather_rows(const uint8_t* head, size_t row_bytes, const i
     uint8_t* to = rows + size_t(blockIdx.x) * row_bytes;
     for (size_t i = threadIdx.x; i < row_bytes; i += blockDim.x) to[i] = from[i];
 }
+// Inverse-repack gather of individual rows from a 16-row SoA Q8_0 head into native row-major Q8_0 rows.
+__global__ void draft_gather_rows_q8_soa(const uint8_t* __restrict__ head, size_t cols, const int32_t* __restrict__ tokens,
+                                         uint8_t* __restrict__ rows) {
+    const size_t units = cols / 64;
+    const size_t row_bytes = units * 68;
+    const size_t tok = size_t(tokens[blockIdx.x]);
+    const size_t tile = tok / Q8_SOA_TILE_ROWS;
+    const size_t r = tok % Q8_SOA_TILE_ROWS;
+    uint8_t* dst_row = rows + size_t(blockIdx.x) * row_bytes;
+    for (size_t u = threadIdx.x; u < units; u += blockDim.x) {
+        const uint8_t* utb = head + (tile * units + u) * Q8_SOA_UNIT_BYTES;
+        const uint32_t dp = *reinterpret_cast<const uint32_t*>(utb + r * 4);
+        uint8_t* b0 = dst_row + u * 68;
+        uint8_t* b1 = b0 + 34;
+        const uint16_t d0 = uint16_t(dp & 0xffffu);
+        const uint16_t d1 = uint16_t(dp >> 16);
+        *reinterpret_cast<uint16_t*>(b0) = d0;
+        *reinterpret_cast<uint16_t*>(b1) = d1;
+        const uint4 q0_lo = *reinterpret_cast<const uint4*>(utb + 64 + r * 16);
+        const uint4 q0_hi = *reinterpret_cast<const uint4*>(utb + 576 + r * 16);
+        const uint4 q1_lo = *reinterpret_cast<const uint4*>(utb + 64 + (16 + r) * 16);
+        const uint4 q1_hi = *reinterpret_cast<const uint4*>(utb + 576 + (16 + r) * 16);
+        const auto store16 = [](uint8_t* dst, uint4 v) {
+            uint16_t* p = reinterpret_cast<uint16_t*>(dst);
+            p[0] = uint16_t(v.x); p[1] = uint16_t(v.x >> 16);
+            p[2] = uint16_t(v.y); p[3] = uint16_t(v.y >> 16);
+            p[4] = uint16_t(v.z); p[5] = uint16_t(v.z >> 16);
+            p[6] = uint16_t(v.w); p[7] = uint16_t(v.w >> 16);
+        };
+        store16(b0 + 2, q0_lo);
+        store16(b0 + 18, q0_hi);
+        store16(b1 + 2, q1_lo);
+        store16(b1 + 18, q1_hi);
+    }
+}
 // A draft's vocabulary (draft_step with the head split, docs/DESIGN.md §8): the head's rows [0, rows) (of the model's hidden width) and
 // those of `count` more tokens (each at least `rows`), after the ones before unless `reset`. Its space (draft_vocabulary_capacity rows) is
 // taken by the first call. rows 0: drafts read the whole head.
@@ -1374,9 +1411,20 @@ int sd_draft_vocabulary(void* handle, void* head, int kind, uint64_t vocabulary,
         if (!count) return 0;
         if (d.draft_extra_count + count > d.draft_extra_capacity) throw std::runtime_error("the Straydog draft vocabulary is full");
         upload(d, d.draft_extra_tokens + d.draft_extra_count, tokens, size_t(count) * 4);
-        draft_gather_rows<<<unsigned(count), 256, 0, d.stream>>>(static_cast<const uint8_t*>(head), row_bytes,
-                                                                  d.draft_extra_tokens + d.draft_extra_count,
-                                                                  d.draft_extras + d.draft_extra_count * row_bytes);
+        const size_t hidden = with_qwen_model(d.qwen_model, [](auto m) { return decltype(m)::hidden; });
+        const auto* head_bytes = static_cast<const uint8_t*>(head);
+        if (kind == 8 && q8_ptr_in_soa(d, head_bytes)) {
+            if (!q8_is_soa_range(d, head_bytes, size_t(vocabulary), hidden)) {
+                throw std::runtime_error("Q8_0 SoA draft vocabulary head requires exact SoA range");
+            }
+            draft_gather_rows_q8_soa<<<unsigned(count), 64, 0, d.stream>>>(
+                head_bytes, hidden, d.draft_extra_tokens + d.draft_extra_count,
+                d.draft_extras + d.draft_extra_count * row_bytes);
+        } else {
+            draft_gather_rows<<<unsigned(count), 256, 0, d.stream>>>(head_bytes, row_bytes,
+                                                                      d.draft_extra_tokens + d.draft_extra_count,
+                                                                      d.draft_extras + d.draft_extra_count * row_bytes);
+        }
         check(hipGetLastError());
         d.draft_extra_count += size_t(count);
         return 0;

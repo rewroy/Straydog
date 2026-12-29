@@ -70,6 +70,17 @@ inline bool q8_is_soa_exact(const Device& d, const uint8_t* ptr, size_t rows, si
     return it != d.q8_soa.end() && it->second.rows == rows && it->second.cols == cols;
 }
 
+inline bool q8_ptr_in_soa(const Device& d, const uint8_t* ptr) {
+    if (!ptr || d.q8_soa.empty()) return false;
+    if (d.q8_soa.find(ptr) != d.q8_soa.end()) return true;
+    for (const auto& kv : d.q8_soa) {
+        const uint8_t* base = kv.first;
+        const size_t total = kv.second.rows * ((kv.second.cols / 32) * 34);
+        if (ptr >= base && size_t(ptr - base) < total) return true;
+    }
+    return false;
+}
+
 inline bool q8_is_soa_range(const Device& d, const uint8_t* ptr, size_t rows, size_t cols) {
     if (!ptr || d.q8_soa.empty() || !rows || (rows % Q8_SOA_TILE_ROWS) != 0 || !cols || (cols % 256) != 0) {
         return false;
