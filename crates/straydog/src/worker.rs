@@ -3558,7 +3558,7 @@ fn step_qwen_e2_batch(
                     let id = finished.id.clone();
                     let (done_or_err, adm) = {
                         let mut eng = engine.lock().unwrap();
-                        let done = build_qwen_active_done(&eng, finished, output);
+                        let done = build_qwen_active_done(&mut eng, finished, output);
                         let _ = eng.model.finish_slot(slot, keep_slot);
                         let adm = eng.model.admission_check(0);
                         (done, adm)
@@ -3644,7 +3644,7 @@ fn step_qwen_e2_batch(
                 }
                 let (done_or_err, adm) = {
                     let mut eng = engine.lock().unwrap();
-                    let done = build_qwen_active_done(&eng, finished, output);
+                    let done = build_qwen_active_done(&mut eng, finished, output);
                     let _ = eng.model.finish_slot(slot, keep_slot);
                     let adm = eng.model.admission_check(0);
                     (done, adm)
@@ -3679,7 +3679,9 @@ fn step_qwen_e2_batch(
     (fatal_exit, ran_batch)
 }
 
-fn build_qwen_active_done(engine: &Engine, mut active: QwenActiveTask<'_>, output: &Output) -> Result<Value, Failure> {
+fn build_qwen_active_done(engine: &mut Engine, mut active: QwenActiveTask<'_>, output: &Output) -> Result<Value, Failure> {
+    let ok = !active.cancel.load(Ordering::SeqCst);
+    active.task.finalize_profile(&mut engine.model, ok);
     if let Some(detok) = active.stream.take() {
         let rest = detok.finish().map_err(|exc| session_lost(exc.to_string()))?;
         if !rest.is_empty() {
@@ -4078,7 +4080,7 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                             let id = finished.id.clone();
                             let done_res = {
                                 let mut eng = engine.lock().unwrap();
-                                let done = build_qwen_active_done(&eng, finished, &output);
+                                let done = build_qwen_active_done(&mut eng, finished, &output);
                                 let _ = eng.model.finish_slot(slot, keep);
                                 let adm = eng.model.admission_check(0);
                                 (done, adm)
