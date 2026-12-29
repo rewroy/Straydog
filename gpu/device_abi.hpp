@@ -118,25 +118,26 @@ int sd_set_head_lora(void* handle, const float* a_f32, const void* b_data, int b
                 }
             }
         };
-        auto clear_existing = [&]() {
+        auto release_old = [&](void* old_a, void* old_b, void* old_t) {
+            if (old_a || old_b || old_t) check(hipStreamSynchronize(d.stream));
+            std::string first_err;
+            for (void* ptr : {old_a, old_b, old_t}) {
+                if (ptr && sd_release(handle, ptr) != 0 && first_err.empty()) first_err = last_error;
+            }
+            if (!first_err.empty()) throw std::runtime_error(first_err);
+        };
+        if (rank == 0) {
             drop_head_graphs();
             void* old_a = d.head_lora.a;
             void* old_b = d.head_lora.b;
             void* old_t = d.head_lora.t;
             d.head_lora = {};
-            if (old_a || old_b || old_t) check(hipStreamSynchronize(d.stream));
-            for (void* ptr : {old_a, old_b, old_t}) {
-                if (ptr && sd_release(handle, ptr) != 0) throw std::runtime_error(last_error);
-            }
-        };
-        if (rank == 0) {
-            clear_existing();
+            release_old(old_a, old_b, old_t);
             return 0;
         }
         if (rank > head_lora_rank_max || hidden == 0 || vocab == 0 || b_stride == 0 || b_stride > vocab ||
             (b_f16 != 0 && b_f16 != 1) || !a_f32 || !b_data)
             throw std::runtime_error("invalid Straydog head LoRA configuration");
-        clear_existing();
         const size_t r = size_t(rank), h = size_t(hidden), v = size_t(vocab), bs = size_t(b_stride);
         if (r > SIZE_MAX / h || (r * h) > SIZE_MAX / sizeof(float) ||
             r > SIZE_MAX / bs || (r * bs) > SIZE_MAX / (b_f16 ? sizeof(__half) : sizeof(float)))
@@ -144,6 +145,8 @@ int sd_set_head_lora(void* handle, const float* a_f32, const void* b_data, int b
         const size_t a_bytes = r * h * sizeof(float);
         const size_t b_bytes = r * bs * (b_f16 ? sizeof(__half) : sizeof(float));
         const size_t t_bytes = verify_max * r * sizeof(float);
+        // Allocate and upload the replacement before disturbing the active LoRA or cached graphs so
+        // a validation/allocation/upload failure leaves the previously attached LoRA intact.
         void* dev_a = nullptr;
         void* dev_b = nullptr;
         void* dev_t = nullptr;
@@ -160,6 +163,10 @@ int sd_set_head_lora(void* handle, const float* a_f32, const void* b_data, int b
             }
             throw;
         }
+        drop_head_graphs();
+        void* old_a = d.head_lora.a;
+        void* old_b = d.head_lora.b;
+        void* old_t = d.head_lora.t;
         d.head_lora.a = static_cast<float*>(dev_a);
         d.head_lora.b = dev_b;
         d.head_lora.t = static_cast<float*>(dev_t);
@@ -168,6 +175,7 @@ int sd_set_head_lora(void* handle, const float* a_f32, const void* b_data, int b
         d.head_lora.vocab = v;
         d.head_lora.b_stride = bs;
         d.head_lora.b_f16 = b_f16 != 0;
+        release_old(old_a, old_b, old_t);
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }

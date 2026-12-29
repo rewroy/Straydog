@@ -7,7 +7,7 @@
 //! - `b_t`: `[total_rank, vocab]` transposed so vocabulary elements are contiguous; stored as F16 when
 //!   every adapter's `output.weight.lora_b` is F16 (zero conversion loss, half VRAM/bandwidth), else F32.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::arch::muse_glimmer::lora::{self, Adapter};
 use crate::formats;
@@ -228,11 +228,6 @@ impl HeadLora {
         }
         Ok(out)
     }
-
-    /// Convenience helper for parsing a single adapter file directly from disk.
-    pub fn read_one(path: &Path, strength: f32) -> Result<Adapter> {
-        lora::read(path, ARCHITECTURE, strength)
-    }
 }
 
 #[cfg(test)]
@@ -259,20 +254,137 @@ mod tests {
         Adapter { name: name.into(), sha256: "deadbeef".into(), alpha, strength, pairs }
     }
 
-    #[test]
-    fn merges_multiple_adapters_and_preserves_f16_or_f32() {
-        let a1 = make_adapter("a.gguf", SITE, 8, 16, 2, 2.0, 1.0, true);
-        let a2 = make_adapter("b.gguf", SITE, 8, 16, 3, 6.0, -0.5, true);
-        let merged = HeadLora::from_adapters(&[a1.clone(), a2.clone()], "Qwen4-35B-A3B", 8, 16).unwrap();
-        assert_eq!(merged.rank, 5);
-        assert!(merged.b_t.is_f16());
-        assert_eq!(merged.a_scaled.len(), 5 * 8);
-        assert_eq!(merged.b_slice_bytes(8).unwrap().len(), 5 * 8 * 2);
+    fn gguf_with_b_type(b_f16: bool, a_vals: &[f32], b_vals: &[f32], hidden: u64, rank: u64, vocab: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        let write_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend((s.len() as u64).to_le_bytes());
+            buf.extend(s.as_bytes());
+        };
+        let meta = [("general.type", "adapter"), ("adapter.type", "lora"), ("general.architecture", ARCHITECTURE)];
+        out.extend(b"GGUF");
+        out.extend(3u32.to_le_bytes());
+        out.extend(2u64.to_le_bytes());
+        out.extend(((meta.len() + 1) as u64).to_le_bytes());
+        for (k, v) in meta {
+            write_str(&mut out, k);
+            out.extend(8u32.to_le_bytes());
+            write_str(&mut out, v);
+        }
+        write_str(&mut out, "adapter.lora.alpha");
+        out.extend(6u32.to_le_bytes());
+        out.extend((rank as f32 * 2.0).to_le_bytes());
+        let a_bytes = (a_vals.len() as u64 * 4).div_ceil(32) * 32;
+        write_str(&mut out, "output.weight.lora_a");
+        out.extend(2u32.to_le_bytes());
+        out.extend(hidden.to_le_bytes());
+        out.extend(rank.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(0u64.to_le_bytes());
+        write_str(&mut out, "output.weight.lora_b");
+        out.extend(2u32.to_le_bytes());
+        out.extend(rank.to_le_bytes());
+        out.extend(vocab.to_le_bytes());
+        out.extend(u32::from(b_f16).to_le_bytes());
+        out.extend(a_bytes.to_le_bytes());
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        let start_a = out.len();
+        for &v in a_vals {
+            out.extend(v.to_le_bytes());
+        }
+        while (out.len() - start_a) % 32 != 0 {
+            out.push(0);
+        }
+        let start_b = out.len();
+        if b_f16 {
+            for &v in b_vals {
+                out.extend(formats::f32_to_f16(v).to_le_bytes());
+            }
+        } else {
+            for &v in b_vals {
+                out.extend(v.to_le_bytes());
+            }
+        }
+        while (out.len() - start_b) % 32 != 0 {
+            out.push(0);
+        }
+        out
+    }
 
-        let a3 = make_adapter("c.gguf", SITE, 8, 16, 1, 1.0, 1.0, false);
-        let mixed = HeadLora::from_adapters(&[a1, a3], "Qwen4-35B-A3B", 8, 16).unwrap();
+    #[test]
+    fn merges_multiple_adapters_and_verifies_exact_transpose_scale_and_slices() {
+        let (h, v) = (4usize, 6usize);
+        // Adapter 1: rank=2, alpha=4.0, strength=0.75 => scale = 0.75 * 4 / 2 = 1.5, F16 B
+        let a1_vals = vec![1.0, -2.0, 0.5, 4.0, -1.5, 2.5, 0.25, -3.0];
+        let b1_vals = vec![
+            0.25, -0.5, // tok 0, r=0..2
+            1.0, 2.0,   // tok 1
+            -1.5, 0.75, // tok 2
+            3.0, -2.5,  // tok 3
+            0.5, 0.125, // tok 4
+            -0.25, 1.5, // tok 5
+        ];
+        // Adapter 2: rank=1, alpha=3.0, strength=-0.5 => scale = -1.5, F16 B
+        let a2_vals = vec![2.0, 0.5, -1.0, 1.5];
+        let b2_vals = vec![0.5, -1.0, 2.0, -0.25, 1.25, -0.75];
+        let mk = |name: &str, rank: usize, alpha: f32, strength: f32, b_f16: bool, a: Vec<f32>, b: Vec<f32>| {
+            let mut pairs = BTreeMap::new();
+            let scale = strength * alpha / rank as f32;
+            pairs.insert(SITE.to_string(), Pair { rank, a, a_dims: [h, rank], b, b_dims: [rank, v], b_quant_type: u32::from(b_f16), scale });
+            Adapter { name: name.into(), sha256: "deadbeef".into(), alpha, strength, pairs }
+        };
+        let a1 = mk("a.gguf", 2, 4.0, 0.75, true, a1_vals.clone(), b1_vals.clone());
+        let a2 = mk("b.gguf", 1, 3.0, -0.5, true, a2_vals.clone(), b2_vals.clone());
+        let merged = HeadLora::from_adapters(&[a1.clone(), a2.clone()], "Qwen4-35B-A3B", h, v).unwrap();
+        assert_eq!(merged.rank, 3);
+        assert!(merged.b_t.is_f16());
+
+        // Check exact `a_scaled` entries (row-major [rank, hidden]).
+        let expected_a: Vec<f32> = a1_vals.iter().map(|&x| x * 1.5).chain(a2_vals.iter().map(|&x| x * -1.5)).collect();
+        assert_eq!(merged.a_scaled, expected_a);
+
+        // Check exact `B_T` layout [rank, b_stride] for BOTH full vocab and half split (b_stride = 3).
+        for b_stride in [v, v / 2] {
+            let bytes = merged.b_slice_bytes(b_stride).unwrap();
+            assert_eq!(bytes.len(), 3 * b_stride * 2);
+            let mut decoded = Vec::with_capacity(3 * b_stride);
+            for chunk in bytes.chunks_exact(2) {
+                decoded.push(formats::f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])));
+            }
+            for tok in 0..b_stride {
+                assert_eq!(decoded[0 * b_stride + tok], b1_vals[tok * 2]);
+                assert_eq!(decoded[1 * b_stride + tok], b1_vals[tok * 2 + 1]);
+                assert_eq!(decoded[2 * b_stride + tok], b2_vals[tok]);
+            }
+        }
+
+        // Verify end-to-end linear algebra: (x @ A_scaled^T) @ B_T == sum_i scale_i * ((x @ A_i^T) @ B_i^T).
+        let x = [0.5f32, -1.25, 2.0, 0.75];
+        let mut t = [0.0f32; 3];
+        for r in 0..3 {
+            t[r] = (0..h).map(|k| x[k] * merged.a_scaled[r * h + k]).sum();
+        }
+        let full_bytes = merged.b_slice_bytes(v).unwrap();
+        let b_t_vals: Vec<f32> = full_bytes.chunks_exact(2).map(|c| formats::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
+        for tok in 0..v {
+            let got: f32 = (0..3).map(|r| t[r] * b_t_vals[r * v + tok]).sum();
+            let ref1: f32 = 1.5 * ((0..2).map(|r| {
+                let d: f32 = (0..h).map(|k| x[k] * a1_vals[r * h + k]).sum();
+                d * b1_vals[tok * 2 + r]
+            }).sum::<f32>());
+            let ref2: f32 = -1.5 * (0..h).map(|k| x[k] * a2_vals[k]).sum::<f32>() * b2_vals[tok];
+            assert!((got - (ref1 + ref2)).abs() < 1e-5, "tok={tok}: got={got} ref={}", ref1 + ref2);
+        }
+
+        // Mixed F16 + F32 adapters promote B_T to F32 and preserve exact F32 values.
+        let a3 = mk("c.gguf", 1, 1.0, 2.0, false, vec![0.1, 0.2, 0.3, 0.4], vec![0.11, -0.22, 0.33, -0.44, 0.55, -0.66]);
+        let mixed = HeadLora::from_adapters(&[a1, a3], "Qwen4-35B-A3B", h, v).unwrap();
         assert!(!mixed.b_t.is_f16());
-        assert_eq!(mixed.b_slice_bytes(16).unwrap().len(), 3 * 16 * 4);
+        let f32_bytes = mixed.b_slice_bytes(v).unwrap();
+        assert_eq!(f32_bytes.len(), 3 * v * 4);
+        let f32_vals: Vec<f32> = f32_bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert_eq!(&f32_vals[2 * v..3 * v], &[0.11f32, -0.22, 0.33, -0.44, 0.55, -0.66]);
     }
 
     #[test]
@@ -294,16 +406,27 @@ mod tests {
     }
 
     #[test]
-    fn parse_preserves_b_quant_type() {
-        let bytes = crate::arch::muse_glimmer::lora::testing::gguf(
-            &[("general.type", "adapter"), ("adapter.type", "lora"), ("general.architecture", ARCHITECTURE)],
-            Some(1.0),
-            &[
-                ("output.weight.lora_a", [4, 1], vec![1.0, 2.0, 3.0, 4.0]),
-                ("output.weight.lora_b", [1, 8], vec![0.5; 8]),
-            ],
-        );
-        let adapter = parse(&bytes, "t.gguf", ARCHITECTURE, 1.0).unwrap();
-        assert_eq!(adapter.pairs[SITE].b_quant_type, 0);
+    fn parse_preserves_b_quant_type_for_f32_and_f16() {
+        let a_vals = vec![1.0f32, 2.0, 3.0, 4.0];
+        let b_vals = vec![0.5f32, -1.0, 0.25, 1.5, -0.75, 2.0, 0.125, -0.5];
+
+        let bytes_f32 = gguf_with_b_type(false, &a_vals, &b_vals, 4, 1, 8);
+        let adapter_f32 = parse(&bytes_f32, "f32.gguf", ARCHITECTURE, 1.0).unwrap();
+        assert_eq!(adapter_f32.pairs[SITE].b_quant_type, 0);
+        let hl_f32 = HeadLora::from_adapters(&[adapter_f32], "Qwen4-35B-A3B", 4, 8).unwrap();
+        assert!(!hl_f32.b_t.is_f16());
+
+        let bytes_f16 = gguf_with_b_type(true, &a_vals, &b_vals, 4, 1, 8);
+        let adapter_f16 = parse(&bytes_f16, "f16.gguf", ARCHITECTURE, 1.0).unwrap();
+        assert_eq!(adapter_f16.pairs[SITE].b_quant_type, 1);
+        let hl_f16 = HeadLora::from_adapters(&[adapter_f16], "Qwen4-35B-A3B", 4, 8).unwrap();
+        assert!(hl_f16.b_t.is_f16());
+        let decoded_b: Vec<f32> = hl_f16
+            .b_slice_bytes(8)
+            .unwrap()
+            .chunks_exact(2)
+            .map(|c| formats::f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+        assert_eq!(decoded_b, b_vals);
     }
 }

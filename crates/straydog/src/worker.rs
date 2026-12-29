@@ -83,7 +83,7 @@ pub struct WorkerArgs {
     /// Qwen3.8's vision encoder and projector.
     #[arg(long)]
     pub mmproj: Option<PathBuf>,
-    /// LoRA adapters (Muse-Glimmer), each with its strength in `lora_strength` at the same place.
+    /// LoRA adapters (Muse-Glimmer and `qwen4exp`), each with its strength in `lora_strength` at the same place.
     #[arg(long)]
     pub lora: Vec<PathBuf>,
     #[arg(long, allow_hyphen_values = true)]

@@ -1719,13 +1719,6 @@ inline void output_head_forget(Device& d, size_t variant) {
 #endif
 }
 
-// `source` rows on the device (rather than `input`'s on the host) come back in `rows` when asked, with the tokens.
-// `allocated` (a draft's vocabulary on one device, draft_head): the head's rows the allocation holds, where `vocabulary` rows of it are read.
-// `extras` (a draft's vocabulary on one device as well): `extra_count` more rows, of the tokens `extra_tokens`, read after the head's first
-// `vocabulary` rows; the tokens and the top pairs that fall among them come back as those tokens. No logits with them.
-// (An index past the rows read is no row's: the choice of a step whose scores are all NaN, and a top pair that was not filled, stay as they
-// are. Equal scores among the extras fall to the one added first, where the whole head's fall to the lower token, and an extra's score is
-// summed in the lanes its few rows give it: this head's tokens are a draft's guesses, which the verification's whole head decides.)
 // Output-head (`output.weight`) LoRA kernels: `y[s, tok] += sum_{r=0}^{rank-1} (mixed[s] . A_scaled[r]) * B_T[r, tok]`.
 // `head_lora_a_kernel` reduces over `hidden` with a fixed tree independent of `steps` (0-ULP V=1 vs V=2..8 parity).
 // `head_lora_b_kernel` reads each `B_T[r, tok]` ONCE across all `STEPS` rows in registers (1x bandwidth for V=1..8, 0-ULP parity).
@@ -1846,6 +1839,13 @@ __global__ void __launch_bounds__(64) head_extra_tokens(int32_t* chosen, float* 
         if (*at >= rows && *at - rows < extra_count) *at = uint32_t(extra_tokens[*at - rows]);
     }
 }
+// `source` rows on the device (rather than `input`'s on the host) come back in `rows` when asked, with the tokens.
+// `allocated` (a draft's vocabulary on one device, draft_head): the head's rows the allocation holds, where `vocabulary` rows of it are read.
+// `extras` (a draft's vocabulary on one device as well): `extra_count` more rows, of the tokens `extra_tokens`, read after the head's first
+// `vocabulary` rows; the tokens and the top pairs that fall among them come back as those tokens. No logits with them.
+// (An index past the rows read is no row's: the choice of a step whose scores are all NaN, and a top pair that was not filled, stay as they
+// are. Equal scores among the extras fall to the one added first, where the whole head's fall to the lower token, and an extra's score is
+// summed in the lanes its few rows give it: this head's tokens are a draft's guesses, which the verification's whole head decides.)
 template<class M>
 void output_head(Device& d, void* const* pointers, const int* kinds, size_t steps, size_t vocabulary,
                  const float* input, int32_t* tokens, float* logits, float* confidence, const float* source = nullptr,

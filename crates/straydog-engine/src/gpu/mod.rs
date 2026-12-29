@@ -1522,6 +1522,7 @@ impl Backend {
     }
 
     /// Attach merged output-head (`output.weight`) LoRA factors to this device.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_head_lora(
         &mut self,
         a_f32: &[f32],

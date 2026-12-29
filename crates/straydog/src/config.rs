@@ -263,7 +263,7 @@ pub struct Settings {
     pub model_draft: Option<PathBuf>,
     /// Qwen3.8's projector, given or found: the worker checks it, and images are refused with the reason if it is not the pinned file.
     pub model_vision: Option<PathBuf>,
-    /// LoRA adapters (`--lora`, `--lora-scaled`) and their strengths: Muse-Glimmer's alone.
+    /// LoRA adapters (`--lora`, `--lora-scaled`) and their strengths (Muse-Glimmer and `qwen4exp`).
     pub lora: Vec<(PathBuf, f32)>,
     pub draft_max: u8,
     /// draft_max = 0 given (the settings file, the command line or STRAYDOG_DRAFT_MAX): no drafter of any kind, DSpark's left out too, which
@@ -1584,5 +1584,53 @@ stop_on_stdin = true
 
         let (p_toml, _, _) = load_and_resolve(&[], Some("parallel = 1\n"));
         assert_eq!(p_toml, ParallelMode::Single);
+    }
+
+    #[test]
+    fn qwen4exp_lora_accepted_unsupported_rejected_and_exposed_to_worker() {
+        let qwen_dir = bundle_directory(qwen("IQ3_S"));
+        let lora_dir = qwen_dir.join("lora_extra");
+        std::fs::create_dir_all(&lora_dir).unwrap();
+        let adapter = lora_dir.join("langfix.gguf");
+        std::fs::write(&adapter, b"GGUF").unwrap();
+
+        let matches = command()
+            .try_get_matches_from([
+                "-m", qwen_dir.to_str().unwrap(),
+                "--lora", adapter.to_str().unwrap(),
+                "--lora-scaled", adapter.to_str().unwrap(), "-0.5",
+            ])
+            .unwrap();
+        let (options, _) = load(&matches, None).unwrap();
+        let settings = resolve(options).unwrap();
+        assert_eq!(settings.lora.len(), 2);
+        assert_eq!(settings.lora[0].1, 1.0);
+        assert_eq!(settings.lora[1].1, -0.5);
+
+        let wargs = crate::runtime::worker_args(&settings);
+        assert_eq!(wargs.iter().filter(|a| *a == "--lora").count(), 2);
+        assert_eq!(wargs.iter().filter(|a| *a == "--lora-strength").count(), 2);
+
+        // Verify `runtime::exposure` exposes the adapter file and its parent directory for isolation.
+        let verity = settings.data_dir.join("verity");
+        std::fs::create_dir_all(&verity).unwrap();
+        let pins = straydog_engine::bundle::bundle(settings.bundle).unwrap();
+        for asset in &pins.shards {
+            std::fs::write(verity.join(format!("{}.verity", asset.name)), b"v").unwrap();
+        }
+        let exp = crate::runtime::exposure(&settings).unwrap();
+        let adapter_canon = std::fs::canonicalize(&adapter).unwrap();
+        let lora_dir_canon = std::fs::canonicalize(&lora_dir).unwrap();
+        assert!(exp.files.contains(&adapter_canon), "exposure.files must include LoRA adapter: {:?}", exp.files);
+        assert!(exp.directories.contains(&lora_dir_canon), "exposure.directories must include LoRA parent dir: {:?}", exp.directories);
+
+        // Unsupported model (DeepSeek-V4.1) must reject `--lora`.
+        let ds_dir = bundle_directory(id(bundle::DEEPSEEK, "UD-IQ2_XXS"));
+        let ds_matches = command()
+            .try_get_matches_from(["-m", ds_dir.to_str().unwrap(), "--lora", adapter.to_str().unwrap()])
+            .unwrap();
+        let (ds_options, _) = load(&ds_matches, None).unwrap();
+        let err = resolve(ds_options).unwrap_err();
+        assert!(err.contains("Muse-Glimmer") || err.contains("Qwen") || err.contains("LoRA"), "unexpected err: {err}");
     }
 }

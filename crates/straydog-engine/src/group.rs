@@ -2678,4 +2678,63 @@ mod wide_batch_link_tests {
         let p1 = Group::gather_kept_bank(&bank, total_experts, &ids[f1 as usize..(f1 + c1) as usize], "r1").unwrap();
         assert_eq!(p0.rows + p1.rows, 321 * 2);
     }
+
+    #[cfg(any(feature = "hip", feature = "cuda"))]
+    #[test]
+    fn group_attach_head_lora_and_pin_lack_account_for_lora_vram() {
+        let Ok(mut group) = Group::new(&[0], &[512 << 20], SplitMode::Experts, crate::shape::QWEN4) else {
+            eprintln!("SKIPPED: group_attach_head_lora requires a CUDA/HIP GPU");
+            return;
+        };
+        let hidden = crate::shape::QWEN4.hidden;
+        let vocab = 1024usize;
+        let mut pairs = std::collections::BTreeMap::new();
+        pairs.insert(
+            crate::head_lora::SITE.to_string(),
+            crate::arch::muse_glimmer::lora::Pair {
+                rank: 2,
+                a: vec![0.125; 2 * hidden],
+                a_dims: [hidden, 2],
+                b: vec![0.25; vocab * 2],
+                b_dims: [2, vocab],
+                b_quant_type: 1,
+                scale: 1.0,
+            },
+        );
+        let adapter = crate::arch::muse_glimmer::lora::Adapter {
+            name: "test.gguf".into(),
+            sha256: "00".into(),
+            alpha: 2.0,
+            strength: 1.0,
+            pairs,
+        };
+        let hl = crate::head_lora::HeadLora::from_adapters(&[adapter], "Qwen4-35B-A3B", hidden, vocab).unwrap();
+
+        // Vocab mismatch must fail closed.
+        assert!(group.attach_head_lora(&hl, vocab as u64 + 1).is_err());
+        // Valid attach succeeds and consumes device VRAM.
+        let used_before = group.info().unwrap()["allocated_bytes"].as_u64().unwrap();
+        group.attach_head_lora(&hl, vocab as u64).unwrap();
+        let used_after = group.info().unwrap()["allocated_bytes"].as_u64().unwrap();
+        assert!(used_after > used_before, "attach_head_lora must allocate device memory");
+
+        // Verify `pin_lack_model_for` counts `@head_lora:b` and `@head_lora:at` against the remaining budget.
+        let big = 1u64 << 30; // 1 GiB > 512 MiB budget
+        let lack_b = group.pin_lack_model_for(&[("@head_lora:b".to_string(), big)], None, None).unwrap();
+        assert!(lack_b > 0, "@head_lora:b must be counted in pin_lack_model_for");
+        let lack_at = group.pin_lack_model_for(&[("@head_lora:at".to_string(), big)], None, None).unwrap();
+        assert!(lack_at > 0, "@head_lora:at must be counted in pin_lack_model_for");
+
+        // On 2-GPU systems, also verify `Group::attach_head_lora` and split accounting on GPU 0.
+        if straydog_gpu::device_count().unwrap_or(0) >= 2 {
+            let Ok(mut g2) = Group::new(&[0, 1], &[512 << 20, 512 << 20], SplitMode::Experts, crate::shape::QWEN4) else {
+                eprintln!("SKIPPED: 2-GPU Group::new failed");
+                return;
+            };
+            g2.attach_head_lora(&hl, vocab as u64).unwrap();
+            let lack2_b = g2.pin_lack_model_for(&[("@head_lora:b".to_string(), big)], None, None).unwrap();
+            let lack2_at = g2.pin_lack_model_for(&[("@head_lora:at".to_string(), big)], None, None).unwrap();
+            assert!(lack2_b > 0 && lack2_at > 0);
+        }
+    }
 }

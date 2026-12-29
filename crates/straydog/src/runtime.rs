@@ -527,7 +527,10 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
                 add_exposed(&mut files, &mut directories, path);
             }
         }
-        if arch.as_deref() == Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE) {
+        if matches!(
+            arch.as_deref(),
+            Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE | straydog_engine::head_lora::ARCHITECTURE)
+        ) {
             // (the LoRA adapters, read whole by the worker)
             for (adapter, _) in &settings.lora {
                 add_exposed(&mut files, &mut directories, adapter.clone());
@@ -724,7 +727,7 @@ pub fn ready_summary(ready: &Value) -> String {
     } else {
         "no speculation".into()
     };
-    // (Muse-Glimmer's LoRA adapters, each with its strength)
+    // (LoRA adapters attached to the model, each with its strength)
     let lora: String = placement["lora"]
         .as_array()
         .map(|adapters| {
