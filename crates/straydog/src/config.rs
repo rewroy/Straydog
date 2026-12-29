@@ -637,10 +637,13 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     let is_dflash2 = muse || model_draft.as_deref().is_some_and(|dir| {
         straydog_engine::dflash2::for_model(id.model).is_some_and(|drafter| dir.join(drafter.file_name).is_file())
     });
+    let qwen4_dflash2 = is_dflash2 && id.model == straydog_engine::bundle::QWEN4;
     let max_drafts = if muse {
         (straydog_engine::arch::muse_glimmer::engine::MAX_VERIFY_ROWS - 1) as u8
     } else if nemochonk {
         (straydog_engine::arch::nemochonk::engine::DECODE_ROWS - 1) as u8
+    } else if qwen4_dflash2 {
+        straydog_engine::dflash2::QWEN4_MAX_DRAFTS as u8
     } else if is_dflash2 {
         straydog_engine::dflash2::MAX_DRAFTS as u8
     } else {
@@ -650,6 +653,8 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         straydog_engine::arch::muse_glimmer::dflash::DEFAULT_MUSE_DRAFTS as u8
     } else if nemochonk {
         nemochonk_default_draft_max(std::env::var("STRAYDOG_NEMO_MTP_DRAFTS").ok().as_deref(), max_drafts)
+    } else if qwen4_dflash2 {
+        straydog_engine::dflash2::MAX_DRAFTS as u8
     } else if model_draft.is_some() {
         max_drafts
     } else {

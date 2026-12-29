@@ -3013,7 +3013,7 @@ impl Model {
 
                         if !copied && self.dflash2_active() {
                             if limit > 0 && self.dflash2_policy.should_draft_readonly() {
-                                let block_size = (limit + 1).min(crate::dflash2::BLOCK_SIZE);
+                                let block_size = (limit + 1).min(self.dflash2_block_limit());
                                 let mut block_ids = Vec::with_capacity(block_size);
                                 block_ids.push(token);
                                 block_ids.resize(block_size, crate::dflash2::MASK_TOKEN_ID);

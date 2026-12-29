@@ -2899,10 +2899,15 @@ impl Model {
         let (most, start) = if model.partial { (most.min(PARTIAL_ROWS - 1), most.min(if two_drafts { 2 } else { 1 })) } else { (most, most) };
         model.speculative = most;
         model.drafts = start;
+        model.dflash2_policy = crate::dflash2::Policy::with_max_drafts(most.max(crate::dflash2::MAX_DRAFTS));
         model.width = (model.partial && most > 0).then(|| width::Chooser::new(most, start));
         // (a partially resident model's rows cost it far more: as many as it drafts. Its copies, kept nearly whole, take one draft or the most
         // by what their own passes cost a token: [`width::CopyWidth`])
-        model.copy_drafts = if model.partial || most == 0 { start } else { VERIFY_ROWS - 1 };
+        model.copy_drafts = if model.partial || most == 0 {
+            start
+        } else {
+            most.max(VERIFY_ROWS - 1).min(model.pass_rows() - 1)
+        };
         model.copy_width = (model.partial && most > 1).then(|| width::CopyWidth::new(most));
         // (STRAYDOG_PIPELINE_DRAFTS with the pipeline or `freeze`: the drafts of every pass held, not chosen by the passes' times)
         if model.pipeline.frozen_slots() {
@@ -2930,7 +2935,23 @@ impl Model {
 
     /// The most rows a pass of this placement takes.
     pub fn pass_rows(&self) -> usize {
-        if self.partial { PARTIAL_ROWS } else { VERIFY_ROWS }
+        if self.partial {
+            PARTIAL_ROWS
+        } else if self.weights.shape.model == crate::bundle::QWEN4 {
+            crate::dflash2::QWEN4_MAX_BLOCK_SIZE
+        } else {
+            VERIFY_ROWS
+        }
+    }
+
+    /// Maximum single-slot DFlash2 block size (`1 + drafts`).
+    #[inline]
+    pub(super) fn dflash2_block_limit(&self) -> usize {
+        if !self.partial && self.weights.shape.model == crate::bundle::QWEN4 {
+            crate::dflash2::QWEN4_MAX_BLOCK_SIZE
+        } else {
+            crate::dflash2::BLOCK_SIZE
+        }
     }
 
     /// The drafts a pass offers now: a partially resident model's width in force ([`width::Chooser`]).
