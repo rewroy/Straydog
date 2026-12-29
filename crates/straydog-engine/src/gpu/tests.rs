@@ -732,4 +732,194 @@ mod wave4_gpu_tests {
             assert!((a - b).abs() < 1e-6, "probability mismatch: compact={a} vs masked={b}");
         }
     }
+
+    fn random_blocks(seed: &mut u64, kind: u32, values: usize) -> Vec<u8> {
+        let mut next = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        };
+        let (per, bytes) = match kind {
+            8 => (32, 34),
+            17 => (256, 74),
+            18 => (256, 98),
+            22 => (256, 82),
+            _ => panic!("unsupported test block kind {kind}"),
+        };
+        let mut out: Vec<u8> = (0..(values / per) * bytes).map(|_| next() as u8).collect();
+        for blk in out.chunks_exact_mut(bytes) {
+            blk[..2].copy_from_slice(&0x2c00u16.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn track_c_q8_0_deferred_mark_uploaded_soa_repack_and_draft_vocabulary() {
+        crate::gpu::load_iq_tables().unwrap();
+        let Ok(mut gpu) = Backend::new(0, 512 << 20) else { return };
+        gpu.set_shape(crate::shape::QWEN4).unwrap();
+        gpu.wide_q8_decode().unwrap();
+
+        let (rows, cols) = (2048usize, crate::shape::QWEN4.hidden);
+        let mut seed = 0x7a1c_9e37_79b9_7f4au64;
+        let head_bytes = random_blocks(&mut seed, 8, rows * cols);
+        let head_op = Operand::bytes("track_c.head", &head_bytes, 8, rows as u64, cols as u64);
+        let unmarked_op = Operand::bytes("track_c.unmarked", &head_bytes, 8, rows as u64, cols as u64);
+
+        // Deferred upload path (Model::open): allocate via pin(), fill via write(), then mark_uploaded() for head only.
+        gpu.defer_uploads();
+        gpu.pin(&[head_op.clone(), unmarked_op.clone()]).unwrap();
+        let pending = gpu.take_pending();
+        assert_eq!(pending.len(), 2);
+        gpu.write(&pending[0], &head_bytes).unwrap();
+        gpu.write(&pending[1], &head_bytes).unwrap();
+        gpu.mark_uploaded(pending[0].pointer).unwrap();
+
+        // Unmarked allocation must fail closed (never repacked).
+        assert_eq!(gpu.repack_q8_soa_key("track_c.unmarked").unwrap(), Some(false));
+        let repacked = gpu.repack_q8_soa_key("track_c.head").unwrap();
+        #[cfg(feature = "cuda")]
+        assert_eq!(repacked, Some(false), "CUDA must treat repack_q8_soa as no-op");
+        #[cfg(feature = "hip")]
+        {
+            eprintln!("track_c repack_q8_soa_key={repacked:?}");
+            assert!(matches!(repacked, Some(true | false)), "HIP repack_q8_soa returned unexpected state");
+        }
+
+        // Compare repacked head projection against unmarked native Q8_0 head (must match within F32/Q8 rounding).
+        let x: Vec<f32> = (0..cols).map(|c| (((c * 19 + 5) % 23) as f32 - 11.0) * 0.1).collect();
+        let got_repacked = gpu.project_many(&[(head_op.clone(), &x[..])]).unwrap().remove(0);
+        let got_native = gpu.project_many(&[(unmarked_op, &x[..])]).unwrap().remove(0);
+        assert_eq!(got_repacked.len(), rows);
+        for (r, (&a, &b)) in got_repacked.iter().zip(&got_native).enumerate() {
+            assert!(a.is_finite() && b.is_finite(), "non-finite logit at row {r}");
+            assert!((a - b).abs() <= 1e-4 * b.abs().max(1.0), "row {r} mismatch: repacked={a} vs native={b}");
+        }
+
+        // Exercise draft_vocabulary (draft_gather_rows_q8_soa when repacked on RDNA4) on head_op.
+        let extras = [1024u32, 1200, 1535, 2047];
+        gpu.draft_vocabulary(&head_op, 1024, &extras, true).unwrap();
+        let (v_rows, v_extras, _read_rows) = gpu.draft_vocabulary_info(rows as u64, 32).unwrap();
+        assert_eq!((v_rows, v_extras), (1024, extras.len() as u64));
+    }
+
+    #[test]
+    fn track_e_qwen4_iq2_xs_soa_and_iq_down_q8_decode_verify_prefill() {
+        crate::gpu::load_iq_tables().unwrap();
+        let shape = crate::shape::QWEN4;
+        let (h, w, s, r) = (shape.hidden, shape.expert_width, shape.hc_width(), shape.hc_rank);
+        let experts = 16usize;
+
+        for down_kind in [22u32, 18u32] {
+            let Ok(mut gpu) = Backend::new(0, 1024 << 20) else { return };
+            gpu.set_shape(shape).unwrap();
+            gpu.wide_q8_decode().unwrap();
+            gpu.configure_gemm(2, true).unwrap();
+            gpu.prefill_capacity = 16;
+            gpu.state("@moe:workspace", 16 * super::MOE_ROW + 65536, 1, false).unwrap();
+            gpu.state("@delta:blk.0.", shape.delta_value_heads as u64 * 128, 128, false).unwrap();
+            gpu.state("@conv:blk.0.", 4, shape.delta_channels() as u64, false).unwrap();
+
+            let mut seed = 0x517c_c1b7_2722_0a95u64 ^ u64::from(down_kind);
+            let bank_gate = random_blocks(&mut seed, 17, experts * w * h);
+            let bank_up = random_blocks(&mut seed, 17, experts * w * h);
+            let bank_down = random_blocks(&mut seed, down_kind, experts * h * w);
+            let sh_gate = random_blocks(&mut seed, 8, w * h);
+            let sh_up = random_blocks(&mut seed, 8, w * h);
+            let sh_down = random_blocks(&mut seed, 8, h * w);
+
+            let router_f32: Vec<f32> = (0..experts * h).map(|i| (((i * 31 + 7) % 19) as f32 - 9.0) * 0.03125).collect();
+            let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "te.router").unwrap();
+            let mix_f32 = vec![0.25f32; h];
+            let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "te.mix").unwrap();
+
+            let moe_ops = [
+                Operand::bytes("te.gate", &bank_gate, 17, (experts * w) as u64, h as u64),
+                Operand::bytes("te.up", &bank_up, 17, (experts * w) as u64, h as u64),
+                Operand::bytes("te.down", &bank_down, down_kind, (experts * h) as u64, w as u64),
+                Operand::bytes("te.sh_gate", &sh_gate, 8, w as u64, h as u64),
+                Operand::bytes("te.sh_up", &sh_up, 8, w as u64, h as u64),
+                Operand::bytes("te.sh_down", &sh_down, 8, h as u64, w as u64),
+                Operand::bytes("te.router", &router_bf16, 30, experts as u64, h as u64),
+                Operand::bytes("te.mix", &mix_bf16, 30, 1, h as u64),
+            ];
+            gpu.register_resident_moe("blk.0.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+            // Pack IQ2_XS (17) gate/up banks into SoA layout before running decode/verify/prefill.
+            gpu.experts_finalize().unwrap();
+
+            // Minimal Qwen4 DeltaNet layer 0 (attention projections zeroed so recurrent state stays 0 and MoE dominates).
+            let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+            let hc_down_z = vec![0u8; r * (s / 32) * 34];
+            let hc_up_z = vec![0u8; s * (r / 32) * 34];
+            let mut hc_bias_f32 = vec![0.0f32; 4 * s];
+            for stream in 0..4 {
+                for c in 0..h {
+                    // pre-mix (row 0) and post-mix (row 1) active so MoE input/output are non-trivial.
+                    hc_bias_f32[stream * h + c] = 0.25;
+                }
+            }
+            let hc_bias = bytemuck_bytes(&hc_bias_f32).to_vec();
+            let q8_zero = |rows: usize, cols: usize| vec![0u8; rows * (cols / 32) * 34];
+            let gd_qkv = q8_zero(shape.delta_channels(), h);
+            let gd_gate = q8_zero(shape.delta_value_heads * 128, h);
+            let gd_beta = vec![0u8; shape.delta_value_heads * h * 2];
+            let gd_alpha = vec![0u8; shape.delta_value_heads * h * 2];
+            let gd_out = q8_zero(h, shape.delta_value_heads * 128);
+            let gd_conv = vec![0u8; shape.delta_channels() * 4 * 4];
+            let gd_a = vec![0u8; shape.delta_value_heads * 4];
+            let gd_dt = vec![0u8; shape.delta_value_heads * 4];
+            let gd_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+
+            let hc_ops = [
+                Operand::bytes("te.hc_norm", &ones_s, 0, 1, s as u64),
+                Operand::bytes("te.hc_down", &hc_down_z, 8, r as u64, s as u64),
+                Operand::bytes("te.hc_up", &hc_up_z, 8, s as u64, r as u64),
+                Operand::bytes("te.hc_bias", &hc_bias, 0, 4, s as u64),
+            ];
+            let layer_ops = [
+                hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+                Operand::bytes("te.qkv", &gd_qkv, 8, shape.delta_channels() as u64, h as u64),
+                Operand::bytes("te.z", &gd_gate, 8, (shape.delta_value_heads * 128) as u64, h as u64),
+                Operand::bytes("te.beta", &gd_beta, 30, shape.delta_value_heads as u64, h as u64),
+                Operand::bytes("te.alpha", &gd_alpha, 30, shape.delta_value_heads as u64, h as u64),
+                Operand::bytes("te.out", &gd_out, 8, h as u64, (shape.delta_value_heads * 128) as u64),
+                Operand::bytes("te.conv", &gd_conv, 0, shape.delta_channels() as u64, 4),
+                Operand::bytes("te.a", &gd_a, 0, 1, shape.delta_value_heads as u64),
+                Operand::bytes("te.dt", &gd_dt, 0, 1, shape.delta_value_heads as u64),
+                Operand::bytes("te.gnorm", &gd_norm, 0, 1, 128),
+                hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            ];
+            gpu.register_decoder_layer(0, &layer_ops, 256).unwrap();
+
+            let rows4: Vec<f32> = (0..4 * s)
+                .map(|i| (((i * 29 + 11) % 31) as f32 - 15.0) * 0.08)
+                .collect();
+            let mut alone = Vec::with_capacity(4 * s);
+            for t in 0..4 {
+                let out = gpu.decode_span(0, 1, &rows4[t * s..(t + 1) * s], 0).unwrap();
+                alone.extend_from_slice(&out);
+            }
+            let verified = gpu.verify_span(0, 1, &rows4, 0).unwrap();
+            let prefilled = gpu.prefill_layers(0, 1, Some(&rows4), 0, 4, 4).unwrap();
+
+            // Verify non-trivial MoE delta happened (output differs from input) and V=1 vs V=4 is bit-exact.
+            let changed = alone.iter().zip(&rows4).any(|(a, b)| (a - b).abs() > 1e-4);
+            assert!(changed, "down_kind={down_kind}: MoE output must be non-trivial");
+            assert_eq!(
+                verified.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                alone.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "down_kind={down_kind}: verify_span (V=4) must match single-token decode_span (V=1) bit-for-bit"
+            );
+            // Prefill (IQ2_XS SoA GEMM + IQ down GEMM) must agree closely with decode.
+            let (mut diff_sq, mut ref_sq) = (0.0f64, 0.0f64);
+            for (&a, &p) in alone.iter().zip(&prefilled) {
+                assert!(p.is_finite(), "down_kind={down_kind}: prefill produced non-finite value");
+                diff_sq += f64::from(a - p).powi(2);
+                ref_sq += f64::from(a).powi(2);
+            }
+            let rel_err = (diff_sq / ref_sq.max(1e-12)).sqrt();
+            assert!(rel_err < 2e-2, "down_kind={down_kind}: prefill vs decode rel_err={rel_err:.4e} too large");
+        }
+    }
 }
