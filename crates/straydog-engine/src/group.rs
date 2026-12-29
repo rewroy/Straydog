@@ -1945,6 +1945,9 @@ impl Group {
 
     /// Run DFlash2 draft + shared target `lm_head` back-to-back with a single GPU-to-host sync,
     /// returning `(h_proj [(block_size - 1) * 256], top_k [block_size - 1][top])`.
+    /// In TP=2 mode, pre-validates draft shape and initialization state on both ranks, launches
+    /// both GPUs concurrently via `on_both` to eliminate launch skew at the first SumLink barrier,
+    /// and settles SumLink if either launch or head projection fails.
     pub fn dflash2_draft_and_head(
         &mut self,
         start_pos: u64,
@@ -1955,17 +1958,42 @@ impl Group {
     ) -> Result<(Vec<f32>, Vec<Vec<(f32, u32)>>)> {
         let last = self.backends.len() - 1;
         let split = self.pin_head(head)?;
-        if self.dflash2_parts() {
-            self.backends[0].dflash2_draft_async(start_pos, block_size, noise_embeddings)?;
+        let tp2 = self.dflash2_parts();
+        if tp2 {
+            self.backends[0].dflash2_validate_draft(block_size, noise_embeddings)?;
+            self.backends[last].dflash2_validate_draft(block_size, noise_embeddings)?;
+            let launched = self.on_both(
+                |backend| backend.dflash2_draft_async(start_pos, block_size, noise_embeddings),
+                |backend| backend.dflash2_draft_async(start_pos, block_size, noise_embeddings),
+            );
+            if let Err(err) = launched {
+                if let Err(settle_err) = crate::gpu::parts_settle(&self.backends[0], &self.backends[1]) {
+                    eprintln!("straydog: DFlash2 TP=2 parts_settle after draft launch error failed: {settle_err}");
+                }
+                return Err(err);
+            }
+        } else {
+            self.backends[last].dflash2_draft_async(start_pos, block_size, noise_embeddings)?;
         }
-        self.backends[last].dflash2_draft_async(start_pos, block_size, noise_embeddings)?;
-        let (top_k, h_proj) = self.backends[last].dflash2_head_with_proj(head, block_size - 1, top, split)?;
+        let head_res = self.backends[last].dflash2_head_with_proj(head, block_size - 1, top, split);
+        let (top_k, h_proj) = match head_res {
+            Ok(out) => out,
+            Err(err) => {
+                if tp2 {
+                    if let Err(settle_err) = crate::gpu::parts_settle(&self.backends[0], &self.backends[1]) {
+                        eprintln!("straydog: DFlash2 TP=2 parts_settle after head error failed: {settle_err}");
+                    }
+                }
+                return Err(err);
+            }
+        };
         Ok((h_proj, top_k))
     }
 
     /// Run one multi-slot E2 batched DFlash2 draft + shared target `lm_head` pass with a single
     /// GPU-to-host sync, returning packed `(h_proj [total_gamma * 256], top_k [total_gamma][top])`.
-    /// In TP=2 mode, pre-validates both devices before launching either to avoid SumLink timeouts.
+    /// In TP=2 mode, pre-validates slots and noise length on both devices before launching both
+    /// concurrently via `on_both`, and settles SumLink if launch or head projection fails.
     pub fn dflash2_draft_and_head_batch(
         &mut self,
         slots: &[crate::gpu::DFlash2BatchSlot],
@@ -1980,15 +2008,36 @@ impl Group {
         let total_gamma = total_rows.saturating_sub(slots.len());
         let last = self.backends.len() - 1;
         let split = self.pin_head(head)?;
-        if self.dflash2_parts() {
-            self.backends[0].dflash2_validate_batch(slots)?;
-            self.backends[last].dflash2_validate_batch(slots)?;
-            self.backends[0].dflash2_draft_batch_async(slots, noise_embeddings)?;
+        let tp2 = self.dflash2_parts();
+        if tp2 {
+            self.backends[0].dflash2_validate_batch_with_noise(slots, noise_embeddings)?;
+            self.backends[last].dflash2_validate_batch_with_noise(slots, noise_embeddings)?;
+            let launched = self.on_both(
+                |backend| backend.dflash2_draft_batch_async(slots, noise_embeddings),
+                |backend| backend.dflash2_draft_batch_async(slots, noise_embeddings),
+            );
+            if let Err(err) = launched {
+                if let Err(settle_err) = crate::gpu::parts_settle(&self.backends[0], &self.backends[1]) {
+                    eprintln!("straydog: DFlash2 TP=2 batch parts_settle after draft launch error failed: {settle_err}");
+                }
+                return Err(err);
+            }
         } else {
-            self.backends[last].dflash2_validate_batch(slots)?;
+            self.backends[last].dflash2_validate_batch_with_noise(slots, noise_embeddings)?;
+            self.backends[last].dflash2_draft_batch_async(slots, noise_embeddings)?;
         }
-        self.backends[last].dflash2_draft_batch_async(slots, noise_embeddings)?;
-        let (top_k, h_proj) = self.backends[last].dflash2_head_with_proj(head, total_gamma, top, split)?;
+        let head_res = self.backends[last].dflash2_head_with_proj(head, total_gamma, top, split);
+        let (top_k, h_proj) = match head_res {
+            Ok(out) => out,
+            Err(err) => {
+                if tp2 {
+                    if let Err(settle_err) = crate::gpu::parts_settle(&self.backends[0], &self.backends[1]) {
+                        eprintln!("straydog: DFlash2 TP=2 batch parts_settle after head error failed: {settle_err}");
+                    }
+                }
+                return Err(err);
+            }
+        };
         Ok((h_proj, top_k))
     }
 

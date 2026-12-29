@@ -2085,10 +2085,21 @@ GPU library addresses; its state takes 23,936 bytes a token.
   attention input (that layer's HyperConnection mix of the normed streams), as it was trained. Greedy chains are cut at 0.35 (its
   passes are about 8.5 ms on two R9700), drawn drafts at 0.3.
 - **One RDNA4 GPU.** Prompts in batches of 2,048 rows, long ones of 4,096; every prompt scans DeltaNet in chunks and fuses its
-  HyperConnections; a prompt's MTP rows stay on the device; the decode's experts run through the INT8 K-quant pairs and the MTP
+  HyperConnections; a prompt's MTP rows stay on the device; the decode's experts run through the INT8 K-quant pairs, fused
+  `moe_qwen4_router_shared` (96 blocks = 32 router + 64 shared gate/up+SiLU blocks covering full width `F=512`), and MTP/DFlash2
   drafts read the draft vocabulary.
 - **Two GPUs.** As Qwen3.8's layers in parts, with every expert on both devices for a prompt where the VRAM holds them ("Experts
-  on both GPUs" above).
+  on both GPUs" above). In TP=2 DFlash2 mode, `dflash2_draft_and_head` (shape/initialization pre-check) and
+  `dflash2_draft_and_head_batch` (slot/noise pre-check) pre-validate both ranks and launch both GPUs concurrently via `on_both`
+  (settling SumLink on launch or head failure), and `dflash2_sum_conv_add_kernel` / `dflash2_sum_conv_add_batch_kernel` reload
+  `branch_out` post-barrier for zero scratch spill (`private_segment_fixed_size = 0`).
+- **RDNA4 HyperConnection finish & MoE down.** On RDNA4, Qwen4's `hc_decode_finish_q8` quantizes each 32-element group of the
+  low-rank `SiLU(mean)` activation in-warp to INT8 and computes the `up` projection with `v_dot4_i32_iu8` (zero `int8 -> fp16`
+  conversions, halved inner dot instructions, 288 B/token LDS, 0-ULP batch invariance across `V=1..8`, verified against F32 HC
+  weights in unit tests; empirically observed 11/12 vs 8/12 with the prior FP16 finish in greedy matches against `STRAYDOG_HC_Q8=0`
+  on 12 prompts), and matches CUDA's `hc_decode_finish_q8_cuda` by restricting `inverse`, `norm`, `x`, and `hc_sigmoid(total)`
+  loads/evaluations to `sub == 0` lanes (87.5% reduction). `resident_expert_down_kq8` skips `xs` accumulation when not required by
+  Q6_K/Q8_0.
 - **CUDA.** The Q8_0 HyperConnection decode multiplies with dp4a.
 - **CPU.** A partially resident placement's experts (K-quants) on AVX2 and AVX-512; setup finds a 4 GiB GPU holds it on Linux.
 

@@ -311,6 +311,16 @@ impl Backend {
         Ok((h_proj, hidden))
     }
 
+    /// Validate single-request DFlash2 draft shape and initialization state without launching GPU
+    /// work (matching `sd_dflash2_draft`'s host preconditions before TP=2 `on_both` dispatch).
+    pub fn dflash2_validate_draft(&self, block_size: usize, noise_embeddings: &[f32]) -> Result<()> {
+        let (hidden_width, _) = self.dflash2_dims()?;
+        if !(2..=VERIFY_MAX).contains(&block_size) || noise_embeddings.len() != block_size * hidden_width {
+            return Err("invalid Straydog DFlash2 draft inputs".into());
+        }
+        Ok(())
+    }
+
     /// Queue one DFlash2 block-diffusion draft pass without synchronizing or downloading `h_proj`.
     /// Call [`Backend::dflash2_head_with_proj`] immediately after to retrieve both `top_k` and `h_proj`
     /// in a single GPU-to-host synchronization.
@@ -376,6 +386,20 @@ impl Backend {
     /// capacity without launching any kernels (called on both devices before TP=2 launch).
     pub fn dflash2_validate_batch(&self, slots: &[DFlash2BatchSlot]) -> Result<()> {
         self.validate_dflash2_batch_inputs(slots, None)?;
+        // SAFETY: live device handle and valid slice of `sd_dflash2_batch_slot`.
+        check(unsafe {
+            ffi::sd_dflash2_validate_batch(self.handle, slots.as_ptr(), slots.len() as u64)
+        })?;
+        Ok(())
+    }
+
+    /// Pre-validate both batch slot descriptors and `noise_embeddings` length before TP=2 launch.
+    pub fn dflash2_validate_batch_with_noise(
+        &self,
+        slots: &[DFlash2BatchSlot],
+        noise_embeddings: &[f32],
+    ) -> Result<()> {
+        self.validate_dflash2_batch_inputs(slots, Some(noise_embeddings))?;
         // SAFETY: live device handle and valid slice of `sd_dflash2_batch_slot`.
         check(unsafe {
             ffi::sd_dflash2_validate_batch(self.handle, slots.as_ptr(), slots.len() as u64)
