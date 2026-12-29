@@ -18,6 +18,10 @@ constexpr uint32_t paged_kv_page_mask = 255u;
 constexpr uint32_t paged_kv_index_per_page = 64u;
 constexpr uint32_t paged_kv_index_shift = 6u;
 constexpr uint32_t paged_kv_index_mask = 63u;
+// Pad each physical Indexer page by +64 floats (+256 B = 1 memory channel stride, 33,024 B/page)
+// so consecutive physical pages spread evenly across all 16 GDDR6 channels/L2 slices instead of
+// colliding on channel 0 at 32 KiB (0x8000) multiples during parallel block-score scans.
+constexpr uint32_t paged_kv_index_page_floats = 128u * paged_kv_index_per_page + 64u;
 constexpr uint32_t paged_kv_history_rows = 16u;
 
 __device__ __forceinline__ const kv_t* paged_kv_row_const(
@@ -54,7 +58,7 @@ __device__ __forceinline__ const float* paged_idx_col0_const(
         phys = 0;
     }
     col_stride = size_t(paged_kv_index_per_page);
-    return blocks + (size_t(p.layer_idx) * size_t(p.total_pages) + size_t(phys)) * size_t(128u * paged_kv_index_per_page)
+    return blocks + (size_t(p.layer_idx) * size_t(p.total_pages) + size_t(phys)) * size_t(paged_kv_index_page_floats)
                   + (blk & size_t(paged_kv_index_mask));
 }
 
@@ -107,9 +111,9 @@ __global__ void __launch_bounds__(256) paged_kv_cow_copy_kernel(
     }
     const uint32_t prefix_blocks = prefix_tokens / 4u;
     const size_t idx_total = size_t(128u) * size_t(prefix_blocks);
-    const size_t layer_idx_base = layer * size_t(total_pages) * size_t(128u * paged_kv_index_per_page);
-    const float* src_idx = index_pool + layer_idx_base + size_t(src_phys) * size_t(128u * paged_kv_index_per_page);
-    float* dst_idx = index_pool + layer_idx_base + size_t(dst_phys) * size_t(128u * paged_kv_index_per_page);
+    const size_t layer_idx_base = layer * size_t(total_pages) * size_t(paged_kv_index_page_floats);
+    const float* src_idx = index_pool + layer_idx_base + size_t(src_phys) * size_t(paged_kv_index_page_floats);
+    float* dst_idx = index_pool + layer_idx_base + size_t(dst_phys) * size_t(paged_kv_index_page_floats);
     for (size_t i = t; i < idx_total; i += stride) {
         const size_t col = i / size_t(prefix_blocks);
         const size_t boff = i % size_t(prefix_blocks);
@@ -148,7 +152,7 @@ inline void paged_kv_create_inner(Device& d, uint32_t qsa_layers, uint32_t total
 
     const size_t kv_bytes = size_t(qsa_layers) * size_t(total_pages) * size_t(kv_planes)
                           * size_t(paged_kv_page_tokens) * size_t(d.kv_row);
-    const size_t idx_bytes = size_t(qsa_layers) * size_t(total_pages) * size_t(128u * paged_kv_index_per_page) * sizeof(float);
+    const size_t idx_bytes = size_t(qsa_layers) * size_t(total_pages) * size_t(paged_kv_index_page_floats) * sizeof(float);
     const size_t pt_bytes = size_t(max_slots) * size_t(max_pages_per_slot) * sizeof(int32_t);
     const size_t hist_bytes = size_t(max_slots) * size_t(qsa_layers) * size_t(paged_kv_history_rows * 128u) * sizeof(float);
     const size_t oob_bytes = sizeof(uint32_t);

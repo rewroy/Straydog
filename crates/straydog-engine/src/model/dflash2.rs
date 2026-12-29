@@ -280,7 +280,7 @@ impl Model {
             }
             // Lossless pre-draw sequential stopping: compute pre-draw confidence strictly BEFORE
             // drawing token `pos` so keeping drafts `0..pos` never depends on the drawn token.
-            let pre_prob = if !sampling.needs_logits() {
+            let pre_prob = if !drawn {
                 dflash2::top1_prob(&scored)
             } else {
                 sampling::top_prob(&scored, sampling)

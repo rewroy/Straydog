@@ -278,7 +278,7 @@ __global__ void __launch_bounds__(256) qsa_block_scores_tiled(const float* queri
                     if (paged.oob_flag) *paged.oob_flag = 1u;
                     phys = 0;
                 }
-                half_base[h] = blocks + (layer_base + size_t(phys)) * size_t(128u * paged_kv_index_per_page);
+                half_base[h] = blocks + (layer_base + size_t(phys)) * size_t(paged_kv_index_page_floats);
             } else {
                 half_base[h] = nullptr;
             }
@@ -564,30 +564,70 @@ __global__ void __launch_bounds__(256) qsa_block_scores_hist_v(const float* quer
             for (unsigned i = t; i < qsa_two_bins / 2; i += 256) local[v][i] = 0u;
     }
     __syncthreads();
-    for (size_t block = first + t; block < last; block += 256) {
-        size_t col_stride = pool;
-        const float* blk_base = paged_idx_col0_const(blocks, pool, block, paged, col_stride);
-        float a[V] = {}, b[V] = {}, c[V] = {}, d[V] = {};
-        #pragma unroll 4
-        for (size_t col = 0; col < 128; ++col) {
-            const float key = blk_base[col * col_stride];
+    if (paged.page_table) {
+        const size_t total_pages_used = (complete_max + size_t(paged_kv_index_mask)) >> paged_kv_index_shift;
+        const uint32_t pg_in_wg = t >> paged_kv_index_shift;
+        const uint32_t boff = t & paged_kv_index_mask;
+        const float* layer_blocks = blocks + size_t(paged.layer_idx) * size_t(paged.total_pages) * size_t(paged_kv_index_page_floats);
+        for (size_t lp = size_t(slice) * 4u + pg_in_wg; lp < total_pages_used; lp += size_t(qsa_u16_slices) * 4u) {
+            const size_t block = (lp << paged_kv_index_shift) + size_t(boff);
+            if (block >= complete_max) break;
+            int32_t phys = lp < paged.max_pages ? paged.page_table[lp] : -1;
+            if (phys < 0) {
+                if (paged.oob_flag) *paged.oob_flag = 1u;
+                phys = 0;
+            }
+            const float* blk_base = layer_blocks + size_t(phys) * size_t(paged_kv_index_page_floats) + size_t(boff);
+            float a[V] = {}, b[V] = {}, c[V] = {}, d[V] = {};
+            #pragma unroll 4
+            for (size_t col = 0; col < 128; ++col) {
+                const float key = blk_base[col << paged_kv_index_shift];
+                #pragma unroll
+                for (int v = 0; v < V; ++v) {
+                    a[v] += key * sq[v][0][col];
+                    b[v] += key * sq[v][1][col];
+                    c[v] += key * sq[v][2][col];
+                    d[v] += key * sq[v][3][col];
+                }
+            }
             #pragma unroll
             for (int v = 0; v < V; ++v) {
-                a[v] += key * sq[v][0][col];
-                b[v] += key * sq[v][1][col];
-                c[v] += key * sq[v][2][col];
-                d[v] += key * sq[v][3][col];
+                const size_t comp = (base + size_t(v) + 1) / 4;
+                if (comp > 512 && block < comp) {
+                    const float s = fmaxf(a[v], 0.0f) + fmaxf(b[v], 0.0f) + fmaxf(c[v], 0.0f) + fmaxf(d[v], 0.0f);
+                    scores[size_t(v) * pool + block] = s;
+                    if (comp > qsa_two_from) {
+                        const uint32_t bin = __float_as_uint(s) >> 21;
+                        atomicAdd(&local[v][bin >> 1], (bin & 1u) ? 0x10000u : 1u);
+                    }
+                }
             }
         }
-        #pragma unroll
-        for (int v = 0; v < V; ++v) {
-            const size_t comp = (base + size_t(v) + 1) / 4;
-            if (comp > 512 && block < comp) {
-                const float s = fmaxf(a[v], 0.0f) + fmaxf(b[v], 0.0f) + fmaxf(c[v], 0.0f) + fmaxf(d[v], 0.0f);
-                scores[size_t(v) * pool + block] = s;
-                if (comp > qsa_two_from) {
-                    const uint32_t bin = __float_as_uint(s) >> 21;
-                    atomicAdd(&local[v][bin >> 1], (bin & 1u) ? 0x10000u : 1u);
+    } else {
+        for (size_t block = first + t; block < last; block += 256) {
+            const float* blk_base = blocks + block;
+            float a[V] = {}, b[V] = {}, c[V] = {}, d[V] = {};
+            #pragma unroll 4
+            for (size_t col = 0; col < 128; ++col) {
+                const float key = blk_base[col * pool];
+                #pragma unroll
+                for (int v = 0; v < V; ++v) {
+                    a[v] += key * sq[v][0][col];
+                    b[v] += key * sq[v][1][col];
+                    c[v] += key * sq[v][2][col];
+                    d[v] += key * sq[v][3][col];
+                }
+            }
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const size_t comp = (base + size_t(v) + 1) / 4;
+                if (comp > 512 && block < comp) {
+                    const float s = fmaxf(a[v], 0.0f) + fmaxf(b[v], 0.0f) + fmaxf(c[v], 0.0f) + fmaxf(d[v], 0.0f);
+                    scores[size_t(v) * pool + block] = s;
+                    if (comp > qsa_two_from) {
+                        const uint32_t bin = __float_as_uint(s) >> 21;
+                        atomicAdd(&local[v][bin >> 1], (bin & 1u) ? 0x10000u : 1u);
+                    }
                 }
             }
         }
@@ -623,20 +663,48 @@ __global__ void __launch_bounds__(256) qsa_block_scores_hist_u16(const float* qu
         for (unsigned i = t; i < qsa_two_bins / 2; i += 256) local[i] = 0u;
     __syncthreads();
     float* out_scores = scores + token * pool;
-    for (size_t block = first + t; block < last; block += 256) {
-        size_t col_stride = pool;
-        const float* blk_base = paged_idx_col0_const(blocks, pool, block, paged, col_stride);
-        float a = 0, b = 0, c = 0, d = 0;
-        #pragma unroll 4
-        for (size_t col = 0; col < 128; ++col) {
-            const float key = blk_base[col * col_stride];
-            a += key * sq[0][col]; b += key * sq[1][col]; c += key * sq[2][col]; d += key * sq[3][col];
+    if (paged.page_table) {
+        const size_t total_pages_used = (complete + size_t(paged_kv_index_mask)) >> paged_kv_index_shift;
+        const uint32_t pg_in_wg = t >> paged_kv_index_shift;
+        const uint32_t boff = t & paged_kv_index_mask;
+        const float* layer_blocks = blocks + size_t(paged.layer_idx) * size_t(paged.total_pages) * size_t(paged_kv_index_page_floats);
+        for (size_t lp = size_t(slice) * 4u + pg_in_wg; lp < total_pages_used; lp += size_t(qsa_u16_slices) * 4u) {
+            const size_t block = (lp << paged_kv_index_shift) + size_t(boff);
+            if (block >= complete) break;
+            int32_t phys = lp < paged.max_pages ? paged.page_table[lp] : -1;
+            if (phys < 0) {
+                if (paged.oob_flag) *paged.oob_flag = 1u;
+                phys = 0;
+            }
+            const float* blk_base = layer_blocks + size_t(phys) * size_t(paged_kv_index_page_floats) + size_t(boff);
+            float a = 0, b = 0, c = 0, d = 0;
+            #pragma unroll 4
+            for (size_t col = 0; col < 128; ++col) {
+                const float key = blk_base[col << paged_kv_index_shift];
+                a += key * sq[0][col]; b += key * sq[1][col]; c += key * sq[2][col]; d += key * sq[3][col];
+            }
+            const float s = fmaxf(a, 0.0f) + fmaxf(b, 0.0f) + fmaxf(c, 0.0f) + fmaxf(d, 0.0f);
+            out_scores[block] = s;
+            if (do_hist) {
+                const uint32_t bin = __float_as_uint(s) >> 21;
+                atomicAdd(&local[bin >> 1], (bin & 1u) ? 0x10000u : 1u);
+            }
         }
-        const float s = fmaxf(a, 0.0f) + fmaxf(b, 0.0f) + fmaxf(c, 0.0f) + fmaxf(d, 0.0f);
-        out_scores[block] = s;
-        if (do_hist) {
-            const uint32_t bin = __float_as_uint(s) >> 21;
-            atomicAdd(&local[bin >> 1], (bin & 1u) ? 0x10000u : 1u);
+    } else {
+        for (size_t block = first + t; block < last; block += 256) {
+            const float* blk_base = blocks + block;
+            float a = 0, b = 0, c = 0, d = 0;
+            #pragma unroll 4
+            for (size_t col = 0; col < 128; ++col) {
+                const float key = blk_base[col * pool];
+                a += key * sq[0][col]; b += key * sq[1][col]; c += key * sq[2][col]; d += key * sq[3][col];
+            }
+            const float s = fmaxf(a, 0.0f) + fmaxf(b, 0.0f) + fmaxf(c, 0.0f) + fmaxf(d, 0.0f);
+            out_scores[block] = s;
+            if (do_hist) {
+                const uint32_t bin = __float_as_uint(s) >> 21;
+                atomicAdd(&local[bin >> 1], (bin & 1u) ? 0x10000u : 1u);
+            }
         }
     }
     if (do_hist) {

@@ -80,7 +80,8 @@ __global__ void qsa_decode_parts(unsigned kv_row,const kv_t* state,size_t contex
     const size_t limit=position ? size_t(position[row]) : base;
     partial+=row*H::query*chunks*258;
     __shared__ float query[G*256],sums[8*G*32],probabilities[G*32];
-    __shared__ int tokens[qsa_decode_chunk],slots[qsa_decode_chunk];   // (a key's row in the mirror, or -1)
+    __shared__ const kv_t* k_ptrs[qsa_decode_chunk];
+    __shared__ const kv_t* v_ptrs[qsa_decode_chunk];
     #pragma unroll
     for (size_t i=t;i<G*256;i+=256) query[i]=input[(row*H::query+kv*G)*256+i];
     if (t<qsa_decode_chunk) {
@@ -90,24 +91,42 @@ __global__ void qsa_decode_parts(unsigned kv_row,const kv_t* state,size_t contex
             const float raw=input[index_start+row*selected+slot];
             if (raw>=0 && raw<=float(limit) && raw<float(context)) token=int(raw);
         }
-        tokens[t]=token;
-        if constexpr (mirrored) {
-            const size_t last=position ? size_t(position[steps-1]) : base;
-            slots[t]=token>=0 && size_t(token)+mirror_rows>last+kv_mirror_margin ? int(unsigned(token)%unsigned(mirror_rows)) : -1;
+        const kv_t* kp=nullptr;
+        const kv_t* vp=nullptr;
+        if (token>=0) {
+            int mslot=-1;
+            if constexpr (mirrored) {
+                const size_t last=position ? size_t(position[steps-1]) : base;
+                mslot=size_t(token)+mirror_rows>last+kv_mirror_margin ? int(unsigned(token)%unsigned(mirror_rows)) : -1;
+            }
+            if (mslot>=0) {
+                kp=mirror+(kv*mirror_rows+size_t(mslot))*kv_row;
+                vp=mirror+((H::kv+kv)*mirror_rows+size_t(mslot))*kv_row;
+            } else if (!paged.page_table) {
+                kp=state+(kv*context+size_t(token))*kv_row;
+                vp=state+((H::kv+kv)*context+size_t(token))*kv_row;
+            } else {
+                const uint32_t lp=uint32_t(size_t(token)>>paged_kv_page_shift);
+                int32_t phys=lp<paged.max_pages ? paged.page_table[lp] : -1;
+                if (phys<0) {
+                    if (paged.oob_flag) *paged.oob_flag=1u;
+                    phys=0;
+                }
+                const size_t pbase=(size_t(paged.layer_idx)*size_t(paged.total_pages)+size_t(phys))*size_t(paged.kv_planes);
+                const size_t roff=size_t(token)&size_t(paged_kv_page_mask);
+                kp=state+((pbase+kv)*size_t(paged_kv_page_tokens)+roff)*size_t(kv_row);
+                vp=state+((pbase+H::kv+kv)*size_t(paged_kv_page_tokens)+roff)*size_t(kv_row);
+            }
         }
+        k_ptrs[t]=kp;
+        v_ptrs[t]=vp;
     }
     __syncthreads();
     // Scores: lane owns one key, the wave owns 32 of its 256 dimensions.
     {
-        const int token=tokens[lane];
+        const kv_t* krow=k_ptrs[lane];
         float accumulator[G]={};
-        if (token>=0) {
-            int slot=-1;
-            if constexpr (mirrored) slot=slots[lane];
-            const bool cached=slot>=0;
-            const kv_t* krow=cached
-                ? mirror+(kv*mirror_rows+size_t(slot))*kv_row
-                : paged_kv_row_const(state,context,kv_row,kv,size_t(token),paged);
+        if (krow) {
             float k[32];
             kv_load32(krow,wave*32,kv_row,k);
             #pragma unroll
@@ -123,7 +142,7 @@ __global__ void qsa_decode_parts(unsigned kv_row,const kv_t* state,size_t contex
     // Softmax statistics per query head over this chunk.
     for (size_t h=wave;h<G;h+=8) {
         float score=-INFINITY;
-        if (tokens[lane]>=0) {
+        if (k_ptrs[lane]) {
             score=0;
             #pragma unroll
             for (size_t part=0;part<8;++part) score+=sums[(part*G+h)*32+lane];
@@ -146,13 +165,8 @@ __global__ void qsa_decode_parts(unsigned kv_row,const kv_t* state,size_t contex
     float v[qsa_decode_chunk];
     #pragma unroll
     for (size_t key=0;key<qsa_decode_chunk;++key) {
-        const int token=tokens[key];
-        if constexpr (mirrored) {
-            const kv_t* cached_values=mirror+(H::kv+kv)*mirror_rows*kv_row;
-            const int slot=slots[key];
-            v[key]=token<0 ? 0.0f : slot>=0 ? kv_load(cached_values+size_t(slot)*kv_row,t,kv_row) : kv_load(paged_kv_row_const(state,context,kv_row,H::kv+kv,size_t(token),paged),t,kv_row);
-        } else
-            v[key]=token<0 ? 0.0f : kv_load(paged_kv_row_const(state,context,kv_row,H::kv+kv,size_t(token),paged),t,kv_row);
+        const kv_t* vrow=v_ptrs[key];
+        v[key]=vrow ? kv_load(vrow,t,kv_row) : 0.0f;
     }
     #pragma unroll
     for (size_t key=0;key<qsa_decode_chunk;++key) {
@@ -190,7 +204,8 @@ __global__ void __launch_bounds__(256) qsa_decode_parts_staged(
     __shared__ SD_ALIGN(16) uint4 kv_stage[total_pieces];
     __shared__ SD_ALIGN(16) float sums[8*G*32];
     __shared__ SD_ALIGN(16) float probabilities[G*32];
-    __shared__ int tokens[qsa_decode_chunk],slots[qsa_decode_chunk];
+    __shared__ const kv_t* k_ptrs[qsa_decode_chunk];
+    __shared__ const kv_t* v_ptrs[qsa_decode_chunk];
     #pragma unroll
     for (size_t i=t;i<G*256;i+=256) query[i]=input[(row*H::query+kv*G)*256+i];
     if (t<qsa_decode_chunk) {
@@ -200,14 +215,37 @@ __global__ void __launch_bounds__(256) qsa_decode_parts_staged(
             const float raw=input[index_start+row*selected+slot];
             if (raw>=0 && raw<=float(limit) && raw<float(context)) token=int(raw);
         }
-        tokens[t]=token;
-        if constexpr (mirrored) {
-            const size_t last=position ? size_t(position[steps-1]) : base;
-            slots[t]=token>=0 && size_t(token)+mirror_rows>last+kv_mirror_margin ? int(unsigned(token)%unsigned(mirror_rows)) : -1;
+        const kv_t* kp=nullptr;
+        const kv_t* vp=nullptr;
+        if (token>=0) {
+            int mslot=-1;
+            if constexpr (mirrored) {
+                const size_t last=position ? size_t(position[steps-1]) : base;
+                mslot=size_t(token)+mirror_rows>last+kv_mirror_margin ? int(unsigned(token)%unsigned(mirror_rows)) : -1;
+            }
+            if (mslot>=0) {
+                kp=mirror+(kv*mirror_rows+size_t(mslot))*kv_row;
+                vp=mirror+((H::kv+kv)*mirror_rows+size_t(mslot))*kv_row;
+            } else if (!paged.page_table) {
+                kp=state+(kv*context+size_t(token))*kv_row;
+                vp=state+((H::kv+kv)*context+size_t(token))*kv_row;
+            } else {
+                const uint32_t lp=uint32_t(size_t(token)>>paged_kv_page_shift);
+                int32_t phys=lp<paged.max_pages ? paged.page_table[lp] : -1;
+                if (phys<0) {
+                    if (paged.oob_flag) *paged.oob_flag=1u;
+                    phys=0;
+                }
+                const size_t pbase=(size_t(paged.layer_idx)*size_t(paged.total_pages)+size_t(phys))*size_t(paged.kv_planes);
+                const size_t roff=size_t(token)&size_t(paged_kv_page_mask);
+                kp=state+((pbase+kv)*size_t(paged_kv_page_tokens)+roff)*size_t(kv_row);
+                vp=state+((pbase+H::kv+kv)*size_t(paged_kv_page_tokens)+roff)*size_t(kv_row);
+            }
         }
+        k_ptrs[t]=kp;
+        v_ptrs[t]=vp;
     }
     __syncthreads();
-    const kv_t* mirror_k=mirrored ? mirror+kv*mirror_rows*kv_row : nullptr;
     {
         uint4 ktmp[per_thread];
         #pragma unroll
@@ -215,16 +253,8 @@ __global__ void __launch_bounds__(256) qsa_decode_parts_staged(
             const unsigned idx=unsigned(t)+j*256u;
             if (idx<total_pieces) {
                 const unsigned key=idx/pieces,piece=idx%pieces;
-                const int token=tokens[key];
-                if (token>=0) {
-                    int slot=-1;
-                    if constexpr (mirrored) slot=slots[key];
-                    const bool cached=slot>=0;
-                    const kv_t* row_ptr=cached
-                        ? mirror_k+size_t(slot)*kv_row
-                        : paged_kv_row_const(state,context,kv_row,kv,size_t(token),paged);
-                    ktmp[j]=reinterpret_cast<const uint4*>(row_ptr)[piece];
-                }
+                const kv_t* row_ptr=k_ptrs[key];
+                if (row_ptr) ktmp[j]=reinterpret_cast<const uint4*>(row_ptr)[piece];
             }
         }
         #pragma unroll
@@ -235,9 +265,9 @@ __global__ void __launch_bounds__(256) qsa_decode_parts_staged(
     }
     __syncthreads();
     {
-        const int token=tokens[lane];
+        const kv_t* krow=k_ptrs[lane];
         float accumulator[G]={};
-        if (token>=0) {
+        if (krow) {
             float k[32];
             kv_load32c<Q8>(reinterpret_cast<const kv_t*>(kv_stage+lane*pieces),wave*32,k);
             #pragma unroll
@@ -250,28 +280,19 @@ __global__ void __launch_bounds__(256) qsa_decode_parts_staged(
         for (size_t h=0;h<G;++h) sums[(wave*G+h)*32+lane]=accumulator[h];
     }
     __syncthreads();
-    const kv_t* mirror_v=mirrored ? mirror+(H::kv+kv)*mirror_rows*kv_row : nullptr;
     uint4 vtmp[per_thread];
     #pragma unroll
     for (unsigned j=0;j<per_thread;++j) {
         const unsigned idx=unsigned(t)+j*256u;
         if (idx<total_pieces) {
             const unsigned key=idx/pieces,piece=idx%pieces;
-            const int token=tokens[key];
-            if (token>=0) {
-                int slot=-1;
-                if constexpr (mirrored) slot=slots[key];
-                const bool cached=slot>=0;
-                const kv_t* row_ptr=cached
-                    ? mirror_v+size_t(slot)*kv_row
-                    : paged_kv_row_const(state,context,kv_row,H::kv+kv,size_t(token),paged);
-                vtmp[j]=reinterpret_cast<const uint4*>(row_ptr)[piece];
-            }
+            const kv_t* row_ptr=v_ptrs[key];
+            if (row_ptr) vtmp[j]=reinterpret_cast<const uint4*>(row_ptr)[piece];
         }
     }
     for (size_t h=wave;h<G;h+=8) {
         float score=-INFINITY;
-        if (tokens[lane]>=0) {
+        if (k_ptrs[lane]) {
             score=0;
             #pragma unroll
             for (size_t part=0;part<8;++part) score+=sums[(part*G+h)*32+lane];
@@ -297,8 +318,7 @@ __global__ void __launch_bounds__(256) qsa_decode_parts_staged(
     float accumulator[G]={};
     #pragma unroll
     for (size_t key=0;key<qsa_decode_chunk;++key) {
-        const int token=tokens[key];
-        const float v=token<0 ? 0.0f : kv_loadc<Q8>(reinterpret_cast<const kv_t*>(kv_stage+key*pieces),t);
+        const float v=v_ptrs[key] ? kv_loadc<Q8>(reinterpret_cast<const kv_t*>(kv_stage+key*pieces),t) : 0.0f;
         #pragma unroll
         for (size_t h=0;h<G;++h) accumulator[h]=fmaf(probabilities[h*32+key],v,accumulator[h]);
     }

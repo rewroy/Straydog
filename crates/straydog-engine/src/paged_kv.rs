@@ -41,7 +41,8 @@ pub fn paged_kv_page_bytes_per_gpu(qsa_layers: usize, kv_planes_per_gpu: usize, 
     let kv_per_layer = (kv_planes_per_gpu as u64)
         .saturating_mul(PAGE_TOKENS as u64)
         .saturating_mul(kv_row_bytes);
-    let idx_per_layer = (INDEX_PER_PAGE as u64).saturating_mul(128).saturating_mul(4);
+    // Match `paged_kv_index_page_floats = 128 * 64 + 64` (+256 B/page GDDR6 channel de-aliasing pad).
+    let idx_per_layer = ((INDEX_PER_PAGE as u64).saturating_mul(128).saturating_add(64)).saturating_mul(4);
     (qsa_layers as u64).saturating_mul(kv_per_layer.saturating_add(idx_per_layer))
 }
 
@@ -1011,11 +1012,11 @@ mod tests {
     fn page_bytes_and_vram_sizing_match_r9700_budgets() {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
-        // Q8_0 (272 B/row), 10 QSA layers: TP=2 = 1.64 MiB/page, TP=1 = 2.97 MiB/page.
+        // Q8_0 (272 B/row), 10 QSA layers (+256 B/layer channel de-aliasing pad): TP=2 = 1,722,880 B, TP=1 = 3,115,520 B.
         let p_tp2 = paged_kv_page_bytes_per_gpu(10, 2, 272);
         let p_tp1 = paged_kv_page_bytes_per_gpu(10, 4, 272);
-        assert_eq!(p_tp2, 1_720_320);
-        assert_eq!(p_tp1, 3_112_960);
+        assert_eq!(p_tp2, 1_722_880);
+        assert_eq!(p_tp1, 3_115_520);
 
         let fixed_tp2 = paged_fixed_slot_bytes_per_gpu(crate::shape::QWEN4, true, true);
         let fixed_tp1 = paged_fixed_slot_bytes_per_gpu(crate::shape::QWEN4, false, true);

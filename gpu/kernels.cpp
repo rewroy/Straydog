@@ -1851,9 +1851,10 @@ int sd_paged_kv_copy_pages(void* handle, uint32_t qsa_layer_idx, const int32_t* 
         if (!phys_pages || (!host_kv && !host_idx)) throw std::runtime_error("invalid Straydog Paged KV copy arguments");
         const size_t kv_page_bytes = size_t(d.paged_kv.kv_planes) * size_t(paged_kv_page_tokens) * size_t(d.kv_row);
         const size_t idx_page_floats = size_t(128u * paged_kv_index_per_page);
+        const size_t idx_page_stride = size_t(paged_kv_index_page_floats);
         const size_t idx_page_bytes = idx_page_floats * sizeof(float);
         const size_t layer_kv_base = size_t(qsa_layer_idx) * size_t(d.paged_kv.total_pages) * kv_page_bytes;
-        const size_t layer_idx_base = size_t(qsa_layer_idx) * size_t(d.paged_kv.total_pages) * idx_page_floats;
+        const size_t layer_idx_base = size_t(qsa_layer_idx) * size_t(d.paged_kv.total_pages) * idx_page_stride;
         auto* host_kv_bytes = static_cast<uint8_t*>(host_kv);
         for (uint64_t i = 0; i < page_count; ++i) {
             const int32_t phys = phys_pages[i];
@@ -1866,7 +1867,7 @@ int sd_paged_kv_copy_pages(void* handle, uint32_t qsa_layer_idx, const int32_t* 
                 else check(hipMemcpyAsync(h_kv, dev_kv, kv_page_bytes, hipMemcpyDeviceToHost, d.stream));
             }
             if (host_idx) {
-                float* dev_idx = d.paged_kv.index_pool + layer_idx_base + size_t(phys) * idx_page_floats;
+                float* dev_idx = d.paged_kv.index_pool + layer_idx_base + size_t(phys) * idx_page_stride;
                 float* h_idx = host_idx + size_t(i) * idx_page_floats;
                 if (to_device) check(hipMemcpyAsync(dev_idx, h_idx, idx_page_bytes, hipMemcpyHostToDevice, d.stream));
                 else check(hipMemcpyAsync(h_idx, dev_idx, idx_page_bytes, hipMemcpyDeviceToHost, d.stream));
