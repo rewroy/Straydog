@@ -16,7 +16,7 @@ pub const ARCHITECTURE: &str = "qwen4exp";
 pub const SITE: &str = "output.weight";
 pub const MAX_RANK: usize = 64;
 pub const MAX_DEVICE_BYTES: u64 = 64 << 20;
-const VERIFY_MAX: u64 = 8;
+const VERIFY_MAX: u64 = crate::gpu::QWEN_VERIFY_MAX as u64;
 const ALLOC_PAD: u64 = 512;
 
 type Result<T> = std::result::Result<T, String>;

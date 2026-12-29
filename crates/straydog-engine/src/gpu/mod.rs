@@ -29,7 +29,7 @@ mod tests;
 pub use budget::{
     kv_cache_retention_requested, kv_q8_row, kv_q8_values, kv_row_floats, partial_state_bytes,
     decoder_workspace_bytes, KvFormat, MemoryAccounting, ALLOCATION_TAIL, KV_CACHE_RETAIN_COUNTERS,
-    KV_ROW_FLOATS_F16, MOE_CHUNK_ROWS, PREFILL_ROWS_MAX, VERIFY_MAX, VOCABULARY,
+    KV_ROW_FLOATS_F16, MOE_CHUNK_ROWS, PREFILL_ROWS_MAX, QWEN_VERIFY_MAX, VERIFY_MAX, VOCABULARY,
 };
 pub(crate) use budget::{
     layer_rows_refusal, next_slot_attempt, rows_lock_refusal, rows_ring_shape, LONG_PREFILL_ROWS,

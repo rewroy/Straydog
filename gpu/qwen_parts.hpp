@@ -332,7 +332,7 @@ template<class M>
 void qwen_sum_rows(Device& d, const float* part, size_t steps, float* hidden, const float* mixed, size_t mixed_stride,
                    const TokenMoe* moe = nullptr, const Matrix* next = nullptr) {
     SumLink& link = d.sums;
-    if (!link.peer || !steps || steps > size_t(gemv_wide_vectors) || steps * qwen_inbox_row > link.capacity || (!part && !moe))
+    if (!link.peer || !steps || steps > qwen_verify_max || steps * qwen_inbox_row > link.capacity || (!part && !moe))
         throw std::runtime_error("invalid Straydog part sum");
 #if defined(__HIPCC__)
     constexpr unsigned one = unsigned(M::hidden / 4), half = unsigned(M::hidden / 8);   // (Qwen3.8: 640 and 320 threads)
@@ -625,34 +625,34 @@ void verify_layer_part(Device& d, DecoderLayer& plan, size_t steps, const Verify
     hc_operands<M>(pointers, kinds, hc);
     // (a DeltaNet layer's history copy for its tokens rides in the HyperConnection's second launch)
     const HcCopy copy = linear ? gdn_history_copy<M>(d, static_cast<float*>(plan.states[0]), 2) : HcCopy{};
-    hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, steps, W + 4, copy);
+    hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, steps, W + 4, copy);
     dflash2_tap_input_verify<M>(d, plan.index, v.mixed, W + 4, 0, steps);
     Matrix m[6];
     qwen_part_matrices<M>(plan, linear, m);
     if (linear) {
         size_t offset = 0;
         for (size_t i = 0; i < 4; ++i) { m[i].output_offset = offset; offset += m[i].rows; }
-        gemv(d, m, 4, v.mixed, plan.projections, steps, W + 4, H::projection);
+        gemv_qwen(d, m, 4, v.mixed, plan.projections, steps, W + 4, H::projection);
         void* const* p = pointers + 4;
         auto* conv = static_cast<float*>(plan.states[0]); auto* recurrent = static_cast<float*>(plan.states[1]);
         gdn_tokens<H><<<unsigned(H::value), gdn_threads, 0, d.stream>>>(recurrent, gdn_history_snapshot<M>(d, conv, 2, false), recurrent, conv,
             static_cast<const float*>(p[5]), static_cast<const float*>(p[6]), static_cast<const float*>(p[7]),
             static_cast<const float*>(p[8]), plan.projections, H::projection, steps, plan.snapshot, v.post);
-        gemv(d, &m[4], 1, v.post, v.branch, steps, H::gate, W);
+        gemv_qwen(d, &m[4], 1, v.post, v.branch, steps, H::gate, W);
     } else {
         size_t offset = 0;
         for (size_t i = 0; i < 5; ++i) { m[i].output_offset = offset; offset += m[i].rows; }
-        gemv(d, m, 5, v.mixed, v.qsa, steps, W + 4, verify_qsa<M>);
+        gemv_qwen(d, m, 5, v.mixed, v.qsa, steps, W + 4, verify_qsa<M>);
         qsa_decode_attend_rows<H>(d, pointers + 4, plan.states[0], plan.states[1], plan.states[2], plan.context, v.positions,
-                                  v.positions + verify_ropes, v.qsa, verify_qsa<M>, v.attended, steps,
+                                  v.positions + verify_ropes_for<M>(), v.qsa, verify_qsa<M>, v.attended, steps,
                                   paged_kv_desc_for(d, plan.paged_qsa_layer, plan.active_paged_slot),
                                   paged_kv_history_for(d, plan.paged_qsa_layer, plan.active_paged_slot,
                                                        static_cast<float*>(plan.states[1]), plan.context / 4 + 1));
-        gemv(d, &m[5], 1, v.attended, v.branch, steps, H::query * 256, W);
+        gemv_qwen(d, &m[5], 1, v.attended, v.branch, steps, H::query * 256, W);
     }
     hc_operands<M>(pointers + 4 + attention, kinds + 4 + attention, hc);
     qwen_sum_rows<M>(d, v.branch, steps, v.hidden, v.mixed, W + 4, nullptr, hc);
-    hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, steps, W + 4);
+    hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, steps, W + 4);
     const TokenMoe moe = token_moe<M>(d, plan.moe, steps);
     moe_tokens_experts<M>(d, moe, steps, v.mixed, W + 4);
     Matrix after[4];
@@ -674,14 +674,14 @@ void verify_layer_part_batch(Device& d, DecoderLayer& plan, const sd_batch_slot*
     const size_t attention = linear ? 9 : 10;
     Matrix hc[4];
     hc_operands<M>(pointers, kinds, hc);
-    hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, W + 4, HcCopy{});
+    hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, W + 4, HcCopy{});
     dflash2_tap_input_verify<M>(d, plan.index, v.mixed, W + 4, 0, total_steps);
     Matrix m[6];
     qwen_part_matrices<M>(plan, linear, m);
     if (linear) {
         size_t offset = 0;
         for (size_t i = 0; i < 4; ++i) { m[i].output_offset = offset; offset += m[i].rows; }
-        gemv(d, m, 4, v.mixed, plan.projections, total_steps, W + 4, H::projection);
+        gemv_qwen(d, m, 4, v.mixed, plan.projections, total_steps, W + 4, H::projection);
         void* const* p = pointers + 4;
         for (size_t s = 0; s < num_slots; ++s) {
             const DecoderSlotState& st = plan.slot_states[slots[s].slot];
@@ -696,28 +696,28 @@ void verify_layer_part_batch(Device& d, DecoderLayer& plan, const sd_batch_slot*
                 static_cast<const float*>(p[8]), plan.projections + off * H::projection, H::projection,
                 n_i, st.snapshot, v.post + off * H::gate);
         }
-        gemv(d, &m[4], 1, v.post, v.branch, total_steps, H::gate, W);
+        gemv_qwen(d, &m[4], 1, v.post, v.branch, total_steps, H::gate, W);
     } else {
         size_t offset = 0;
         for (size_t i = 0; i < 5; ++i) { m[i].output_offset = offset; offset += m[i].rows; }
-        gemv(d, m, 5, v.mixed, v.qsa, total_steps, W + 4, verify_qsa<M>);
+        gemv_qwen(d, m, 5, v.mixed, v.qsa, total_steps, W + 4, verify_qsa<M>);
         for (size_t s = 0; s < num_slots; ++s) {
             const DecoderSlotState& st = plan.slot_states[slots[s].slot];
             const size_t off = slots[s].row_off;
             const size_t n_i = slots[s].rows;
             qsa_decode_attend_rows<H>(d, pointers + 4, st.states[0], st.states[1], st.states[2], plan.context,
-                                      v.positions + off, v.positions + verify_ropes + off,
+                                      v.positions + off, v.positions + verify_ropes_for<M>() + off,
                                       v.qsa + off * verify_qsa<M>, verify_qsa<M>,
                                       v.attended + off * H::query * 256, n_i,
                                       paged_kv_desc_for(d, plan.paged_qsa_layer, st.paged_slot),
                                       paged_kv_history_for(d, plan.paged_qsa_layer, st.paged_slot,
                                                            static_cast<float*>(st.states[1]), plan.context / 4 + 1));
         }
-        gemv(d, &m[5], 1, v.attended, v.branch, total_steps, H::query * 256, W);
+        gemv_qwen(d, &m[5], 1, v.attended, v.branch, total_steps, H::query * 256, W);
     }
     hc_operands<M>(pointers + 4 + attention, kinds + 4 + attention, hc);
     qwen_sum_rows<M>(d, v.branch, total_steps, v.hidden, v.mixed, W + 4, nullptr, hc);
-    hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, W + 4);
+    hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, W + 4);
     const TokenMoe moe = token_moe<M>(d, plan.moe, total_steps);
     moe_tokens_experts<M>(d, moe, total_steps, v.mixed, W + 4);
     Matrix after[4];

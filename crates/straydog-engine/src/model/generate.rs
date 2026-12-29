@@ -2677,7 +2677,7 @@ impl Model {
             let dflash_total_pairs: usize = dflash_reqs.iter().map(|r| r.block_size.div_ceil(2)).sum();
             if dflash_reqs.len() >= 2
                 && dflash_reqs.len() <= crate::gpu::DFLASH2_BATCH_MAX_SLOTS
-                && dflash_total_rows <= VERIFY_ROWS
+                && dflash_total_rows <= self.e2_verify_rows()
                 && dflash_total_pairs <= crate::gpu::DFLASH2_BATCH_MAX_PAIRS
             {
                 let mut batch_descs = Vec::with_capacity(dflash_reqs.len());

@@ -7,6 +7,8 @@
 // accepted tokens. QSA K/V needs no rollback: rejected positions are rewritten
 // before any later token can select them.
 constexpr size_t verify_max = 8;
+constexpr size_t qwen_verify_max = 16;
+constexpr size_t qwen_per_slot_max = 14;
 // A token's DeltaNet projections (qkv | gate | beta | alpha) and attention projections (QwenHeads' qsa_projection), and a DeltaNet layer's
 // snapshot: its convolution history and recurrent state (Qwen3.8: 16480, 13952 and 4 x 10240 + 48 x 128 x 128 floats).
 template<class M> constexpr size_t verify_projection = QwenLayer<M>::projection;
@@ -14,27 +16,38 @@ template<class M> constexpr size_t verify_qsa = QwenLayer<M>::qsa_projection;
 template<class M> constexpr size_t verify_snapshot = 4 * QwenLayer<M>::channels + QwenLayer<M>::value * 128 * 128;
 static_assert(verify_projection<Qwen38> == 16480 && verify_qsa<Qwen38> == 13952, "Qwen3.8's verification rows");
 static_assert(verify_max <= kv_mirror_margin && verify_max + 2 <= qsa_history, "a rejected row must leave what the kept rows read");
+static_assert(qwen_per_slot_max + 2 <= qsa_history, "Qwen4 per-slot rows must preserve qsa_history rolling window");
 // The rows' positions, then at this distance their rope positions (the same numbers but past an image: Device::rope_delta).
 constexpr size_t verify_ropes = verify_max;
+constexpr size_t qwen_verify_ropes = qwen_verify_max;
+
+template<class M> constexpr size_t verify_max_for() { return M::id == Qwen4::id ? qwen_verify_max : verify_max; }
+template<class M> constexpr size_t verify_ropes_for() { return verify_max_for<M>(); }
 
 struct VerifyLayout {
     float* hidden; float* mixed; float* branch; uint32_t* positions;
     float* post; float* qsa; float* attended;
 };
 constexpr size_t verify_front = 131072;
+constexpr size_t qwen_verify_front = 262144;
 static_assert(verify_max * (10240 + 2564 + 2560) + verify_max * 2 <= verify_front, "a verification's rows overlap what follows them");
+static_assert(qwen_verify_max * (10240 + 2564 + 2560) + qwen_verify_max * 2 <= qwen_verify_front, "Qwen4 16-row front overlaps");
 // (Qwen3.8's, the widest model's: the decoder workspace a verification needs for every model)
 constexpr size_t verify_extent = verify_front + verify_max * (6144 + verify_qsa<Qwen38> + 6144);
+constexpr size_t qwen_verify_extent = qwen_verify_front + qwen_verify_max * (6144 + verify_qsa<Qwen38> + 6144);
+template<class M> constexpr size_t verify_extent_for() { return M::id == Qwen4::id ? qwen_verify_extent : verify_extent; }
 // The rows of a model's verification in a decoder workspace: hidden rows of 4 x hidden, mixed rows of hidden + 4, branch rows of hidden;
-// from verify_front on, the DeltaNet outputs (its value width a row), the attention projections and the attended rows (query heads x 256).
+// from verify_front (or qwen_verify_front for Qwen4) on, the DeltaNet outputs, the attention projections and the attended rows.
 template<class M>
 VerifyLayout verify_layout(float* workspace) {
     using L = QwenLayer<M>;
     constexpr size_t H = M::hidden;
+    constexpr size_t VMAX = verify_max_for<M>();
+    constexpr size_t FRONT = M::id == Qwen4::id ? qwen_verify_front : verify_front;
     VerifyLayout v{};
-    v.hidden = workspace; v.mixed = v.hidden + verify_max * 4 * H; v.branch = v.mixed + verify_max * (H + 4);
-    v.positions = reinterpret_cast<uint32_t*>(v.branch + verify_max * H);
-    v.post = workspace + verify_front; v.qsa = v.post + verify_max * L::gate; v.attended = v.qsa + verify_max * verify_qsa<M>;
+    v.hidden = workspace; v.mixed = v.hidden + VMAX * 4 * H; v.branch = v.mixed + VMAX * (H + 4);
+    v.positions = reinterpret_cast<uint32_t*>(v.branch + VMAX * H);
+    v.post = workspace + FRONT; v.qsa = v.post + VMAX * L::gate; v.attended = v.qsa + VMAX * verify_qsa<M>;
     return v;
 }
 template<class M>
@@ -54,7 +67,7 @@ template<class M>
 void verify_buffers(Device& d, DecoderLayer& plan) {
     if (plan.snapshot && (!d.pipelined || plan.snapshot_alt)) return;
     // (a partially resident layer's rows are at most hybrid_rows: a low VRAM budget's expert slots keep the rest)
-    const size_t rows = d.resident.find(plan.moe)->second->hybrid ? hybrid_rows : verify_max;
+    const size_t rows = d.resident.find(plan.moe)->second->hybrid ? hybrid_rows : verify_max_for<M>();
     const size_t bytes = (verify_snapshot_floats<M>(plan) + rows * verify_projection_floats<M>(plan)) * 4;
     // (a pipelined device holds a second window beside the first: the pass behind one in flight saves its own)
     for (int copy = plan.snapshot ? 1 : 0; copy < (d.pipelined ? 2 : 1); ++copy) {
@@ -138,7 +151,7 @@ void verify_layer_front(Device& d, DecoderLayer& plan, size_t steps, const Verif
     Matrix hc[4];
     hc_operands<M>(pointers, kinds, hc);
     const HcCopy copy = linear ? gdn_history_copy<M>(d, static_cast<float*>(plan.states[0]), 1) : HcCopy{};
-    hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, steps, H + 4, copy);
+    hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, steps, H + 4, copy);
     dflash2_tap_input_verify<M>(d, plan.index, v.mixed, H + 4, first, steps);
     const GemvResidual residual{v.hidden, v.mixed, 4 * H, H + 4};
     if (linear) {
@@ -149,28 +162,28 @@ void verify_layer_front(Device& d, DecoderLayer& plan, size_t steps, const Verif
             m[i] = {static_cast<const uint8_t*>(pointers[4+i]),matrix_row_bytes(kinds[4+i],cols[i]),rows[i],cols[i],0,0,0,kinds[4+i]};
             if (i < 4) { m[i].output_offset = offset; offset += rows[i]; }
         }
-        gemv(d, m, 4, v.mixed, plan.projections + first * verify_projection<M>, steps, H + 4, verify_projection<M>);
+        gemv_qwen(d, m, 4, v.mixed, plan.projections + first * verify_projection<M>, steps, H + 4, verify_projection<M>);
         gdn_verify<M>(d, plan, steps, false, v.post, first, true);
-        gemv(d, &m[4], 1, v.post, nullptr, steps, L::gate, 0, residual);
+        gemv_qwen(d, &m[4], 1, v.post, nullptr, steps, L::gate, 0, residual);
     } else {
         Matrix m[6];
         qsa_operands<M>(pointers + 4, kinds + 4, m);
         size_t offset = 0;
         for (size_t i = 0; i < 5; ++i) { m[i].output_offset = offset; offset += m[i].rows; }
-        gemv(d, m, 5, v.mixed, v.qsa, steps, H + 4, verify_qsa<M>);
+        gemv_qwen(d, m, 5, v.mixed, v.qsa, steps, H + 4, verify_qsa<M>);
         const PagedKvDesc paged = paged_kv_desc_for(d, plan.paged_qsa_layer, plan.active_paged_slot);
         float* history_ov = paged_kv_history_for(d, plan.paged_qsa_layer, plan.active_paged_slot,
                                                  static_cast<float*>(plan.states[1]), plan.context / 4 + 1);
         if (steps == 1)
             qsa_decode_attend<M>(d, pointers + 4, plan.states[0], plan.states[1], plan.states[2], plan.context,
-                                 v.positions, v.positions + verify_ropes, v.qsa, v.attended, paged, history_ov);
+                                 v.positions, v.positions + verify_ropes_for<M>(), v.qsa, v.attended, paged, history_ov);
         else   // (the rows side by side: each row the one token's arithmetic)
             qsa_decode_attend_rows<QwenLayer<M>>(d, pointers + 4, plan.states[0], plan.states[1], plan.states[2], plan.context,
-                                      v.positions, v.positions + verify_ropes, v.qsa, verify_qsa<M>, v.attended, steps, paged, history_ov);
-        gemv(d, &m[5], 1, v.attended, nullptr, steps, L::query * 256, 0, residual);
+                                      v.positions, v.positions + verify_ropes_for<M>(), v.qsa, verify_qsa<M>, v.attended, steps, paged, history_ov);
+        gemv_qwen(d, &m[5], 1, v.attended, nullptr, steps, L::query * 256, 0, residual);
     }
     hc_operands<M>(pointers + 4 + attention, kinds + 4 + attention, hc);
-    hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, steps, H + 4);
+    hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, steps, H + 4);
 }
 
 template<class M>
@@ -191,7 +204,7 @@ void verify_layer_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slot
     const size_t attention = linear ? 9 : 10;
     Matrix hc[4];
     hc_operands<M>(pointers, kinds, hc);
-    hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, H + 4, HcCopy{});
+    hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, H + 4, HcCopy{});
     dflash2_tap_input_verify<M>(d, plan.index, v.mixed, H + 4, 0, total_steps);
     const GemvResidual residual{v.hidden, v.mixed, 4 * H, H + 4};
     if (linear) {
@@ -203,7 +216,7 @@ void verify_layer_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slot
                     rows[i], cols[i], 0, 0, 0, kinds[4 + i]};
             if (i < 4) { m[i].output_offset = offset; offset += rows[i]; }
         }
-        gemv(d, m, 4, v.mixed, plan.projections, total_steps, H + 4, verify_projection<M>);
+        gemv_qwen(d, m, 4, v.mixed, plan.projections, total_steps, H + 4, verify_projection<M>);
         void* const* p = pointers + 4;
         for (size_t s = 0; s < num_slots; ++s) {
             const DecoderSlotState& st = plan.slot_states[slots[s].slot];
@@ -218,29 +231,29 @@ void verify_layer_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slot
                 static_cast<const float*>(p[8]), plan.projections + off * verify_projection<M>, verify_projection<M>,
                 n_i, st.snapshot, v.post + off * L::gate);
         }
-        gemv(d, &m[4], 1, v.post, nullptr, total_steps, L::gate, 0, residual);
+        gemv_qwen(d, &m[4], 1, v.post, nullptr, total_steps, L::gate, 0, residual);
     } else {
         Matrix m[6];
         qsa_operands<M>(pointers + 4, kinds + 4, m);
         size_t offset = 0;
         for (size_t i = 0; i < 5; ++i) { m[i].output_offset = offset; offset += m[i].rows; }
-        gemv(d, m, 5, v.mixed, v.qsa, total_steps, H + 4, verify_qsa<M>);
+        gemv_qwen(d, m, 5, v.mixed, v.qsa, total_steps, H + 4, verify_qsa<M>);
         for (size_t s = 0; s < num_slots; ++s) {
             const DecoderSlotState& st = plan.slot_states[slots[s].slot];
             const size_t off = slots[s].row_off;
             const size_t n_i = slots[s].rows;
             qsa_decode_attend_rows<L>(d, pointers + 4, st.states[0], st.states[1], st.states[2], plan.context,
-                                      v.positions + off, v.positions + verify_ropes + off,
+                                      v.positions + off, v.positions + verify_ropes_for<M>() + off,
                                       v.qsa + off * verify_qsa<M>, verify_qsa<M>,
                                       v.attended + off * L::query * 256, n_i,
                                       paged_kv_desc_for(d, plan.paged_qsa_layer, st.paged_slot),
                                       paged_kv_history_for(d, plan.paged_qsa_layer, st.paged_slot,
                                                            static_cast<float*>(st.states[1]), plan.context / 4 + 1));
         }
-        gemv(d, &m[5], 1, v.attended, nullptr, total_steps, L::query * 256, 0, residual);
+        gemv_qwen(d, &m[5], 1, v.attended, nullptr, total_steps, L::query * 256, 0, residual);
     }
     hc_operands<M>(pointers + 4 + attention, kinds + 4 + attention, hc);
-    hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, H + 4);
+    hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, H + 4);
     moe_tokens<M>(d, plan.moe, total_steps, v.mixed, M::hidden + 4, v.hidden);
     dflash2_tap_verify<M>(d, plan.index, v.hidden, 0, total_steps);
 }
@@ -279,7 +292,7 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
         workspace = found->second.workspace;
         if (decoder_linear<M>(layer)) verify_buffers<M>(d, found->second);
     }
-    if (d.allocations.find(workspace)->second / 4 < verify_extent)
+    if (d.allocations.find(workspace)->second / 4 < verify_extent_for<M>())
         throw std::runtime_error("speculative verification needs a larger decoder workspace");
 #if !defined(__HIPCC__)
     if (d.aborted()) throw SpanAborted();
@@ -291,10 +304,12 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
     const VerifyLayout v = verify_layout<M>(workspace);
     if (input) upload(d, v.hidden, input, steps * S * 4);
     else if (source != v.hidden) check(hipMemcpyAsync(v.hidden, source, steps * S * 4, hipMemcpyDeviceToDevice, d.stream));
-    uint32_t positions[verify_max + verify_ropes]{};
+    constexpr size_t VMAX = verify_max_for<M>();
+    constexpr size_t VROPES = verify_ropes_for<M>();
+    uint32_t positions[VMAX + VROPES]{};
     for (size_t b = 0; b < steps; ++b) {
         positions[b] = uint32_t(position + b);
-        positions[verify_ropes + b] = positions[b] - d.rope_delta;
+        positions[VROPES + b] = positions[b] - d.rope_delta;
     }
     upload(d, v.positions, positions, sizeof(positions));
     if (begin < M::layers && position != d.hybrid_position) { d.hybrid_position = position; d.hybrid_tokens += steps; }
@@ -532,7 +547,9 @@ template<class M>
 float* verify_span_queue(Device& d, size_t begin, size_t end, size_t position, size_t steps, const float* input,
                          const float* source, bool& parts) {
     constexpr size_t S = 4 * M::hidden;
-    if (!steps || steps > verify_max || begin >= end || end > M::layers + 1) throw std::runtime_error("invalid verification span");
+    constexpr size_t VMAX = verify_max_for<M>();
+    constexpr size_t VROPES = verify_ropes_for<M>();
+    if (!steps || steps > VMAX || begin >= end || end > M::layers + 1) throw std::runtime_error("invalid verification span");
     float* workspace = nullptr;
     std::vector<void*> dependencies;
     for (size_t layer = begin; layer < end; ++layer) {
@@ -544,16 +561,16 @@ float* verify_span_queue(Device& d, size_t begin, size_t end, size_t position, s
         if (decoder_linear<M>(layer)) verify_buffers<M>(d, found->second);
         dependencies.insert(dependencies.end(), found->second.dependencies.begin(), found->second.dependencies.end());
     }
-    if (d.allocations.find(workspace)->second / 4 < verify_extent)
+    if (d.allocations.find(workspace)->second / 4 < verify_extent_for<M>())
         throw std::runtime_error("speculative verification needs a larger decoder workspace");
     kv_prepare_span(d,begin,end,position,steps);
     const VerifyLayout v = verify_layout<M>(workspace);
     if (input) upload(d, v.hidden, input, steps * S * 4);
     else if (source && source != v.hidden) check(hipMemcpyAsync(v.hidden, source, steps * S * 4, hipMemcpyDeviceToDevice, d.stream));
-    uint32_t positions[verify_max + verify_ropes]{};
+    uint32_t positions[VMAX + VROPES]{};
     for (size_t b = 0; b < steps; ++b) {
         positions[b] = uint32_t(position + b);
-        positions[verify_ropes + b] = positions[b] - d.rope_delta;
+        positions[VROPES + b] = positions[b] - d.rope_delta;
     }
     upload(d, v.positions, positions, sizeof(positions));
     auto submit = [&]() {
@@ -568,7 +585,7 @@ float* verify_span_queue(Device& d, size_t begin, size_t end, size_t position, s
     parts = span_has_parts(d, begin, end);
     if (parts) {
         run_with_helper(d, begin, end, steps, [&]() {
-            run_graph(d, "verify-span", dependencies.data(), dependencies.size(), (begin * 64 + end) * 8 + steps, submit);
+            run_graph(d, "verify-span", dependencies.data(), dependencies.size(), (begin * 64 + end) * 32 + steps, submit);
         });
     } else if (d.decoder.find(begin)->second.parts == 2) {
         // Layers in parts run as graphs of a few layers: the first graph is two layers (the device's start), and the rest
@@ -580,7 +597,7 @@ float* verify_span_queue(Device& d, size_t begin, size_t end, size_t position, s
                 const auto& plan = d.decoder.find(layer)->second;
                 chunk.insert(chunk.end(), plan.dependencies.begin(), plan.dependencies.end());
             }
-            run_graph(d, "verify-span", chunk.data(), chunk.size(), (first * 64 + last) * 8 + steps, [&]() {
+            run_graph(d, "verify-span", chunk.data(), chunk.size(), (first * 64 + last) * 32 + steps, [&]() {
                 for (size_t layer = first; layer < last; ++layer) {
                     const DecoderLayer* next = layer + 1 < last ? &d.decoder.find(layer + 1)->second : nullptr;
                     verify_layer_part<M>(d, d.decoder.find(layer)->second, steps, v, next && next->parts == 2 ? next : nullptr);
@@ -589,7 +606,7 @@ float* verify_span_queue(Device& d, size_t begin, size_t end, size_t position, s
             });
             first = last;
         }
-    } else run_graph(d, "verify-span", dependencies.data(), dependencies.size(), (begin * 64 + end) * 8 + steps, submit);
+    } else run_graph(d, "verify-span", dependencies.data(), dependencies.size(), (begin * 64 + end) * 32 + steps, submit);
     for (size_t layer = begin; layer < end; ++layer) d.decoder.find(layer)->second.verified = steps;
     return v.hidden;
 }
@@ -716,7 +733,9 @@ template<class M>
 void verify_batch_queue(Device& d, size_t begin, size_t end, const sd_batch_slot* slots, size_t num_slots,
                         const float* input) {
     constexpr size_t S = 4 * M::hidden;
-    if (!slots || num_slots < 2 || num_slots > verify_max || begin >= end || end > M::layers)
+    constexpr size_t VMAX = verify_max_for<M>();
+    constexpr size_t VROPES = verify_ropes_for<M>();
+    if (!slots || num_slots < 2 || num_slots > VMAX || begin >= end || end > M::layers)
         throw std::runtime_error("invalid E2 batch verification span");
     size_t total_steps = 0;
     uint64_t mask = 0;
@@ -728,7 +747,7 @@ void verify_batch_queue(Device& d, size_t begin, size_t end, const sd_batch_slot
         mask |= (uint64_t(1) << slots[s].slot);
         total_steps += slots[s].rows;
     }
-    if (!total_steps || total_steps > verify_max)
+    if (!total_steps || total_steps > VMAX)
         throw std::runtime_error("invalid E2 batch total rows");
 
     if (begin == 0) {
@@ -762,17 +781,17 @@ void verify_batch_queue(Device& d, size_t begin, size_t end, const sd_batch_slot
     }
     if (span_has_parts(d, begin, end))
         throw std::runtime_error("E2 batch does not support helper-thread expert parallelism");
-    if (d.allocations.find(workspace)->second / 4 < verify_extent)
+    if (d.allocations.find(workspace)->second / 4 < verify_extent_for<M>())
         throw std::runtime_error("E2 batch needs a larger decoder workspace");
 
     const VerifyLayout v = verify_layout<M>(workspace);
     if (input) upload(d, v.hidden, input, total_steps * S * 4);
-    uint32_t positions[verify_max + verify_ropes]{};
+    uint32_t positions[VMAX + VROPES]{};
     for (size_t s = 0; s < num_slots; ++s) {
         for (size_t k = 0; k < slots[s].rows; ++k) {
             const size_t r = slots[s].row_off + k;
             positions[r] = uint32_t(slots[s].position + k);
-            positions[verify_ropes + r] = positions[r] - slots[s].rope_delta;
+            positions[VROPES + r] = positions[r] - slots[s].rope_delta;
         }
     }
     upload(d, v.positions, positions, sizeof(positions));
@@ -1607,6 +1626,7 @@ __global__ void head_confidence(const float* own, const float* other, size_t ste
 // The rows come from the host (`input`) or, when that is null, from device memory (`source`).
 // With `top` (at most head_top_max), each row's `top` greatest logits and their tokens (row_top) come back in `best`.
 constexpr size_t head_top_floats = verify_max * 2 * head_top_max + verify_max * head_top_row_scratch;
+constexpr size_t qwen_head_top_floats = qwen_verify_max * 2 * head_top_max + qwen_verify_max * head_top_row_scratch;
 // Diagnostics and their cleanup restore the caller's device with checked errors.
 template <class Function>
 void head_on_device(int ordinal, Function&& work) {
@@ -1792,20 +1812,20 @@ __global__ void __launch_bounds__(256) head_lora_b_kernel(
 }
 
 template<bool B_F16>
-void launch_head_lora_b(Device& d, size_t steps, size_t row_offset, size_t main_rows,
+void launch_head_lora_b(Device& d, const float* t_ptr, size_t steps, size_t row_offset, size_t main_rows,
                         size_t extra_rows, const int32_t* extra_tokens, float* logits, size_t out_stride) {
     const unsigned blocks = unsigned((main_rows + extra_rows + 255) / 256);
     if (!blocks) return;
     const auto& l = d.head_lora;
     switch (steps) {
-        case 1: head_lora_b_kernel<B_F16, 1><<<blocks, 256, 0, d.stream>>>(l.t, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
-        case 2: head_lora_b_kernel<B_F16, 2><<<blocks, 256, 0, d.stream>>>(l.t, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
-        case 3: head_lora_b_kernel<B_F16, 3><<<blocks, 256, 0, d.stream>>>(l.t, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
-        case 4: head_lora_b_kernel<B_F16, 4><<<blocks, 256, 0, d.stream>>>(l.t, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
-        case 5: head_lora_b_kernel<B_F16, 5><<<blocks, 256, 0, d.stream>>>(l.t, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
-        case 6: head_lora_b_kernel<B_F16, 6><<<blocks, 256, 0, d.stream>>>(l.t, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
-        case 7: head_lora_b_kernel<B_F16, 7><<<blocks, 256, 0, d.stream>>>(l.t, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
-        case 8: head_lora_b_kernel<B_F16, 8><<<blocks, 256, 0, d.stream>>>(l.t, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
+        case 1: head_lora_b_kernel<B_F16, 1><<<blocks, 256, 0, d.stream>>>(t_ptr, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
+        case 2: head_lora_b_kernel<B_F16, 2><<<blocks, 256, 0, d.stream>>>(t_ptr, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
+        case 3: head_lora_b_kernel<B_F16, 3><<<blocks, 256, 0, d.stream>>>(t_ptr, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
+        case 4: head_lora_b_kernel<B_F16, 4><<<blocks, 256, 0, d.stream>>>(t_ptr, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
+        case 5: head_lora_b_kernel<B_F16, 5><<<blocks, 256, 0, d.stream>>>(t_ptr, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
+        case 6: head_lora_b_kernel<B_F16, 6><<<blocks, 256, 0, d.stream>>>(t_ptr, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
+        case 7: head_lora_b_kernel<B_F16, 7><<<blocks, 256, 0, d.stream>>>(t_ptr, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
+        case 8: head_lora_b_kernel<B_F16, 8><<<blocks, 256, 0, d.stream>>>(t_ptr, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
         default: throw std::runtime_error("invalid Straydog head LoRA steps");
     }
 }
@@ -1815,14 +1835,22 @@ void apply_head_lora(Device& d, const float* mixed, size_t mixed_stride, float* 
                      size_t extra_rows = 0, const int32_t* extra_tokens = nullptr) {
     const auto& l = d.head_lora;
     if (!l.rank) return;
-    if (steps == 0 || steps > verify_max || l.rank > head_lora_rank_max || !l.a || !l.b || !l.t ||
+    if (steps == 0 || steps > qwen_verify_max || l.rank > head_lora_rank_max || !l.a || !l.b || !l.t ||
         l.hidden != hidden || row_offset + main_rows > l.b_stride ||
         (extra_rows && (!extra_tokens || l.b_stride != l.vocab)))
         throw std::runtime_error("invalid Straydog head LoRA state");
     head_lora_a_kernel<<<dim3(unsigned(l.rank), unsigned(steps)), 256, 0, d.stream>>>(
         mixed, mixed_stride, l.a, hidden, l.rank, l.t);
-    if (l.b_f16) launch_head_lora_b<true>(d, steps, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride);
-    else launch_head_lora_b<false>(d, steps, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride);
+    auto dispatch_b = [&](const float* t_ptr, size_t chunk, float* out_ptr) {
+        if (l.b_f16) launch_head_lora_b<true>(d, t_ptr, chunk, row_offset, main_rows, extra_rows, extra_tokens, out_ptr, out_stride);
+        else launch_head_lora_b<false>(d, t_ptr, chunk, row_offset, main_rows, extra_rows, extra_tokens, out_ptr, out_stride);
+    };
+    if (steps <= 8) {
+        dispatch_b(l.t, steps, logits);
+    } else {
+        dispatch_b(l.t, 8, logits);
+        dispatch_b(l.t + 8 * l.rank, steps - 8, logits + 8 * out_stride);
+    }
 }
 
 __global__ void __launch_bounds__(256) head_mask_unused(float* logits, size_t steps, size_t stride, size_t vocabulary,
@@ -1859,6 +1887,8 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
                  bool draft_timing = false, const uint8_t* extras = nullptr, size_t extra_count = 0, const int32_t* extra_tokens = nullptr,
                  float inv_temp = 0.0f, float* z_out = nullptr) {
     constexpr size_t H = M::hidden, S = 4 * M::hidden;
+    constexpr size_t VMAX = verify_max_for<M>();
+    constexpr size_t TOP_FLOATS = M::id == Qwen4::id ? qwen_head_top_floats : head_top_floats;
 #if !defined(__HIPCC__)
     // Bucket extra rows to 1024-row steps on CUDA so growing dynamic draft vocabulary tokens does not
     // invalidate and re-capture the output-head CUDA graph on every new token. Unused trailing slots hold -1
@@ -1871,8 +1901,8 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
 #endif
     const size_t read = vocabulary + extra_read;
     const bool want_z = z_out != nullptr;
-    if (!steps || steps > verify_max || (!input && !source) || !tokens || !vocabulary || steps * read > d.output_capacity ||
-        steps * (S + H + 4) + 2 * verify_max * argmax_chunks + 4 * verify_max + head_top_floats > d.input_capacity ||
+    if (!steps || steps > VMAX || (!input && !source) || !tokens || !vocabulary || steps * read > d.output_capacity ||
+        steps * (S + H + 4) + 2 * VMAX * argmax_chunks + 4 * VMAX + TOP_FLOATS > d.input_capacity ||
         top_count > head_top_max || (top_count && !best) || (extra_count && (!extras || !extra_tokens || logits)) ||
         extra_read > 0x7fffu ||
         (want_z && (!top_count || confidence || logits || extra_count || !(inv_temp > 0.0f) || !std::isfinite(inv_temp))) ||
@@ -1891,18 +1921,18 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
     HeadEventTimer total_time(d, timed), projection_time(d, timed);
     float* rows = d.input; float* mixed = rows + steps * S;
     float* partial = mixed + steps * (H + 4);
-    auto* chosen = reinterpret_cast<int32_t*>(partial + 2 * verify_max * argmax_chunks);
+    auto* chosen = reinterpret_cast<int32_t*>(partial + 2 * VMAX * argmax_chunks);
     const float* hc_in = input ? rows : source;
     if (input) upload(d, rows, input, steps * S * 4);
-    float* top = reinterpret_cast<float*>(chosen + verify_max);
-    float* inv_temp_dev = top + 3 * verify_max;
+    float* top = reinterpret_cast<float*>(chosen + VMAX);
+    float* inv_temp_dev = top + 3 * VMAX;
     if (want_z) upload(d, inv_temp_dev, &inv_temp, sizeof(float));
-    float* ranked = top + 4 * verify_max;
+    float* ranked = top + 4 * VMAX;
     const Matrix own[2] = {head, {extras, head.row_bytes, extra_read, H, 0, vocabulary, 0, kinds[3]}};
     auto launches = [&]() {
-        hc_decode<M>(d, hc, false, hc_in, d.output, mixed, steps, H + 4);
+        hc_decode_qwen<M>(d, hc, false, hc_in, d.output, mixed, steps, H + 4);
         total_time.begin(); projection_time.begin();
-        gemv(d, own, extra_read ? 2 : 1, mixed, d.output, steps, H + 4, read);
+        gemv_qwen(d, own, extra_read ? 2 : 1, mixed, d.output, steps, H + 4, read);
         apply_head_lora(d, mixed, H + 4, d.output, read, steps, H, 0, vocabulary, extra_read, extra_tokens);
         projection_time.end();
 #if !defined(__HIPCC__)
@@ -1910,18 +1940,18 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
             d.output, steps, read, vocabulary, extra_tokens, extra_read);
 #endif
         if (top_count && !confidence) {
-            row_top(d, d.output, steps, read, read, top_count, ranked + verify_max * 2 * head_top_max, ranked, chosen);
+            row_top(d, d.output, steps, read, read, top_count, ranked + VMAX * 2 * head_top_max, ranked, chosen);
             if (want_z) {
                 row_exp_sum_temp(d, d.output, steps, read, read, chosen, 0.0f, inv_temp_dev, partial, top);
-                head_z_merge<<<1, 32, 0, d.stream>>>(top, nullptr, steps, 0.0f, inv_temp_dev, top + 2 * verify_max);
+                head_z_merge<<<1, 32, 0, d.stream>>>(top, nullptr, steps, 0.0f, inv_temp_dev, top + 2 * VMAX);
             }
         } else {
             row_argmax(d, d.output, steps, read, read, partial, chosen);
             if (confidence) {
                 row_exp_sum(d, d.output, steps, read, read, chosen, partial, top);
-                head_confidence<<<1, 32, 0, d.stream>>>(top, nullptr, steps, top + 2 * verify_max);
+                head_confidence<<<1, 32, 0, d.stream>>>(top, nullptr, steps, top + 2 * VMAX);
             }
-            if (top_count) row_top(d, d.output, steps, read, read, top_count, ranked + verify_max * 2 * head_top_max, ranked);
+            if (top_count) row_top(d, d.output, steps, read, read, top_count, ranked + VMAX * 2 * head_top_max, ranked);
         }
         // (after the probability, which is read at the chosen row: the rows past the head's become their tokens)
         if (extra_read) head_extra_tokens<<<unsigned(steps), 64, 0, d.stream>>>(chosen, ranked, uint32_t(steps), uint32_t(vocabulary), extra_tokens,
@@ -1947,8 +1977,8 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
     Piece pieces[6]; size_t count = 0;
     if (rows_out) pieces[count++] = {rows_out, hc_in, steps * S * 4};
     pieces[count++] = {tokens, chosen, steps * 4};
-    if (confidence) pieces[count++] = {confidence, top + 2 * verify_max, steps * 4};
-    if (want_z) pieces[count++] = {z_out, top + 2 * verify_max, steps * 4};
+    if (confidence) pieces[count++] = {confidence, top + 2 * VMAX, steps * 4};
+    if (want_z) pieces[count++] = {z_out, top + 2 * VMAX, steps * 4};
     if (logits) pieces[count++] = {logits, d.output, steps * vocabulary * 4};
     if (top_count) pieces[count++] = {best, ranked, steps * 2 * top_count * 4};
     download_pieces(d, pieces, count);
@@ -2067,14 +2097,17 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
                     rows_of.end != vocabulary || rows_of.extra_count || !(inv_temp > 0.0f) || !std::isfinite(inv_temp))) ||
         (!want_z && inv_temp != 0.0f))
         throw std::runtime_error("invalid Straydog split output head rows");
+    constexpr size_t VMAX = verify_max_for<M>();
+    constexpr size_t TOP_FLOATS = M::id == Qwen4::id ? qwen_head_top_floats : head_top_floats;
     const size_t low_rows = rows_of.low, high_rows = rows_of.end - rows_of.first, own_rows = high_rows + rows_of.extra_count;
     if (steps * own_rows > d.output_capacity) throw std::runtime_error("invalid Straydog split output head rows");
-    if (!peer || !steps || steps > verify_max || (!input && !source) || !tokens || !split || split >= vocabulary ||
+    const size_t peer_payload = logits ? steps * split : (top_count ? steps * 2 * top_count : 0);
+    if (!peer || !steps || steps > VMAX || (!input && !source) || !tokens || !split || split >= vocabulary ||
         steps * vocabulary > d.output_capacity || steps * split > peer->output_capacity ||
-        64 + steps * split > d.link.rows * 2560 || H * steps > peer->link.rows * 2560 ||
-        steps * (S + H + 4) + 2 * verify_max * argmax_chunks + 5 * verify_max + 2 * head_top_floats > d.input_capacity ||
-        2 * verify_max * argmax_chunks + verify_max + head_top_floats + (peer->link.direct ? 0 : steps * H) > peer->input_capacity ||
-        (peer_hc && (!peer_source || 2 * verify_max * argmax_chunks + verify_max + head_top_floats + steps * (H + 4) > peer->input_capacity)) ||
+        64 + peer_payload > d.link.rows * 2560 || H * steps > peer->link.rows * 2560 ||
+        steps * (S + H + 4) + 2 * VMAX * argmax_chunks + 5 * VMAX + 2 * TOP_FLOATS > d.input_capacity ||
+        2 * VMAX * argmax_chunks + VMAX + TOP_FLOATS + (peer->link.direct ? 0 : steps * H) > peer->input_capacity ||
+        (peer_hc && (!peer_source || 2 * VMAX * argmax_chunks + VMAX + TOP_FLOATS + steps * (H + 4) > peer->input_capacity)) ||
         top_count > head_top_max || (top_count && (!best_out || logits)))
         throw std::runtime_error("invalid Straydog split output head");
     Matrix hc[4];
@@ -2114,11 +2147,11 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     const bool sums = d.sums.peer == peer && peer->sums.peer == &d;
     float* rows = d.input; float* mixed = rows + steps * S;
     float* partial = mixed + steps * (H + 4);
-    auto* chosen = reinterpret_cast<int32_t*>(partial + 2 * verify_max * argmax_chunks);
-    int32_t* final_tokens = chosen + verify_max;
+    auto* chosen = reinterpret_cast<int32_t*>(partial + 2 * VMAX * argmax_chunks);
+    int32_t* final_tokens = chosen + VMAX;
     const float* hc_in = input ? rows : source;
     if (input) upload(d, rows, input, steps * S * 4);
-    hc_decode<M>(d, hc, false, hc_in, d.output, mixed, steps, H + 4);
+    hc_decode_qwen<M>(d, hc, false, hc_in, d.output, mixed, steps, H + 4);
     total_time.begin();
     if (!peer_hc) peer_send(d, mixed, steps, H, H + 4, 0);
     // (WDDM holds what is queued until the stream is asked about: the peer's half waits for these rows, and this device's
@@ -2127,18 +2160,18 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     float* received = peer_partials(d.link);
     // The logits of the lower half reach the host through this device's inbox only over a direct link (the inbox in its VRAM).
     const bool host_logits = logits && !d.link.direct;
-    uint8_t* helper_slots[verify_max] = {};
+    uint8_t* helper_slots[VMAX] = {};
     const bool fast_draft = (steps == 1 && confidence != nullptr && top_count == 0 && !logits);
     head_on_device(peer->ordinal, [&]() {
         Device& h = *peer;
         const Matrix low{static_cast<const uint8_t*>(peer_head), row_bytes, low_rows, H, 0, 0, 0, kinds[3]};
         float* scratch = h.input;
-        auto* best = reinterpret_cast<int32_t*>(scratch + 2 * verify_max * argmax_chunks);
+        auto* best = reinterpret_cast<int32_t*>(scratch + 2 * VMAX * argmax_chunks);
         const float* mixed_rows = nullptr;
         size_t mixed_stride = H;
         if (peer_hc) {
-            float* local = scratch + 2 * verify_max * argmax_chunks + verify_max + head_top_floats;
-            hc_decode<M>(h, peer_matrices, false, peer_source, h.output, local, steps, H + 4);
+            float* local = scratch + 2 * VMAX * argmax_chunks + VMAX + TOP_FLOATS;
+            hc_decode_qwen<M>(h, peer_matrices, false, peer_source, h.output, local, steps, H + 4);
             mixed_rows = local; mixed_stride = H + 4;
         } else {
             peer_receive_rows(h);
@@ -2147,13 +2180,13 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
             // device's memory first, behind the head's other scratch, and the product reads them there: the same values, the same sums.)
             mixed_rows = peer_inputs(h.link);
             if (!h.link.direct) {
-                float* local = scratch + 2 * verify_max * argmax_chunks + verify_max + head_top_floats;
+                float* local = scratch + 2 * VMAX * argmax_chunks + VMAX + TOP_FLOATS;
                 peer_copy<<<unsigned((steps * H + 255) / 256), 256, 0, h.stream>>>(local, mixed_rows, steps, H, H);
                 mixed_rows = local;
             }
         }
         peer_time.begin();
-        gemv(h, &low, 1, mixed_rows, h.output, steps, mixed_stride, low_rows);
+        gemv_qwen(h, &low, 1, mixed_rows, h.output, steps, mixed_stride, low_rows);
         apply_head_lora(h, mixed_rows, mixed_stride, h.output, low_rows, steps, H, 0, low_rows);
         peer_time.end();
         if (fast_draft) {
@@ -2164,22 +2197,23 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
                 draft_argmax_exp_finish<<<1, argmax_chunks, 0, h.stream>>>(scratch, reinterpret_cast<uint32_t*>(scratch + argmax_chunks), scratch + 2 * argmax_chunks, peer_remote_partials(h.link), true);
             }
         } else if (top_count && !confidence && !logits) {
-            static_assert(4 * verify_max <= 64, "peer_remote_partials layout: head_part [0,2*V) + Z [2*V,4*V) < 64");
-            float* ranked = scratch + 2 * verify_max * argmax_chunks + verify_max;
-            row_top(h, h.output, steps, low_rows, low_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked, best);
+            static_assert(4 * verify_max_for<M>() <= 64, "peer_remote_partials layout: head_part [0,2*V) + Z [2*V,4*V) <= 64");
+            float* ranked = scratch + 2 * VMAX * argmax_chunks + VMAX;
+            row_top(h, h.output, steps, low_rows, low_rows, top_count, ranked + VMAX * 2 * head_top_max, ranked, best);
             head_part<<<1, 32, 0, h.stream>>>(h.output, low_rows, best, steps, peer_remote_partials(h.link));
-            if (want_z) row_exp_sum_temp(h, h.output, steps, low_rows, low_rows, best, inv_temp, nullptr, scratch, peer_remote_partials(h.link) + 2 * verify_max);
+            if (want_z) row_exp_sum_temp(h, h.output, steps, low_rows, low_rows, best, inv_temp, nullptr, scratch, peer_remote_partials(h.link) + 2 * VMAX);
             peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, ranked, 1, steps * 2 * top_count, 0);
         } else {
+            static_assert(4 * verify_max_for<M>() <= 64, "peer_remote_partials layout: head_part [0,2*V) + exp_sum [2*V,4*V) <= 64");
             row_argmax(h, h.output, steps, low_rows, low_rows, scratch, best);
             head_part<<<1, 32, 0, h.stream>>>(h.output, low_rows, best, steps, peer_remote_partials(h.link));
             // The lower half's (logit, sum) pairs follow its choices, before the logits at 64.
-            if (confidence) row_exp_sum(h, h.output, steps, low_rows, low_rows, best, scratch, peer_remote_partials(h.link) + 16);
+            if (confidence) row_exp_sum(h, h.output, steps, low_rows, low_rows, best, scratch, peer_remote_partials(h.link) + 2 * VMAX);
             if (logits && !host_logits) peer_copy<<<1024, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, h.output, steps, split, split);
             // (its rows' tops at 64 instead of its logits: a few pairs a row over the link)
             if (top_count) {
-                float* ranked = scratch + 2 * verify_max * argmax_chunks + verify_max;
-                row_top(h, h.output, steps, low_rows, low_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked);
+                float* ranked = scratch + 2 * VMAX * argmax_chunks + VMAX;
+                row_top(h, h.output, steps, low_rows, low_rows, top_count, ranked + VMAX * 2 * head_top_max, ranked);
                 peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, ranked, 1, steps * 2 * top_count, 0);
             }
         }
@@ -2198,14 +2232,14 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     const Matrix own[2] = {{static_cast<const uint8_t*>(pointers[3]) + rows_of.first * row_bytes, row_bytes, high_rows, H, 0, 0, 0, kinds[3]},
                            {rows_of.extras, row_bytes, rows_of.extra_count, H, 0, high_rows, 0, kinds[3]}};
     local_time.begin();
-    gemv(d, own, rows_of.extra_count ? 2 : 1, mixed, d.output, steps, H + 4, own_rows);
+    gemv_qwen(d, own, rows_of.extra_count ? 2 : 1, mixed, d.output, steps, H + 4, own_rows);
     apply_head_lora(d, mixed, H + 4, d.output, own_rows, steps, H, rows_of.first, high_rows, rows_of.extra_count, rows_of.extra_tokens);
     local_time.end();
-    float* top = reinterpret_cast<float*>(final_tokens + verify_max);
-    float* ranked = top + 4 * verify_max;
-    float* merged = ranked + head_top_floats;
+    float* top = reinterpret_cast<float*>(final_tokens + VMAX);
+    float* ranked = top + 4 * VMAX;
+    float* merged = ranked + TOP_FLOATS;
     const bool pack_verify = !fast_draft && !logits && !top_count && !confidence && !rows_out;
-    uint32_t* packed_dev = reinterpret_cast<uint32_t*>(top + 2 * verify_max);
+    uint32_t* packed_dev = reinterpret_cast<uint32_t*>(top + 2 * VMAX);
     if (fast_draft) {
         if (own_rows <= 65536) {
             draft_argmax_exp_single<<<1, 1024, 0, d.stream>>>(d.output, own_rows, top, false);
@@ -2216,12 +2250,12 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
         peer_receive(d, sums);
         draft_head_merge<<<1, 32, 0, d.stream>>>(top, received, rows_of.first, high_rows, rows_of.extra_tokens, d.link.counters, packed_dev);
     } else if (top_count && !confidence && !logits) {
-        row_top(d, d.output, steps, own_rows, own_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked, chosen);
+        row_top(d, d.output, steps, own_rows, own_rows, top_count, ranked + VMAX * 2 * head_top_max, ranked, chosen);
         if (want_z) row_exp_sum_temp(d, d.output, steps, own_rows, own_rows, chosen, inv_temp, nullptr, partial, top);
         peer_receive(d, sums);
         head_choose<<<1, 32, 0, d.stream>>>(d.output, own_rows, rows_of.first, chosen, received, steps, final_tokens, high_rows,
                                             rows_of.extra_tokens, nullptr, nullptr);
-        if (want_z) head_z_merge<<<1, 32, 0, d.stream>>>(top, received + 2 * verify_max, steps, inv_temp, nullptr, top + 2 * verify_max);
+        if (want_z) head_z_merge<<<1, 32, 0, d.stream>>>(top, received + 2 * VMAX, steps, inv_temp, nullptr, top + 2 * VMAX);
         head_top_merge<<<unsigned(steps), 32, 0, d.stream>>>(ranked, received + 64, uint32_t(rows_of.first), uint32_t(high_rows), rows_of.extra_tokens,
                                                              top_count, merged);
     } else {
@@ -2231,10 +2265,10 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
                                             rows_of.extra_tokens, pack_verify ? d.link.counters : nullptr, pack_verify ? packed_dev : nullptr);
         if (confidence) {
             row_exp_sum(d, d.output, steps, own_rows, own_rows, chosen, partial, top);
-            head_confidence<<<1, 32, 0, d.stream>>>(top, received + 16, steps, top + 2 * verify_max);
+            head_confidence<<<1, 32, 0, d.stream>>>(top, received + 2 * VMAX, steps, top + 2 * VMAX);
         }
         if (top_count) {
-            row_top(d, d.output, steps, own_rows, own_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked);
+            row_top(d, d.output, steps, own_rows, own_rows, top_count, ranked + VMAX * 2 * head_top_max, ranked);
             head_top_merge<<<unsigned(steps), 32, 0, d.stream>>>(ranked, received + 64, uint32_t(rows_of.first), uint32_t(high_rows), rows_of.extra_tokens,
                                                                  top_count, merged);
         }
@@ -2245,13 +2279,13 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     // peer_settle read each with a blocking copy after the streams' waits: a draft step's head ended 0.13 ms after its last
     // kernel, now 0.06)
     uint32_t counters[2][8] = {};
-    uint32_t packed_host[8 + verify_max] = {};
+    uint32_t packed_host[8 + VMAX] = {};
     uint8_t* peer_counters = nullptr;
     head_on_device(peer->ordinal, [&]() {
         peer_counters = io_slot(*peer, 32);
         check(hipMemcpyAsync(peer_counters, peer->link.counters, 32, hipMemcpyDeviceToHost, peer->stream));
     });
-    Piece pieces[6 + 2 * verify_max]; size_t count = 0;
+    Piece pieces[6 + 2 * VMAX]; size_t count = 0;
     if (fast_draft) {
         pieces[count++] = {packed_host, packed_dev, 10 * 4};
         if (rows_out) pieces[count++] = {rows_out, hc_in, steps * S * 4};
@@ -2261,8 +2295,8 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
         pieces[count++] = {counters[0], d.link.counters, 32};
         if (rows_out) pieces[count++] = {rows_out, hc_in, steps * S * 4};
         pieces[count++] = {tokens, final_tokens, steps * 4};
-        if (confidence) pieces[count++] = {confidence, top + 2 * verify_max, steps * 4};
-        if (want_z) pieces[count++] = {z_out, top + 2 * verify_max, steps * 4};
+        if (confidence) pieces[count++] = {confidence, top + 2 * VMAX, steps * 4};
+        if (want_z) pieces[count++] = {z_out, top + 2 * VMAX, steps * 4};
         if (top_count) pieces[count++] = {best_out, merged, steps * 2 * top_count * 4};
         if (logits)
             for (size_t row = 0; row < steps; ++row) {
@@ -2285,7 +2319,7 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
         std::memcpy(counters[1], peer_counters, 32);
     });
     if (host_logits) {
-        StagingCopier::Item items[verify_max];
+        StagingCopier::Item items[VMAX];
         for (size_t row = 0; row < steps; ++row) items[row] = {logits + row * vocabulary, helper_slots[row], split * 4};
         StagingCopier::instance().copy_items(items, steps);
     }
@@ -2456,7 +2490,7 @@ float* draft_queue(Device& d, void* const* mtp, const int* mtp_kinds, size_t lay
     if (!hybrid && plan.parts == 2 && !span_has_parts(d, layer, layer + 1)) {
         if (position + steps > plan.context) throw std::runtime_error("verification span has no compatible resident layer");
         if (decoder_linear<M>(layer)) verify_buffers<M>(d, plan);
-        if (d.allocations.find(plan.workspace)->second / 4 < verify_extent)
+        if (d.allocations.find(plan.workspace)->second / 4 < verify_extent_for<M>())
             throw std::runtime_error("speculative verification needs a larger decoder workspace");
         kv_prepare_span(d, layer, layer + 1, position, steps);
         const VerifyLayout v = verify_layout<M>(plan.workspace);
@@ -2464,10 +2498,12 @@ float* draft_queue(Device& d, void* const* mtp, const int* mtp_kinds, size_t lay
         float* rows = mtp_prologue_hidden<M>(d, steps);
         const float* h_in = hidden ? rows : (v.hidden + (previous - 1) * S);
         if (hidden) upload(d, rows, hidden, steps * S * 4);
-        uint32_t positions[verify_max + verify_ropes]{};
+        constexpr size_t VMAX = verify_max_for<M>();
+        constexpr size_t VROPES = verify_ropes_for<M>();
+        uint32_t positions[VMAX + VROPES]{};
         for (size_t b = 0; b < steps; ++b) {
             positions[b] = uint32_t(position + b);
-            positions[verify_ropes + b] = positions[b] - d.rope_delta;
+            positions[VROPES + b] = positions[b] - d.rope_delta;
         }
         upload(d, v.positions, positions, sizeof(positions));
         std::vector<void*> deps = plan.dependencies;
@@ -2492,17 +2528,19 @@ float* draft_queue(Device& d, void* const* mtp, const int* mtp_kinds, size_t lay
         auto& experts = *d.resident.find(plan.moe)->second;
         bool all_resident = !hybrid_check() && !d.front_active && !d.aborted() && position + steps <= plan.context &&
                             steps <= size_t(gemv_wide_vectors) && steps <= experts.capacity &&
-                            d.allocations.find(plan.workspace)->second / 4 >= verify_extent && !experts.part;
+                            d.allocations.find(plan.workspace)->second / 4 >= verify_extent_for<M>() && !experts.part;
         for (size_t e = 0; all_resident && e < experts.experts; ++e) all_resident = experts.slot_of[e] >= 0;
         if (all_resident) {
             if (decoder_linear<M>(layer)) verify_buffers<M>(d, plan);
             kv_prepare_span(d, layer, layer + 1, position, steps);
             const float* h_in = hidden ? rows : (v.hidden + (previous - 1) * S);
             if (hidden) upload(d, rows, hidden, steps * S * 4);
-            uint32_t positions[verify_max + verify_ropes]{};
+            constexpr size_t VMAX = verify_max_for<M>();
+            constexpr size_t VROPES = verify_ropes_for<M>();
+            uint32_t positions[VMAX + VROPES]{};
             for (size_t b = 0; b < steps; ++b) {
                 positions[b] = uint32_t(position + b);
-                positions[verify_ropes + b] = positions[b] - d.rope_delta;
+                positions[VROPES + b] = positions[b] - d.rope_delta;
             }
             upload(d, v.positions, positions, sizeof(positions));
             std::vector<void*> deps = plan.dependencies;
@@ -2625,7 +2663,7 @@ void draft_step(Device& d, void* const* mtp, const int* mtp_kinds, size_t layer,
 template<class M>
 float* verified_rows(Device& d, size_t layer, size_t steps) {
     auto found = d.decoder.find(layer);
-    if (found == d.decoder.end() || !steps || steps > verify_max || found->second.verified != steps)
+    if (found == d.decoder.end() || !steps || steps > verify_max_for<M>() || found->second.verified != steps)
         throw std::runtime_error("PLE layer has no verified rows");
     return verify_layout<M>(found->second.workspace).hidden;
 }
@@ -2635,7 +2673,7 @@ void ple_state_check(Device& d, void* history, void* snapshot, void* kept) {
     constexpr size_t S = 4 * M::hidden;
     auto state = d.allocations.find(history), copy = d.allocations.find(snapshot), rows = d.allocations.find(kept);
     if (state == d.allocations.end() || copy == d.allocations.end() || rows == d.allocations.end() ||
-        state->second != 10 * S * 4 || copy->second != state->second || rows->second < verify_max * S * 4)
+        state->second != 10 * S * 4 || copy->second != state->second || rows->second < verify_max_for<M>() * S * 4)
         throw std::runtime_error("invalid PLE state");
 }
 void ple_front(Device& d, void* const* pointers, const int* kinds, void* history, void* snapshot, void* kept, size_t layer,
@@ -2645,7 +2683,7 @@ void ple_front(Device& d, void* const* pointers, const int* kinds, void* history
         constexpr size_t S = 4 * M::hidden;
         if (!first != !hidden) throw std::runtime_error("invalid PLE rows");
         if (!snapshot && !kept) {
-            if (first || !steps || steps > verify_max) throw std::runtime_error("invalid PLE decode rows");
+            if (first || !steps || steps > verify_max_for<M>()) throw std::runtime_error("invalid PLE decode rows");
             auto found = d.decoder.find(layer);
             if (found == d.decoder.end()) throw std::runtime_error("PLE layer has no decoded rows");
             float* rows = found->second.workspace;
@@ -2683,7 +2721,8 @@ void ple_front_batch(Device& d, void* const* pointers, const int* kinds, const s
     with_qwen_model(d.qwen_model, [&](auto m) {
         using M = decltype(m);
         constexpr size_t H = M::hidden, S = 4 * M::hidden;
-        if (!pointers || !kinds || !slots || !embeddings || num_slots < 2 || num_slots > verify_max)
+        constexpr size_t VMAX = verify_max_for<M>();
+        if (!pointers || !kinds || !slots || !embeddings || num_slots < 2 || num_slots > VMAX)
             throw std::runtime_error("invalid E2 batch PLE rows");
         size_t total_steps = 0;
         for (size_t s = 0; s < num_slots; ++s) {
@@ -2691,7 +2730,7 @@ void ple_front_batch(Device& d, void* const* pointers, const int* kinds, const s
                 throw std::runtime_error("invalid E2 batch PLE slot");
             total_steps += slots[s].rows;
         }
-        if (!total_steps || total_steps > verify_max || total_steps * (3 * S + H) > d.output_capacity || total_steps * S > d.input_capacity)
+        if (!total_steps || total_steps > VMAX || total_steps * (3 * S + H) > d.output_capacity || total_steps * S > d.input_capacity)
             throw std::runtime_error("invalid E2 batch PLE geometry");
         const size_t op_rows[6] = {S, H, 1, 1, 1, S}, op_cols[6] = {H, H, S, S, S, 4};
         Matrix matrices[6]{};
@@ -2713,8 +2752,8 @@ void ple_front_batch(Device& d, void* const* pointers, const int* kinds, const s
         float* key = d.output;
         float* value = key + total_steps * S;
         float* gated = value + total_steps * H + total_steps * S;
-        gemv(d, &matrices[0], 1, d.input, key, total_steps, H, S);
-        gemv(d, &matrices[1], 1, d.input, value, total_steps, H, H);
+        gemv_qwen(d, &matrices[0], 1, d.input, key, total_steps, H, S);
+        gemv_qwen(d, &matrices[1], 1, d.input, value, total_steps, H, H);
         ple_gate<M><<<unsigned(total_steps * 4), 256, 0, d.stream>>>(
             rows, key, value, static_cast<float*>(pointers[2]), static_cast<float*>(pointers[3]), gated);
         hc_normalize<M><<<unsigned(total_steps * 4), 256, 0, d.stream>>>(
@@ -2740,7 +2779,7 @@ void ple_replay_batch(Device& d, void* const* pointers, const int* kinds, size_t
     with_qwen_model(d.qwen_model, [&](auto m) {
         using M = decltype(m);
         constexpr size_t S = 4 * M::hidden;
-        if (!pointers || !kinds || !embeddings || slot >= d.ple_slots.size() || !kept_rows || row_off + kept_rows > verify_max)
+        if (!pointers || !kinds || !embeddings || slot >= d.ple_slots.size() || !kept_rows || row_off + kept_rows > verify_max_for<M>())
             throw std::runtime_error("invalid E2 batch PLE replay");
         const PleSlotState& ps = d.ple_slots[slot];
         ple_state_check<M>(d, ps.history, ps.snapshot, kept);

@@ -41,6 +41,10 @@ use crate::width;
 /// that cost no drafting and are nearly always accepted: all accepted, 20K, milliseconds a token by the pass's rows 4.21 at four,
 /// 3.47 at eight.
 pub const MAX_DRAFTS: usize = crate::gpu::VERIFY_MAX - 1;
+/// Qwen4-35B-A3B expanded verification capacity (`qwen_verify_max = 16`, `<= 14` rows per slot).
+pub const QWEN_VERIFY_MAX: usize = crate::gpu::QWEN_VERIFY_MAX;
+/// Qwen4-35B-A3B maximum per-slot drafts (`13` drafts + `1` token = `14` rows, preserving `qsa_history = 16`).
+pub const QWEN_MAX_DRAFTS: usize = 13;
 /// The per-layer (PLE) n-gram embedding table, read by rows from the host.
 const PLE_TABLE: &str = "per_layer_token_embd.weight";
 /// Most rows a verification pass takes: a token and its drafts.
@@ -949,7 +953,7 @@ struct Profile {
     phases: BTreeMap<&'static str, f64>,
     /// The phases of the pass under way, until its rows are known.
     pass: BTreeMap<&'static str, f64>,
-    rows: [(u64, f64, BTreeMap<&'static str, f64>); VERIFY_ROWS + 1],
+    rows: [(u64, f64, BTreeMap<&'static str, f64>); QWEN_VERIFY_MAX + 1],
     /// A partially resident model's export wait and CPU seconds so far, for what each pass adds.
     hybrid: (f64, f64),
 }
@@ -981,7 +985,7 @@ impl Profile {
         if scale <= 0.0 {
             return;
         }
-        let r = pass_rows.clamp(1, VERIFY_ROWS);
+        let r = pass_rows.clamp(1, QWEN_VERIFY_MAX);
         self.rows[r].0 += 1;
         self.rows[r].1 += pass_seconds * scale;
         for (&name, &spent) in &other.phases {
@@ -2088,6 +2092,15 @@ impl Model {
     }
 
     /// Number of independent full-context VRAM slots (`>= 2` enables O(1) VRAM switching and E2 batching).
+    /// Maximum total rows in one E2 batched verification/DFlash2 pass (`16` for full-resident Qwen4, `8` otherwise).
+    pub(super) fn e2_verify_rows(&self) -> usize {
+        if self.weights.shape.model == crate::bundle::QWEN4 && !self.partial {
+            QWEN_VERIFY_MAX
+        } else {
+            VERIFY_ROWS
+        }
+    }
+
     pub fn vram_slots(&self) -> usize {
         self.vram_slots
     }

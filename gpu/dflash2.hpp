@@ -26,12 +26,12 @@ constexpr size_t dflash2_kv_dim = dflash2_kv_heads * dflash2_head_dim; // 1024
 constexpr size_t dflash2_feat_dim = 5 * dflash2_hidden;                // 12800
 constexpr size_t dflash2_conv_proj = 640;                              // 2 * 2 * 160
 constexpr size_t dflash2_window = 2048;
-constexpr size_t dflash2_block_max = 8;
+constexpr size_t dflash2_block_max = 16;
 constexpr size_t dflash2_selector_rank = 256;
 constexpr size_t dflash2_ingest_chunk = 64;
-constexpr size_t dflash2_batch_max_slots = 4;
+constexpr size_t dflash2_batch_max_slots = 8;
 constexpr size_t dflash2_batch_max_rows = dflash2_block_max;
-constexpr size_t dflash2_batch_max_pairs = 5; // max sum_i ceil(b_i / 2) for b_i >= 2, sum b_i <= 8
+constexpr size_t dflash2_batch_max_pairs = 10; // max sum_i ceil(b_i / 2) for b_i >= 2, sum b_i <= 16
 
 struct DFlash2BatchSlotDesc {
     const __half* k_ring;
@@ -55,7 +55,7 @@ struct DFlash2BatchMeta {
     uint32_t total_gamma;
     uint32_t total_pairs;
 };
-static_assert(sizeof(DFlash2BatchMeta) <= 128 * sizeof(float), "DFlash2BatchMeta must fit in 128 floats (512 bytes)");
+static_assert(sizeof(DFlash2BatchMeta) <= 256 * sizeof(float), "DFlash2BatchMeta must fit in 256 floats (1024 bytes)");
 
 // ---- Target-layer 4-stream average tap kernels ----
 
@@ -95,7 +95,7 @@ void dflash2_tap_input_verify(Device& d, size_t layer, const float* mixed, size_
     if (!d.dflash_tap || !d.dflash_shape || !d.dflash_shape->next_input || !rows || layer == 0) return;
     const int slot = dflash2_tap_slot(d, layer - 1);
     if (slot < 0) return;
-    if (first_row + rows > verify_max) throw std::runtime_error("DFlash2 verify tap out of range");
+    if (first_row + rows > qwen_verify_max) throw std::runtime_error("DFlash2 verify tap out of range");
     const DFlash2Shape& sh = *d.dflash_shape;
     dflash2_tap_copy_f32_kernel<<<dim3(unsigned(sh.hidden / 256), unsigned(rows)), 256, 0, d.stream>>>(
         mixed, stride, d.dflash_tap + first_row * sh.feat() + size_t(slot) * sh.hidden, sh.feat());
@@ -126,7 +126,7 @@ void dflash2_tap_verify(Device& d, size_t layer, const float* hidden, size_t fir
     if (!d.dflash_tap || !rows || (d.dflash_shape && d.dflash_shape->next_input)) return;
     const int slot = dflash2_tap_slot(d, layer);
     if (slot < 0) return;
-    if (first_row + rows > verify_max) throw std::runtime_error("DFlash2 verify tap out of range");
+    if (first_row + rows > qwen_verify_max) throw std::runtime_error("DFlash2 verify tap out of range");
     const DFlash2Shape& sh = *d.dflash_shape;
     dflash2_tap_mean_f32_kernel<<<dim3(unsigned(sh.hidden / 256), unsigned(rows)), 256, 0, d.stream>>>(
         hidden, d.dflash_tap + first_row * sh.feat() + size_t(slot) * sh.hidden, sh.feat(), sh.hidden);
@@ -635,7 +635,8 @@ __global__ void __launch_bounds__(32) dflash2_expand_q8_soa_kernel(
 template<int V>
 __global__ void __launch_bounds__(64) dflash2_q8_soa_gemv_kernel(
     DFlash2Q8List list, const uint32_t* __restrict__ xq, const float* __restrict__ xd,
-    float* __restrict__ output, size_t cols, size_t output_stride) {
+    float* __restrict__ output, size_t cols, size_t output_stride,
+    size_t stage_vectors, size_t first_vector) {
     SD_KERNEL_ACQUIRE;
     const size_t groups = cols / 32;
     const size_t g_steps = groups / 16;
@@ -669,7 +670,7 @@ __global__ void __launch_bounds__(64) dflash2_q8_soa_gemv_kernel(
     for (int v = 0; v < V; ++v) { sum0[v] = 0.0f; sum1[v] = 0.0f; }
 
     const uint4* xq_lo = reinterpret_cast<const uint4*>(xq);
-    const uint4* xq_hi = xq_lo + size_t(V) * groups;
+    const uint4* xq_hi = xq_lo + stage_vectors * groups;
 
     for (size_t gs = 0; gs < g_steps; ++gs) {
         const uint8_t* tile0 = tile_base + (gs * 2) * 1088;
@@ -681,10 +682,10 @@ __global__ void __launch_bounds__(64) dflash2_q8_soa_gemv_kernel(
         const uint4 q1b = reinterpret_cast<const uint4*>(tile1 + 512)[lane];
         const float d1 = gemv_half(reinterpret_cast<const uint16_t*>(tile1 + 1024)[lane]);
 
-        const size_t gs_base = gs * size_t(V) * 16 + sub;
+        const size_t gs_base = gs * stage_vectors * 16 + sub;
         #pragma unroll
         for (int v = 0; v < V; ++v) {
-            const size_t slot = gs_base + size_t(v) * 16;
+            const size_t slot = gs_base + (first_vector + size_t(v)) * 16;
             const uint4 xa = xq_lo[slot];
             const uint4 xb = xq_hi[slot];
             const float xvd = xd[slot];
@@ -704,25 +705,27 @@ __global__ void __launch_bounds__(64) dflash2_q8_soa_gemv_kernel(
 
     #pragma unroll
     for (int v = 0; v < V; ++v) {
+        const size_t out_v = first_vector + size_t(v);
         float t0 = sum0[v];
         t0 += __shfl_xor(t0, 8, 32);
         t0 += __shfl_xor(t0, 4, 32);
         t0 += __shfl_xor(t0, 2, 32);
         t0 += __shfl_xor(t0, 1, 32);
-        if (sub == 0) output[size_t(v) * output_stride + out_row0] = t0;
+        if (sub == 0) output[out_v * output_stride + out_row0] = t0;
         float t1 = sum1[v];
         t1 += __shfl_xor(t1, 8, 32);
         t1 += __shfl_xor(t1, 4, 32);
         t1 += __shfl_xor(t1, 2, 32);
         t1 += __shfl_xor(t1, 1, 32);
-        if (sub == 0) output[size_t(v) * output_stride + out_row1] = t1;
+        if (sub == 0) output[out_v * output_stride + out_row1] = t1;
     }
 }
 
 template<int V>
 __global__ void __launch_bounds__(128) dflash2_q8_gemv_kernel(
     DFlash2Q8List list, const uint32_t* __restrict__ xq, const float* __restrict__ xd,
-    float* __restrict__ output, size_t cols, size_t output_stride) {
+    float* __restrict__ output, size_t cols, size_t output_stride,
+    size_t stage_vectors, size_t first_vector) {
     SD_KERNEL_ACQUIRE;
     const size_t groups = cols / 32;
     const unsigned half_warp = threadIdx.x / 16;
@@ -755,7 +758,7 @@ __global__ void __launch_bounds__(128) dflash2_q8_gemv_kernel(
     for (int v = 0; v < V; ++v) { sum0[v] = 0.0f; sum1[v] = 0.0f; }
 
     const uint4* xq_lo = reinterpret_cast<const uint4*>(xq);
-    const uint4* xq_hi = xq_lo + size_t(V) * groups;
+    const uint4* xq_hi = xq_lo + stage_vectors * groups;
     const size_t g_steps = groups / 16;
     for (size_t gs = 0; gs < g_steps; ++gs) {
         const size_t g = gs * 16 + lane;
@@ -764,10 +767,10 @@ __global__ void __launch_bounds__(128) dflash2_q8_gemv_kernel(
         dflash2_load_q8_block(row_ptr0 + g * 34, d0, q0);
         if (has1) dflash2_load_q8_block(row_ptr1 + g * 34, d1, q1);
 
-        const size_t gs_base = gs * size_t(V) * 16 + lane;
+        const size_t gs_base = gs * stage_vectors * 16 + lane;
         #pragma unroll
         for (int v = 0; v < V; ++v) {
-            const size_t slot = gs_base + size_t(v) * 16;
+            const size_t slot = gs_base + (first_vector + size_t(v)) * 16;
             const uint4 xa = xq_lo[slot];
             const uint4 xb = xq_hi[slot];
             const float xv_d = xd[slot];
@@ -797,19 +800,20 @@ __global__ void __launch_bounds__(128) dflash2_q8_gemv_kernel(
 
     #pragma unroll
     for (int v = 0; v < V; ++v) {
+        const size_t out_v = first_vector + size_t(v);
         float t0 = sum0[v];
         t0 += __shfl_xor(t0, 8, 32);
         t0 += __shfl_xor(t0, 4, 32);
         t0 += __shfl_xor(t0, 2, 32);
         t0 += __shfl_xor(t0, 1, 32);
-        if (lane == 0) output[size_t(v) * output_stride + out_row0] = t0;
+        if (lane == 0) output[out_v * output_stride + out_row0] = t0;
         if (has1) {
             float t1 = sum1[v];
             t1 += __shfl_xor(t1, 8, 32);
             t1 += __shfl_xor(t1, 4, 32);
             t1 += __shfl_xor(t1, 2, 32);
             t1 += __shfl_xor(t1, 1, 32);
-            if (lane == 0) output[size_t(v) * output_stride + out_row1] = t1;
+            if (lane == 0) output[out_v * output_stride + out_row1] = t1;
         }
     }
 }
@@ -884,39 +888,47 @@ void dflash2_project(Device& d, const Matrix* matrices, size_t count, const floa
         }
     }
     if (!all_q8) {
-        gemv(d, matrices, count, input, output, vectors, cols, output_stride);
+        gemv_qwen(d, matrices, count, input, output, vectors, cols, output_stride);
         return;
     }
     if (!skip_quantize) {
         const size_t total_groups = vectors * (cols / 32);
         dflash2_quantize_q8_kernel<<<unsigned((total_groups + 255) / 256), 256, 0, d.stream>>>(input, q8_xq, q8_xd, vectors, cols);
     }
-    if (all_soa) {
-        const unsigned blocks = unsigned((total_rows + 7) / 8);
-        switch (vectors) {
-            case 1: dflash2_q8_soa_gemv_kernel<1><<<blocks, 64, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
-            case 2: dflash2_q8_soa_gemv_kernel<2><<<blocks, 64, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
-            case 3: dflash2_q8_soa_gemv_kernel<3><<<blocks, 64, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
-            case 4: dflash2_q8_soa_gemv_kernel<4><<<blocks, 64, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
-            case 5: dflash2_q8_soa_gemv_kernel<5><<<blocks, 64, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
-            case 6: dflash2_q8_soa_gemv_kernel<6><<<blocks, 64, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
-            case 7: dflash2_q8_soa_gemv_kernel<7><<<blocks, 64, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
-            case 8: dflash2_q8_soa_gemv_kernel<8><<<blocks, 64, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
-            default: gemv(d, matrices, count, input, output, vectors, cols, output_stride); return;
+    auto launch_q8_chunk = [&](size_t chunk_v, size_t first_v) {
+        if (all_soa) {
+            const unsigned blocks = unsigned((total_rows + 7) / 8);
+            switch (chunk_v) {
+                case 1: dflash2_q8_soa_gemv_kernel<1><<<blocks, 64, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride, vectors, first_v); break;
+                case 2: dflash2_q8_soa_gemv_kernel<2><<<blocks, 64, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride, vectors, first_v); break;
+                case 3: dflash2_q8_soa_gemv_kernel<3><<<blocks, 64, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride, vectors, first_v); break;
+                case 4: dflash2_q8_soa_gemv_kernel<4><<<blocks, 64, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride, vectors, first_v); break;
+                case 5: dflash2_q8_soa_gemv_kernel<5><<<blocks, 64, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride, vectors, first_v); break;
+                case 6: dflash2_q8_soa_gemv_kernel<6><<<blocks, 64, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride, vectors, first_v); break;
+                case 7: dflash2_q8_soa_gemv_kernel<7><<<blocks, 64, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride, vectors, first_v); break;
+                case 8: dflash2_q8_soa_gemv_kernel<8><<<blocks, 64, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride, vectors, first_v); break;
+                default: throw std::runtime_error("invalid DFlash2 Q8 SoA chunk");
+            }
+        } else {
+            const unsigned blocks = unsigned((total_rows + 15) / 16);
+            switch (chunk_v) {
+                case 1: dflash2_q8_gemv_kernel<1><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride, vectors, first_v); break;
+                case 2: dflash2_q8_gemv_kernel<2><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride, vectors, first_v); break;
+                case 3: dflash2_q8_gemv_kernel<3><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride, vectors, first_v); break;
+                case 4: dflash2_q8_gemv_kernel<4><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride, vectors, first_v); break;
+                case 5: dflash2_q8_gemv_kernel<5><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride, vectors, first_v); break;
+                case 6: dflash2_q8_gemv_kernel<6><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride, vectors, first_v); break;
+                case 7: dflash2_q8_gemv_kernel<7><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride, vectors, first_v); break;
+                case 8: dflash2_q8_gemv_kernel<8><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride, vectors, first_v); break;
+                default: throw std::runtime_error("invalid DFlash2 Q8 chunk");
+            }
         }
+    };
+    if (vectors <= 8) {
+        launch_q8_chunk(vectors, 0);
     } else {
-        const unsigned blocks = unsigned((total_rows + 15) / 16);
-        switch (vectors) {
-            case 1: dflash2_q8_gemv_kernel<1><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
-            case 2: dflash2_q8_gemv_kernel<2><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
-            case 3: dflash2_q8_gemv_kernel<3><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
-            case 4: dflash2_q8_gemv_kernel<4><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
-            case 5: dflash2_q8_gemv_kernel<5><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
-            case 6: dflash2_q8_gemv_kernel<6><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
-            case 7: dflash2_q8_gemv_kernel<7><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
-            case 8: dflash2_q8_gemv_kernel<8><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
-            default: gemv(d, matrices, count, input, output, vectors, cols, output_stride); return;
-        }
+        launch_q8_chunk(8, 0);
+        launch_q8_chunk(vectors - 8, 8);
     }
     check(hipGetLastError());
 }
@@ -1766,7 +1778,7 @@ constexpr size_t dflash2_draft_scratch_floats =
 constexpr size_t dflash2_ingest_scratch_floats =
     dflash2_block_max * dflash2_hidden + // preserve draft_hidden region at start
     dflash2_ingest_chunk * (dflash2_feat_dim + dflash2_feat_dim / 2 + dflash2_hidden + dflash2_hidden / 2 + dflash2_kv_dim * 2);
-constexpr size_t dflash2_batch_scratch_floats = dflash2_draft_scratch_floats + 128;
+constexpr size_t dflash2_batch_scratch_floats = dflash2_draft_scratch_floats + 256;
 static_assert(dflash2_batch_scratch_floats <= dflash2_ingest_scratch_floats,
               "DFlash2 batch scratch must fit inside existing ingest scratch with zero extra VRAM");
 
@@ -1875,7 +1887,7 @@ void dflash2_ingest_batch_project(Device& d, const Matrix& m, size_t steps, cons
 void dflash2_ingest(Device& d, int source_kind, const void* host_tap, size_t base_pos, size_t rows, size_t verify_row_off = 0) {
     if (!d.dflash2) throw std::runtime_error("DFlash2 is not initialized on this device");
     if (!rows) return;
-    if (source_kind == 0 && (!d.dflash_tap || verify_row_off + rows > verify_max))
+    if (source_kind == 0 && (!d.dflash_tap || verify_row_off + rows > qwen_verify_max))
         throw std::runtime_error("invalid DFlash2 verify tap ingest");
     if (source_kind == 1 && (!d.dflash_prefill_tap || rows > d.dflash_prefill_cap))
         throw std::runtime_error("invalid DFlash2 prefill tap ingest");
@@ -2153,11 +2165,11 @@ void dflash2_validate_batch(Device& d, const sd_dflash2_batch_slot* slots, size_
         total_pairs += (bs + 1) / 2;
     }
     if (total_rows > dflash2_batch_max_rows)
-        throw std::runtime_error("DFlash2 batch total_rows exceeds 8");
+        throw std::runtime_error("DFlash2 batch total_rows exceeds 16");
     if (total_pairs > dflash2_batch_max_pairs)
-        throw std::runtime_error("DFlash2 batch total_pairs exceeds 5");
+        throw std::runtime_error("DFlash2 batch total_pairs exceeds 10");
     const size_t total_gamma = total_rows - num_slots;
-    if (total_gamma == 0 || total_gamma >= verify_max)
+    if (total_gamma == 0 || total_gamma >= qwen_verify_max)
         throw std::runtime_error("invalid DFlash2 batch gamma count");
     if (d.dflash2->parts == 2) {
         if (!d.sums.peer || total_rows * d.dflash2->shape->hidden > d.sums.capacity)
@@ -2185,12 +2197,10 @@ void dflash2_draft_batch(Device& d, const sd_dflash2_batch_slot* slots, size_t n
     size_t total_rows = 0;
     size_t total_gamma = 0;
     size_t total_pairs = 0;
-    size_t b_dims[dflash2_batch_max_slots] = {0, 0, 0, 0};
     for (size_t i = 0; i < num_slots; ++i) {
         const size_t slot = size_t(slots[i].slot);
         const size_t start_pos = size_t(slots[i].start_pos);
         const size_t bs = size_t(slots[i].block_size);
-        b_dims[i] = bs;
         const auto& ds = d.dflash2_slots[slot];
         const uint64_t eff_end = uint64_t(std::min(ds.ring_end, start_pos));
         const uint64_t eff_begin = uint64_t(std::min(ds.ring_begin, size_t(eff_end)));
@@ -2246,14 +2256,12 @@ void dflash2_draft_batch(Device& d, const sd_dflash2_batch_slot* slots, size_t n
         s.scratch, const_cast<float*>(s.norm),
         const_cast<uint8_t*>(s.hidden_proj.data), const_cast<uint8_t*>(s.layers[0].q_proj.data),
     };
-    const size_t variant = (b_dims[0] & 7u)
-                         | ((b_dims[1] & 7u) << 3)
-                         | ((b_dims[2] & 7u) << 6)
-                         | ((b_dims[3] & 7u) << 9)
-                         | ((num_slots & 7u) << 12)
-                         | (size_t(d.q8_wide) << 15)
-                         | (size_t(s.parts == 2) << 16)
-                         | (size_t(1) << 17);
+    const size_t variant = (total_rows & 31u)
+                         | ((total_pairs & 15u) << 5)
+                         | ((total_gamma & 31u) << 9)
+                         | (size_t(d.q8_wide) << 14)
+                         | (size_t(s.parts == 2) << 15)
+                         | (size_t(1) << 16);
 
     // Update active pointers outside run_graph so graph replays always point dflash2_head at packed normed / h_proj.
     s.active_draft_hidden = normed;
@@ -2378,7 +2386,7 @@ void dflash2_draft_batch(Device& d, const sd_dflash2_batch_slot* slots, size_t n
 // `dflash2_head` immediately after `dflash2_draft_batch` (enforced by `Group::dflash2_draft_and_head_batch`).
 void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t vocabulary,
                   size_t split, void* peer_head, size_t rows, unsigned top_count, float* best_out, float* hidden_proj_out) {
-    if (!d.dflash2 || !head_weight || !vocabulary || !rows || rows >= verify_max ||
+    if (!d.dflash2 || !head_weight || !vocabulary || !rows || rows >= qwen_verify_max ||
         !top_count || top_count > head_top_max || !best_out)
         throw std::runtime_error("invalid DFlash2 output head");
     const size_t width = d.dflash2->shape->hidden;
@@ -2395,15 +2403,15 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
         const uint8_t* extras = reduced ? d.draft_extras : nullptr;
         const int32_t* extra_tokens = reduced ? d.draft_extra_tokens : nullptr;
         const size_t read = read_vocab + extra_count;
-        if (rows * read > d.output_capacity || head_top_floats > d.input_capacity)
+        if (rows * read > d.output_capacity || qwen_head_top_floats > d.input_capacity)
             throw std::runtime_error("DFlash2 head exceeds device scratch capacity");
         const Matrix own[2] = {
             {static_cast<const uint8_t*>(head_weight), row_bytes, read_vocab, width, 0, 0, 0, head_kind},
             {extras, row_bytes, extra_count, width, 0, read_vocab, 0, head_kind},
         };
-        gemv(d, own, extra_count ? 2 : 1, hidden, d.output, rows, width, read);
+        gemv_qwen(d, own, extra_count ? 2 : 1, hidden, d.output, rows, width, read);
         apply_head_lora(d, hidden, width, d.output, read, rows, width, 0, read_vocab, extra_count, extra_tokens);
-        row_top(d, d.output, rows, read, read, top_count, d.input + verify_max * 2 * head_top_max, d.input);
+        row_top(d, d.output, rows, read, read, top_count, d.input + qwen_verify_max * 2 * head_top_max, d.input);
         if (extra_count) {
             dflash2_extra_tokens_kernel<<<unsigned(rows), 64, 0, d.stream>>>(
                 d.input, uint32_t(rows), uint32_t(read_vocab), extra_tokens, uint32_t(extra_count), top_count);
@@ -2460,8 +2468,8 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
                              d.head_lora.b_stride != vocabulary || peer->head_lora.b_stride < low_rows))
         throw std::runtime_error("invalid DFlash2 split head LoRA layout");
     if (rows * own_rows > d.output_capacity || rows * low_rows > peer->output_capacity ||
-        2 * head_top_floats > d.input_capacity ||
-        head_top_floats + (peer->link.direct ? 0 : rows * width) > peer->input_capacity ||
+        2 * qwen_head_top_floats > d.input_capacity ||
+        qwen_head_top_floats + (peer->link.direct ? 0 : rows * width) > peer->input_capacity ||
         64 + rows * 2 * top_count > d.link.rows * width ||
         rows * width > peer->link.rows * width)
         throw std::runtime_error("DFlash2 split head exceeds scratch capacity");
@@ -2482,14 +2490,14 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
             peer_receive_rows(h);
             mixed_rows = peer_inputs(h.link);
             if (!h.link.direct) {
-                float* local = ranked + head_top_floats;
+                float* local = ranked + qwen_head_top_floats;
                 peer_copy<<<unsigned((rows * width + 255) / 256), 256, 0, h.stream>>>(local, mixed_rows, rows, width, width);
                 mixed_rows = local;
             }
         }
-        gemv(h, &low, 1, mixed_rows, h.output, rows, width, low_rows);
+        gemv_qwen(h, &low, 1, mixed_rows, h.output, rows, width, low_rows);
         apply_head_lora(h, mixed_rows, width, h.output, low_rows, rows, width, 0, low_rows);
-        row_top(h, h.output, rows, low_rows, low_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked);
+        row_top(h, h.output, rows, low_rows, low_rows, top_count, ranked + qwen_verify_max * 2 * head_top_max, ranked);
         peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, ranked, 1, rows * 2 * top_count, 0);
         peer_signal_peer(h, sums);
         check(hipGetLastError());
@@ -2499,11 +2507,11 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
         {static_cast<const uint8_t*>(head_weight) + rows_of.first * row_bytes, row_bytes, high_rows, width, 0, 0, 0, head_kind},
         {rows_of.extras, row_bytes, rows_of.extra_count, width, 0, high_rows, 0, head_kind},
     };
-    gemv(d, own, rows_of.extra_count ? 2 : 1, hidden, d.output, rows, width, own_rows);
+    gemv_qwen(d, own, rows_of.extra_count ? 2 : 1, hidden, d.output, rows, width, own_rows);
     apply_head_lora(d, hidden, width, d.output, own_rows, rows, width, rows_of.first, high_rows, rows_of.extra_count, rows_of.extra_tokens);
     float* ranked = d.input;
-    float* merged = ranked + head_top_floats;
-    row_top(d, d.output, rows, own_rows, own_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked);
+    float* merged = ranked + qwen_head_top_floats;
+    row_top(d, d.output, rows, own_rows, own_rows, top_count, ranked + qwen_verify_max * 2 * head_top_max, ranked);
     peer_receive(d, sums);
     head_top_merge<<<unsigned(rows), 32, 0, d.stream>>>(
         ranked, received + 64, uint32_t(rows_of.first), uint32_t(high_rows), rows_of.extra_tokens, top_count, merged);
@@ -2583,7 +2591,7 @@ void dflash2_copy_tap(Device& dst, Device& src, int prefill, size_t dst_row, siz
             check(hipStreamSynchronize(dst.stream));
         });
     } else {
-        if (!dst.dflash_tap || !src.dflash_tap || dst_row + rows > verify_max || src_row + rows > verify_max)
+        if (!dst.dflash_tap || !src.dflash_tap || dst_row + rows > qwen_verify_max || src_row + rows > qwen_verify_max)
             throw std::runtime_error("invalid DFlash2 verify tap copy");
         const size_t row_bytes = feat * sizeof(float);
         std::vector<uint8_t> sbuf(rows * row_bytes), dbuf(rows * row_bytes);
@@ -2623,7 +2631,7 @@ int sd_dflash2_enable_tap(void* handle, uint64_t prefill_rows) {
         d.dflash_shape = shape;
         for (size_t slot = 0; slot < 5; ++slot) d.dflash_layers[slot] = shape->layers[slot];
         if (!d.dflash_tap) {
-            d.dflash_tap = static_cast<float*>(sdgpu::allocate(d, sdgpu::verify_max * shape->feat() * sizeof(float)));
+            d.dflash_tap = static_cast<float*>(sdgpu::allocate(d, sdgpu::qwen_verify_max * shape->feat() * sizeof(float)));
         }
         if (prefill_rows && prefill_rows > d.dflash_prefill_cap) {
             d.dflash_prefill_tap = static_cast<__half*>(sdgpu::allocate(d, size_t(prefill_rows) * shape->feat() * sizeof(__half)));

@@ -1164,8 +1164,9 @@ int sd_ple_front(void* handle,void* const* pointers,const int* kinds,void* histo
 int sd_ple_replay(void* handle,void* const* pointers,const int* kinds,void* history,void* snapshot,void* kept,uint64_t steps,
                   const float* embeddings) {
     try {
-        if (!pointers || !kinds || !embeddings || !steps || steps > verify_max) throw std::runtime_error("invalid PLE replay");
         Device& d=device(handle);
+        const size_t vmax = d.qwen_model == Qwen4::id ? qwen_verify_max : verify_max;
+        if (!pointers || !kinds || !embeddings || !steps || steps > vmax) throw std::runtime_error("invalid PLE replay");
         with_qwen_model(d.qwen_model,[&](auto m) { ple_replay(d,pointers,kinds,history,snapshot,kept,size_t(steps),embeddings); });
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
@@ -1493,8 +1494,9 @@ int sd_draft_rows(void* handle,uint64_t layer,uint64_t first,uint64_t count,floa
     try {
         Device& d=device(handle);
         auto found=d.decoder.find(size_t(layer));
+        const size_t vmax = d.qwen_model == Qwen4::id ? qwen_verify_max : verify_max;
         // (only rows the layer's last step wrote: `verified` is that step's row count)
-        if (!out || found==d.decoder.end() || !count || first>verify_max || count>verify_max-first || first+count>found->second.verified)
+        if (!out || found==d.decoder.end() || !count || first>vmax || count>vmax-first || first+count>found->second.verified)
             throw std::runtime_error("invalid drafting rows");
         with_qwen_model(d.qwen_model,[&](auto m) {
             using M=decltype(m);
@@ -1532,7 +1534,8 @@ int sd_draft_head(void* handle,void* const* head,const int* head_kinds,uint64_t 
     try {
         Device& d=device(handle); active = &d;
         auto found=d.decoder.find(size_t(layer));
-        if (found==d.decoder.end() || row>=verify_max || found->second.verified<=row)
+        const size_t vmax = d.qwen_model == Qwen4::id ? qwen_verify_max : verify_max;
+        if (found==d.decoder.end() || row>=vmax || found->second.verified<=row)
             throw std::runtime_error("invalid drafting head row");
         with_qwen_model(d.qwen_model,[&](auto m) {
             using M=decltype(m);

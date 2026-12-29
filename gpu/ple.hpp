@@ -75,9 +75,9 @@ void ple(Device& d,void* const* pointers,const int* kinds,void* history,size_t s
     auto launches=[&]() {
         Matrix descriptors[2][max_batch]{};
         if (exact) {
-            if (steps>gemv_wide_vectors) throw std::runtime_error("invalid exact PLE rows");
-            gemv(d,&matrices[0],1,d.input,key,steps,H,S);
-            gemv(d,&matrices[1],1,d.input,value,steps,H,H);
+            if (steps>16) throw std::runtime_error("invalid exact PLE rows");
+            gemv_qwen(d,&matrices[0],1,d.input,key,steps,H,S);
+            gemv_qwen(d,&matrices[1],1,d.input,value,steps,H,H);
         } else {
             hc_project(d,matrices[0],steps,d.input,key,descriptors[0]);
             hc_project(d,matrices[1],steps,d.input,value,descriptors[1]);

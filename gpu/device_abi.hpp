@@ -144,7 +144,7 @@ int sd_set_head_lora(void* handle, const float* a_f32, const void* b_data, int b
             throw std::runtime_error("Straydog head LoRA allocation overflow");
         const size_t a_bytes = r * h * sizeof(float);
         const size_t b_bytes = r * bs * (b_f16 ? sizeof(__half) : sizeof(float));
-        const size_t t_bytes = verify_max * r * sizeof(float);
+        const size_t t_bytes = qwen_verify_max * r * sizeof(float);
         // Allocate and upload the replacement before disturbing the active LoRA or cached graphs so
         // a validation/allocation/upload failure leaves the previously attached LoRA intact.
         void* dev_a = nullptr;

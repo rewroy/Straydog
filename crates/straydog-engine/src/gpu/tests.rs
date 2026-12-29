@@ -2243,4 +2243,164 @@ mod head_lora_gpu_tests {
         // 5. Latched OOB sentinel flag must remain 0 throughout all tests.
         assert_eq!(gpu_paged.paged_kv_oob_check().unwrap(), 0, "Paged KV OOB sentinel must remain 0");
     }
+
+    #[test]
+    fn qwen4_16row_verify_and_head_lora_match_single_row_bit_for_bit() {
+        use super::wave4_gpu_tests::random_blocks;
+        let shape = crate::shape::QWEN4;
+        let h = shape.hidden;
+        let s = 4 * h;
+        let r = shape.hc_rank;
+        let q_heads = shape.heads;
+        let kv_heads = 2usize;
+        let w = shape.expert_width;
+        let context = 4096u64;
+        let prefill_cap = 256u64;
+        let vocab = 1024usize;
+        let rank = 8usize;
+        let experts = 16usize;
+
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let bank_gate = random_blocks(&mut seed, 8, experts * w * h);
+        let bank_up = random_blocks(&mut seed, 8, experts * w * h);
+        let bank_down = random_blocks(&mut seed, 8, experts * h * w);
+        let sh_gate = random_blocks(&mut seed, 8, w * h);
+        let sh_up = random_blocks(&mut seed, 8, w * h);
+        let sh_down = random_blocks(&mut seed, 8, h * w);
+        let router_f32: Vec<f32> = (0..experts * h).map(|i| (((i * 29 + 3) % 17) as f32 - 8.0) * 0.03125).collect();
+        let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "p4.router").unwrap();
+        let mix_f32 = vec![0.25f32; h];
+        let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "p4.mix").unwrap();
+
+        let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+        let hc_down_q = random_blocks(&mut seed, 8, r * s);
+        let hc_up_q = random_blocks(&mut seed, 8, s * r);
+        let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
+
+        let w_q = random_blocks(&mut seed, 8, q_heads * 512 * h);
+        let w_k = random_blocks(&mut seed, 8, kv_heads * 256 * h);
+        let w_v = random_blocks(&mut seed, 8, kv_heads * 256 * h);
+        let w_iq = random_blocks(&mut seed, 8, 512 * h);
+        let w_ik = random_blocks(&mut seed, 8, 128 * h);
+        let w_o = random_blocks(&mut seed, 8, h * q_heads * 256);
+        let norm256 = bytemuck_bytes(&vec![1.0f32; 256]).to_vec();
+        let norm128 = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+        let w_head = random_blocks(&mut seed, 8, vocab * h);
+
+        let moe_ops = [
+            Operand::bytes("p4.gate", &bank_gate, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("p4.up", &bank_up, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("p4.down", &bank_down, 8, (experts * h) as u64, w as u64),
+            Operand::bytes("p4.sh_gate", &sh_gate, 8, w as u64, h as u64),
+            Operand::bytes("p4.sh_up", &sh_up, 8, w as u64, h as u64),
+            Operand::bytes("p4.sh_down", &sh_down, 8, h as u64, w as u64),
+            Operand::bytes("p4.router", &router_bf16, 30, experts as u64, h as u64),
+            Operand::bytes("p4.mix", &mix_bf16, 30, 1, h as u64),
+        ];
+        let hc_ops = [
+            Operand::bytes("p4.hc_norm", &ones_s, 0, 1, s as u64),
+            Operand::bytes("p4.hc_down", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("p4.hc_up", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("p4.hc_bias", &hc_bias, 0, 4, s as u64),
+        ];
+        let layer3_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("p4.q", &w_q, 8, (q_heads * 512) as u64, h as u64),
+            Operand::bytes("p4.k", &w_k, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("p4.v", &w_v, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("p4.iq", &w_iq, 8, 512, h as u64),
+            Operand::bytes("p4.ik", &w_ik, 8, 128, h as u64),
+            Operand::bytes("p4.o", &w_o, 8, h as u64, (q_heads * 256) as u64),
+            Operand::bytes("p4.qnorm", &norm256, 0, 1, 256),
+            Operand::bytes("p4.knorm", &norm256, 0, 1, 256),
+            Operand::bytes("p4.iqnorm", &norm128, 0, 1, 128),
+            Operand::bytes("p4.iknorm", &norm128, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+        let head_ops = [
+            hc_ops[0].clone(),
+            hc_ops[1].clone(),
+            hc_ops[2].clone(),
+            Operand::bytes("p4.head", &w_head, 8, vocab as u64, h as u64),
+        ];
+        let det_vec = |len: usize, s0: usize, scale: f32| -> Vec<f32> {
+            (0..len).map(|i| (((i.wrapping_mul(37).wrapping_add(s0 * 13)) % 29) as f32 - 14.0) * scale).collect()
+        };
+        let lora_a = det_vec(rank * h, 40, 0.02);
+        let lora_b_f16: Vec<u16> = det_vec(rank * vocab, 41, 0.02).into_iter().map(crate::formats::f32_to_f16).collect();
+        let lora_b_bytes: Vec<u8> = lora_b_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let make_backend = || -> Backend {
+            let mut b = Backend::new(0, 6 << 30).unwrap();
+            b.set_shape(shape).unwrap();
+            b.wide_q8_decode().unwrap();
+            b.configure_gemm(2, true).unwrap();
+            b.reserve_model_state_ex(context, &[3], prefill_cap, false, true).unwrap();
+            b.register_resident_moe("blk.3.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+            b.experts_finalize().unwrap();
+            b.create_paged_kv(context, &[3], 32, 4).unwrap();
+            b.register_decoder_layer(3, &layer3_ops, context).unwrap();
+            b.configure_paged_vram_slots(4).unwrap();
+            b.paged_kv_set_table(0, 0, &[5, 2, 9, 0]).unwrap();
+            b.set_head_lora(&lora_a, &lora_b_bytes, true, rank, h, vocab, vocab).unwrap();
+            b
+        };
+
+        let mut gpu_multi = make_backend();
+        let mut gpu_single = make_backend();
+
+        let make_rows = |start: usize, count: usize| -> Vec<f32> {
+            (0..count * s)
+                .map(|i| {
+                    let pos = start + i / s;
+                    let col = i % s;
+                    (((pos.wrapping_mul(97) ^ col.wrapping_mul(19)) % 31) as f32 - 15.0) * 0.03
+                })
+                .collect()
+        };
+
+        // Prefill 32 tokens first, then run 14-row verify_span (8+6 split) vs 14 single-row calls.
+        let pre = make_rows(0, 32);
+        gpu_multi.prefill_layers(3, 4, Some(&pre), 0, 32, 4).unwrap();
+        gpu_single.prefill_layers(3, 4, Some(&pre), 0, 32, 4).unwrap();
+
+        let rows14 = make_rows(32, 14);
+        let out_multi = gpu_multi.verify_span(3, 4, &rows14, 32).unwrap();
+        let mut out_single = Vec::with_capacity(rows14.len());
+        for r in 0..14 {
+            let one = gpu_single.verify_span(3, 4, &rows14[r * s..(r + 1) * s], 32 + r as u64).unwrap();
+            out_single.extend_from_slice(&one);
+        }
+        assert_eq!(
+            out_multi.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            out_single.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "14-row Qwen4 verify_span (8+6 split) must match 1-row-at-a-time decode bit-for-bit"
+        );
+
+        // Test 16-row output_head + apply_head_lora (8+8 split) vs 16 single-row calls.
+        let rows16 = make_rows(100, 16);
+        let (toks16, scores16, conf16) = gpu_multi.output_head(&head_ops, &rows16, true, 16, true, None, None).unwrap();
+        let conf16 = conf16.unwrap();
+        let top16 = match scores16.unwrap() {
+            Scores::Top(rows) => rows,
+            _ => panic!("expected Scores::Top"),
+        };
+        assert_eq!(toks16.len(), 16);
+        for r in 0..16 {
+            let (tok1, sc1, c1) = gpu_single.output_head(&head_ops, &rows16[r * s..(r + 1) * s], true, 16, true, None, None).unwrap();
+            let c1 = c1.unwrap();
+            let top1 = match sc1.unwrap() {
+                Scores::Top(rows) => rows,
+                _ => panic!("expected Scores::Top"),
+            };
+            assert_eq!(toks16[r], tok1[0], "16-row head token mismatch at row {r}");
+            assert_eq!(conf16[r].to_bits(), c1[0].to_bits(), "16-row head confidence mismatch at row {r}");
+            assert_eq!(
+                top16[r].iter().map(|&(l, t)| (l.to_bits(), t)).collect::<Vec<_>>(),
+                top1[0].iter().map(|&(l, t)| (l.to_bits(), t)).collect::<Vec<_>>(),
+                "16-row head top-16 mismatch at row {r}"
+            );
+        }
+        assert_eq!(gpu_multi.paged_kv_oob_check().unwrap(), 0);
+    }
 }

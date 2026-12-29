@@ -531,7 +531,7 @@ __device__ __forceinline__ void qsa_select_row_small(const float* scores, size_t
 // adding into it), then places the blocks as qsa_select_rows does: the same threshold, the same count of its equals, the same
 // order, so the same indices. A shorter row is qsa_select_rows' in the second launch.
 constexpr unsigned qsa_two_slices = 16, qsa_u16_slices = 32;
-constexpr size_t qsa_two_rows = 8, qsa_two_from = 2048, qsa_two_bins = 2048;
+constexpr size_t qsa_two_rows = 16, qsa_two_from = 2048, qsa_two_bins = 2048;
 constexpr size_t qsa_two_bytes = qsa_two_rows * qsa_two_slices * qsa_two_bins * 4;
 static_assert(qsa_u16_slices * (qsa_two_bins / 2) == qsa_two_slices * qsa_two_bins, "32 u16 slices fit in qsa_two_bytes");
 // Multi-token (V=1..4) fused block scores + 32-slice u16-packed top-11-bit histogram:

@@ -1538,6 +1538,9 @@ size_t gemv_waves(const Matrix& m, unsigned lanes);
 void gemv(Device& d, const Matrix* matrices, size_t count, const float* input, float* output,
           size_t vectors=1, size_t input_stride=0, size_t output_stride=0, const GemvResidual& residual={},
           unsigned min_lanes=0);
+void gemv_qwen(Device& d, const Matrix* matrices, size_t count, const float* input, float* output,
+               size_t vectors=1, size_t input_stride=0, size_t output_stride=0, const GemvResidual& residual={},
+               unsigned min_lanes=0);
 bool gemv_q8_wide_try(Device& d, const Matrix* matrices, size_t count, const float* input, float* output,
                       size_t vectors, size_t input_stride, size_t output_stride, const LinkTail* tail,
                       unsigned min_lanes = 0);
