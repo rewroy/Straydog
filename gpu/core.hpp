@@ -1115,6 +1115,17 @@ struct Device {
     size_t draft_rows = 0, draft_extra_count = 0, draft_extra_capacity = 0, draft_extra_row_bytes = 0;
     uint8_t* draft_extras = nullptr;
     int32_t* draft_extra_tokens = nullptr;
+    // Output-head (`output.weight`) LoRA adapter(s) merged along rank (`sd_set_head_lora`).
+    struct HeadLora {
+        float* a = nullptr;       // [rank, hidden] F32 (pre-scaled)
+        void* b = nullptr;        // [rank, b_stride] F32 or __half
+        float* t = nullptr;       // [verify_max, rank] F32 dedicated scratch
+        size_t rank = 0;          // 0 = disabled, 1..=64
+        size_t hidden = 0;
+        size_t vocab = 0;
+        size_t b_stride = 0;      // columns stored in `b`: vocab on head owner, split on split-head peer
+        bool b_f16 = false;
+    } head_lora;
     bool head_timing_enabled = false;
     uint64_t head_timing_calls[2]{};
     double head_timing_ms[6]{};

@@ -539,6 +539,10 @@ impl Group {
             groups[self.index(key)] += size;
             if parallel && key == "output.weight" {
                 groups[0] += size / 2;   // the lower vocabulary half the first GPU evaluates
+            } else if parallel && key == "@head_lora:b" {
+                groups[0] += size / 2;   // the lower vocabulary half of B_T on GPU 0
+            } else if parallel && key == "@head_lora:at" {
+                groups[0] += size;       // A_scaled and scratch t on GPU 0
             }
         }
         let mut lack = 0;
@@ -1382,6 +1386,40 @@ impl Group {
                                    split, head.cols);
         self.backends[0].pin(std::slice::from_ref(&lower))?;
         Ok(Some((split, self.backends[0].prepare(&lower)?.pointer)))
+    }
+
+    /// Upload merged output-head LoRA factors to the head-owning GPU (full `B_T`) and, when two-GPU
+    /// split head is active, the lower half `B_T[:, 0..split)` to GPU 0. Middle GPUs in 3..=4-GPU
+    /// groups allocate zero LoRA bytes.
+    pub fn attach_head_lora(&mut self, lora: &crate::head_lora::HeadLora, vocab: u64) -> Result<()> {
+        if vocab as usize != lora.vocab {
+            return Err(format!("head LoRA vocabulary {} does not match head rows {vocab}", lora.vocab));
+        }
+        let last = self.backends.len() - 1;
+        let full_b = lora.b_slice_bytes(lora.vocab)?;
+        self.backends[last].set_head_lora(
+            &lora.a_scaled,
+            &full_b,
+            lora.b_t.is_f16(),
+            lora.rank,
+            lora.hidden,
+            lora.vocab,
+            lora.vocab,
+        )?;
+        if self.backends.len() >= 2 && self.expert_parallel()? && self.linked {
+            let split = (vocab / 2) as usize;
+            let low_b = lora.b_slice_bytes(split)?;
+            self.backends[0].set_head_lora(
+                &lora.a_scaled,
+                &low_b,
+                lora.b_t.is_f16(),
+                lora.rank,
+                lora.hidden,
+                lora.vocab,
+                split,
+            )?;
+        }
+        Ok(())
     }
 
     /// In-place 16-row SoA repack of `Q8_0` vocabulary heads (`head_key` on the last GPU and,

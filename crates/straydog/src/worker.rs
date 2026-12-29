@@ -1723,9 +1723,26 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
     if id.is_on_demand() {
         return crate::worker_on_demand::main(&args, &plan, output, &|stage, done, total| loading.report(stage, done, total));
     }
-    if !args.lora.is_empty() {
-        return Err(format!("the {id} bundle's engine applies no LoRA adapter"));
+    if args.lora.len() != args.lora_strength.len() {
+        return Err("each --lora must have its --lora-strength".into());
     }
+    let qwen_shape = straydog_engine::shape::of_model(id.model)
+        .ok_or_else(|| format!("{id} is not a qwen4exp model"))?;
+    let head_lora = if args.lora.is_empty() {
+        None
+    } else {
+        let specs: Vec<(PathBuf, f32)> = args.lora.iter().cloned().zip(args.lora_strength.iter().copied()).collect();
+        Some(straydog_engine::head_lora::HeadLora::load(&specs, id.model, qwen_shape.hidden, straydog_engine::model::VOCABULARY)?)
+    };
+    let lora_placement = head_lora.as_ref().map(|lora| {
+        lora.entries.iter().map(|e| json!({
+            "file": e.file,
+            "sha256": e.sha256,
+            "rank": e.rank,
+            "weights": e.weights,
+            "strength": e.strength,
+        })).collect::<Vec<_>>()
+    });
     // The first Qwen prefill GEMM otherwise loads the BLAS code while the ready-time warm-up holds
     // the engine. Prime each device beside the model's reading and placement, when FP16 GEMM is used.
     #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -1798,7 +1815,7 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
     // The tokenizer builds while the model loads.
     let (text, model) = std::thread::scope(|scope| {
         let text = scope.spawn(move || Text::new(&tokenizer).map_err(|exc| exc.to_string()));
-        let model = Model::new_with_parallel(weights, group, &settings, parallel_mode, &report);
+        let model = Model::new_with_parallel_and_lora(weights, group, &settings, parallel_mode, head_lora, &report);
         (text.join().unwrap(), model)
     });
     #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -1876,6 +1893,7 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
                       "prefill_wide_rows": model.wide_batch_size, "prefill_wide_from": straydog_engine::model::wide_read_tokens(),
                       "prefill_wide_note": model.wide_note,
                       "split_mode": if split == SplitMode::Layer { "layer" } else { "experts" },
+                      "lora": lora_placement,
                       "expert_keep": model.expert_keep_info().map(|(keep, table, compact)| json!({"keep": keep, "table": table, "compact": compact})),
                       "note": model.placement_note},
         "load_seconds": seconds,

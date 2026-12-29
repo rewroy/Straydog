@@ -124,10 +124,10 @@ pub struct Options {
     /// Vision encoder and projector GGUF (Qwen3.8/Qwen4, Muse-Glimmer, or NemoChonk): it reads images with it [default: auto-discovered mmproj*.gguf in the model's directory, mmproj/, or parent]. DeepSeek-V4.1 keeps its own beside its shards
     #[arg(long = "mmproj", env = "STRAYDOG_MODEL_VISION", value_name = "FILE")]
     pub model_vision: Option<PathBuf>,
-    /// Muse-Glimmer: a LoRA adapter, a GGUF file of `general.type = adapter`, added at strength 1 (repeat for more than one). Its terms on attn_output, ffn_down and the token embedding are added to those weights' outputs, the weights left as they are; an adapter that changes any other weight is refused
+    /// Muse-Glimmer or Qwen3.8/Qwen4: a LoRA adapter, a GGUF file of `general.type = adapter`, added at strength 1 (repeat for more than one). Muse-Glimmer applies terms on attn_output, ffn_down and token_embd; Qwen3.8/Qwen4 (`qwen4exp`) applies terms on `output.weight` only; any other weight is refused
     #[arg(long = "lora", value_name = "FILE", action = clap::ArgAction::Append)]
     pub lora: Option<Vec<PathBuf>>,
-    /// Muse-Glimmer: a LoRA adapter as --lora, at a strength of its own (repeat for more than one)
+    /// Muse-Glimmer or Qwen3.8/Qwen4: a LoRA adapter as --lora, at a strength of its own (repeat for more than one)
     #[arg(long = "lora-scaled", value_names = ["FILE", "SCALE"], num_args = 2, allow_hyphen_values = true, action = clap::ArgAction::Append)]
     pub lora_scaled: Option<Vec<String>>,
     /// Speculative drafts per pass, 0 turns speculation off (DeepSeek-V4.1's and Inkling-2-Mini's DSpark drafter too) [default: 7 with DFlash2, 11 with Muse-Glimmer DFlash2, 3 with MTP]
@@ -679,8 +679,9 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         }
         lora.push((PathBuf::from(&pair[0]), strength));
     }
-    if !lora.is_empty() && !muse {
-        return Err(format!("the {id} bundle takes no LoRA adapter: --lora and --lora-scaled are applied to Muse-Glimmer"));
+    let qwen_head_lora = !on_demand && straydog_engine::shape::of_model(id.model).is_some();
+    if !lora.is_empty() && !muse && !qwen_head_lora {
+        return Err(format!("the {id} bundle takes no LoRA adapter: --lora and --lora-scaled are applied to Muse-Glimmer and Qwen3.8/Qwen4"));
     }
     let lora = lora
         .into_iter()

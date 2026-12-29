@@ -1521,6 +1521,46 @@ impl Backend {
         Ok(())
     }
 
+    /// Attach merged output-head (`output.weight`) LoRA factors to this device.
+    pub fn set_head_lora(
+        &mut self,
+        a_f32: &[f32],
+        b_bytes: &[u8],
+        b_f16: bool,
+        rank: usize,
+        hidden: usize,
+        vocab: usize,
+        b_stride: usize,
+    ) -> Result<()> {
+        let elem = if b_f16 { 2 } else { 4 };
+        if rank == 0 || a_f32.len() != rank * hidden || b_bytes.len() != rank * b_stride * elem || b_stride == 0 || b_stride > vocab {
+            return Err("invalid Straydog head LoRA upload dimensions".into());
+        }
+        // SAFETY: live device handle and validated host factor buffers.
+        check(unsafe {
+            ffi::sd_set_head_lora(
+                self.handle,
+                a_f32.as_ptr(),
+                b_bytes.as_ptr().cast(),
+                c_int::from(b_f16),
+                rank as u64,
+                hidden as u64,
+                vocab as u64,
+                b_stride as u64,
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Detach and release any output-head LoRA factors on this device.
+    pub fn clear_head_lora(&mut self) -> Result<()> {
+        // SAFETY: live device handle; rank = 0 releases existing buffers and clears state.
+        check(unsafe {
+            ffi::sd_set_head_lora(self.handle, std::ptr::null(), std::ptr::null(), 0, 0, 0, 0, 0)
+        })?;
+        Ok(())
+    }
+
 }
 
 pub const HYBRID_COUNTERS: [&str; 11] = ["gpu_experts", "cpu_experts", "streamed_experts", "cached_experts", "wait_ns",

@@ -2773,6 +2773,16 @@ unsafe extern "C" {
         calls: *mut u64,
         milliseconds: *mut f64,
     ) -> ::std::os::raw::c_int;
+    pub fn sd_set_head_lora(
+        handle: *mut ::std::os::raw::c_void,
+        a_f32: *const f32,
+        b_data: *const ::std::os::raw::c_void,
+        b_f16: ::std::os::raw::c_int,
+        rank: u64,
+        hidden: u64,
+        vocab: u64,
+        b_stride: u64,
+    ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn sd_execution_counts(

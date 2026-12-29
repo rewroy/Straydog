@@ -15,6 +15,7 @@ pub mod experts;
 pub mod formats;
 pub mod gpu;
 pub mod group;
+pub mod head_lora;
 pub mod host;
 pub mod inkling_vision;
 mod layer_bank;

@@ -168,6 +168,9 @@ impl Model {
         let mut logits = std::mem::take(&mut self.logits_spare);
         let fused = self.with_operands(Model::head_operands, |group, operands| group.decode_head(operands, row, &mut logits))?;
         if !fused {
+            if self.head_lora.is_some() {
+                return Err("Straydog head LoRA requires fused GPU decode_head (output.weight and output_hc on the last device)".into());
+            }
             let mixed = self.with_operands(
                 |model| Ok(model.head_operands()?[..3].to_vec()),
                 |group, operands| group.hyperconnection("output_hc", row, operands[0].clone(), &operands[1..]),

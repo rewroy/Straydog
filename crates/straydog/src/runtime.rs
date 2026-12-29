@@ -472,22 +472,22 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
     }
     trees.extend(straydog_engine::host::memory_limit_files());
     let tree_directory = Some(settings.data_dir.join("verity")).filter(|directory| directory.is_dir());
+    let add_exposed = |files: &mut Vec<PathBuf>, directories: &mut Vec<PathBuf>, path: PathBuf| {
+        if let Some(parent) = path.parent() {
+            if !directories.iter().any(|dir| dir == parent) {
+                directories.push(parent.to_path_buf());
+            }
+        }
+        if !files.iter().any(|existing| existing == &path) {
+            files.push(path);
+        }
+    };
     if settings.bundle.is_on_demand() {
         let pins = bundle::on_demand(settings.bundle)?;
         let sidecars = pins.sidecars.iter().map(|sidecar| &sidecar.asset);
         let mut files: Vec<PathBuf> =
             pins.shards.iter().chain(&pins.resources).chain(sidecars).map(|asset| settings.model.join(&asset.name)).collect();
         let mut directories: Vec<PathBuf> = [settings.model.clone()].into_iter().chain(tree_directory).collect();
-        let add_exposed = |files: &mut Vec<PathBuf>, directories: &mut Vec<PathBuf>, path: PathBuf| {
-            if let Some(parent) = path.parent() {
-                if !directories.iter().any(|dir| dir == parent) {
-                    directories.push(parent.to_path_buf());
-                }
-            }
-            if !files.iter().any(|existing| existing == &path) {
-                files.push(path);
-            }
-        };
         // (the built vision encoder and every pinned prebuilt GGUF sidecar present: their verity trees are among `trees`)
         if let Some(vision) = bundle::vision_source(settings.bundle)?
             .map(|vision| settings.model.join(&vision.asset.name))
@@ -564,6 +564,9 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
     if let Some(vision) = &settings.model_vision {
         files.push(vision.clone());
         directories.extend(vision.parent().map(std::path::Path::to_path_buf));
+    }
+    for (adapter, _) in &settings.lora {
+        add_exposed(&mut files, &mut directories, adapter.clone());
     }
     files.extend(trees);
     directories.extend(tree_directory);

@@ -355,7 +355,7 @@ enum Saved {
     /// The checkpoint slot another kind took at the same place.
     Slot(usize),
 }
-const VOCABULARY: usize = 248320;
+pub const VOCABULARY: usize = 248320;
 
 /// Host bytes of one sequence's state before the GPU takes its attention and recurrence: each
 /// attention layer's (the MTP layer's too, `drafting`) QSA K/V, pooled indexer keys and the
@@ -2042,6 +2042,8 @@ pub struct Model {
     slot_meta: Vec<VramSlotMeta>,
     /// Wall-clock seconds of the most recent S1 slot switch (for adaptive quantum sizing, P1-6).
     last_switch_seconds: f64,
+    /// Optional merged output-head (`output.weight`) LoRA factors attached to head-evaluating GPU(s).
+    head_lora: Option<crate::head_lora::HeadLora>,
 }
 
 /// A measurement of what a verification pass costs by its rows (examples/prefill --force-rows): the rows are the sequence's next
@@ -2117,10 +2119,22 @@ impl Model {
 
     /// [`Model::new`] with explicit concurrent S1 slot planning (`--parallel <1|N|auto>`).
     pub fn new_with_parallel(
+        weights: Weights,
+        group: Group,
+        settings: &Settings,
+        parallel: ParallelMode,
+        progress: Progress,
+    ) -> Result<Model> {
+        Self::new_with_parallel_and_lora(weights, group, settings, parallel, None, progress)
+    }
+
+    /// [`Model::new_with_parallel`] with an optional merged output-head (`output.weight`) LoRA.
+    pub fn new_with_parallel_and_lora(
         mut weights: Weights,
         mut group: Group,
         settings: &Settings,
         parallel: ParallelMode,
+        head_lora: Option<crate::head_lora::HeadLora>,
         progress: Progress,
     ) -> Result<Model> {
         let mut clock = Instant::now();
@@ -2173,14 +2187,14 @@ impl Model {
             // The layers in parts on two GPUs that hold them so (Group::enable_parts), else split by layers.
             let mut placed = (None, None);
             if group.enable_parts()? {
-                placed = resident_placement(&weights, &group, context64, asked, drafting, keep_drafter, fits, hard_keep_count)?;
+                placed = resident_placement(&weights, &group, context64, asked, drafting, keep_drafter, fits, hard_keep_count, head_lora.as_ref())?;
                 if placed.0.is_none() {
                     group.disable_parts()?;
                 }
             }
             if placed.0.is_none() {
                 // (none fitting either way, the note stays the parts' when they were tried: the placement a little more VRAM gives)
-                let split = working_split(&weights, &mut group, context64, asked, drafting, keep_drafter, fits, hard_keep_count)?;
+                let split = working_split(&weights, &mut group, context64, asked, drafting, keep_drafter, fits, hard_keep_count, head_lora.as_ref())?;
                 placed = (split.0, if split.0.is_some() { split.1 } else { placed.1.or(split.1) });
             }
             placement_note = placed.1;
@@ -2193,7 +2207,7 @@ impl Model {
                 // (and Qwen4 alone on one RDNA4 GPU, its layers whole)
                 let alone = cfg!(feature = "hip") && weights.shape.model == crate::bundle::QWEN4 && group.backends.len() == 1;
                 if (derived || named) && (group.parts() || alone) {
-                    (wide, wide_note) = wide_placement(&weights, &group, context64, batch, keep, drafting, host, hard_keep_count)?;
+                    (wide, wide_note) = wide_placement(&weights, &group, context64, batch, keep, drafting, host, hard_keep_count, head_lora.as_ref())?;
                 }
                 // Every routed expert and the whole shared expert on both GPUs where the VRAM the placement leaves holds them beside its
                 // state and its widest batch (Group::set_experts_both): a prompt batch's experts of each device's own rows without the
@@ -2224,7 +2238,7 @@ impl Model {
                             }
                         }
                     }
-                    if group.pin_lack_model_for(&planned_resident_requirements(&weights, keep, hard_keep_count), Some(&planned), hard_keep_count.map(|k| k as u64))? != 0 {
+                    if group.pin_lack_model_for(&planned_resident_requirements(&weights, keep, hard_keep_count, head_lora.as_ref()), Some(&planned), hard_keep_count.map(|k| k as u64))? != 0 {
                         group.set_experts_both(false);
                     }
                 }
@@ -2264,7 +2278,10 @@ impl Model {
         }
         if !resident && !host && host_capable {
             let kinds = (0..weights.shape.layers).map(|layer| weights.expert_kinds(layer)).collect::<Result<Vec<_>>>()?;
-            let requirements = partial_requirements(weights.dense_requirements(), &kinds, group.prestage_slots(), weights.shape);
+            let mut requirements = partial_requirements(weights.dense_requirements(), &kinds, group.prestage_slots(), weights.shape);
+            if let Some(lora) = head_lora.as_ref() {
+                requirements.extend(lora.vram_requirements());
+            }
             let requirements = if drafting || (settings.speculative > 0 && weights.dflash2) {
                 let mut drafter_reqs = weights.drafter_requirements();
                 if weights.dflash2 {
@@ -2465,6 +2482,7 @@ impl Model {
             slots,
             slot_meta: Vec::new(),
             last_switch_seconds: 0.0,
+            head_lora,
         };
         // Placement allocates every weight before any is read; reading then fills them.
         model.group.defer_uploads();
@@ -2507,6 +2525,9 @@ impl Model {
         let head: Operand<'static> = unsafe { std::mem::transmute(model.projection("output.weight")?) };
         let (head_key, head_kind) = (head.key.clone(), head.kind);
         model.group.pin_head(&head)?;
+        if let Some(lora) = model.head_lora.as_ref() {
+            model.group.attach_head_lora(lora, head.rows)?;
+        }
         if model.group.parts() {
             // (the head's mixer on every GPU, each half of a verification's head mixing the rows its GPU holds: placed now, not by the
             // first pass)
@@ -3101,7 +3122,7 @@ impl Model {
     }
 
     fn resident_requirements(&self, drafter: bool) -> Vec<(String, u64)> {
-        planned_resident_requirements(&self.weights, drafter, self.hard_keep_count())
+        planned_resident_requirements(&self.weights, drafter, self.hard_keep_count(), self.head_lora.as_ref())
     }
 
     // ---- placement ----
@@ -3187,7 +3208,10 @@ impl Model {
             return Ok(false);
         }
         let kinds = (0..self.weights.shape.layers).map(|layer| self.weights.expert_kinds(layer)).collect::<Result<Vec<_>>>()?;
-        let requirements = partial_requirements(self.weights.dense_requirements(), &kinds, self.group.prestage_slots(), self.weights.shape);
+        let mut requirements = partial_requirements(self.weights.dense_requirements(), &kinds, self.group.prestage_slots(), self.weights.shape);
+        if let Some(lora) = self.head_lora.as_ref() {
+            requirements.extend(lora.vram_requirements());
+        }
         // The drafter when its layer and a verification's buffers leave the expert slots their share.
         let mut drafter_reqs = self.weights.drafter_requirements();
         if self.weights.dflash2 {
@@ -3258,11 +3282,19 @@ impl Model {
 /// 25 balanced their work there (20000 tokens 10.2 -> 9.0 s, decode unchanged).
 const EVEN_SPLIT: usize = 25;
 
-/// Full-residency pinned weight requirements (including DFlash2 weights and scratch overhead when `drafter` is kept).
-fn planned_resident_requirements(weights: &Weights, drafter: bool, hard_keep: Option<usize>) -> Vec<(String, u64)> {
+/// Full-residency pinned weight requirements (including DFlash2 weights/overhead and head LoRA when active).
+fn planned_resident_requirements(
+    weights: &Weights,
+    drafter: bool,
+    hard_keep: Option<usize>,
+    head_lora: Option<&crate::head_lora::HeadLora>,
+) -> Vec<(String, u64)> {
     let mut reqs = weights.resident_requirements_for(drafter && weights.has_drafter(), hard_keep);
     if drafter && weights.dflash2 {
         reqs.push(("@dflash2:state".into(), dflash2::DFLASH2_STATE_OVERHEAD));
+    }
+    if let Some(lora) = head_lora {
+        reqs.extend(lora.vram_requirements());
     }
     reqs
 }
@@ -3271,8 +3303,8 @@ fn planned_resident_requirements(weights: &Weights, drafter: bool, hard_keep: Op
 /// balancing bytes moves toward [`EVEN_SPLIT`] while the placement stays as good.
 #[allow(clippy::too_many_arguments)]
 fn working_split(weights: &Weights, group: &mut Group, context: u64, prefill: usize, drafting: bool, keep_drafter: bool, vram_kv: bool,
-                 hard_keep: Option<usize>) -> Result<(Option<(bool, bool, usize)>, Option<String>)> {
-    let placed = resident_placement(weights, group, context, prefill, drafting, keep_drafter, vram_kv, hard_keep)?;
+                 hard_keep: Option<usize>, head_lora: Option<&crate::head_lora::HeadLora>) -> Result<(Option<(bool, bool, usize)>, Option<String>)> {
+    let placed = resident_placement(weights, group, context, prefill, drafting, keep_drafter, vram_kv, hard_keep, head_lora)?;
     let (Some(baseline), Some(balanced)) = (placed.0, group.split()) else { return Ok(placed) };
     if !group.expert_parallel()? || balanced <= EVEN_SPLIT {
         return Ok(placed);
@@ -3280,7 +3312,7 @@ fn working_split(weights: &Weights, group: &mut Group, context: u64, prefill: us
     let as_good = |(keep, host, batch): (bool, bool, usize)| keep >= baseline.0 && (!host || baseline.1) && batch >= baseline.2;
     for split in EVEN_SPLIT..balanced {
         group.set_split(split)?;
-        let placement = resident_placement(weights, group, context, prefill, drafting, keep_drafter, vram_kv, hard_keep)?;
+        let placement = resident_placement(weights, group, context, prefill, drafting, keep_drafter, vram_kv, hard_keep, head_lora)?;
         if placement.0.is_some_and(as_good) {
             return Ok(placement);
         }
@@ -3380,7 +3412,7 @@ fn placement_candidates(prefill: usize, vram_kv: bool) -> Vec<(bool, usize)> {
 /// what the least of them (the last) lacked: what full residency needs.
 #[allow(clippy::too_many_arguments)]
 fn resident_placement(weights: &Weights, group: &Group, context: u64, prefill: usize, drafting: bool, keep_drafter: bool, vram_kv: bool,
-                      hard_keep: Option<usize>) -> Result<(Option<(bool, bool, usize)>, Option<String>)> {
+                      hard_keep: Option<usize>, head_lora: Option<&crate::head_lora::HeadLora>) -> Result<(Option<(bool, bool, usize)>, Option<String>)> {
     let candidates = placement_candidates(prefill, vram_kv);
     let keeps: &[bool] = if keep_drafter { &[true, false] } else { &[false] };
     let (mut first, mut last): (Option<String>, Option<String>) = (None, None);
@@ -3388,7 +3420,7 @@ fn resident_placement(weights: &Weights, group: &Group, context: u64, prefill: u
     for keep in keeps {
         for (host, batch) in &candidates {
             let planned = group.planned_state_bytes(context, *batch as u64, drafting && *keep, *host)?;
-            let requirements = planned_resident_requirements(weights, *keep, hard_keep);
+            let requirements = planned_resident_requirements(weights, *keep, hard_keep, head_lora);
             let lack = group.pin_lack_model_for(&requirements, Some(&planned), active_experts)?;
             if lack == 0 {
                 return Ok((Some((*keep, *host, *batch)), first));
@@ -3418,14 +3450,14 @@ fn resident_placement(weights: &Weights, group: &Group, context: u64, prefill: u
 /// grows with the rows is the decoder's rows and the MTP layer's), and decode never sees them.
 #[allow(clippy::too_many_arguments)]
 fn wide_placement(weights: &Weights, group: &Group, context: u64, batch: usize, keep: bool, drafting: bool, host: bool,
-                  hard_keep: Option<usize>) -> Result<(usize, Option<String>)> {
+                  hard_keep: Option<usize>, head_lora: Option<&crate::head_lora::HeadLora>) -> Result<(usize, Option<String>)> {
     let rows: Vec<usize> = match std::env::var("STRAYDOG_PREFILL_WIDE").ok().as_deref() {
         Some("off" | "0") => return Ok((0, None)),
         Some(rows) => rows.parse().ok().into_iter().collect(),
         None if group.parts() => WIDE_ROWS.to_vec(),
         None => vec![QWEN4_ONE_GPU_WIDE_ROWS],
     };
-    let requirements = planned_resident_requirements(weights, keep, hard_keep);
+    let requirements = planned_resident_requirements(weights, keep, hard_keep, head_lora);
     let active_experts = hard_keep.map(|k| k as u64);
     let mut note = None;
     for rows in rows.into_iter().filter(|rows| *rows > batch && *rows as u64 <= crate::gpu::PREFILL_ROWS_MAX) {

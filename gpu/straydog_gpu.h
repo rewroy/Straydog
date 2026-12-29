@@ -758,6 +758,9 @@ int sd_head_timing_enable(void* handle, int enabled);
 // split device total, and sum(total - max(local projection, peer projection)). Totals run from mixed rows ready through
 // choice/confidence/merge before download, including dispatch, reduction and link waits. Each interval stays on one GPU.
 int sd_head_timing_read(void* handle, uint64_t* calls, double* milliseconds);
+/* Attach (rank > 0) or clear (rank == 0) merged output-head (`output.weight`) LoRA factors on a device. */
+int sd_set_head_lora(void* handle, const float* a_f32, const void* b_data, int b_f16,
+                     uint64_t rank, uint64_t hidden, uint64_t vocab, uint64_t b_stride);
 int sd_execution_counts(void* handle, uint64_t* graphs, uint64_t* replays, uint64_t* resident);
 
 /* Resident experts and two-GPU links */

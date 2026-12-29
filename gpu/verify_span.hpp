@@ -1726,6 +1726,106 @@ inline void output_head_forget(Device& d, size_t variant) {
 // (An index past the rows read is no row's: the choice of a step whose scores are all NaN, and a top pair that was not filled, stay as they
 // are. Equal scores among the extras fall to the one added first, where the whole head's fall to the lower token, and an extra's score is
 // summed in the lanes its few rows give it: this head's tokens are a draft's guesses, which the verification's whole head decides.)
+// Output-head (`output.weight`) LoRA kernels: `y[s, tok] += sum_{r=0}^{rank-1} (mixed[s] . A_scaled[r]) * B_T[r, tok]`.
+// `head_lora_a_kernel` reduces over `hidden` with a fixed tree independent of `steps` (0-ULP V=1 vs V=2..8 parity).
+// `head_lora_b_kernel` reads each `B_T[r, tok]` ONCE across all `STEPS` rows in registers (1x bandwidth for V=1..8, 0-ULP parity).
+constexpr size_t head_lora_rank_max = 64;
+
+__global__ void __launch_bounds__(256) head_lora_a_kernel(
+    const float* __restrict__ mixed, size_t mixed_stride,
+    const float* __restrict__ a, size_t hidden, size_t rank, float* __restrict__ t_out) {
+    SD_KERNEL_ACQUIRE;
+    const size_t r = blockIdx.x;
+    const size_t s = blockIdx.y;
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const float* x = mixed + s * mixed_stride;
+    const float* ar = a + r * hidden;
+    float sum = 0.0f;
+    for (size_t k = tid; k < hidden; k += 256) {
+        sum = fmaf(x[k], ar[k], sum);
+    }
+    sum = wave_reduce_add<32>(sum);
+    __shared__ float warp_sums[8];
+    if (lane == 0) warp_sums[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? warp_sums[lane] : 0.0f;
+        v = wave_reduce_add<8>(v);
+        if (lane == 0) t_out[s * rank + r] = v;
+    }
+}
+
+template<bool B_F16, int STEPS>
+__global__ void __launch_bounds__(256) head_lora_b_kernel(
+    const float* __restrict__ t_in, const void* __restrict__ b_data,
+    size_t rank, size_t b_stride, size_t row_offset, size_t main_rows,
+    size_t extra_rows, const int32_t* __restrict__ extra_tokens,
+    float* __restrict__ logits, size_t out_stride) {
+    const size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
+    if (i >= main_rows + extra_rows) return;
+    const int32_t tok = (i < main_rows) ? int32_t(row_offset + i) : extra_tokens[i - main_rows];
+    if (tok < 0 || size_t(tok) >= b_stride) return;
+    const size_t col = size_t(tok);
+    const __half* b16 = B_F16 ? static_cast<const __half*>(b_data) : nullptr;
+    const float* b32 = B_F16 ? nullptr : static_cast<const float*>(b_data);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (size_t r = 0; r < rank; ++r) {
+        const float bv = B_F16 ? __half2float(b16[r * b_stride + col]) : b32[r * b_stride + col];
+        a0 = fmaf(t_in[0 * rank + r], bv, a0);
+        if constexpr (STEPS > 1) a1 = fmaf(t_in[1 * rank + r], bv, a1);
+        if constexpr (STEPS > 2) a2 = fmaf(t_in[2 * rank + r], bv, a2);
+        if constexpr (STEPS > 3) a3 = fmaf(t_in[3 * rank + r], bv, a3);
+        if constexpr (STEPS > 4) a4 = fmaf(t_in[4 * rank + r], bv, a4);
+        if constexpr (STEPS > 5) a5 = fmaf(t_in[5 * rank + r], bv, a5);
+        if constexpr (STEPS > 6) a6 = fmaf(t_in[6 * rank + r], bv, a6);
+        if constexpr (STEPS > 7) a7 = fmaf(t_in[7 * rank + r], bv, a7);
+    }
+    logits[0 * out_stride + i] += a0;
+    if constexpr (STEPS > 1) logits[1 * out_stride + i] += a1;
+    if constexpr (STEPS > 2) logits[2 * out_stride + i] += a2;
+    if constexpr (STEPS > 3) logits[3 * out_stride + i] += a3;
+    if constexpr (STEPS > 4) logits[4 * out_stride + i] += a4;
+    if constexpr (STEPS > 5) logits[5 * out_stride + i] += a5;
+    if constexpr (STEPS > 6) logits[6 * out_stride + i] += a6;
+    if constexpr (STEPS > 7) logits[7 * out_stride + i] += a7;
+}
+
+template<bool B_F16>
+void launch_head_lora_b(Device& d, size_t steps, size_t row_offset, size_t main_rows,
+                        size_t extra_rows, const int32_t* extra_tokens, float* logits, size_t out_stride) {
+    const unsigned blocks = unsigned((main_rows + extra_rows + 255) / 256);
+    if (!blocks) return;
+    const auto& l = d.head_lora;
+    switch (steps) {
+        case 1: head_lora_b_kernel<B_F16, 1><<<blocks, 256, 0, d.stream>>>(l.t, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
+        case 2: head_lora_b_kernel<B_F16, 2><<<blocks, 256, 0, d.stream>>>(l.t, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
+        case 3: head_lora_b_kernel<B_F16, 3><<<blocks, 256, 0, d.stream>>>(l.t, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
+        case 4: head_lora_b_kernel<B_F16, 4><<<blocks, 256, 0, d.stream>>>(l.t, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
+        case 5: head_lora_b_kernel<B_F16, 5><<<blocks, 256, 0, d.stream>>>(l.t, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
+        case 6: head_lora_b_kernel<B_F16, 6><<<blocks, 256, 0, d.stream>>>(l.t, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
+        case 7: head_lora_b_kernel<B_F16, 7><<<blocks, 256, 0, d.stream>>>(l.t, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
+        case 8: head_lora_b_kernel<B_F16, 8><<<blocks, 256, 0, d.stream>>>(l.t, l.b, l.rank, l.b_stride, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride); break;
+        default: throw std::runtime_error("invalid Straydog head LoRA steps");
+    }
+}
+
+void apply_head_lora(Device& d, const float* mixed, size_t mixed_stride, float* logits, size_t out_stride,
+                     size_t steps, size_t hidden, size_t row_offset, size_t main_rows,
+                     size_t extra_rows = 0, const int32_t* extra_tokens = nullptr) {
+    const auto& l = d.head_lora;
+    if (!l.rank) return;
+    if (steps == 0 || steps > verify_max || l.rank > head_lora_rank_max || !l.a || !l.b || !l.t ||
+        l.hidden != hidden || row_offset + main_rows > l.b_stride ||
+        (extra_rows && (!extra_tokens || l.b_stride != l.vocab)))
+        throw std::runtime_error("invalid Straydog head LoRA state");
+    head_lora_a_kernel<<<dim3(unsigned(l.rank), unsigned(steps)), 256, 0, d.stream>>>(
+        mixed, mixed_stride, l.a, hidden, l.rank, l.t);
+    if (l.b_f16) launch_head_lora_b<true>(d, steps, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride);
+    else launch_head_lora_b<false>(d, steps, row_offset, main_rows, extra_rows, extra_tokens, logits, out_stride);
+}
+
 __global__ void __launch_bounds__(256) head_mask_unused(float* logits, size_t steps, size_t stride, size_t vocabulary,
                                                         const int32_t* extra_tokens, size_t extra_read) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1797,6 +1897,7 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
         hc_decode<M>(d, hc, false, hc_in, d.output, mixed, steps, H + 4);
         total_time.begin(); projection_time.begin();
         gemv(d, own, extra_read ? 2 : 1, mixed, d.output, steps, H + 4, read);
+        apply_head_lora(d, mixed, H + 4, d.output, read, steps, H, 0, vocabulary, extra_read, extra_tokens);
         projection_time.end();
 #if !defined(__HIPCC__)
         if (extra_read) head_mask_unused<<<unsigned((extra_read + 255) / 256), 256, 0, d.stream>>>(
@@ -1823,9 +1924,9 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
     };
     if (timed) launches();   // (the timers' events are this call's own)
     else {
-        // (what the launches hold beside the operands: the rows read, the extra rows, the rows of the pass, the pairs asked for)
-        void* dependencies[9] = {pointers[0], pointers[1], pointers[2], pointers[3], const_cast<uint8_t*>(extras), const_cast<int32_t*>(extra_tokens),
-                                 d.input, d.output, const_cast<float*>(hc_in)};
+        // (what the launches hold beside the operands: the rows read, the extra rows, the rows of the pass, the pairs asked for, and head LoRA)
+        void* dependencies[12] = {pointers[0], pointers[1], pointers[2], pointers[3], const_cast<uint8_t*>(extras), const_cast<int32_t*>(extra_tokens),
+                                  d.input, d.output, const_cast<float*>(hc_in), d.head_lora.a, d.head_lora.b, d.head_lora.t};
         static_assert(((size_t(1) << 28) & output_head_extras_bits) == 0 && (size_t(1) << 28) < (size_t(1) << 32),
                       "want_z variant bit must not collide with output_head_extras_bits or vocabulary");
         const size_t variant = steps + 32 * top_count + 32 * 128 * size_t(confidence != nullptr) + (size_t(want_z) << 28) + output_head_extras_at * extra_read +
@@ -1834,7 +1935,7 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
             output_head_forget(d, variant);
             d.head_graph_extras = extra_read;
         }
-        run_small_graph(d, "output-head", dependencies, 9, variant, launches);
+        run_small_graph(d, "output-head", dependencies, 12, variant, launches);
     }
     total_time.end();
     Piece pieces[6]; size_t count = 0;
@@ -1900,6 +2001,7 @@ void decode_head(Device& d, void* const* pointers, const int* kinds, size_t voca
     upload(d, rows, input, S * 4);
     hc_decode<M>(d, hc, false, rows, d.output, mixed, 1, H + 4);
     gemv(d, &head, 1, mixed, d.output, 1, H + 4, vocabulary);
+    apply_head_lora(d, mixed, H + 4, d.output, vocabulary, 1, H, 0, vocabulary);
     head_nonfinite<<<unsigned(decode_head_flags), 256, 0, d.stream>>>(d.output, vocabulary, reinterpret_cast<uint32_t*>(d.output + vocabulary));
     check(hipGetLastError());
     download(d, logits, d.output, (vocabulary + decode_head_flags) * 4);
@@ -1981,6 +2083,11 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     if (found == d.allocations.end() || found->second != vocabulary * row_bytes ||
         lower == peer->allocations.end() || lower->second != split * row_bytes)
         throw std::runtime_error("invalid head operand");
+    if (d.head_lora.rank != peer->head_lora.rank)
+        throw std::runtime_error("split output head LoRA mismatch between devices");
+    if (d.head_lora.rank && (d.head_lora.hidden != H || peer->head_lora.hidden != H ||
+                             d.head_lora.b_stride != vocabulary || peer->head_lora.b_stride < low_rows))
+        throw std::runtime_error("invalid split output head LoRA layout");
     // (both devices hold the rows the head reads, a layer in parts, and the other its own HyperConnection: each mixes the rows itself,
     // and the other's half of the head starts without waiting for this one's rows -- the same weights on the same rows, the same values)
     Matrix peer_matrices[4];
@@ -2041,6 +2148,7 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
         }
         peer_time.begin();
         gemv(h, &low, 1, mixed_rows, h.output, steps, mixed_stride, low_rows);
+        apply_head_lora(h, mixed_rows, mixed_stride, h.output, low_rows, steps, H, 0, low_rows);
         peer_time.end();
         if (fast_draft) {
             if (low_rows <= 65536) {
@@ -2085,6 +2193,7 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
                            {rows_of.extras, row_bytes, rows_of.extra_count, H, 0, high_rows, 0, kinds[3]}};
     local_time.begin();
     gemv(d, own, rows_of.extra_count ? 2 : 1, mixed, d.output, steps, H + 4, own_rows);
+    apply_head_lora(d, mixed, H + 4, d.output, own_rows, steps, H, rows_of.first, high_rows, rows_of.extra_count, rows_of.extra_tokens);
     local_time.end();
     float* top = reinterpret_cast<float*>(final_tokens + verify_max);
     float* ranked = top + 4 * verify_max;
