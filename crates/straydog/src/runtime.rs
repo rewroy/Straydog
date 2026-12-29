@@ -527,10 +527,7 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
                 add_exposed(&mut files, &mut directories, path);
             }
         }
-        if matches!(
-            arch.as_deref(),
-            Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE | straydog_engine::head_lora::ARCHITECTURE)
-        ) {
+        if arch.as_deref() == Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE) {
             // (the LoRA adapters, read whole by the worker)
             for (adapter, _) in &settings.lora {
                 add_exposed(&mut files, &mut directories, adapter.clone());

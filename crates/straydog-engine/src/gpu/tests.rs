@@ -1136,11 +1136,43 @@ mod head_lora_gpu_tests {
             }
         }
 
-        // 4) Failed re-attachment preserves previously attached LoRA (atomic swap guarantee).
+        // 4) Failed native `sd_set_head_lora` calls (both C++ validation AND mid-allocation budget OOM)
+        //    must preserve the previously attached LoRA intact (atomic swap guarantee).
         let before_err = extract_logits(gpu.output_head(&ops, &rows8[..s], true, 0, false, None, None).unwrap());
-        assert!(gpu.set_head_lora(&[1.0; 10], &[0u8; 10], false, 1, h, vocab, vocab).is_err());
-        let after_err = extract_logits(gpu.output_head(&ops, &rows8[..s], true, 0, false, None, None).unwrap());
-        assert_eq!(before_err.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), after_err.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        // 4a) Valid Rust slice lengths with rank = 65 (> head_lora_rank_max = 64) reaches C++ `sd_set_head_lora`.
+        let a_over = vec![0.0f32; 65 * h];
+        let b_over = vec![0u8; 65 * vocab * 2];
+        assert!(gpu.set_head_lora(&a_over, &b_over, true, 65, h, vocab, vocab).is_err());
+        let after_val_err = extract_logits(gpu.output_head(&ops, &rows8[..s], true, 0, false, None, None).unwrap());
+        assert_eq!(
+            before_err.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            after_val_err.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "native validation failure in sd_set_head_lora must preserve previous LoRA"
+        );
+        // 4b) Tight-budget device where `dev_a` succeeds and `dev_b` hits budget OOM inside C++ `sd_set_head_lora`.
+        if let Ok(mut tight) = Backend::new(0, 64 << 20) {
+            tight.set_shape(shape).unwrap();
+            let t_ops = make_hc_ops(shape, vocab, &hc_norm, &hc_down, &hc_up, &head);
+            let a1 = vec![0.01f32; h];
+            let b1_f32: Vec<f32> = (0..vocab).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect();
+            let b1_bytes: Vec<u8> = b1_f32.iter().flat_map(|f| f.to_le_bytes()).collect();
+            tight.set_head_lora(&a1, &b1_bytes, false, 1, h, vocab, vocab).unwrap();
+            let tight_before = extract_logits(tight.output_head(&t_ops, &rows8[..s], true, 0, false, None, None).unwrap());
+            // Rank-64 F32 over full 248320 vocab needs ~63.6 MiB for B alone -> guaranteed budget OOM after dev_a succeeds!
+            let oom_vocab = crate::model::VOCABULARY;
+            let a_oom = vec![0.0f32; 64 * h];
+            let b_oom = vec![0u8; 64 * oom_vocab * 4];
+            assert!(
+                tight.set_head_lora(&a_oom, &b_oom, false, 64, h, oom_vocab, oom_vocab).is_err(),
+                "expected native budget OOM in sd_set_head_lora"
+            );
+            let tight_after = extract_logits(tight.output_head(&t_ops, &rows8[..s], true, 0, false, None, None).unwrap());
+            assert_eq!(
+                tight_before.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                tight_after.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "native OOM mid-allocation in sd_set_head_lora must preserve previous LoRA"
+            );
+        }
 
         // 5) Clearing LoRA restores exact baseline logits (verifying graph invalidation on clear!).
         gpu.clear_head_lora().unwrap();
@@ -1326,10 +1358,12 @@ mod head_lora_gpu_tests {
         let extras = [boost_tok as u32, 14000u32];
         owner.draft_vocabulary(&head_op, 1024, &extras, true).unwrap();
         let reduced_top = owner.dflash2_head(&head_op, 3, 8, None).unwrap();
+        let mut extras_hit_rows = 0usize;
         for row in 0..3 {
             let full_hit = lora_top[row].iter().find(|&&(_, t)| t == boost_tok as u32);
             let red_hit = reduced_top[row].iter().find(|&&(_, t)| t == boost_tok as u32);
             if let Some(&(full_s, _)) = full_hit {
+                extras_hit_rows += 1;
                 let &(red_s, _) = red_hit.expect("boosted extra token must appear in reduced DFlash2 head top-k");
                 assert!(
                     (full_s - red_s).abs() < 1e-3,
@@ -1337,6 +1371,7 @@ mod head_lora_gpu_tests {
                 );
             }
         }
+        assert!(extras_hit_rows > 0, "at least one DFlash2 draft row must surface the LoRA-boosted extra token");
 
         // If 2 GPUs are available, also verify 2-GPU split `dflash2_head` (full + reduced extras) matches single GPU bit-for-bit!
         if straydog_gpu::device_count().unwrap_or(0) >= 2 {

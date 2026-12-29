@@ -2725,16 +2725,36 @@ mod wide_batch_link_tests {
         let lack_at = group.pin_lack_model_for(&[("@head_lora:at".to_string(), big)], None, None).unwrap();
         assert!(lack_at > 0, "@head_lora:at must be counted in pin_lack_model_for");
 
-        // On 2-GPU systems, also verify `Group::attach_head_lora` and split accounting on GPU 0.
+        // On 2-GPU systems, link GPU 0 & GPU 1 and use an asymmetric budget (GPU 0 small, GPU 1 large)
+        // so that both `attach_head_lora`'s GPU 0 upload and `pin_lack_model_for`'s GPU 0 accounting
+        // are exercised independently of GPU 1.
         if straydog_gpu::device_count().unwrap_or(0) >= 2 {
-            let Ok(mut g2) = Group::new(&[0, 1], &[512 << 20, 512 << 20], SplitMode::Experts, crate::shape::QWEN4) else {
+            let Ok(mut g2) = Group::new(&[0, 1], &[512 << 20, 2048 << 20], SplitMode::Experts, crate::shape::QWEN4) else {
                 eprintln!("SKIPPED: 2-GPU Group::new failed");
                 return;
             };
+            g2.configure_gemm(2, true).unwrap();
+            assert!(g2.expert_parallel().unwrap(), "2-GPU RDNA4 Experts group with half GEMM must enable expert_parallel");
+            {
+                let (left, right) = g2.backends.split_at_mut(1);
+                right[0].link_peer(&mut left[0], 256).unwrap();
+            }
+            g2.linked = true;
+            let gpu0_before = g2.backends[0].info().unwrap()["allocated_bytes"].as_u64().unwrap();
+            let gpu1_before = g2.backends[1].info().unwrap()["allocated_bytes"].as_u64().unwrap();
             g2.attach_head_lora(&hl, vocab as u64).unwrap();
-            let lack2_b = g2.pin_lack_model_for(&[("@head_lora:b".to_string(), big)], None, None).unwrap();
-            let lack2_at = g2.pin_lack_model_for(&[("@head_lora:at".to_string(), big)], None, None).unwrap();
-            assert!(lack2_b > 0 && lack2_at > 0);
+            let gpu0_after = g2.backends[0].info().unwrap()["allocated_bytes"].as_u64().unwrap();
+            let gpu1_after = g2.backends[1].info().unwrap()["allocated_bytes"].as_u64().unwrap();
+            assert!(gpu0_after > gpu0_before, "2-GPU attach_head_lora must upload lower B_T slice to GPU 0");
+            assert!(gpu1_after > gpu1_before, "2-GPU attach_head_lora must upload full B_T to GPU 1");
+
+            // GPU 1 has 2048 MiB (easily holds 1200 MiB and 600 MiB), while GPU 0 has 512 MiB:
+            // `@head_lora:b` = 1200 MiB -> GPU 0 needs 600 MiB > 512 MiB => lack > 0 ONLY via GPU 0 half-accounting.
+            // `@head_lora:at` = 600 MiB -> GPU 0 needs 600 MiB > 512 MiB => lack > 0 ONLY via GPU 0 replication.
+            let lack2_b = g2.pin_lack_model_for(&[("@head_lora:b".to_string(), 1200 << 20)], None, None).unwrap();
+            let lack2_at = g2.pin_lack_model_for(&[("@head_lora:at".to_string(), 600 << 20)], None, None).unwrap();
+            assert!(lack2_b > 0, "2-GPU pin_lack_model_for must account for @head_lora:b half on GPU 0");
+            assert!(lack2_at > 0, "2-GPU pin_lack_model_for must account for @head_lora:at on GPU 0");
         }
     }
 }
