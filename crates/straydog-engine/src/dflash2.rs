@@ -168,10 +168,11 @@ pub const KV_DIM: usize = QWEN38.kv_dim(); // 1024
 pub const SLIDING_WINDOW: usize = 2048;
 pub const BLOCK_SIZE: usize = 8;
 pub const MAX_DRAFTS: usize = BLOCK_SIZE - 1;
-/// Phase 5: Qwen4-35B-A3B extended per-slot DFlash2/copy draft cap (`<= 14` rows, `<= 13` drafts;
-/// bounded below GPU `qwen_verify_max = 16` to preserve safe register/tile margins).
-pub const QWEN4_MAX_BLOCK_SIZE: usize = 14;
-pub const QWEN4_MAX_DRAFTS: usize = QWEN4_MAX_BLOCK_SIZE - 1;
+/// Phase 5: Qwen4-35B-A3B extended copy-draft cap (`<= 14` rows, `<= 13` copied drafts) for
+/// verbatim n-gram long matches (`QWEN_LONG_MATCH`), while DFlash2 remains locked at its
+/// empirically optimal trained `BLOCK_SIZE = 8` (`7` drafts).
+pub const QWEN4_COPY_BLOCK_SIZE: usize = 14;
+pub const QWEN4_COPY_MAX_DRAFTS: usize = QWEN4_COPY_BLOCK_SIZE - 1;
 pub const TARGET_LAYERS: [usize; 5] = QWEN38.target_layers;
 pub const TARGET_FEATURE_DIM: usize = QWEN38.target_feature_dim(); // 12800
 pub const CONV_KERNEL: usize = 2;
@@ -363,15 +364,14 @@ pub fn top1_prob(scored: &[(f32, u32)]) -> f32 {
 /// with Wald's stopping-time identity (`E[accepted] == E[sum_{j < tested} p_j^gamma]`).
 #[derive(Debug, Clone)]
 pub struct Policy {
-    max_drafts: usize,
-    ema_ms: [f64; QWEN4_MAX_BLOCK_SIZE],
-    counts: [u32; QWEN4_MAX_BLOCK_SIZE],
-    warmed: [bool; QWEN4_MAX_BLOCK_SIZE],
+    ema_ms: [f64; BLOCK_SIZE],
+    counts: [u32; BLOCK_SIZE],
+    warmed: [bool; BLOCK_SIZE],
     draft_ema_ms: f64,
     draft_counts: u32,
     draft_warmed: bool,
     gamma: f64,
-    last_probs: [f32; QWEN4_MAX_DRAFTS],
+    last_probs: [f32; MAX_DRAFTS],
     last_len: usize,
     /// Running mean of net milliseconds saved per drafted round (`(1 + accepted) * T(0) - pass_ms`).
     net_saved_ema: f64,
@@ -392,21 +392,16 @@ impl Policy {
     const MAX_PAUSE: u32 = 24;
 
     pub fn new() -> Self {
-        Self::with_max_drafts(MAX_DRAFTS)
-    }
-
-    pub fn with_max_drafts(max_drafts: usize) -> Self {
         Self {
-            max_drafts: max_drafts.clamp(1, QWEN4_MAX_DRAFTS),
-            ema_ms: [0.0; QWEN4_MAX_BLOCK_SIZE],
-            counts: [0; QWEN4_MAX_BLOCK_SIZE],
-            warmed: [false; QWEN4_MAX_BLOCK_SIZE],
+            ema_ms: [0.0; BLOCK_SIZE],
+            counts: [0; BLOCK_SIZE],
+            warmed: [false; BLOCK_SIZE],
             draft_ema_ms: 0.0,
             draft_counts: 0,
             draft_warmed: false,
             // Mild initial power calibration: p=0.98 -> 0.968, p=0.85 -> 0.771, p=0.60 -> 0.442.
             gamma: 1.6,
-            last_probs: [0.0; QWEN4_MAX_DRAFTS],
+            last_probs: [0.0; MAX_DRAFTS],
             last_len: 0,
             net_saved_ema: 0.0,
             drafted_rounds: 0,
@@ -476,15 +471,14 @@ impl Policy {
         }
     }
 
-    /// Build a strictly monotone, lower-convex predicted latency curve `T(0..=self.max_drafts)` in ms.
-    fn latency_curve(&self) -> [f64; QWEN4_MAX_BLOCK_SIZE] {
-        let active_len = self.max_drafts + 1;
+    /// Build a strictly monotone, lower-convex predicted latency curve `T(0..=MAX_DRAFTS)` in ms.
+    fn latency_curve(&self) -> [f64; BLOCK_SIZE] {
         // Fit a weighted linear baseline `a + b * x` across all warmed widths.
         let mut sw = 0.0f64;
         let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
         let mut distinct = 0usize;
         let mut only = None;
-        for (i, &c) in self.counts[..active_len].iter().enumerate() {
+        for (i, &c) in self.counts.iter().enumerate() {
             if c > 0 {
                 let w = c.min(16) as f64;
                 let x = i as f64;
@@ -515,8 +509,8 @@ impl Policy {
             (11.0, 2.0)
         };
 
-        let mut curve = [0.0f64; QWEN4_MAX_BLOCK_SIZE];
-        for (i, slot) in curve[..active_len].iter_mut().enumerate() {
+        let mut curve = [0.0f64; BLOCK_SIZE];
+        for (i, slot) in curve.iter_mut().enumerate() {
             let lin = a + b * i as f64;
             *slot = if self.counts[i] >= 2 {
                 // Allow real non-linear steps (e.g. HC 4->5 row split) while guarding against outliers.
@@ -526,12 +520,12 @@ impl Policy {
             };
         }
         let min_step = (0.45 * b).max(0.5);
-        for i in 1..active_len {
+        for i in 1..BLOCK_SIZE {
             if curve[i] < curve[i - 1] + min_step {
                 curve[i] = curve[i - 1] + min_step;
             }
         }
-        Self::convexify_lower_hull(&mut curve[..active_len]);
+        Self::convexify_lower_hull(&mut curve);
         curve
     }
 
@@ -541,7 +535,6 @@ impl Policy {
     pub fn step_stopper(&self) -> StepStopper {
         StepStopper {
             curve: self.latency_curve(),
-            max_drafts: self.max_drafts,
             draft_sunk: self.draft_ema_ms,
             gamma: self.gamma,
             k: 0,
@@ -552,7 +545,7 @@ impl Policy {
 
     /// Record the pre-draw probabilities of the drafts actually kept by sequential stopping.
     pub fn record_kept_probs(&mut self, step_probs: &[f32]) {
-        let len = step_probs.len().min(self.max_drafts);
+        let len = step_probs.len().min(MAX_DRAFTS);
         self.last_len = len;
         for (dst, &src) in self.last_probs[..len].iter_mut().zip(&step_probs[..len]) {
             *dst = src;
@@ -561,7 +554,7 @@ impl Policy {
 
     /// Predicted pass time in milliseconds for verifying `k` drafts (`k + 1` rows).
     pub fn predict_ms(&self, k: usize) -> f64 {
-        self.latency_curve()[k.min(self.max_drafts)]
+        self.latency_curve()[k.min(MAX_DRAFTS)]
     }
 
     /// Read-only check for E2 batched drafting: whether the policy currently allows drafting
@@ -574,7 +567,7 @@ impl Policy {
     /// optimal draft width from the learned pure-verify latency curve plus the already-spent
     /// drafter sunk cost (`draft_ema_ms`), without mutating `last_len`/`last_probs`.
     pub fn choose_drafts_readonly(&self, step_probs: &[f32]) -> usize {
-        let max_k = step_probs.len().min(self.max_drafts);
+        let max_k = step_probs.len().min(MAX_DRAFTS);
         let curve = self.latency_curve();
         let draft_sunk = self.draft_ema_ms;
         let gamma = self.gamma;
@@ -619,7 +612,7 @@ impl Policy {
     /// - Tracks realized net milliseconds saved on drafted rounds and pauses drafting with backoff
     ///   only when drafting is consistently slower than 1-row decoding.
     pub fn record_pass(&mut self, drafts: usize, accepted: usize, pass_seconds: f64, draft_seconds: f64) {
-        let k = drafts.min(self.max_drafts);
+        let k = drafts.min(MAX_DRAFTS);
         let baseline_ms = self.latency_curve()[0];
         let total_ms = pass_seconds * 1e3;
         let draft_ms = draft_seconds * 1e3;
@@ -708,8 +701,7 @@ impl Policy {
 /// discard already-committed drafts `0..k`.
 #[derive(Debug, Clone)]
 pub struct StepStopper {
-    curve: [f64; QWEN4_MAX_BLOCK_SIZE],
-    max_drafts: usize,
+    curve: [f64; BLOCK_SIZE],
     draft_sunk: f64,
     gamma: f64,
     k: usize,
@@ -721,7 +713,7 @@ impl StepStopper {
     /// Returns `true` iff proposing draft at position `self.k` improves expected `ms/token`
     /// under the convexified latency curve, advancing internal state when accepted.
     pub fn should_continue(&mut self, pre_draw_prob: f32) -> bool {
-        if self.k >= self.max_drafts {
+        if self.k >= MAX_DRAFTS {
             return false;
         }
         let cur_mpt = (self.curve[self.k] + self.draft_sunk) / (1.0 + self.expected_acc);

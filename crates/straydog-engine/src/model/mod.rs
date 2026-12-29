@@ -2164,13 +2164,8 @@ impl Model {
         if settings.prefill_batch_size != DERIVED_BATCH && !(1..=4096).contains(&settings.prefill_batch_size) {
             return Err("Straydog prefill batch must be between 1 and 4096".into());
         }
-        let max_spec = if weights.shape.model == crate::bundle::QWEN4 {
-            crate::dflash2::QWEN4_MAX_DRAFTS
-        } else {
-            MAX_DRAFTS
-        };
-        if settings.speculative > max_spec {
-            return Err(format!("Straydog speculative drafts must be between 0 and {max_spec}"));
+        if settings.speculative > MAX_DRAFTS {
+            return Err(format!("Straydog speculative drafts must be between 0 and {MAX_DRAFTS}"));
         }
         if group.shape() != weights.shape {
             return Err(format!("Straydog GPUs were made for {}, not the {} weights", group.shape().model, weights.shape.model));
@@ -2904,14 +2899,13 @@ impl Model {
         let (most, start) = if model.partial { (most.min(PARTIAL_ROWS - 1), most.min(if two_drafts { 2 } else { 1 })) } else { (most, most) };
         model.speculative = most;
         model.drafts = start;
-        model.dflash2_policy = crate::dflash2::Policy::with_max_drafts(most.max(crate::dflash2::MAX_DRAFTS));
         model.width = (model.partial && most > 0).then(|| width::Chooser::new(most, start));
         // (a partially resident model's rows cost it far more: as many as it drafts. Its copies, kept nearly whole, take one draft or the most
-        // by what their own passes cost a token: [`width::CopyWidth`])
+        // by what their own passes cost a token: [`width::CopyWidth`]; fully resident Qwen4 allows up to 13 copied drafts on long verbatim matches)
         model.copy_drafts = if model.partial || most == 0 {
             start
         } else {
-            most.max(VERIFY_ROWS - 1).min(model.pass_rows() - 1)
+            model.pass_rows() - 1
         };
         model.copy_width = (model.partial && most > 1).then(|| width::CopyWidth::new(most));
         // (STRAYDOG_PIPELINE_DRAFTS with the pipeline or `freeze`: the drafts of every pass held, not chosen by the passes' times)
@@ -2943,19 +2937,9 @@ impl Model {
         if self.partial {
             PARTIAL_ROWS
         } else if self.weights.shape.model == crate::bundle::QWEN4 {
-            crate::dflash2::QWEN4_MAX_BLOCK_SIZE
+            crate::dflash2::QWEN4_COPY_BLOCK_SIZE
         } else {
             VERIFY_ROWS
-        }
-    }
-
-    /// Maximum single-slot DFlash2 block size (`1 + drafts`).
-    #[inline]
-    pub(super) fn dflash2_block_limit(&self) -> usize {
-        if !self.partial && self.weights.shape.model == crate::bundle::QWEN4 {
-            crate::dflash2::QWEN4_MAX_BLOCK_SIZE
-        } else {
-            crate::dflash2::BLOCK_SIZE
         }
     }
 

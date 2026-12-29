@@ -197,7 +197,7 @@ impl Model {
         }
         let mut clock = Instant::now();
         self.draft_vocabulary_update()?;
-        let block_size = (limit + 1).min(self.dflash2_block_limit());
+        let block_size = (limit + 1).min(dflash2::BLOCK_SIZE);
         let mut block_ids = Vec::with_capacity(block_size);
         block_ids.push(anchor);
         block_ids.resize(block_size, MASK_TOKEN_ID);
