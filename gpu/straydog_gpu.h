@@ -905,6 +905,9 @@ int sd_cpu_rows_int8(int kind, int level, const uint8_t* row, uint64_t stride, u
    kernels; 1 where the format has none at this level. */
 int sd_cpu_rows_int8_pair(int kind, int level, const uint8_t* row, uint64_t stride, uint32_t count, const float* x0, const float* x1,
                           uint64_t cols, float* out0, float* out1);
+/* sd_cpu_rows_int8 for 3 or 4 routes of one expert at once (the engine's triple/quad kernels); 1 where none exists at this level. */
+int sd_cpu_rows_int8_multi(int kind, int level, const uint8_t* row, uint64_t stride, uint32_t count, const float* const* xs,
+                           uint32_t routes, uint64_t cols, float* const* outs);
 int sd_quantize_q2_0(const uint16_t* input, uint64_t count, uint8_t* output);
 
 /* Host exchanges: page-locked host memory a device's ops read and write within a pass, so a host

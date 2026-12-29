@@ -211,6 +211,21 @@ fn cpu_rows_int8_pair(kind: u32, level: i32, rows: &[u8], count: usize, x0: &[f3
     (status == 0).then_some((out0, out1))
 }
 
+/// Three or four routes of one expert through the multi-route INT8 kernels (sd_cpu_rows_int8_multi).
+fn cpu_rows_int8_multi(kind: u32, level: i32, rows: &[u8], count: usize, xs: &[&[f32]]) -> Option<Vec<Vec<f32>>> {
+    let mut outs: Vec<Vec<f32>> = (0..xs.len()).map(|_| vec![0f32; count]).collect();
+    let x_ptrs: Vec<*const f32> = xs.iter().map(|x| x.as_ptr()).collect();
+    let mut out_ptrs: Vec<*mut f32> = outs.iter_mut().map(|o| o.as_mut_ptr()).collect();
+    // SAFETY: `count` rows of len/count bytes each against `xs.len()` inputs of their width.
+    let status = unsafe {
+        ffi::sd_cpu_rows_int8_multi(
+            kind as i32, level, rows.as_ptr(), (rows.len() / count) as u64, count as u32,
+            x_ptrs.as_ptr(), xs.len() as u32, xs[0].len() as u64, out_ptrs.as_mut_ptr(),
+        )
+    };
+    (status == 0).then_some(outs)
+}
+
 /// Two routes of one expert through the F32 pair kernels (sd_cpu_rows_pair): weights unpacked once for both x0 and x1.
 fn cpu_rows_pair(kind: u32, level: i32, rows: &[u8], count: usize, x0: &[f32], x1: &[f32]) -> Option<(Vec<f32>, Vec<f32>)> {
     let (mut out0, mut out1) = (vec![0f32; count], vec![0f32; count]);
@@ -267,7 +282,9 @@ fn a_pair_of_routes_sums_as_each_route_alone() {
             let x1: Vec<f32> = (0..cols).map(|_| random.activation()).collect();
             let avx2 = std::is_x86_feature_detected!("avx2");
             // (AVX2 pairs gate and up only: its Q2_0 down decodes in two shifts, little to share)
-            for level in [(1, avx2 && kind != 42), (2, avx512), (3, avx512)].into_iter().filter(|(_, here)| *here).map(|(level, _)| level) {
+            for level in [(1, avx2 && kind != 42), (4, avx2 && kind != 42), (2, avx512), (3, avx512)]
+                .into_iter().filter(|(_, here)| *here).map(|(level, _)| level)
+            {
                 let (out0, out1) = cpu_rows_int8_pair(kind, level, &data, rows, &x0, &x1).expect("a pair kernel at this level");
                 let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
                 assert_eq!(bits(&out0), bits(&cpu_rows_int8(kind, level, &data, rows, &x0).unwrap()), "kind {kind} rows {rows} level {level} x0");
@@ -276,6 +293,101 @@ fn a_pair_of_routes_sums_as_each_route_alone() {
             assert!(cpu_rows_int8_pair(kind, 0, &data, rows, &x0, &x1).is_none(), "the scalar reference has no pair kernel");
         }
     }
+}
+
+/// Three and four routes sharing one expert's weights (`gate_triple_kernel` / `gate_quad_kernel`):
+/// every route's output equals single-route `sd_cpu_rows_int8` bit-for-bit across all 8 K-quant/IQ formats
+/// and all SIMD levels (AVX2+VNNI=1, AVX-512+VNNI=2, AVX-512 plain=3, AVX2 plain=4).
+#[test]
+fn multi_route_int8_kernels_sum_as_each_route_alone() {
+    load_tables();
+    let mut random = Random(41);
+    let avx2 = std::is_x86_feature_detected!("avx2");
+    let avx512 = std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vbmi");
+    let levels: Vec<i32> = [(1, avx2), (4, avx2), (2, avx512), (3, avx512)]
+        .into_iter().filter(|(_, ok)| *ok).map(|(l, _)| l).collect();
+    let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    for (kind, cols) in [(12u32, 2048usize), (13, 2048), (14, 512), (16, 2048), (17, 2048), (18, 2048), (20, 512), (22, 2048)] {
+        let (values, _) = formats::block(kind).unwrap();
+        for rows in [1usize, 2, 5, 32] {
+            let data: Vec<u8> = (0..rows * cols / values).flat_map(|_| generated_block(kind, &mut random)).collect();
+            let xs: Vec<Vec<f32>> = (0..4).map(|_| (0..cols).map(|_| random.activation()).collect()).collect();
+            let refs: Vec<Vec<f32>> = xs.iter().map(|x| cpu_rows_int8(kind, 0, &data, rows, x).unwrap()).collect();
+            for &level in &levels {
+                for routes in [3usize, 4usize] {
+                    let slices: Vec<&[f32]> = xs[..routes].iter().map(Vec::as_slice).collect();
+                    let outs = cpu_rows_int8_multi(kind, level, &data, rows, &slices)
+                        .unwrap_or_else(|| panic!("expected multi kernel kind={kind} level={level} routes={routes}"));
+                    for j in 0..routes {
+                        assert_eq!(bits(&outs[j]), bits(&refs[j]),
+                                   "kind {kind} rows {rows} level {level} routes {routes} route {j}");
+                    }
+                }
+            }
+            let s3: Vec<&[f32]> = xs[..3].iter().map(Vec::as_slice).collect();
+            assert!(cpu_rows_int8_multi(kind, 0, &data, rows, &s3).is_none(), "scalar reference has no multi kernel");
+        }
+    }
+}
+
+/// Multi-route collision test through `sd_cpu_experts_run_rows` for IQ2_XS / IQ2_S / IQ3_XXS / Q4_K / IQ4_NL
+/// with 5..=8 routes hitting the same expert (exercising quad+single, quad+pair, quad+triple, quad+quad).
+#[test]
+fn cpu_experts_run_rows_multi_route_collisions_match_single_row() {
+    load_tables();
+    let mut random = Random(53);
+    let (hidden, inter) = (512usize, 512usize);
+    let bank = |kind: u32, rows: usize, cols: usize, random: &mut Random| -> Vec<u8> {
+        let (values, _) = formats::block(kind).unwrap();
+        (0..rows * cols / values).flat_map(|_| generated_block(kind, random)).collect()
+    };
+    // SAFETY: plain integer thread count.
+    let engine = unsafe { ffi::sd_cpu_experts_create(4, 0) };
+    assert!(!engine.is_null());
+    for kinds in [[17i32, 17, 22], [18, 18, 20], [16, 22, 14], [12, 13, 20]] {
+        let expert = [
+            bank(kinds[0] as u32, inter, hidden, &mut random),
+            bank(kinds[1] as u32, inter, hidden, &mut random),
+            bank(kinds[2] as u32, hidden, inter, &mut random),
+        ];
+        for batch_rows in 5usize..=8 {
+            let xs: Vec<Vec<f32>> = (0..batch_rows).map(|_| (0..hidden).map(|_| random.activation()).collect()).collect();
+            let weights: Vec<f32> = (0..batch_rows).map(|_| (random.next() % 1000) as f32 / 1000.0 + 0.05).collect();
+            let mut alone = vec![vec![0f32; hidden]; batch_rows];
+            for r in 0..batch_rows {
+                let (g, u, d) = (expert[0].as_ptr(), expert[1].as_ptr(), expert[2].as_ptr());
+                // SAFETY: single-route expert banks and valid hidden-sized buffers.
+                let st = unsafe {
+                    ffi::sd_cpu_experts_run(engine, kinds.as_ptr(), &g, &u, &d, &weights[r], 1, hidden as u64, inter as u64,
+                                            xs[r].as_ptr(), alone[r].as_mut_ptr())
+                };
+                assert_eq!(st, 0);
+            }
+            let counts = vec![1u32; batch_rows];
+            let gs = vec![expert[0].as_ptr(); batch_rows];
+            let us = vec![expert[1].as_ptr(); batch_rows];
+            let ds = vec![expert[2].as_ptr(); batch_rows];
+            let mut together = vec![vec![0f32; hidden]; batch_rows];
+            let x_ptrs: Vec<*const f32> = xs.iter().map(Vec::as_ptr).collect();
+            let mut out_ptrs: Vec<*mut f32> = together.iter_mut().map(Vec::as_mut_ptr).collect();
+            // SAFETY: all slices have length `batch_rows` and point to valid expert/hidden buffers.
+            let st = unsafe {
+                ffi::sd_cpu_experts_run_rows(engine, kinds.as_ptr(), batch_rows as u32, counts.as_ptr(), gs.as_ptr(), us.as_ptr(),
+                                             ds.as_ptr(), weights.as_ptr(), hidden as u64, inter as u64, x_ptrs.as_ptr(), out_ptrs.as_mut_ptr())
+            };
+            assert_eq!(st, 0);
+            for r in 0..batch_rows {
+                assert_eq!(
+                    together[r].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    alone[r].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "kinds={kinds:?} batch_rows={batch_rows} row={r}: multi-route collision must be bit-identical"
+                );
+            }
+        }
+    }
+    // SAFETY: created above, destroyed once.
+    unsafe { ffi::sd_cpu_experts_destroy(engine) };
 }
 
 /// The integer CPU path (gpu/cpu_int8.hpp) on the formats it has kernels for, at Qwen3.8's expert shapes: x rounded to 8-bit integers a
@@ -295,7 +407,9 @@ fn cpu_integer_rows_equal_their_scalar_kernels_and_err_by_the_rounding_of_x_alon
         let weights = decode(kind, &data);
         let x: Vec<f32> = (0..cols).map(|_| random.activation()).collect();
         let scalar = cpu_rows_int8(kind, 0, &data, rows, &x).unwrap();
-        for level in [(1, std::is_x86_feature_detected!("avx2")), (2, avx512), (3, avx512)].into_iter().filter(|(_, here)| *here).map(|(level, _)| level) {
+        for level in [(1, std::is_x86_feature_detected!("avx2")), (4, std::is_x86_feature_detected!("avx2")), (2, avx512), (3, avx512)]
+            .into_iter().filter(|(_, here)| *here).map(|(level, _)| level)
+        {
             let wide = cpu_rows_int8(kind, level, &data, rows, &x).unwrap();
             assert_eq!(wide.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), scalar.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                        "kind {kind} level {level}");

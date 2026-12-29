@@ -3314,6 +3314,19 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_cpu_rows_int8_multi(
+        kind: ::std::os::raw::c_int,
+        level: ::std::os::raw::c_int,
+        row: *const u8,
+        stride: u64,
+        count: u32,
+        xs: *const *const f32,
+        routes: u32,
+        cols: u64,
+        outs: *const *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_quantize_q2_0(
         input: *const u16,
         count: u64,
