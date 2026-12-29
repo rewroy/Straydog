@@ -1046,13 +1046,14 @@ int sd_cpu_decode(int kind, int wide, const uint8_t* block, float* out) {
     } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
 }
 // Test hook: count rows (stride bytes apart) of one format against x through the integer path (x rounded as the engine rounds it):
-// the scalar kernels at level 0, AVX2 at 1, AVX-512 (with VBMI) at 2, and at 3 without GFNI. An error for a format without integer kernels or a
-// level not here.
+// the scalar kernels at level 0, AVX2 (with AVX-VNNI where available) at 1, AVX-512 (with VBMI) at 2, AVX-512 without GFNI/VNNI at 3,
+// and plain AVX2 without AVX-VNNI at 4. An error for a format without integer kernels or a level not here.
 int sd_cpu_rows_int8(int kind, int level, const uint8_t* row, uint64_t stride, uint32_t count, const float* x, uint64_t cols, float* out) {
     try {
         if (!row || !x || !out || !count || !cols) throw std::runtime_error("invalid Straydog integer rows");
 #ifdef SD_X86
-        if (level > 3 || (level >= 2 && !(cpu_has("avx512") && cpu_has("avx512vbmi"))) || (level == 1 && !cpu_has("avx2")))
+        if (level < 0 || level > 4 || ((level == 2 || level == 3) && !(cpu_has("avx512") && cpu_has("avx512vbmi"))) ||
+            ((level == 1 || level == 4) && !cpu_has("avx2")))
             throw std::runtime_error("no such integer kernels here");
 #endif
         if (GateKernel gate = gate_int_kernel(kind, level)) {
@@ -1079,7 +1080,8 @@ int sd_cpu_rows_int8_pair(int kind, int level, const uint8_t* row, uint64_t stri
     try {
         if (!row || !x0 || !x1 || !out0 || !out1 || !count || !cols || cols % 64) throw std::runtime_error("invalid Straydog integer rows");
 #ifdef SD_X86
-        if (level > 3 || (level >= 2 && !(cpu_has("avx512") && cpu_has("avx512vbmi"))) || (level == 1 && !cpu_has("avx2")))
+        if (level < 0 || level > 4 || ((level == 2 || level == 3) && !(cpu_has("avx512") && cpu_has("avx512vbmi"))) ||
+            ((level == 1 || level == 4) && !cpu_has("avx2")))
             throw std::runtime_error("no such integer kernels here");
 #endif
         if (const DownPairKernel down = down_pair_kernel(kind, level)) {
@@ -1096,6 +1098,38 @@ int sd_cpu_rows_int8_pair(int kind, int level, const uint8_t* row, uint64_t stri
         quantize_k(level)(x0, cols / 256, q0.data());
         quantize_k(level)(x1, cols / 256, q1.data());
         pair(row, stride, count, q0.data(), q1.data(), cols / 256, out0, out1);
+        return 0;
+    } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
+}
+// Test hook: sd_cpu_rows_int8 for 3 or 4 routes of one expert at once (the engine's triple/quad kernels): 1 where the format has none at
+// this level (nothing is written).
+int sd_cpu_rows_int8_multi(int kind, int level, const uint8_t* row, uint64_t stride, uint32_t count, const float* const* xs,
+                           uint32_t routes, uint64_t cols, float* const* outs) {
+    try {
+        if (!row || !xs || !outs || !count || (routes != 3 && routes != 4) || !cols || (cols % 256))
+            throw std::runtime_error("invalid Straydog integer multi rows");
+        const CpuFormat fmt = cpu_format(kind);
+        if (!fmt.values || (cols % fmt.values) || stride < (cols / fmt.values) * fmt.bytes)
+            throw std::runtime_error("invalid Straydog integer multi rows stride");
+        for (uint32_t i = 0; i < routes; ++i) {
+            if (!xs[i] || !outs[i]) throw std::runtime_error("invalid Straydog integer multi rows pointer");
+        }
+#ifdef SD_X86
+        if (level < 0 || level > 4 || ((level == 2 || level == 3) && !(cpu_has("avx512") && cpu_has("avx512vbmi"))) ||
+            ((level == 1 || level == 4) && !cpu_has("avx2")))
+            throw std::runtime_error("no such integer kernels here");
+#endif
+        const GateMultiKernel multi = routes == 4 ? gate_quad_kernel(kind, level) : gate_triple_kernel(kind, level);
+        if (!multi) return 1;
+        const size_t blocks = size_t(cols / 256);
+        std::vector<Q8K> qbuf(size_t(routes) * blocks);
+        const Q8K* qptrs[4] = {};
+        const QuantizeK quantize = quantize_k(level);
+        for (uint32_t i = 0; i < routes; ++i) {
+            quantize(xs[i], blocks, qbuf.data() + size_t(i) * blocks);
+            qptrs[i] = qbuf.data() + size_t(i) * blocks;
+        }
+        multi(row, stride, count, qptrs, blocks, outs);
         return 0;
     } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
 }

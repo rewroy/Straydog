@@ -1287,6 +1287,24 @@ for bit. A deliberate numerical change is checked against an F32-GEMM run, then 
     (IQ2_XXS layers), 84.9 -> 59.0 us (IQ2_S), the down alone 18.7 -> 10.0 (one thread 93 -> 32); served at 5.5 GiB, 42.1 -> 48.4
     tok/s. Formats
     without integer kernels, and CPUs without AVX2, keep F32; `STRAYDOG_CPU_INT8=0` keeps it everywhere.
+    When speculative verification or prefill routes 3 or 4 activations to the same CPU expert (`gpu/cpu_int8.hpp`,
+    `sd_cpu_rows_int8_multi`), 3-row (`triple`) and 4-row (`quad`) INT8 kernels read and unpack each quantized weight block
+    once across all active rows for `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, and `IQ2_S` (AVX-512 and AVX2) and `Q4_K`, `Q5_K`,
+    `Q6_K`, and `IQ4_NL` (AVX2), preserving 0-ULP bit-identity against single-row and pair kernels across all ISA dispatch
+    levels (including VEX-encoded `_mm256_dpbusd_avx_epi32` on AVX-VNNI CPUs).
+  - **Output-head LoRA (`qwen4exp`).** `--lora` / `--lora-scaled` adapters targeting `output.weight` (`head_lora.rs`,
+    total merged rank `<= 64`, `<= 64 MiB` per device; any other site is refused) are concatenated along rank with
+    `strength * alpha / rank` pre-multiplied into `A_scaled [rank, hidden]` (F32) and `B` transposed to coalesced
+    `B_T [rank, vocab]` (F16 when all adapters store F16 `lora_b`, else F32). `apply_head_lora` (`gpu/verify_span.hpp`)
+    runs a 0-ULP batch-invariant reduction (`head_lora_a_kernel`, with `SD_KERNEL_ACQUIRE` for direct-link 2-GPU reads)
+    followed by a 1D `head_lora_b_kernel<B_F16, STEPS>` reading each `B_T` element once across `1..=8` rows, wired into
+    `output_head` (including `extras`, `top_k`, and `confidence`), `output_head_split`, `decode_head`, and `dflash2_head`
+    (single and split); unfused fallback prefill/decode paths fail closed when a head LoRA is attached. On two-GPU split
+    heads, the head-owning GPU holds full `B_T` while GPU 0 holds the lower slice `B_T[:, 0..split)` (`Group::attach_head_lora`),
+    and both devices must match in rank or fail closed. Placement and `Group::pin_lack_model_for` account for
+    `@head_lora:b` (split half on GPU 0) and `@head_lora:at` (replicated on GPU 0) before sizing expert slots;
+    `sd_set_head_lora` validates, allocates, and uploads atomically before swapping, drops cached `output-head*` graphs,
+    and includes `(a, b, t)` in `output_head` graph dependencies.
   - A prompt batch streams each expert the slots do not hold over the bus, whatever its rows; the CPU computes a route at a time.
     So the experts with the fewest rows go to the CPU (`prompt_cpu_share`, `gpu/resident_moe.hpp`): while the bus streams the rest,
     the CPU computes their routes from the batch's rows (copied back as the experts go the other way), and their results reach their
@@ -2404,7 +2422,8 @@ is smaller than the model (`crates/straydog-engine/src/arch/muse_glimmer`, `gpu/
   tables, coalescing per-step metadata into one H2D upload per shard while keeping single-token embedding writes within the 8 KiB
   inline transfer threshold. On RDNA4, static Q4_K, Q8_0, and promoted F16 weights repack in-place (0 B extra VRAM) into 16-row SoA
   layouts for coalesced single-row `vec1` and pipelined multi-row fused Gate+Up+SwiGLU WMMA kernels (`2..=12` rows, 0-ULP parity),
-  with optional LoRA adapters (`--lora`, `--lora-scaled`) fused into attention, FFN, and part-link reductions. On CUDA `sm_80+`, dense
+  with optional LoRA adapters (`--lora`, `--lora-scaled`) fused into attention, FFN, and part-link reductions (for `qwen4exp`
+  `output.weight` head LoRAs, see the `qwen4exp` placement section above). On CUDA `sm_80+`, dense
   projections run through FP16 Tensor Core `mma.sync` kernels.
 - **Two GPUs.** Tensor-parallel halves of every layer's heads, FFN width, and vocabulary. Attention output and FFN down
   projections send 64-bit packed partial sums directly over the peer part link from the GEMV/WMMA epilogue (`muse_wmma_linear_send`),

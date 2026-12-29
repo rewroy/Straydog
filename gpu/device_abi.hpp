@@ -96,6 +96,89 @@ int sd_head_timing_read(void* handle,uint64_t* calls,double* milliseconds) {
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
+int sd_set_head_lora(void* handle, const float* a_f32, const void* b_data, int b_f16,
+                     uint64_t rank, uint64_t hidden, uint64_t vocab, uint64_t b_stride) {
+    try {
+        Device& d = device(handle);
+        if (d.op_recording) throw std::runtime_error("head LoRA must be configured outside graph capture");
+        hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+        check(hipStreamIsCapturing(d.stream, &capture));
+        if (capture != hipStreamCaptureStatusNone)
+            throw std::runtime_error("head LoRA must be configured outside graph capture");
+        auto drop_head_graphs = [&]() {
+            bool synced = false;
+            for (auto g = d.graphs.begin(); g != d.graphs.end();) {
+                if (g->first.rfind("output-head", 0) == 0) {
+                    if (!synced) { check(hipStreamSynchronize(d.stream)); synced = true; }
+                    check(hipGraphExecDestroy(g->second.executable));
+                    check(hipGraphDestroy(g->second.graph));
+                    g = d.graphs.erase(g);
+                } else {
+                    ++g;
+                }
+            }
+        };
+        auto release_old = [&](void* old_a, void* old_b, void* old_t) {
+            if (old_a || old_b || old_t) check(hipStreamSynchronize(d.stream));
+            std::string first_err;
+            for (void* ptr : {old_a, old_b, old_t}) {
+                if (ptr && sd_release(handle, ptr) != 0 && first_err.empty()) first_err = last_error;
+            }
+            if (!first_err.empty()) throw std::runtime_error(first_err);
+        };
+        if (rank == 0) {
+            drop_head_graphs();
+            void* old_a = d.head_lora.a;
+            void* old_b = d.head_lora.b;
+            void* old_t = d.head_lora.t;
+            d.head_lora = {};
+            release_old(old_a, old_b, old_t);
+            return 0;
+        }
+        if (rank > head_lora_rank_max || hidden == 0 || vocab == 0 || b_stride == 0 || b_stride > vocab ||
+            (b_f16 != 0 && b_f16 != 1) || !a_f32 || !b_data)
+            throw std::runtime_error("invalid Straydog head LoRA configuration");
+        const size_t r = size_t(rank), h = size_t(hidden), v = size_t(vocab), bs = size_t(b_stride);
+        if (r > SIZE_MAX / h || (r * h) > SIZE_MAX / sizeof(float) ||
+            r > SIZE_MAX / bs || (r * bs) > SIZE_MAX / (b_f16 ? sizeof(__half) : sizeof(float)))
+            throw std::runtime_error("Straydog head LoRA allocation overflow");
+        const size_t a_bytes = r * h * sizeof(float);
+        const size_t b_bytes = r * bs * (b_f16 ? sizeof(__half) : sizeof(float));
+        const size_t t_bytes = verify_max * r * sizeof(float);
+        // Allocate and upload the replacement before disturbing the active LoRA or cached graphs so
+        // a validation/allocation/upload failure leaves the previously attached LoRA intact.
+        void* dev_a = nullptr;
+        void* dev_b = nullptr;
+        void* dev_t = nullptr;
+        try {
+            dev_a = allocate(d, a_bytes);
+            dev_b = allocate(d, b_bytes);
+            dev_t = allocate(d, t_bytes);
+            upload(d, dev_a, a_f32, a_bytes);
+            upload(d, dev_b, b_data, b_bytes);
+            check(hipStreamSynchronize(d.stream));
+        } catch (...) {
+            for (void* ptr : {dev_t, dev_b, dev_a}) {
+                if (ptr) (void)sd_release(handle, ptr);
+            }
+            throw;
+        }
+        drop_head_graphs();
+        void* old_a = d.head_lora.a;
+        void* old_b = d.head_lora.b;
+        void* old_t = d.head_lora.t;
+        d.head_lora.a = static_cast<float*>(dev_a);
+        d.head_lora.b = dev_b;
+        d.head_lora.t = static_cast<float*>(dev_t);
+        d.head_lora.rank = r;
+        d.head_lora.hidden = h;
+        d.head_lora.vocab = v;
+        d.head_lora.b_stride = bs;
+        d.head_lora.b_f16 = b_f16 != 0;
+        release_old(old_a, old_b, old_t);
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
 int sd_execution_counts(void* handle,uint64_t* graphs,uint64_t* replays,uint64_t* resident) {
     try {
         if (!graphs || !replays || !resident) throw std::runtime_error("invalid execution counters");
@@ -779,6 +862,8 @@ int sd_release(void* handle, void* pointer) {
         if (found == value.allocations.end()) throw std::runtime_error("unknown Straydog allocation");
         if (pointer == value.layer_prefill_storage) throw std::runtime_error("cannot release an active layer prefill bank");
         if (pointer == value.expansions) throw std::runtime_error("cannot release active Straydog expansions");
+        if (pointer == value.head_lora.a || pointer == value.head_lora.b || pointer == value.head_lora.t)
+            throw std::runtime_error("cannot release an active Straydog head LoRA buffer");
         for (const auto& entry : value.resident) {
             const auto& plan=*entry.second;
             if (plan.table==pointer || plan.workspace==pointer ||

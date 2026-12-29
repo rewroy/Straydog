@@ -539,6 +539,10 @@ impl Group {
             groups[self.index(key)] += size;
             if parallel && key == "output.weight" {
                 groups[0] += size / 2;   // the lower vocabulary half the first GPU evaluates
+            } else if parallel && key == "@head_lora:b" {
+                groups[0] += size / 2;   // the lower vocabulary half of B_T on GPU 0
+            } else if parallel && key == "@head_lora:at" {
+                groups[0] += size;       // A_scaled and scratch t on GPU 0
             }
         }
         let mut lack = 0;
@@ -1382,6 +1386,40 @@ impl Group {
                                    split, head.cols);
         self.backends[0].pin(std::slice::from_ref(&lower))?;
         Ok(Some((split, self.backends[0].prepare(&lower)?.pointer)))
+    }
+
+    /// Upload merged output-head LoRA factors to the head-owning GPU (full `B_T`) and, when two-GPU
+    /// split head is active, the lower half `B_T[:, 0..split)` to GPU 0. Middle GPUs in 3..=4-GPU
+    /// groups allocate zero LoRA bytes.
+    pub fn attach_head_lora(&mut self, lora: &crate::head_lora::HeadLora, vocab: u64) -> Result<()> {
+        if vocab as usize != lora.vocab {
+            return Err(format!("head LoRA vocabulary {} does not match head rows {vocab}", lora.vocab));
+        }
+        let last = self.backends.len() - 1;
+        let full_b = lora.b_slice_bytes(lora.vocab)?;
+        self.backends[last].set_head_lora(
+            &lora.a_scaled,
+            &full_b,
+            lora.b_t.is_f16(),
+            lora.rank,
+            lora.hidden,
+            lora.vocab,
+            lora.vocab,
+        )?;
+        if self.backends.len() >= 2 && self.expert_parallel()? && self.linked {
+            let split = (vocab / 2) as usize;
+            let low_b = lora.b_slice_bytes(split)?;
+            self.backends[0].set_head_lora(
+                &lora.a_scaled,
+                &low_b,
+                lora.b_t.is_f16(),
+                lora.rank,
+                lora.hidden,
+                lora.vocab,
+                split,
+            )?;
+        }
+        Ok(())
     }
 
     /// In-place 16-row SoA repack of `Q8_0` vocabulary heads (`head_key` on the last GPU and,
@@ -2639,5 +2677,84 @@ mod wide_batch_link_tests {
         let p0 = Group::gather_kept_bank(&bank, total_experts, &ids[f0 as usize..(f0 + c0) as usize], "r0").unwrap();
         let p1 = Group::gather_kept_bank(&bank, total_experts, &ids[f1 as usize..(f1 + c1) as usize], "r1").unwrap();
         assert_eq!(p0.rows + p1.rows, 321 * 2);
+    }
+
+    #[cfg(any(feature = "hip", feature = "cuda"))]
+    #[test]
+    fn group_attach_head_lora_and_pin_lack_account_for_lora_vram() {
+        let Ok(mut group) = Group::new(&[0], &[512 << 20], SplitMode::Experts, crate::shape::QWEN4) else {
+            eprintln!("SKIPPED: group_attach_head_lora requires a CUDA/HIP GPU");
+            return;
+        };
+        let hidden = crate::shape::QWEN4.hidden;
+        let vocab = 1024usize;
+        let mut pairs = std::collections::BTreeMap::new();
+        pairs.insert(
+            crate::head_lora::SITE.to_string(),
+            crate::arch::muse_glimmer::lora::Pair {
+                rank: 2,
+                a: vec![0.125; 2 * hidden],
+                a_dims: [hidden, 2],
+                b: vec![0.25; vocab * 2],
+                b_dims: [2, vocab],
+                b_quant_type: 1,
+                scale: 1.0,
+            },
+        );
+        let adapter = crate::arch::muse_glimmer::lora::Adapter {
+            name: "test.gguf".into(),
+            sha256: "00".into(),
+            alpha: 2.0,
+            strength: 1.0,
+            pairs,
+        };
+        let hl = crate::head_lora::HeadLora::from_adapters(&[adapter], "Qwen4-35B-A3B", hidden, vocab).unwrap();
+
+        // Vocab mismatch must fail closed.
+        assert!(group.attach_head_lora(&hl, vocab as u64 + 1).is_err());
+        // Valid attach succeeds and consumes device VRAM.
+        let used_before = group.info().unwrap()["allocated_bytes"].as_u64().unwrap();
+        group.attach_head_lora(&hl, vocab as u64).unwrap();
+        let used_after = group.info().unwrap()["allocated_bytes"].as_u64().unwrap();
+        assert!(used_after > used_before, "attach_head_lora must allocate device memory");
+
+        // Verify `pin_lack_model_for` counts `@head_lora:b` and `@head_lora:at` against the remaining budget.
+        let big = 1u64 << 30; // 1 GiB > 512 MiB budget
+        let lack_b = group.pin_lack_model_for(&[("@head_lora:b".to_string(), big)], None, None).unwrap();
+        assert!(lack_b > 0, "@head_lora:b must be counted in pin_lack_model_for");
+        let lack_at = group.pin_lack_model_for(&[("@head_lora:at".to_string(), big)], None, None).unwrap();
+        assert!(lack_at > 0, "@head_lora:at must be counted in pin_lack_model_for");
+
+        // On 2-GPU systems, link GPU 0 & GPU 1 and use an asymmetric budget (GPU 0 small, GPU 1 large)
+        // so that both `attach_head_lora`'s GPU 0 upload and `pin_lack_model_for`'s GPU 0 accounting
+        // are exercised independently of GPU 1.
+        if straydog_gpu::device_count().unwrap_or(0) >= 2 {
+            let Ok(mut g2) = Group::new(&[0, 1], &[512 << 20, 2048 << 20], SplitMode::Experts, crate::shape::QWEN4) else {
+                eprintln!("SKIPPED: 2-GPU Group::new failed");
+                return;
+            };
+            g2.configure_gemm(2, true).unwrap();
+            assert!(g2.expert_parallel().unwrap(), "2-GPU RDNA4 Experts group with half GEMM must enable expert_parallel");
+            {
+                let (left, right) = g2.backends.split_at_mut(1);
+                right[0].link_peer(&mut left[0], 256).unwrap();
+            }
+            g2.linked = true;
+            let gpu0_before = g2.backends[0].info().unwrap()["allocated_bytes"].as_u64().unwrap();
+            let gpu1_before = g2.backends[1].info().unwrap()["allocated_bytes"].as_u64().unwrap();
+            g2.attach_head_lora(&hl, vocab as u64).unwrap();
+            let gpu0_after = g2.backends[0].info().unwrap()["allocated_bytes"].as_u64().unwrap();
+            let gpu1_after = g2.backends[1].info().unwrap()["allocated_bytes"].as_u64().unwrap();
+            assert!(gpu0_after > gpu0_before, "2-GPU attach_head_lora must upload lower B_T slice to GPU 0");
+            assert!(gpu1_after > gpu1_before, "2-GPU attach_head_lora must upload full B_T to GPU 1");
+
+            // GPU 1 has 2048 MiB (easily holds 1200 MiB and 600 MiB), while GPU 0 has 512 MiB:
+            // `@head_lora:b` = 1200 MiB -> GPU 0 needs 600 MiB > 512 MiB => lack > 0 ONLY via GPU 0 half-accounting.
+            // `@head_lora:at` = 600 MiB -> GPU 0 needs 600 MiB > 512 MiB => lack > 0 ONLY via GPU 0 replication.
+            let lack2_b = g2.pin_lack_model_for(&[("@head_lora:b".to_string(), 1200 << 20)], None, None).unwrap();
+            let lack2_at = g2.pin_lack_model_for(&[("@head_lora:at".to_string(), 600 << 20)], None, None).unwrap();
+            assert!(lack2_b > 0, "2-GPU pin_lack_model_for must account for @head_lora:b half on GPU 0");
+            assert!(lack2_at > 0, "2-GPU pin_lack_model_for must account for @head_lora:at on GPU 0");
+        }
     }
 }

@@ -33,6 +33,8 @@ pub struct Pair {
     /// `lora_b`: one row of `rank` for each output (`[rank, out]`).
     pub b: Vec<f32>,
     pub b_dims: [usize; 2],
+    /// GGML quantization type of `lora_b` in the source GGUF (0 = F32, 1 = F16, ...).
+    pub b_quant_type: u32,
     /// `strength * alpha / rank`, or `strength` where alpha is 0.
     pub scale: f32,
 }
@@ -101,8 +103,8 @@ pub fn parse(bytes: &[u8], name: &str, architecture: &str, strength: f32) -> Res
     if !alpha.is_finite() {
         return Err(format!("LoRA adapter {name}: adapter.lora.alpha must be a finite number"));
     }
-    // (each weight's lora_a and lora_b as they are found: values and GGUF dimensions)
-    type Half = Option<(Vec<f32>, [usize; 2])>;
+    // (each weight's lora_a and lora_b as they are found: values, GGUF dimensions, and source quant type)
+    type Half = Option<(Vec<f32>, [usize; 2], u32)>;
     let mut halves: BTreeMap<String, (Half, Half)> = BTreeMap::new();
     for tensor in &header.tensors {
         let (base, half) = if let Some(base) = tensor.name.strip_suffix(".lora_a") {
@@ -127,11 +129,11 @@ pub fn parse(bytes: &[u8], name: &str, architecture: &str, strength: f32) -> Res
         if slot.is_some() {
             return Err(format!("LoRA adapter {name}: {} appears twice", tensor.name));
         }
-        *slot = Some((values, dims));
+        *slot = Some((values, dims, tensor.quant_type));
     }
     let mut pairs = BTreeMap::new();
     for (base, (a, b)) in halves {
-        let ((a, a_dims), (b, b_dims)) = match (a, b) {
+        let ((a, a_dims, _), (b, b_dims, b_quant_type)) = match (a, b) {
             (Some(a), Some(b)) => (a, b),
             _ => return Err(format!("LoRA adapter {name}: the pair for {base} is missing one of lora_a and lora_b")),
         };
@@ -143,7 +145,7 @@ pub fn parse(bytes: &[u8], name: &str, architecture: &str, strength: f32) -> Res
             return Err(format!("LoRA adapter {name}: {base}'s lora_a {a_dims:?} and lora_b {b_dims:?} do not share a rank"));
         }
         let scale = if alpha != 0.0 { strength * alpha / rank as f32 } else { strength };
-        pairs.insert(base, Pair { rank, a, a_dims, b, b_dims, scale });
+        pairs.insert(base, Pair { rank, a, a_dims, b, b_dims, b_quant_type, scale });
     }
     if pairs.is_empty() {
         return Err(format!("LoRA adapter {name} changes no weight"));

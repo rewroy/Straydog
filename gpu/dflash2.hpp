@@ -2402,6 +2402,7 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
             {extras, row_bytes, extra_count, width, 0, read_vocab, 0, head_kind},
         };
         gemv(d, own, extra_count ? 2 : 1, hidden, d.output, rows, width, read);
+        apply_head_lora(d, hidden, width, d.output, read, rows, width, 0, read_vocab, extra_count, extra_tokens);
         row_top(d, d.output, rows, read, read, top_count, d.input + verify_max * 2 * head_top_max, d.input);
         if (extra_count) {
             dflash2_extra_tokens_kernel<<<unsigned(rows), 64, 0, d.stream>>>(
@@ -2453,6 +2454,11 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
     const size_t low_rows = rows_of.low;
     const size_t high_rows = rows_of.end - rows_of.first;
     const size_t own_rows = high_rows + rows_of.extra_count;
+    if (d.head_lora.rank != peer->head_lora.rank)
+        throw std::runtime_error("DFlash2 split head LoRA mismatch between devices");
+    if (d.head_lora.rank && (d.head_lora.hidden != width || peer->head_lora.hidden != width ||
+                             d.head_lora.b_stride != vocabulary || peer->head_lora.b_stride < low_rows))
+        throw std::runtime_error("invalid DFlash2 split head LoRA layout");
     if (rows * own_rows > d.output_capacity || rows * low_rows > peer->output_capacity ||
         2 * head_top_floats > d.input_capacity ||
         head_top_floats + (peer->link.direct ? 0 : rows * width) > peer->input_capacity ||
@@ -2482,6 +2488,7 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
             }
         }
         gemv(h, &low, 1, mixed_rows, h.output, rows, width, low_rows);
+        apply_head_lora(h, mixed_rows, width, h.output, low_rows, rows, width, 0, low_rows);
         row_top(h, h.output, rows, low_rows, low_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked);
         peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, ranked, 1, rows * 2 * top_count, 0);
         peer_signal_peer(h, sums);
@@ -2493,6 +2500,7 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
         {rows_of.extras, row_bytes, rows_of.extra_count, width, 0, high_rows, 0, head_kind},
     };
     gemv(d, own, rows_of.extra_count ? 2 : 1, hidden, d.output, rows, width, own_rows);
+    apply_head_lora(d, hidden, width, d.output, own_rows, rows, width, rows_of.first, high_rows, rows_of.extra_count, rows_of.extra_tokens);
     float* ranked = d.input;
     float* merged = ranked + head_top_floats;
     row_top(d, d.output, rows, own_rows, own_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked);

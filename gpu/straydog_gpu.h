@@ -758,6 +758,9 @@ int sd_head_timing_enable(void* handle, int enabled);
 // split device total, and sum(total - max(local projection, peer projection)). Totals run from mixed rows ready through
 // choice/confidence/merge before download, including dispatch, reduction and link waits. Each interval stays on one GPU.
 int sd_head_timing_read(void* handle, uint64_t* calls, double* milliseconds);
+/* Attach (rank > 0) or clear (rank == 0) merged output-head (`output.weight`) LoRA factors on a device. */
+int sd_set_head_lora(void* handle, const float* a_f32, const void* b_data, int b_f16,
+                     uint64_t rank, uint64_t hidden, uint64_t vocab, uint64_t b_stride);
 int sd_execution_counts(void* handle, uint64_t* graphs, uint64_t* replays, uint64_t* resident);
 
 /* Resident experts and two-GPU links */
@@ -905,6 +908,9 @@ int sd_cpu_rows_int8(int kind, int level, const uint8_t* row, uint64_t stride, u
    kernels; 1 where the format has none at this level. */
 int sd_cpu_rows_int8_pair(int kind, int level, const uint8_t* row, uint64_t stride, uint32_t count, const float* x0, const float* x1,
                           uint64_t cols, float* out0, float* out1);
+/* sd_cpu_rows_int8 for 3 or 4 routes of one expert at once (the engine's triple/quad kernels); 1 where none exists at this level. */
+int sd_cpu_rows_int8_multi(int kind, int level, const uint8_t* row, uint64_t stride, uint32_t count, const float* const* xs,
+                           uint32_t routes, uint64_t cols, float* const* outs);
 int sd_quantize_q2_0(const uint16_t* input, uint64_t count, uint8_t* output);
 
 /* Host exchanges: page-locked host memory a device's ops read and write within a pass, so a host

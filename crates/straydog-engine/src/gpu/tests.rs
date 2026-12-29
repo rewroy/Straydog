@@ -963,3 +963,454 @@ mod wave4_gpu_tests {
         }
     }
 }
+
+#[cfg(all(test, any(feature = "hip", feature = "cuda")))]
+mod head_lora_gpu_tests {
+    use super::*;
+
+    fn synthetic_head_operands(shape: crate::shape::Shape, vocab: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let h = shape.hidden;
+        let s = shape.hc_width();
+        let r = shape.hc_rank;
+        let hc_norm = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+        let hc_down = vec![0u8; r * (s / 32) * 34];
+        let hc_up = vec![0u8; s * (r / 32) * 34];
+        // Build Q8_0 output.weight [vocab, h] with deterministic non-zero values.
+        let blocks_per_row = h / 32;
+        let mut head = vec![0u8; vocab * blocks_per_row * 34];
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for row in 0..vocab {
+            for b in 0..blocks_per_row {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let off = (row * blocks_per_row + b) * 34;
+                let scale = formats::f32_to_f16(0.015625 * ((seed & 7) as f32 + 1.0));
+                head[off..off + 2].copy_from_slice(&scale.to_le_bytes());
+                for k in 0..32 {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    head[off + 2 + k] = (((seed >> 48) as i32 % 61) - 30) as i8 as u8;
+                }
+            }
+        }
+        (hc_norm, hc_down, hc_up, head)
+    }
+
+    fn make_hc_ops<'a>(shape: crate::shape::Shape, vocab: usize, hc_norm: &'a [u8], hc_down: &'a [u8], hc_up: &'a [u8], head: &'a [u8]) -> Vec<Operand<'a>> {
+        let h = shape.hidden as u64;
+        let s = shape.hc_width() as u64;
+        let r = shape.hc_rank as u64;
+        vec![
+            Operand::bytes("hl.hc_norm", hc_norm, 0, 1, s),
+            Operand::bytes("hl.hc_down", hc_down, 8, r, s),
+            Operand::bytes("hl.hc_up", hc_up, 8, s, r),
+            Operand::bytes("hl.head", head, 8, vocab as u64, h),
+        ]
+    }
+
+    fn extract_logits(head: Head) -> Vec<f32> {
+        match head.1 {
+            Some(Scores::Logits(v)) => v,
+            _ => panic!("expected Scores::Logits"),
+        }
+    }
+
+    #[test]
+    fn head_lora_f32_and_f16_match_f64_reference_with_zero_ulp_batch_and_decode_parity() {
+        let Ok(mut gpu) = Backend::new(0, 1024 << 20) else {
+            eprintln!("SKIPPED: head_lora_f32_and_f16 requires a CUDA/HIP GPU");
+            return;
+        };
+        let shape = crate::shape::QWEN4;
+        gpu.set_shape(shape).unwrap();
+        let h = shape.hidden;
+        let s = shape.hc_width();
+        let vocab = 1024usize;
+        let (hc_norm, hc_down, hc_up, head) = synthetic_head_operands(shape, vocab);
+        let ops = make_hc_ops(shape, vocab, &hc_norm, &hc_down, &hc_up, &head);
+
+        let rows8: Vec<f32> = (0..8 * s).map(|i| (((i * 19 + 5) % 29) as f32 - 11.0) * 0.05).collect();
+        let base_logits = extract_logits(gpu.output_head(&ops, &rows8, true, 0, false, None, None).unwrap());
+        let mixed_all = gpu.hyperconnection("hl.hc", &rows8, ops[0].clone(), &ops[1..3]).unwrap();
+
+        for &(rank, b_f16) in &[(1usize, false), (37usize, true)] {
+            let a_scaled: Vec<f32> = (0..rank * h)
+                .map(|i| (((i * 13 + 7) % 23) as f32 - 10.5) * 0.01)
+                .collect();
+            let b_raw_f32: Vec<f32> = (0..rank * vocab)
+                .map(|i| (((i * 17 + 3) % 19) as f32 - 9.0) * 0.03)
+                .collect();
+            let (b_bytes, b_eff): (Vec<u8>, Vec<f32>) = if b_f16 {
+                let halves: Vec<u16> = b_raw_f32.iter().map(|&v| formats::f32_to_f16(v)).collect();
+                let bytes: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
+                let eff: Vec<f32> = halves.iter().map(|&h| formats::f16_to_f32(h)).collect();
+                (bytes, eff)
+            } else {
+                let bytes: Vec<u8> = b_raw_f32.iter().flat_map(|f| f.to_le_bytes()).collect();
+                (bytes, b_raw_f32)
+            };
+
+            gpu.set_head_lora(&a_scaled, &b_bytes, b_f16, rank, h, vocab, vocab).unwrap();
+
+            // 1) Collect V=1 reference for all 8 rows and check decode_head + F64 delta parity.
+            let mut single_rows = Vec::with_capacity(8);
+            for step in 0..8 {
+                let one_logits = extract_logits(gpu.output_head(&ops, &rows8[step * s..(step + 1) * s], true, 0, false, None, None).unwrap());
+                // decode_head MUST match output_head V=1 bit-for-bit!
+                let mut dec = Vec::new();
+                gpu.decode_head(&ops, &rows8[step * s..(step + 1) * s], &mut dec).unwrap();
+                assert_eq!(
+                    dec.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    one_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "rank={rank} b_f16={b_f16} step={step}: decode_head must match output_head bit-for-bit"
+                );
+
+                // Exact delta against F64 reference.
+                let mix = &mixed_all[step * h..(step + 1) * h];
+                let mut t_ref = vec![0.0f64; rank];
+                for r_idx in 0..rank {
+                    let mut sum = 0.0f64;
+                    for k in 0..h {
+                        sum += f64::from(mix[k]) * f64::from(a_scaled[r_idx * h + k]);
+                    }
+                    t_ref[r_idx] = sum;
+                }
+                let mut max_delta = 0.0f64;
+                for tok in 0..vocab {
+                    let mut delta_ref = 0.0f64;
+                    for r_idx in 0..rank {
+                        delta_ref += t_ref[r_idx] * f64::from(b_eff[r_idx * vocab + tok]);
+                    }
+                    max_delta = max_delta.max(delta_ref.abs());
+                    let actual_delta = f64::from(one_logits[tok]) - f64::from(base_logits[step * vocab + tok]);
+                    let tol = 1e-4 * (delta_ref.abs() + f64::from(base_logits[step * vocab + tok]).abs() + 1.0);
+                    assert!(
+                        (actual_delta - delta_ref).abs() <= tol,
+                        "rank={rank} b_f16={b_f16} step={step} tok={tok}: actual_delta={actual_delta} ref={delta_ref}"
+                    );
+                }
+                assert!(max_delta > 1e-2, "LoRA delta must be non-trivial");
+                single_rows.push(one_logits);
+            }
+
+            // 2) Verify ALL V = 1..=8 batch sizes match V=1 bit-for-bit (0-ULP) and graph replay stability!
+            for v_steps in 1..=8 {
+                let slice = &rows8[..v_steps * s];
+                let batch = extract_logits(gpu.output_head(&ops, slice, true, 0, false, None, None).unwrap());
+                let replay = extract_logits(gpu.output_head(&ops, slice, true, 0, false, None, None).unwrap());
+                assert_eq!(
+                    batch.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    replay.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "rank={rank} b_f16={b_f16} V={v_steps}: graph replay must be bit-identical"
+                );
+                for step in 0..v_steps {
+                    assert_eq!(
+                        batch[step * vocab..(step + 1) * vocab].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        single_rows[step].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "rank={rank} b_f16={b_f16} V={v_steps} step={step}: V={v_steps} must match V=1 bit-for-bit"
+                    );
+                }
+            }
+
+            // 3) Verify top-k, confidence, and inv_temp (TopZ) paths reflect LoRA-adjusted logits exactly.
+            let (top_tokens, top_scores, top_conf) = gpu.output_head(&ops, &rows8[..4 * s], true, 8, true, None, None).unwrap();
+            let top_rows = match top_scores {
+                Some(Scores::Top(rows)) => rows,
+                _ => panic!("expected Scores::Top"),
+            };
+            let confs = top_conf.expect("expected confidence vector");
+            let (_, topz_scores, _) = gpu.output_head(&ops, &rows8[..4 * s], true, 8, false, None, Some(1.0)).unwrap();
+            let (topz_rows, topz_totals) = match topz_scores {
+                Some(Scores::TopZ { rows, totals }) => (rows, totals),
+                _ => panic!("expected Scores::TopZ"),
+            };
+            for step in 0..4 {
+                let mut expected: Vec<(f32, u32)> = single_rows[step].iter().enumerate().map(|(i, &v)| (v, i as u32)).collect();
+                expected.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                assert_eq!(top_tokens[step], expected[0].1 as i32, "rank={rank} step={step}: argmax mismatch");
+                assert_eq!(top_rows[step], expected[..8], "rank={rank} step={step}: top-8 mismatch");
+                assert_eq!(topz_rows[step], expected[..8], "rank={rank} step={step}: TopZ top-8 mismatch");
+                let max_l = f64::from(expected[0].0);
+                let z_ref: f64 = single_rows[step].iter().map(|&l| (f64::from(l) - max_l).exp()).sum();
+                let conf_ref = (1.0 / z_ref) as f32;
+                assert!((confs[step] - conf_ref).abs() < 1e-4, "rank={rank} step={step}: conf={} ref={conf_ref}", confs[step]);
+                assert!((topz_totals[step] - z_ref).abs() <= 1e-3 * z_ref, "rank={rank} step={step}: Z={} ref={z_ref}", topz_totals[step]);
+            }
+        }
+
+        // 4) Failed native `sd_set_head_lora` calls (both C++ validation AND mid-allocation budget OOM)
+        //    must preserve the previously attached LoRA intact (atomic swap guarantee).
+        let before_err = extract_logits(gpu.output_head(&ops, &rows8[..s], true, 0, false, None, None).unwrap());
+        // 4a) Valid Rust slice lengths with rank = 65 (> head_lora_rank_max = 64) reaches C++ `sd_set_head_lora`.
+        let a_over = vec![0.0f32; 65 * h];
+        let b_over = vec![0u8; 65 * vocab * 2];
+        assert!(gpu.set_head_lora(&a_over, &b_over, true, 65, h, vocab, vocab).is_err());
+        let after_val_err = extract_logits(gpu.output_head(&ops, &rows8[..s], true, 0, false, None, None).unwrap());
+        assert_eq!(
+            before_err.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            after_val_err.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "native validation failure in sd_set_head_lora must preserve previous LoRA"
+        );
+        // 4b) Tight-budget device where `dev_a` succeeds and `dev_b` hits budget OOM inside C++ `sd_set_head_lora`.
+        if let Ok(mut tight) = Backend::new(0, 64 << 20) {
+            tight.set_shape(shape).unwrap();
+            let t_ops = make_hc_ops(shape, vocab, &hc_norm, &hc_down, &hc_up, &head);
+            let a1 = vec![0.01f32; h];
+            let b1_f32: Vec<f32> = (0..vocab).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect();
+            let b1_bytes: Vec<u8> = b1_f32.iter().flat_map(|f| f.to_le_bytes()).collect();
+            tight.set_head_lora(&a1, &b1_bytes, false, 1, h, vocab, vocab).unwrap();
+            let tight_before = extract_logits(tight.output_head(&t_ops, &rows8[..s], true, 0, false, None, None).unwrap());
+            // Rank-64 F32 over full 248320 vocab needs ~63.6 MiB for B alone -> guaranteed budget OOM after dev_a succeeds!
+            let oom_vocab = crate::model::VOCABULARY;
+            let a_oom = vec![0.0f32; 64 * h];
+            let b_oom = vec![0u8; 64 * oom_vocab * 4];
+            assert!(
+                tight.set_head_lora(&a_oom, &b_oom, false, 64, h, oom_vocab, oom_vocab).is_err(),
+                "expected native budget OOM in sd_set_head_lora"
+            );
+            let tight_after = extract_logits(tight.output_head(&t_ops, &rows8[..s], true, 0, false, None, None).unwrap());
+            assert_eq!(
+                tight_before.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                tight_after.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "native OOM mid-allocation in sd_set_head_lora must preserve previous LoRA"
+            );
+        }
+
+        // 5) Clearing LoRA restores exact baseline logits (verifying graph invalidation on clear!).
+        gpu.clear_head_lora().unwrap();
+        let after_clear = extract_logits(gpu.output_head(&ops, &rows8, true, 0, false, None, None).unwrap());
+        assert_eq!(
+            after_clear.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            base_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "clearing head LoRA must restore exact baseline logits"
+        );
+    }
+
+    #[test]
+    fn head_lora_split_two_gpus_matches_single_gpu_bit_for_bit() {
+        if straydog_gpu::device_count().unwrap_or(0) < 2 {
+            eprintln!("SKIPPED: head_lora_split_two_gpus requires >= 2 GPUs");
+            return;
+        }
+        let shape = crate::shape::QWEN4;
+        let h = shape.hidden;
+        let s = shape.hc_width();
+        // Use vocab >= 16384 (split >= 8192) so `gemv_lanes` selects identical lanes-per-row for both full and split heads.
+        let vocab = 16384usize;
+        let split = vocab / 2;
+        let (hc_norm, hc_down, hc_up, head) = synthetic_head_operands(shape, vocab);
+        let ops = make_hc_ops(shape, vocab, &hc_norm, &hc_down, &hc_up, &head);
+        let rows4: Vec<f32> = (0..4 * s).map(|i| (((i * 23 + 3) % 31) as f32 - 15.0) * 0.04).collect();
+
+        let rank = 12usize;
+        let a_scaled: Vec<f32> = (0..rank * h).map(|i| (((i * 11 + 5) % 17) as f32 - 8.0) * 0.02).collect();
+        let b_f16: Vec<u16> = (0..rank * vocab).map(|i| formats::f32_to_f16((((i * 7 + 1) % 13) as f32 - 6.0) * 0.05)).collect();
+        let full_b: Vec<u8> = b_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut low_b = Vec::with_capacity(rank * split * 2);
+        for r_idx in 0..rank {
+            for tok in 0..split {
+                low_b.extend_from_slice(&b_f16[r_idx * vocab + tok].to_le_bytes());
+            }
+        }
+
+        let Ok(mut peer) = Backend::new(0, 1024 << 20) else {
+            eprintln!("SKIPPED: failed to initialize GPU 0");
+            return;
+        };
+        let Ok(mut owner) = Backend::new(1, 1024 << 20) else {
+            eprintln!("SKIPPED: failed to initialize GPU 1");
+            return;
+        };
+        peer.set_shape(shape).unwrap();
+        owner.set_shape(shape).unwrap();
+        owner.link_peer(&mut peer, 256).unwrap();
+
+        let lower_head_bytes = &head[..head.len() / 2];
+        let lower_op = Operand::bytes("hl.head:rows0", lower_head_bytes, 8, split as u64, h as u64);
+        peer.pin(std::slice::from_ref(&lower_op)).unwrap();
+        let lower_ptr = peer.prepare(&lower_op).unwrap().pointer;
+
+        // Fail-closed check: only owner has LoRA -> split head must reject!
+        owner.set_head_lora(&a_scaled, &full_b, true, rank, h, vocab, vocab).unwrap();
+        let mismatch = owner.output_head(&ops, &rows4, true, 0, false, Some((split as u64, lower_ptr)), None);
+        assert!(mismatch.is_err(), "split head with LoRA on only one GPU must fail closed");
+
+        // Single-GPU reference on owner (None for split).
+        let single_logits = extract_logits(owner.output_head(&ops, &rows4, true, 0, false, None, None).unwrap());
+
+        // Attach peer lower slice -> 2-GPU split logits MUST equal single-GPU logits bit-for-bit!
+        peer.set_head_lora(&a_scaled, &low_b, true, rank, h, vocab, split).unwrap();
+        let split_logits = extract_logits(owner.output_head(&ops, &rows4, true, 0, false, Some((split as u64, lower_ptr)), None).unwrap());
+        assert_eq!(
+            split_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            single_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "2-GPU split head with LoRA must match single-GPU head bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn head_lora_dflash2_and_draft_extras_single_and_split() {
+        let Ok(mut owner) = Backend::new(0, 1536 << 20) else {
+            eprintln!("SKIPPED: head_lora_dflash2 requires a CUDA/HIP GPU");
+            return;
+        };
+        let shape = crate::shape::QWEN38;
+        owner.set_shape(shape).unwrap();
+        let hidden = shape.hidden;
+        let feat = 5 * hidden;
+        let q_dim = 4096usize;
+        let kv_dim = 1024usize;
+        let inter = 7680usize;
+        let conv_proj = 640usize;
+        let vocab = 16384usize;
+        let split = vocab / 2;
+
+        let q8_bytes = |rows: usize, cols: usize, seed: u8| -> Vec<u8> {
+            let blocks = cols / 32;
+            let mut out = vec![0u8; rows * blocks * 34];
+            let scale = formats::f32_to_f16(0.015625).to_le_bytes();
+            for r in 0..rows {
+                for b in 0..blocks {
+                    let off = (r * blocks + b) * 34;
+                    out[off..off + 2].copy_from_slice(&scale);
+                    for j in 0..32 {
+                        let v = (((r.wrapping_mul(3) ^ b.wrapping_mul(7) ^ j ^ seed as usize) % 15) as i32 - 7) as i8;
+                        out[off + 2 + j] = v as u8;
+                    }
+                }
+            }
+            out
+        };
+        let f32_bytes = |count: usize, val: f32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(count * 4);
+            for _ in 0..count {
+                out.extend_from_slice(&val.to_le_bytes());
+            }
+            out
+        };
+
+        let b_fc = q8_bytes(hidden, feat, 1);
+        let b_hnorm = f32_bytes(hidden, 1.0);
+        let b_norm = f32_bytes(hidden, 1.0);
+        let b_hproj = q8_bytes(256, hidden, 2);
+        let b_cbase = f32_bytes(4 * hidden, 0.25);
+        let b_kproj = q8_bytes(conv_proj, hidden, 3);
+        let b_q = q8_bytes(q_dim, hidden, 4);
+        let b_k = q8_bytes(kv_dim, hidden, 5);
+        let b_v = q8_bytes(kv_dim, hidden, 6);
+        let b_o = q8_bytes(hidden, q_dim, 7);
+        let b_qknorm = f32_bytes(128, 1.0);
+        let b_gate = q8_bytes(inter, hidden, 8);
+        let b_down = q8_bytes(hidden, inter, 9);
+        let (_, _, _, head_bytes) = synthetic_head_operands(shape, vocab);
+
+        let op_fc = Operand::bytes("df2hl.fc", &b_fc, 8, hidden as u64, feat as u64);
+        let op_hnorm = Operand::bytes("df2hl.hnorm", &b_hnorm, 0, 1, hidden as u64);
+        let op_norm = Operand::bytes("df2hl.norm", &b_norm, 0, 1, hidden as u64);
+        let op_hproj = Operand::bytes("df2hl.hproj", &b_hproj, 8, 256, hidden as u64);
+        let op_conv_base = Operand::bytes("df2hl.cbase", &b_cbase, 0, 1, (4 * hidden) as u64);
+        let op_kproj = Operand::bytes("df2hl.kproj", &b_kproj, 8, conv_proj as u64, hidden as u64);
+        let op_q = Operand::bytes("df2hl.q", &b_q, 8, q_dim as u64, hidden as u64);
+        let op_k = Operand::bytes("df2hl.k", &b_k, 8, kv_dim as u64, hidden as u64);
+        let op_v = Operand::bytes("df2hl.v", &b_v, 8, kv_dim as u64, hidden as u64);
+        let op_o = Operand::bytes("df2hl.o", &b_o, 8, hidden as u64, q_dim as u64);
+        let op_qknorm = Operand::bytes("df2hl.qknorm", &b_qknorm, 0, 1, 128);
+        let op_gate = Operand::bytes("df2hl.gate", &b_gate, 8, inter as u64, hidden as u64);
+        let op_down = Operand::bytes("df2hl.down", &b_down, 8, hidden as u64, inter as u64);
+        let head_op = Operand::bytes("df2hl.head", &head_bytes, 8, vocab as u64, hidden as u64);
+
+        let mut ops = Vec::with_capacity(crate::gpu::DFLASH2_GPU_OPERANDS);
+        ops.extend([op_fc, op_hnorm.clone(), op_norm, op_hproj]);
+        for _ in 0..crate::dflash2::LAYERS {
+            ops.extend([
+                op_hnorm.clone(), op_conv_base.clone(), op_kproj.clone(),
+                op_q.clone(), op_k.clone(), op_v.clone(), op_o.clone(),
+                op_qknorm.clone(), op_qknorm.clone(),
+                op_hnorm.clone(), op_conv_base.clone(), op_kproj.clone(),
+                op_gate.clone(), op_gate.clone(), op_down.clone(),
+            ]);
+        }
+        owner.dflash2_create(&ops).unwrap();
+        owner.pin(std::slice::from_ref(&head_op)).unwrap();
+
+        let tap: Vec<f32> = (0..4 * feat).map(|i| (((i * 11 + 3) % 23) as f32 - 11.0) * 0.03).collect();
+        owner.dflash2_ingest_host(&tap, 0, 4).unwrap();
+        let noise: Vec<f32> = (0..4 * hidden).map(|i| (((i * 7 + 5) % 19) as f32 - 9.0) * 0.05).collect();
+        owner.dflash2_draft(4, 4, &noise, false).unwrap();
+
+        // Baseline DFlash2 head top-8 (no LoRA).
+        let base_top = owner.dflash2_head(&head_op, 3, 8, None).unwrap();
+
+        // Build rank-1 F16 LoRA that strongly boosts extra token `boost_tok = 12345` (> split & > draft_rows=1024).
+        let boost_tok = 12345usize;
+        let a_scaled: Vec<f32> = (0..hidden).map(|i| if i % 2 == 0 { 0.25 } else { -0.125 }).collect();
+        let mut b_f16 = vec![0u16; vocab];
+        b_f16[boost_tok] = formats::f32_to_f16(50.0);
+        // Also put a mild non-zero weight on a lower-half token to exercise split low-half LoRA too.
+        b_f16[321] = formats::f32_to_f16(-2.0);
+        let full_b: Vec<u8> = b_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        owner.set_head_lora(&a_scaled, &full_b, true, 1, hidden, vocab, vocab).unwrap();
+
+        // Check full-vocab DFlash2 head: LoRA must shift logits on rows where dot(h, a) != 0.
+        let lora_top = owner.dflash2_head(&head_op, 3, 8, None).unwrap();
+        assert_ne!(lora_top, base_top, "DFlash2 head top-k must change when head LoRA is attached");
+
+        // Now enable reduced `draft_vocabulary` (first 1024 rows + extras containing `boost_tok`).
+        // The extra token's logit must match the full-vocab LoRA logit (proving `apply_head_lora` covers extras!).
+        let extras = [boost_tok as u32, 14000u32];
+        owner.draft_vocabulary(&head_op, 1024, &extras, true).unwrap();
+        let reduced_top = owner.dflash2_head(&head_op, 3, 8, None).unwrap();
+        let mut extras_hit_rows = 0usize;
+        for row in 0..3 {
+            let full_hit = lora_top[row].iter().find(|&&(_, t)| t == boost_tok as u32);
+            let red_hit = reduced_top[row].iter().find(|&&(_, t)| t == boost_tok as u32);
+            if let Some(&(full_s, _)) = full_hit {
+                extras_hit_rows += 1;
+                let &(red_s, _) = red_hit.expect("boosted extra token must appear in reduced DFlash2 head top-k");
+                assert!(
+                    (full_s - red_s).abs() < 1e-3,
+                    "row={row}: reduced extras logit ({red_s}) must match full-vocab LoRA logit ({full_s})"
+                );
+            }
+        }
+        assert!(extras_hit_rows > 0, "at least one DFlash2 draft row must surface the LoRA-boosted extra token");
+
+        // If 2 GPUs are available, also verify 2-GPU split `dflash2_head` (full + reduced extras) matches single GPU bit-for-bit!
+        if straydog_gpu::device_count().unwrap_or(0) >= 2 {
+            let Ok(mut peer) = Backend::new(1, 1024 << 20) else {
+                eprintln!("SKIPPED: 2-GPU DFlash2 split sub-check could not initialize GPU 1");
+                return;
+            };
+            peer.set_shape(shape).unwrap();
+            owner.link_peer(&mut peer, 256).unwrap();
+            let lower_head_bytes = &head_bytes[..head_bytes.len() / 2];
+            let lower_op = Operand::bytes("df2hl.head:rows0", lower_head_bytes, 8, split as u64, hidden as u64);
+            peer.pin(std::slice::from_ref(&lower_op)).unwrap();
+            let lower_ptr = peer.prepare(&lower_op).unwrap().pointer;
+
+            // Fail-closed if peer lacks LoRA.
+            assert!(
+                owner.dflash2_head(&head_op, 3, 8, Some((split as u64, lower_ptr))).is_err(),
+                "DFlash2 split head must fail closed when only owner has LoRA"
+            );
+
+            // Attach lower B_T slice to peer -> split must match single-GPU bit-for-bit (reduced extras & full vocab).
+            let low_b: Vec<u8> = b_f16[..split].iter().flat_map(|v| v.to_le_bytes()).collect();
+            peer.set_head_lora(&a_scaled, &low_b, true, 1, hidden, vocab, split).unwrap();
+
+            let split_reduced = owner.dflash2_head(&head_op, 3, 8, Some((split as u64, lower_ptr))).unwrap();
+            for row in 0..3 {
+                let red_hit = reduced_top[row].iter().find(|&&(_, t)| t == boost_tok as u32);
+                let spl_hit = split_reduced[row].iter().find(|&&(_, t)| t == boost_tok as u32);
+                assert_eq!(spl_hit.map(|&(s, t)| (s.to_bits(), t)), red_hit.map(|&(s, t)| (s.to_bits(), t)));
+            }
+
+            // Reset draft_vocabulary to full vocab and verify full 2-GPU split DFlash2 head matches single GPU bit-for-bit!
+            owner.draft_vocabulary(&head_op, 0, &[], true).unwrap();
+            let split_full = owner.dflash2_head(&head_op, 3, 8, Some((split as u64, lower_ptr))).unwrap();
+            for row in 0..3 {
+                let a_bits: Vec<(u32, u32)> = lora_top[row].iter().map(|&(s, t)| (s.to_bits(), t)).collect();
+                let b_bits: Vec<(u32, u32)> = split_full[row].iter().map(|&(s, t)| (s.to_bits(), t)).collect();
+                assert_eq!(a_bits, b_bits, "row={row}: 2-GPU split DFlash2 head must match single-GPU bit-for-bit");
+            }
+        }
+    }
+}
