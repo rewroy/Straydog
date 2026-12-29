@@ -268,6 +268,7 @@ impl Model {
         let mut proposed = if drawn { Vec::with_capacity(gamma) } else { Vec::new() };
         let mut chain = 1.0f32;
 
+        let mut stopper = (!self.partial).then(|| self.dflash2_policy.step_stopper());
         for (pos, candidates) in top_k.iter().enumerate() {
             let h_row = &h_proj[pos * dflash2::SELECTOR_RANK..(pos + 1) * dflash2::SELECTOR_RANK];
             let mut scored = selector.score_candidates(pred, h_row, candidates);
@@ -277,8 +278,20 @@ impl Model {
             if scored.is_empty() {
                 break;
             }
+            // Lossless pre-draw sequential stopping: compute pre-draw confidence strictly BEFORE
+            // drawing token `pos` so keeping drafts `0..pos` never depends on the drawn token.
+            let pre_prob = if !sampling.needs_logits() {
+                dflash2::top1_prob(&scored)
+            } else {
+                sampling::top_prob(&scored, sampling)
+            };
+            if let Some(st) = stopper.as_mut() {
+                if !st.should_continue(pre_prob) {
+                    break;
+                }
+            }
             let (chosen, prob) = if !sampling.needs_logits() {
-                (scored[0].1, dflash2::top1_prob(&scored))
+                (scored[0].1, pre_prob)
             } else if drawn {
                 let (token, p) = sampling::draw_top(&scored, sampling, rng);
                 proposed.push(scored);
@@ -311,13 +324,8 @@ impl Model {
             drafts.push(chosen);
             step_probs.push(prob);
         }
-        if !self.partial && !drafts.is_empty() {
-            let keep = if readonly_policy {
-                self.dflash2_policy.choose_drafts_readonly(&step_probs)
-            } else {
-                self.dflash2_policy.choose_drafts(&step_probs)
-            };
-            drafts.truncate(keep);
+        if !self.partial && !readonly_policy {
+            self.dflash2_policy.record_kept_probs(&step_probs);
         }
         proposed.truncate(drafts.len());
         Ok((drafts, proposed))

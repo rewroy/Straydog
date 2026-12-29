@@ -1661,6 +1661,16 @@ pub fn try_accept_top_keyed(drafts: &[u32], top: &[Vec<(f32, u32)>], vocabulary:
     Some((drafts.len(), bonus.draw(&mut key(drafts.len()))))
 }
 
+/// Probability of the top candidate token under [`draw_top`]'s filtered proposal distribution,
+/// computed strictly BEFORE drawing a token (for lossless sequential draft stopping).
+pub fn top_prob(row: &[(f32, u32)], sampling: &Sampling) -> f32 {
+    if row.is_empty() {
+        return 0.0;
+    }
+    let proposal = cut(row.iter().map(|&(logit, token)| (f64::from(logit), token)).collect(), sampling);
+    proposal.probability(row[0].1) as f32
+}
+
 /// A draft drawn from a drafter's row of greatest logits (as [`accept_top`]'s `top`, at most [`Sampling::top_candidates`] of them),
 /// from the distribution the request's cuts leave of them, and the probability of that distribution's most likely token.
 pub fn draw_top(row: &[(f32, u32)], sampling: &Sampling, rng: &mut Rng) -> (u32, f32) {
