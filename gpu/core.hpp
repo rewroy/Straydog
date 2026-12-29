@@ -484,6 +484,29 @@ struct ExpertSlots {
 struct DecoderSlotState {
     void* states[3]{};        // linear: [conv, recurrent, nullptr]; qsa: [kv, index, scratch]
     float* snapshot = nullptr; // linear only (slots 1..N allocate snapshot ONLY; projections shared)
+    uint32_t paged_slot = 0;   // qsa paged mode: logical slot index into Device::paged_kv
+};
+struct PagedKvDesc {
+    const int32_t* page_table = nullptr;
+    uint32_t* oob_flag = nullptr;
+    uint32_t layer_idx = 0;
+    uint32_t total_pages = 0;
+    uint32_t kv_planes = 0;
+    uint32_t max_pages = 0;
+};
+struct PagedKvPool {
+    bool active = false;
+    uint32_t qsa_layers = 0;
+    uint32_t total_pages = 0;
+    uint32_t max_slots = 0;
+    uint32_t max_pages_per_slot = 0;
+    uint32_t kv_planes = 0;
+    size_t active_slot = 0;
+    uint8_t* kv_pool = nullptr;
+    float* index_pool = nullptr;
+    int32_t* page_table_dev = nullptr;
+    float* history_dev = nullptr;
+    uint32_t* oob_flag_dev = nullptr;
 };
 struct PleSlotState {
     void* history = nullptr;
@@ -506,6 +529,8 @@ struct DecoderLayer {
     void* moe_rows=nullptr;
     float* workspace=nullptr;
     size_t context=0,index=0,capacity=0;
+    uint32_t paged_qsa_layer = UINT32_MAX;   // QSA layer index (0..qsa_layers-1) when Device::paged_kv.active
+    uint32_t active_paged_slot = 0;          // active slot index into Device::paged_kv
     float* snapshot=nullptr;      // speculative verification: DeltaNet states before the tokens
     float* projections=nullptr;   // and the tokens' DeltaNet projections for replay
     size_t verified=0;            // tokens of the last uncommitted verification
@@ -1164,6 +1189,7 @@ struct Device {
     std::map<std::pair<size_t,size_t>,std::pair<std::vector<uint8_t>,void*>> gdn_replays_alt;   // the other window's (sd_set_window)
     // E2 continuous slot batching state (`qwen4exp`, VRAM-resident slots):
     size_t active_vram_slot = 0;
+    PagedKvPool paged_kv;
     std::vector<PleSlotState> ple_slots;
     std::vector<DFlash2SlotState> dflash2_slots;
     uint64_t batch_pending_mask = 0;

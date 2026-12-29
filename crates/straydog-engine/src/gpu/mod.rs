@@ -342,6 +342,19 @@ pub(crate) struct VisionResident {
     pub merger_offsets: ([u64; 2], [u64; 4]),
 }
 
+/// Resident shared 256-token Paged KV pool metadata on one [`Backend`] (`SlotLayout::SharedPaged`).
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct PagedKvInfo {
+    pub qsa_layers: u32,
+    pub total_pages: u32,
+    pub max_slots: u32,
+    pub max_pages_per_slot: u32,
+    pub kv_planes: u32,
+    pub kv_pool: *mut c_void,
+    pub index_pool: *mut c_void,
+}
+
 /// One device, its stream and an explicit VRAM budget.
 pub struct Backend {
     handle: *mut c_void,
@@ -373,11 +386,17 @@ pub struct Backend {
     dflash2_dims: Option<(usize, usize)>,
     /// Bytes of ONE DFlash2 KV ring buffer (`k_ring` or `v_ring`) on this GPU.
     dflash2_ring_bytes: u64,
-    /// Per-slot VRAM states for E2 continuous slot batching (`IndependentFull`, slots `0..N`).
+    /// Per-slot VRAM states for E2 continuous slot batching (`IndependentFull` / `SharedPaged`, slots `0..N`).
     vram_slots: Vec<BackendSlotState>,
     /// Device pointers allocated specifically for slots `1..N` (for atomic rollback via `sd_release`).
     vram_slot_allocs: Vec<*mut c_void>,
     pub(crate) active_vram_slot: usize,
+    /// Active shared 256-token Paged KV pool (`SlotLayout::SharedPaged`), if created on this GPU.
+    pub(crate) paged_kv: Option<PagedKvInfo>,
+    /// Host mirror of `page_table_dev[slot][lp]` (updated on every `paged_kv_set_table`) so
+    /// `state_copy`/`state_digest`/`export_prefix`/`restore_positions` translate logical ranges
+    /// transparently to physical pages with zero binary-format change.
+    pub(crate) paged_slot_tables: Vec<Vec<i32>>,
     /// A prompt batch's experts are CUDA's grouped FP16 and INT8 ones (configure_gemm): its workspace rows are MOE_GROUPED_ROW.
     grouped_prompt: std::sync::atomic::AtomicBool,
     slot_size: u64,
@@ -511,6 +530,8 @@ impl Backend {
             vram_slots: Vec::new(),
             vram_slot_allocs: Vec::new(),
             active_vram_slot: 0,
+            paged_kv: None,
+            paged_slot_tables: Vec::new(),
             grouped_prompt: std::sync::atomic::AtomicBool::new(false),
             long_prefill: None,
             slots_lent: false,
@@ -570,6 +591,8 @@ impl Backend {
             vram_slots: Vec::new(),
             vram_slot_allocs: Vec::new(),
             active_vram_slot: 0,
+            paged_kv: None,
+            paged_slot_tables: Vec::new(),
             grouped_prompt: std::sync::atomic::AtomicBool::new(false),
             long_prefill: None,
             slots_lent: false,
@@ -1179,6 +1202,11 @@ impl Backend {
     /// (key, rows, cols, in host memory) for every sequence state of a placement.
     pub(super) fn state_plan(&self, context: u64, layers: &[usize], prefill: u64, host_attention: bool)
                   -> Result<Vec<(String, u64, u64, bool)>> {
+        self.state_plan_ex(context, layers, prefill, host_attention, false)
+    }
+
+    pub(super) fn state_plan_ex(&self, context: u64, layers: &[usize], prefill: u64, host_attention: bool, skip_qsa_kv: bool)
+                  -> Result<Vec<(String, u64, u64, bool)>> {
         let mut plan = Vec::new();
         if self.batch_capacity == 256 {
             plan.push(("@moe:workspace".into(), moe_workspace_floats(context.min(prefill), self.parts == 2 && !self.experts_both), 1, false));
@@ -1200,7 +1228,7 @@ impl Backend {
                 if self.batch_capacity == 256 {
                     plan.push((format!("@conv:blk.{layer}."), 4, self.shape.delta_channels() as u64 / parts, false));
                 }
-            } else {
+            } else if !skip_qsa_kv {
                 plan.push((format!("@qsa:blk.{layer}."), context * 4 / parts, kv_row_floats(), host_attention));
                 plan.push((format!("@indexer:blk.{layer}."), (context / 4 + 1) * 128 + INDEX_HISTORY, 1, false));
             }
@@ -1230,8 +1258,13 @@ impl Backend {
     /// page-locking them overlaps reading the weights.
     pub fn reserve_model_state(&mut self, context: u64, layers: &[usize], prefill: u64, host_attention: bool)
                                -> Result<()> {
+        self.reserve_model_state_ex(context, layers, prefill, host_attention, false)
+    }
+
+    pub fn reserve_model_state_ex(&mut self, context: u64, layers: &[usize], prefill: u64, host_attention: bool, skip_qsa_kv: bool)
+                               -> Result<()> {
         self.prefill_capacity = context.min(prefill);
-        for (key, rows, cols, host) in self.state_plan(context, layers, prefill, host_attention)? {
+        for (key, rows, cols, host) in self.state_plan_ex(context, layers, prefill, host_attention, skip_qsa_kv)? {
             if host && !self.states.contains_key(&key) {
                 self.pending_host.push((key, rows, cols));
             } else {
@@ -1241,6 +1274,20 @@ impl Backend {
         if self.pending_host.is_empty() {
             self.register_kv_stage()?;
         }
+        Ok(())
+    }
+
+    /// Allocate continuous `@qsa:` and `@indexer:` states for attention layers (fallback when
+    /// `SharedPaged` planning declines after deferred QSA KV reservation).
+    pub fn reserve_continuous_qsa_kv(&mut self, context: u64, layers: &[usize]) -> Result<()> {
+        for &layer in layers {
+            if self.shape.is_attention(layer) {
+                let parts = if layer < self.shape.mtp_layer() || self.mtp_parts { self.parts } else { 1 };
+                self.state(&format!("@qsa:blk.{layer}."), context * 4 / parts, kv_row_floats(), false)?;
+                self.state(&format!("@indexer:blk.{layer}."), (context / 4 + 1) * 128 + INDEX_HISTORY, 1, false)?;
+            }
+        }
+        self.charge(ledger::STATE);
         Ok(())
     }
 

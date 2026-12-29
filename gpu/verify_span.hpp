@@ -158,12 +158,15 @@ void verify_layer_front(Device& d, DecoderLayer& plan, size_t steps, const Verif
         size_t offset = 0;
         for (size_t i = 0; i < 5; ++i) { m[i].output_offset = offset; offset += m[i].rows; }
         gemv(d, m, 5, v.mixed, v.qsa, steps, H + 4, verify_qsa<M>);
+        const PagedKvDesc paged = paged_kv_desc_for(d, plan.paged_qsa_layer, plan.active_paged_slot);
+        float* history_ov = paged_kv_history_for(d, plan.paged_qsa_layer, plan.active_paged_slot,
+                                                 static_cast<float*>(plan.states[1]), plan.context / 4 + 1);
         if (steps == 1)
             qsa_decode_attend<M>(d, pointers + 4, plan.states[0], plan.states[1], plan.states[2], plan.context,
-                                 v.positions, v.positions + verify_ropes, v.qsa, v.attended);
+                                 v.positions, v.positions + verify_ropes, v.qsa, v.attended, paged, history_ov);
         else   // (the rows side by side: each row the one token's arithmetic)
             qsa_decode_attend_rows<QwenLayer<M>>(d, pointers + 4, plan.states[0], plan.states[1], plan.states[2], plan.context,
-                                      v.positions, v.positions + verify_ropes, v.qsa, verify_qsa<M>, v.attended, steps);
+                                      v.positions, v.positions + verify_ropes, v.qsa, verify_qsa<M>, v.attended, steps, paged, history_ov);
         gemv(d, &m[5], 1, v.attended, nullptr, steps, L::query * 256, 0, residual);
     }
     hc_operands<M>(pointers + 4 + attention, kinds + 4 + attention, hc);
@@ -229,7 +232,10 @@ void verify_layer_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slot
             qsa_decode_attend_rows<L>(d, pointers + 4, st.states[0], st.states[1], st.states[2], plan.context,
                                       v.positions + off, v.positions + verify_ropes + off,
                                       v.qsa + off * verify_qsa<M>, verify_qsa<M>,
-                                      v.attended + off * L::query * 256, n_i);
+                                      v.attended + off * L::query * 256, n_i,
+                                      paged_kv_desc_for(d, plan.paged_qsa_layer, st.paged_slot),
+                                      paged_kv_history_for(d, plan.paged_qsa_layer, st.paged_slot,
+                                                           static_cast<float*>(st.states[1]), plan.context / 4 + 1));
         }
         gemv(d, &m[5], 1, v.attended, nullptr, total_steps, L::query * 256, 0, residual);
     }

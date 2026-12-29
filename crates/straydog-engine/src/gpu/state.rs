@@ -65,6 +65,401 @@ impl Backend {
         total
     }
 
+    /// Exact per-GPU VRAM bytes that `sd_verify_reserve` will allocate for slot 0's DeltaNet layers
+    /// (snapshots + verify projection buffers), used when measuring post-slot0-fixed free VRAM
+    /// before creating the `SharedPaged` KV pool.
+    pub fn slot0_verify_reserve_bytes(&self, layers: &[usize]) -> u64 {
+        let denom = self.parts.max(1);
+        let proj_floats = (self.shape.delta_channels() as u64
+            + self.shape.delta_value_heads as u64 * (crate::shape::DELTA_HEAD as u64 + 2))
+            / denom;
+        let proj_bytes = (VERIFY_MAX as u64)
+            .saturating_mul(proj_floats)
+            .saturating_mul(4);
+        let mut total = 0u64;
+        for &layer in layers {
+            if !self.shape.is_attention(layer) {
+                let pfx = format!("blk.{layer}.");
+                let conv_b = self
+                    .states
+                    .get(&format!("@conv:{pfx}"))
+                    .map_or(0, |e| e.rows * e.cols * 4);
+                let delta_b = self
+                    .states
+                    .get(&format!("@delta:{pfx}"))
+                    .map_or(0, |e| e.rows * e.cols * 4);
+                total = total
+                    .saturating_add(conv_b + delta_b + ALLOCATION_TAIL)
+                    .saturating_add(proj_bytes + ALLOCATION_TAIL);
+            }
+        }
+        total
+    }
+
+    /// Create the shared 256-token Paged KV pool (`SlotLayout::SharedPaged`) on this GPU and bind
+    /// all attention layers' `@qsa:` and `@indexer:` state entries to the shared pool pointers.
+    pub fn create_paged_kv(
+        &mut self,
+        context: u64,
+        layers: &[usize],
+        total_pages: u32,
+        max_slots: u32,
+    ) -> Result<()> {
+        if self.paged_kv.is_some() {
+            return Err("Straydog Paged KV pool is already created on this device".into());
+        }
+        let attn_layers: Vec<usize> = layers
+            .iter()
+            .copied()
+            .filter(|&l| self.shape.is_attention(l))
+            .collect();
+        let qsa_layers = attn_layers.len() as u32;
+        if qsa_layers == 0 {
+            return Err("Straydog Paged KV requires at least one attention layer".into());
+        }
+        let kv_planes = if self.parts == 2 { 2u32 } else { 4u32 };
+        let max_pages_per_slot = context.div_ceil(crate::paged_kv::PAGE_TOKENS as u64) as u32;
+        let (mut kv_pool, mut index_pool) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: live device handle and valid output pointers.
+        check(unsafe {
+            ffi::sd_paged_kv_create(
+                self.handle,
+                qsa_layers,
+                total_pages,
+                max_slots,
+                max_pages_per_slot,
+                kv_planes,
+                &mut kv_pool,
+                &mut index_pool,
+            )
+        })?;
+        for &layer in &attn_layers {
+            let parts = if layer < self.shape.mtp_layer() || self.mtp_parts { self.parts } else { 1 };
+            self.states.insert(
+                format!("@qsa:blk.{layer}."),
+                Entry {
+                    pointer: kv_pool,
+                    kind: 0,
+                    rows: context * 4 / parts,
+                    cols: kv_row_floats(),
+                },
+            );
+            self.states.insert(
+                format!("@indexer:blk.{layer}."),
+                Entry {
+                    pointer: index_pool,
+                    kind: 0,
+                    rows: (context / 4 + 1) * 128 + INDEX_HISTORY,
+                    cols: 1,
+                },
+            );
+        }
+        self.paged_kv = Some(PagedKvInfo {
+            qsa_layers,
+            total_pages,
+            max_slots,
+            max_pages_per_slot,
+            kv_planes,
+            kv_pool,
+            index_pool,
+        });
+        self.paged_slot_tables = vec![
+            vec![crate::paged_kv::UNALLOCATED_PAGE; max_pages_per_slot as usize];
+            max_slots as usize
+        ];
+        self.charge(ledger::STATE);
+        Ok(())
+    }
+
+    /// Destroy the shared Paged KV pool on this GPU (used on startup rollback or teardown).
+    pub fn destroy_paged_kv(&mut self) -> Result<()> {
+        if self.paged_kv.is_none() {
+            return Ok(());
+        }
+        // SAFETY: live device handle.
+        check(unsafe { ffi::sd_paged_kv_destroy(self.handle) })?;
+        self.paged_kv = None;
+        self.paged_slot_tables.clear();
+        self.states
+            .retain(|k, _| !k.starts_with("@qsa:") && !k.starts_with("@indexer:"));
+        self.charge(ledger::STATE);
+        Ok(())
+    }
+
+    /// Stream-ordered H2D patch of `page_table_dev[slot][first_page..first_page + phys_pages.len()]`.
+    pub fn paged_kv_set_table(&mut self, slot: usize, first_page: usize, phys_pages: &[i32]) -> Result<()> {
+        if self.paged_kv.is_none() {
+            return Err("Straydog Paged KV pool is not active".into());
+        }
+        if phys_pages.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: live device handle and valid host slice; native upload stages into pinned arena.
+        check(unsafe {
+            ffi::sd_paged_kv_set_table(
+                self.handle,
+                slot as u64,
+                first_page as u64,
+                phys_pages.len() as u64,
+                phys_pages.as_ptr(),
+            )
+        })?;
+        if let Some(table) = self.paged_slot_tables.get_mut(slot) {
+            if first_page + phys_pages.len() <= table.len() {
+                table[first_page..first_page + phys_pages.len()].copy_from_slice(phys_pages);
+            }
+        }
+        Ok(())
+    }
+
+    /// Stream-ordered D2D Copy-on-Write of prefix `[0..prefix_tokens)` from `src_phys` to `dst_phys`
+    /// across all QSA layers on this GPU.
+    pub fn paged_kv_cow_copy(&self, src_phys: u32, dst_phys: u32, prefix_tokens: u32) -> Result<()> {
+        if self.paged_kv.is_none() {
+            return Err("Straydog Paged KV pool is not active".into());
+        }
+        // SAFETY: live device handle; native side validates page bounds and token range.
+        check(unsafe { ffi::sd_paged_kv_cow_copy(self.handle, src_phys, dst_phys, prefix_tokens) })?;
+        Ok(())
+    }
+
+    /// Copy physical pages' K/V and/or Indexer blocks between device pool and host buffers.
+    pub fn paged_kv_copy_pages(
+        &self,
+        qsa_layer_idx: u32,
+        phys_pages: &[i32],
+        host_kv: Option<&mut [u8]>,
+        host_idx: Option<&mut [f32]>,
+        to_device: bool,
+    ) -> Result<()> {
+        let info = self
+            .paged_kv
+            .as_ref()
+            .ok_or("Straydog Paged KV pool is not active")?;
+        if phys_pages.is_empty() {
+            return Ok(());
+        }
+        let kv_page_bytes = (info.kv_planes as usize)
+            * crate::paged_kv::PAGE_TOKENS
+            * (kv_row_floats() as usize * 4);
+        let idx_page_floats = 128 * crate::paged_kv::INDEX_PER_PAGE;
+        let kv_ptr = match host_kv {
+            Some(buf) => {
+                if buf.len() < phys_pages.len() * kv_page_bytes {
+                    return Err("Straydog Paged KV host_kv buffer too small".into());
+                }
+                buf.as_mut_ptr().cast::<c_void>()
+            }
+            None => std::ptr::null_mut(),
+        };
+        let idx_ptr = match host_idx {
+            Some(buf) => {
+                if buf.len() < phys_pages.len() * idx_page_floats {
+                    return Err("Straydog Paged KV host_idx buffer too small".into());
+                }
+                buf.as_mut_ptr()
+            }
+            None => std::ptr::null_mut(),
+        };
+        // SAFETY: live device handle; buffer lengths validated above and native side synchronizes stream.
+        check(unsafe {
+            ffi::sd_paged_kv_copy_pages(
+                self.handle,
+                qsa_layer_idx,
+                phys_pages.as_ptr(),
+                phys_pages.len() as u64,
+                kv_ptr,
+                idx_ptr,
+                c_int::from(to_device),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Copy one slot's 16×128 rolling Indexer history between device `history_dev` and host buffer.
+    pub fn paged_kv_copy_history(
+        &self,
+        slot: usize,
+        qsa_layer_idx: u32,
+        host_hist: &mut [f32],
+        to_device: bool,
+    ) -> Result<()> {
+        if self.paged_kv.is_none() {
+            return Err("Straydog Paged KV pool is not active".into());
+        }
+        if host_hist.len() < INDEX_HISTORY as usize {
+            return Err("Straydog Paged KV history buffer too small".into());
+        }
+        // SAFETY: live device handle and validated host buffer; native side synchronizes stream.
+        check(unsafe {
+            ffi::sd_paged_kv_copy_history(
+                self.handle,
+                slot as u64,
+                qsa_layer_idx,
+                host_hist.as_mut_ptr(),
+                c_int::from(to_device),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Read back the latched GPU Paged KV out-of-bounds sentinel flag (`0` = clean, `1` = OOB hit).
+    pub fn paged_kv_oob_check(&self) -> Result<u32> {
+        if self.paged_kv.is_none() {
+            return Ok(0);
+        }
+        let mut flag = 0u32;
+        // SAFETY: live device handle and valid out-pointer.
+        check(unsafe { ffi::sd_paged_kv_oob_check(self.handle, &mut flag) })?;
+        Ok(flag)
+    }
+
+    /// Configure `total_slots` (`>= 2`) fixed non-KV VRAM slots (`DeltaNet`, `PLE`, `DFlash2`)
+    /// sharing the single `PagedKvPool` (`kv_pool`, `index_pool`) on this GPU.
+    /// Rolls back all newly allocated buffers on error so slot 0 remains untouched.
+    pub fn configure_paged_vram_slots(&mut self, total_slots: usize) -> Result<()> {
+        if total_slots <= 1 {
+            return Ok(());
+        }
+        if !self.vram_slots.is_empty() {
+            return Err("Straydog VRAM slots are already configured".into());
+        }
+        let paged = self
+            .paged_kv
+            .clone()
+            .ok_or("configure_paged_vram_slots requires an active Paged KV pool")?;
+        if total_slots > paged.max_slots as usize {
+            return Err(format!(
+                "requested {total_slots} paged slots exceeds Paged KV max_slots {}",
+                paged.max_slots
+            ));
+        }
+        const FIXED_SLOT_PREFIXES: [&str; 4] = ["@conv:", "@delta:", "@ple:", "@ple-snapshot:"];
+        let mut slot0_map: HashMap<String, Entry> = HashMap::new();
+        for (key, &entry) in &self.states {
+            if FIXED_SLOT_PREFIXES.iter().any(|p| key.starts_with(p)) {
+                slot0_map.insert(key.clone(), entry);
+            }
+        }
+        let has_ple = slot0_map.contains_key("@ple:blk.1.") && slot0_map.contains_key("@ple-snapshot:blk.1.");
+        let mut decoder_layers: Vec<usize> = self.decoder_layers.iter().copied().collect();
+        decoder_layers.sort_unstable();
+
+        let mut newly_alloc: Vec<*mut c_void> = Vec::new();
+        let mut built: Vec<BackendSlotState> = Vec::with_capacity(total_slots);
+        built.push(BackendSlotState {
+            states: slot0_map.clone(),
+            snapshots: HashMap::new(),
+            dflash2_rings: None,
+        });
+
+        let build_res: Result<()> = (|| {
+            if has_ple {
+                let h0 = slot0_map["@ple:blk.1."].pointer;
+                let s0 = slot0_map["@ple-snapshot:blk.1."].pointer;
+                // SAFETY: live device handle and slot 0 PLE buffers.
+                check(unsafe { ffi::sd_qwen_register_ple_slot(self.handle, 0, h0, s0) })?;
+            }
+            for slot in 1..total_slots {
+                let mut map: HashMap<String, Entry> = HashMap::with_capacity(slot0_map.len());
+                for (key, &base) in &slot0_map {
+                    let bytes = base.rows.saturating_mul(base.cols).saturating_mul(4);
+                    // SAFETY: live device handle.
+                    let ptr = pointer(unsafe { ffi::sd_allocate(self.handle, bytes) })?;
+                    newly_alloc.push(ptr);
+                    if RECURRENT.iter().any(|p| key.starts_with(p)) || key.starts_with("@ple-snapshot:") {
+                        // SAFETY: newly allocated device buffer.
+                        check(unsafe { ffi::sd_zero(self.handle, ptr) })?;
+                    }
+                    map.insert(
+                        key.clone(),
+                        Entry { pointer: ptr, kind: base.kind, rows: base.rows, cols: base.cols },
+                    );
+                }
+                let mut snaps: HashMap<usize, *mut c_void> = HashMap::new();
+                for &layer in &decoder_layers {
+                    let pfx = format!("blk.{layer}.");
+                    if !self.shape.is_attention(layer) {
+                        let conv = map
+                            .get(&format!("@conv:{pfx}"))
+                            .ok_or_else(|| format!("missing @conv:{pfx} for paged VRAM slot {slot}"))?;
+                        let delta = map
+                            .get(&format!("@delta:{pfx}"))
+                            .ok_or_else(|| format!("missing @delta:{pfx} for paged VRAM slot {slot}"))?;
+                        let snap_bytes = (conv.rows * conv.cols + delta.rows * delta.cols) * 4;
+                        // SAFETY: live device handle.
+                        let snap_ptr = pointer(unsafe { ffi::sd_allocate(self.handle, snap_bytes) })?;
+                        newly_alloc.push(snap_ptr);
+                        snaps.insert(layer, snap_ptr);
+                        // SAFETY: all pointers belong to this device.
+                        check(unsafe {
+                            ffi::sd_qwen_register_slot(
+                                self.handle,
+                                slot as u64,
+                                layer as u64,
+                                conv.pointer,
+                                delta.pointer,
+                                std::ptr::null_mut(),
+                                snap_ptr,
+                            )
+                        })?;
+                    } else {
+                        let scratch = self.state_entry("@scratch:qsa")?.pointer;
+                        // SAFETY: shared Paged KV pool pointers belong to this device; native
+                        // `sd_qwen_register_slot` records `st.paged_slot = slot`.
+                        check(unsafe {
+                            ffi::sd_qwen_register_slot(
+                                self.handle,
+                                slot as u64,
+                                layer as u64,
+                                paged.kv_pool,
+                                paged.index_pool,
+                                scratch,
+                                std::ptr::null_mut(),
+                            )
+                        })?;
+                    }
+                }
+                if has_ple {
+                    let h = map["@ple:blk.1."].pointer;
+                    let s = map["@ple-snapshot:blk.1."].pointer;
+                    // SAFETY: live device handle and newly allocated PLE slot buffers.
+                    check(unsafe { ffi::sd_qwen_register_ple_slot(self.handle, slot as u64, h, s) })?;
+                }
+                let dflash2_rings = if self.dflash2_dims.is_some() && self.dflash2_ring_bytes > 0 {
+                    // SAFETY: live device handle.
+                    let k_ring = pointer(unsafe { ffi::sd_allocate(self.handle, self.dflash2_ring_bytes) })?;
+                    newly_alloc.push(k_ring);
+                    let v_ring = pointer(unsafe { ffi::sd_allocate(self.handle, self.dflash2_ring_bytes) })?;
+                    newly_alloc.push(v_ring);
+                    // SAFETY: live device handle and newly allocated DFlash2 rings.
+                    check(unsafe { ffi::sd_qwen_register_dflash2_slot(self.handle, slot as u64, k_ring, v_ring) })?;
+                    Some((k_ring, v_ring))
+                } else {
+                    None
+                };
+                built.push(BackendSlotState { states: map, snapshots: snaps, dflash2_rings });
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = build_res {
+            unsafe {
+                let _ = ffi::sd_qwen_clear_vram_slots(self.handle);
+                for ptr in newly_alloc {
+                    let _ = ffi::sd_release(self.handle, ptr);
+                }
+            }
+            return Err(err);
+        }
+
+        self.vram_slots = built;
+        self.vram_slot_allocs = newly_alloc;
+        self.active_vram_slot = 0;
+        self.charge(ledger::STATE);
+        Ok(())
+    }
+
     /// Allocate `total_slots` (`>= 2`) independent VRAM slots on this GPU.
     /// Precondition: slot 0 has already run `verify_reserve()` and allocated `@ple:blk.1.`,
     /// `@ple-snapshot:blk.1.`, and `@ple-rows:blk.1.` (when PLE lives on this GPU).
@@ -488,7 +883,9 @@ impl Backend {
         // release cost more than their copy.
         let floats: u64 = parts.iter().map(|part| part.width * part.height).sum();
         let (used, budget) = self.budget_memory()?;
-        let in_vram = floats * 4 > HOST_COPY_BYTES && used + floats * 4 + PARK_MARGIN <= budget;
+        let in_vram = self.paged_kv.is_none()
+            && floats * 4 > HOST_COPY_BYTES
+            && used + floats * 4 + PARK_MARGIN <= budget;
         let copied = (|| {
             for part in &mut parts {
                 let count = part.width * part.height;
@@ -617,6 +1014,11 @@ impl Backend {
     }
 
     pub(super) fn state_copy(&mut self, part: &mut StatePart, save: bool) -> Result<()> {
+        if self.paged_kv.is_some()
+            && (part.key.starts_with("@qsa:") || part.key.starts_with("@indexer:"))
+        {
+            return self.paged_state_copy(part, save);
+        }
         let entry = self.states.get(&part.key).ok_or("no such Straydog state")?;
         let count = part.width * part.height;
         let copy: *mut f32 = match &part.device {
@@ -630,6 +1032,162 @@ impl Backend {
             ffi::sd_state_copy(self.handle, entry.pointer, part.offset, part.pitch, part.width, part.height, copy,
                                part.first, c_int::from(save))
         }).map(drop)
+    }
+
+    /// Translate logical `@qsa:` / `@indexer:` `StatePart` reads/writes through the active slot's
+    /// physical page table (`sd_paged_kv_copy_pages` / `sd_paged_kv_copy_history`), preserving
+    /// bit-for-bit compatibility with continuous `state_digest`, `save_positions`, `restore_positions`,
+    /// `export_prefix`, and `import_prefix`.
+    fn paged_state_copy(&mut self, part: &mut StatePart, save: bool) -> Result<()> {
+        if part.device.is_some() {
+            return Err("Paged KV state_copy only supports host buffers".into());
+        }
+        let count = (part.width * part.height) as usize;
+        if part.data.len() != count {
+            return Err("a Straydog paged state part of the wrong size".into());
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let info = self
+            .paged_kv
+            .clone()
+            .ok_or("Straydog Paged KV pool is not active")?;
+        let slot = self.active_vram_slot;
+        let table = self
+            .paged_slot_tables
+            .get(slot)
+            .ok_or("missing Straydog Paged KV host table for active slot")?
+            .clone();
+
+        if let Some(rest) = part.key.strip_prefix("@qsa:blk.") {
+            let layer: usize = rest
+                .strip_suffix('.')
+                .and_then(|s| s.parse().ok())
+                .ok_or("invalid @qsa layer key")?;
+            let qsa_layer_idx = (layer / 4) as u32;
+            let row_floats = kv_row_floats() as usize;
+            let row_bytes = row_floats * 4;
+            let planes = part.height as usize;
+            if planes != info.kv_planes as usize || part.offset as usize % row_floats != 0 || part.width as usize % row_floats != 0 {
+                return Err("invalid Straydog paged @qsa StatePart geometry".into());
+            }
+            let from_pos = (part.offset as usize) / row_floats;
+            let num_pos = (part.width as usize) / row_floats;
+            let to_pos = from_pos + num_pos;
+            let lp_start = from_pos / crate::paged_kv::PAGE_TOKENS;
+            let lp_end = (to_pos - 1) / crate::paged_kv::PAGE_TOKENS;
+            let page_bytes = planes * crate::paged_kv::PAGE_TOKENS * row_bytes;
+            let mut page_buf = vec![0u8; page_bytes];
+            let part_bytes: &mut [u8] = unsafe {
+                std::slice::from_raw_parts_mut(part.data.as_mut_ptr().cast::<u8>(), part.data.len() * 4)
+            };
+            for lp in lp_start..=lp_end {
+                let phys = *table.get(lp).ok_or("Straydog Paged KV logical page out of range")?;
+                if phys < 0 {
+                    return Err(format!("Straydog Paged KV logical page {lp} is unallocated for slot {slot}"));
+                }
+                let page_lo = lp * crate::paged_kv::PAGE_TOKENS;
+                let lo = from_pos.max(page_lo) - page_lo;
+                let hi = to_pos.min(page_lo + crate::paged_kv::PAGE_TOKENS) - page_lo;
+                let dst_pos_off = page_lo + lo - from_pos;
+                let span_bytes = (hi - lo) * row_bytes;
+                if save {
+                    self.paged_kv_copy_pages(qsa_layer_idx, &[phys], Some(&mut page_buf), None, false)?;
+                    for plane in 0..planes {
+                        let src_off = (plane * crate::paged_kv::PAGE_TOKENS + lo) * row_bytes;
+                        let dst_off = (plane * num_pos + dst_pos_off) * row_bytes;
+                        part_bytes[dst_off..dst_off + span_bytes]
+                            .copy_from_slice(&page_buf[src_off..src_off + span_bytes]);
+                    }
+                } else {
+                    if lo > 0 || hi < crate::paged_kv::PAGE_TOKENS {
+                        self.paged_kv_copy_pages(qsa_layer_idx, &[phys], Some(&mut page_buf), None, false)?;
+                    }
+                    for plane in 0..planes {
+                        let dst_off = (plane * crate::paged_kv::PAGE_TOKENS + lo) * row_bytes;
+                        let src_off = (plane * num_pos + dst_pos_off) * row_bytes;
+                        page_buf[dst_off..dst_off + span_bytes]
+                            .copy_from_slice(&part_bytes[src_off..src_off + span_bytes]);
+                    }
+                    self.paged_kv_copy_pages(qsa_layer_idx, &[phys], Some(&mut page_buf), None, true)?;
+                }
+            }
+            return Ok(());
+        }
+
+        if let Some(rest) = part.key.strip_prefix("@indexer:blk.") {
+            let layer: usize = rest
+                .strip_suffix('.')
+                .and_then(|s| s.parse().ok())
+                .ok_or("invalid @indexer layer key")?;
+            let qsa_layer_idx = (layer / 4) as u32;
+            if part.height == 1 {
+                let entry = self.states.get(&part.key).ok_or("no such Straydog indexer state")?;
+                let pool = (entry.rows * entry.cols - INDEX_HISTORY) / 128;
+                let hist_base = 128 * pool;
+                if part.offset < hist_base {
+                    return Err("invalid Straydog paged indexer history offset".into());
+                }
+                let sub_off = (part.offset - hist_base) as usize;
+                let sub_len = part.width as usize;
+                if sub_off + sub_len > INDEX_HISTORY as usize {
+                    return Err("Straydog paged indexer history range out of bounds".into());
+                }
+                let mut full_hist = vec![0f32; INDEX_HISTORY as usize];
+                if save {
+                    self.paged_kv_copy_history(slot, qsa_layer_idx, &mut full_hist, false)?;
+                    part.data.copy_from_slice(&full_hist[sub_off..sub_off + sub_len]);
+                } else {
+                    if sub_off > 0 || sub_len < INDEX_HISTORY as usize {
+                        self.paged_kv_copy_history(slot, qsa_layer_idx, &mut full_hist, false)?;
+                    }
+                    full_hist[sub_off..sub_off + sub_len].copy_from_slice(&part.data);
+                    self.paged_kv_copy_history(slot, qsa_layer_idx, &mut full_hist, true)?;
+                }
+                return Ok(());
+            }
+            if part.height != 128 {
+                return Err("invalid Straydog paged @indexer StatePart height".into());
+            }
+            let first_blk = part.offset as usize;
+            let num_blks = part.width as usize;
+            let last_blk = first_blk + num_blks;
+            let lp_start = first_blk / crate::paged_kv::INDEX_PER_PAGE;
+            let lp_end = (last_blk - 1) / crate::paged_kv::INDEX_PER_PAGE;
+            let mut page_idx = vec![0f32; 128 * crate::paged_kv::INDEX_PER_PAGE];
+            for lp in lp_start..=lp_end {
+                let phys = *table.get(lp).ok_or("Straydog Paged KV logical page out of range")?;
+                if phys < 0 {
+                    return Err(format!("Straydog Paged KV logical page {lp} is unallocated for slot {slot}"));
+                }
+                let page_blk_lo = lp * crate::paged_kv::INDEX_PER_PAGE;
+                let lo = first_blk.max(page_blk_lo) - page_blk_lo;
+                let hi = last_blk.min(page_blk_lo + crate::paged_kv::INDEX_PER_PAGE) - page_blk_lo;
+                let dst_blk_off = page_blk_lo + lo - first_blk;
+                let span = hi - lo;
+                if save {
+                    self.paged_kv_copy_pages(qsa_layer_idx, &[phys], None, Some(&mut page_idx), false)?;
+                    for col in 0..128 {
+                        let src = col * crate::paged_kv::INDEX_PER_PAGE + lo;
+                        let dst = col * num_blks + dst_blk_off;
+                        part.data[dst..dst + span].copy_from_slice(&page_idx[src..src + span]);
+                    }
+                } else {
+                    if lo > 0 || hi < crate::paged_kv::INDEX_PER_PAGE {
+                        self.paged_kv_copy_pages(qsa_layer_idx, &[phys], None, Some(&mut page_idx), false)?;
+                    }
+                    for col in 0..128 {
+                        let dst = col * crate::paged_kv::INDEX_PER_PAGE + lo;
+                        let src = col * num_blks + dst_blk_off;
+                        page_idx[dst..dst + span].copy_from_slice(&part.data[src..src + span]);
+                    }
+                    self.paged_kv_copy_pages(qsa_layer_idx, &[phys], None, Some(&mut page_idx), true)?;
+                }
+            }
+            return Ok(());
+        }
+        Err("unexpected key in paged_state_copy".into())
     }
 
     pub fn checkpoint(&mut self, slot: usize, save: bool) -> Result<()> {

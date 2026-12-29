@@ -9,6 +9,7 @@
 // unit's functions. A kernel is defined in one unit alone, and the dispatch here launches the others' through the launch_* functions.
 #include "core.hpp"
 #include "q4k_soa_common.hpp"
+#include "paged_kv.hpp"
 
 namespace sdgpu {
 template<int kind, typename Output>
@@ -376,7 +377,7 @@ __device__ __forceinline__ void kv_put(kv_t* row, size_t column, const KvValue& 
 template<class H>
 __global__ void write_attention_kv(unsigned kv_row, kv_t* state, size_t context, size_t base, size_t steps, const float* input,
                                    const uint32_t* position=nullptr, const float* values=nullptr,
-                                   kv_t* mirror=nullptr, size_t mirror_rows=0) { SD_KERNEL_ACQUIRE;
+                                   kv_t* mirror=nullptr, size_t mirror_rows=0, PagedKvDesc paged={}) { SD_KERNEL_ACQUIRE;
     constexpr size_t K = H::kv, width = K * 256;
     if (position) base=*position;
     const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -385,8 +386,8 @@ __global__ void write_attention_kv(unsigned kv_row, kv_t* state, size_t context,
     const size_t keys_start = steps * H::query * 256;
     const KvValue key = kv_encode(input[keys_start + index], kv_row);
     const KvValue value = kv_encode(values ? values[index] : input[keys_start + steps * width + index], kv_row);
-    kv_put(state + (head * context + base + step) * kv_row, column, key, kv_row);
-    kv_put(state + ((K + head) * context + base + step) * kv_row, column, value, kv_row);
+    kv_put(paged_kv_row_mut(state, context, kv_row, head, base + step, paged), column, key, kv_row);
+    kv_put(paged_kv_row_mut(state, context, kv_row, K + head, base + step, paged), column, value, kv_row);
     if (mirror_rows) {
         const size_t slot=unsigned(base+step)%unsigned(mirror_rows);
         kv_put(mirror+(head*mirror_rows+slot)*kv_row,column,key,kv_row);
@@ -1180,6 +1181,7 @@ int sd_qwen_register_slot(void* handle, uint64_t slot, uint64_t layer, void* s0,
             DecoderSlotState s0_state{};
             for (int i = 0; i < 3; ++i) s0_state.states[i] = plan.states[i];
             s0_state.snapshot = plan.snapshot;
+            s0_state.paged_slot = 0;
             plan.slot_states.push_back(s0_state);
         }
         if (size_t(slot) >= plan.slot_states.size()) plan.slot_states.resize(size_t(slot) + 1);
@@ -1188,6 +1190,7 @@ int sd_qwen_register_slot(void* handle, uint64_t slot, uint64_t layer, void* s0,
         st.states[1] = s1;
         st.states[2] = s2;
         st.snapshot = static_cast<float*>(snapshot);
+        st.paged_slot = size_t(slot);
         plan.slot_states[size_t(slot)] = st;
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -1237,6 +1240,17 @@ int sd_qwen_select_slot(void* handle, uint64_t slot) {
                 }
             }
             plan.snapshot = next.snapshot;
+            plan.active_paged_slot = next.paged_slot;
+            if (d.paged_kv.active && !decoder_linear(d, plan.index) && plan.dependencies.size() >= 2) {
+                const size_t n = plan.dependencies.size();
+                plan.dependencies[n - 2] = d.paged_kv.page_table_dev + next.paged_slot * size_t(d.paged_kv.max_pages_per_slot);
+                plan.dependencies[n - 1] = d.paged_kv.history_dev
+                    + (next.paged_slot * size_t(d.paged_kv.qsa_layers) + size_t(plan.paged_qsa_layer)) * size_t(paged_kv_history_rows * 128u);
+            }
+        }
+        if (d.paged_kv.active) {
+            if (target >= d.paged_kv.max_slots) throw std::runtime_error("invalid Straydog Paged KV slot");
+            d.paged_kv.active_slot = target;
         }
         if (d.dflash2 && !d.dflash2_slots.empty()) {
             if (target >= d.dflash2_slots.size()) throw std::runtime_error("invalid Straydog DFlash2 VRAM slot");
@@ -1277,7 +1291,17 @@ int sd_qwen_clear_vram_slots(void* handle) {
         if (d.active_vram_slot != 0) {
             (void)sd_qwen_select_slot(handle, 0);
         }
-        for (auto& entry : d.decoder) entry.second.slot_states.clear();
+        for (auto& entry : d.decoder) {
+            entry.second.slot_states.clear();
+            entry.second.active_paged_slot = 0;
+            if (d.paged_kv.active && !decoder_linear(d, entry.second.index) && entry.second.dependencies.size() >= 2) {
+                const size_t n = entry.second.dependencies.size();
+                entry.second.dependencies[n - 2] = d.paged_kv.page_table_dev;
+                entry.second.dependencies[n - 1] = d.paged_kv.history_dev
+                    + size_t(entry.second.paged_qsa_layer) * size_t(paged_kv_history_rows * 128u);
+            }
+        }
+        if (d.paged_kv.active) d.paged_kv.active_slot = 0;
         d.ple_slots.clear();
         d.dflash2_slots.clear();
         d.active_vram_slot = 0;
@@ -1758,6 +1782,128 @@ int sd_copy_allocation(void* handle,void* target,const void* source) {
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
+int sd_paged_kv_create(void* handle, uint32_t qsa_layers, uint32_t total_pages,
+                       uint32_t max_slots, uint32_t max_pages_per_slot, uint32_t kv_planes,
+                       void** kv_pool_out, void** index_pool_out) {
+    try {
+        if (!kv_pool_out || !index_pool_out) throw std::runtime_error("invalid Straydog Paged KV output pointers");
+        Device& d = device(handle);
+        paged_kv_create_inner(d, qsa_layers, total_pages, max_slots, max_pages_per_slot, kv_planes);
+        *kv_pool_out = d.paged_kv.kv_pool;
+        *index_pool_out = d.paged_kv.index_pool;
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_paged_kv_destroy(void* handle) {
+    try {
+        Device& d = device(handle);
+        paged_kv_destroy_inner(d);
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_paged_kv_set_table(void* handle, uint64_t slot, uint64_t first_page, uint64_t count,
+                          const int32_t* phys_pages) {
+    try {
+        Device& d = device(handle);
+        if (!d.paged_kv.active) throw std::runtime_error("Straydog Paged KV pool is not active");
+        if (slot >= d.paged_kv.max_slots || first_page > d.paged_kv.max_pages_per_slot ||
+            count > d.paged_kv.max_pages_per_slot - first_page)
+            throw std::runtime_error("Straydog Paged KV table range out of bounds");
+        if (count == 0) return 0;
+        if (!phys_pages) throw std::runtime_error("invalid Straydog Paged KV table host pointer");
+        for (uint64_t i = 0; i < count; ++i) {
+            if (phys_pages[i] < -1 || (phys_pages[i] >= 0 && uint32_t(phys_pages[i]) >= d.paged_kv.total_pages))
+                throw std::runtime_error("Straydog Paged KV physical page index out of bounds");
+        }
+        int32_t* dst = d.paged_kv.page_table_dev + size_t(slot) * size_t(d.paged_kv.max_pages_per_slot) + size_t(first_page);
+        upload(d, dst, phys_pages, size_t(count) * sizeof(int32_t));
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_paged_kv_cow_copy(void* handle, uint32_t src_phys, uint32_t dst_phys, uint32_t prefix_tokens) {
+    try {
+        Device& d = device(handle);
+        if (!d.paged_kv.active) throw std::runtime_error("Straydog Paged KV pool is not active");
+        if (src_phys >= d.paged_kv.total_pages || dst_phys >= d.paged_kv.total_pages || src_phys == dst_phys ||
+            prefix_tokens > paged_kv_page_tokens)
+            throw std::runtime_error("invalid Straydog Paged KV CoW copy arguments");
+        if (prefix_tokens == 0) return 0;
+        const size_t kv_u32 = size_t(d.paged_kv.kv_planes) * size_t(prefix_tokens) * (size_t(d.kv_row) / 4u);
+        const uint32_t grid_x = uint32_t(std::min<size_t>(64u, std::max<size_t>(1u, (kv_u32 + 255u) / 256u)));
+        paged_kv_cow_copy_kernel<<<dim3(grid_x, d.paged_kv.qsa_layers), 256, 0, d.stream>>>(
+            d.paged_kv.kv_pool, d.paged_kv.index_pool, d.paged_kv.total_pages, d.paged_kv.kv_planes, d.kv_row,
+            src_phys, dst_phys, prefix_tokens);
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_paged_kv_copy_pages(void* handle, uint32_t qsa_layer_idx, const int32_t* phys_pages,
+                           uint64_t page_count, void* host_kv, float* host_idx, int to_device) {
+    try {
+        Device& d = device(handle);
+        if (!d.paged_kv.active) throw std::runtime_error("Straydog Paged KV pool is not active");
+        if (qsa_layer_idx >= d.paged_kv.qsa_layers) throw std::runtime_error("Straydog Paged KV layer out of bounds");
+        if (page_count == 0) return 0;
+        if (!phys_pages || (!host_kv && !host_idx)) throw std::runtime_error("invalid Straydog Paged KV copy arguments");
+        const size_t kv_page_bytes = size_t(d.paged_kv.kv_planes) * size_t(paged_kv_page_tokens) * size_t(d.kv_row);
+        const size_t idx_page_floats = size_t(128u * paged_kv_index_per_page);
+        const size_t idx_page_bytes = idx_page_floats * sizeof(float);
+        const size_t layer_kv_base = size_t(qsa_layer_idx) * size_t(d.paged_kv.total_pages) * kv_page_bytes;
+        const size_t layer_idx_base = size_t(qsa_layer_idx) * size_t(d.paged_kv.total_pages) * idx_page_floats;
+        auto* host_kv_bytes = static_cast<uint8_t*>(host_kv);
+        for (uint64_t i = 0; i < page_count; ++i) {
+            const int32_t phys = phys_pages[i];
+            if (phys < 0 || uint32_t(phys) >= d.paged_kv.total_pages)
+                throw std::runtime_error("Straydog Paged KV physical page out of bounds");
+            if (host_kv_bytes) {
+                kv_t* dev_kv = d.paged_kv.kv_pool + layer_kv_base + size_t(phys) * kv_page_bytes;
+                uint8_t* h_kv = host_kv_bytes + size_t(i) * kv_page_bytes;
+                if (to_device) check(hipMemcpyAsync(dev_kv, h_kv, kv_page_bytes, hipMemcpyHostToDevice, d.stream));
+                else check(hipMemcpyAsync(h_kv, dev_kv, kv_page_bytes, hipMemcpyDeviceToHost, d.stream));
+            }
+            if (host_idx) {
+                float* dev_idx = d.paged_kv.index_pool + layer_idx_base + size_t(phys) * idx_page_floats;
+                float* h_idx = host_idx + size_t(i) * idx_page_floats;
+                if (to_device) check(hipMemcpyAsync(dev_idx, h_idx, idx_page_bytes, hipMemcpyHostToDevice, d.stream));
+                else check(hipMemcpyAsync(h_idx, dev_idx, idx_page_bytes, hipMemcpyDeviceToHost, d.stream));
+            }
+        }
+        check(hipStreamSynchronize(d.stream));
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_paged_kv_copy_history(void* handle, uint64_t slot, uint32_t qsa_layer_idx,
+                             float* host_hist, int to_device) {
+    try {
+        Device& d = device(handle);
+        if (!d.paged_kv.active) throw std::runtime_error("Straydog Paged KV pool is not active");
+        if (slot >= d.paged_kv.max_slots || qsa_layer_idx >= d.paged_kv.qsa_layers || !host_hist)
+            throw std::runtime_error("invalid Straydog Paged KV history copy arguments");
+        const size_t elems = size_t(paged_kv_history_rows * 128u);
+        const size_t bytes = elems * sizeof(float);
+        float* dev_hist = d.paged_kv.history_dev + (size_t(slot) * size_t(d.paged_kv.qsa_layers) + size_t(qsa_layer_idx)) * elems;
+        if (to_device) check(hipMemcpyAsync(dev_hist, host_hist, bytes, hipMemcpyHostToDevice, d.stream));
+        else check(hipMemcpyAsync(host_hist, dev_hist, bytes, hipMemcpyDeviceToHost, d.stream));
+        check(hipStreamSynchronize(d.stream));
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_paged_kv_oob_check(void* handle, uint32_t* out_flag) {
+    try {
+        Device& d = device(handle);
+        if (!d.paged_kv.active || !out_flag) throw std::runtime_error("invalid Straydog Paged KV OOB check");
+        check(hipMemcpyAsync(out_flag, d.paged_kv.oob_flag_dev, sizeof(uint32_t), hipMemcpyDeviceToHost, d.stream));
+        check(hipStreamSynchronize(d.stream));
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
 #include "prefill_abi.hpp"
 #include "hybrid_abi.hpp"
 #include "bench_resident.hpp"

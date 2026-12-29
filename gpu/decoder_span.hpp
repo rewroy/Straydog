@@ -149,13 +149,20 @@ void register_decoder_layer(Device& d,size_t layer,size_t context,void* const* p
     }
     if (linear) { allocation(states[0],4*L::channels/parts*4); allocation(states[1],L::value/parts*128*128*4); }
     else {
-        // (a K/V that grows: its indexer and scratch hold the whole context from the start)
+        // (a K/V that grows: its indexer and scratch hold the whole context from the start;
+        //  in SharedPaged mode, states[0..1] are the shared PagedKvPool allocations)
         auto room=[&](void* pointer,size_t bytes) {
             auto found=d.allocations.find(pointer);
             if (found==d.allocations.end() || found->second<bytes)
                 throw std::runtime_error("invalid decoder layer allocation");
         };
-        allocation(states[0],context*4/parts*d.kv_row); room(states[1],((context/4+1)*128+qsa_history*128)*4);
+        if (d.paged_kv.active) {
+            if (states[0]!=d.paged_kv.kv_pool || states[1]!=d.paged_kv.index_pool ||
+                layer/4>=d.paged_kv.qsa_layers)
+                throw std::runtime_error("invalid paged KV decoder layer allocation");
+        } else {
+            allocation(states[0],context*4/parts*d.kv_row); room(states[1],((context/4+1)*128+qsa_history*128)*4);
+        }
         room(states[2],256*(context/4+1)*4);
     }
     // Repack Q8_0 dense projections (non-HC) in-place into 16-row SoA on RDNA4 (0 extra VRAM)
@@ -173,12 +180,18 @@ void register_decoder_layer(Device& d,size_t layer,size_t context,void* const* p
     }
     DecoderLayer plan{}; plan.index=layer; plan.context=context; plan.capacity=capacity; plan.moe=moe;
     plan.parts=parts; plan.part=part;
+    plan.paged_qsa_layer=linear ? 0u : uint32_t(layer/4);
+    plan.active_paged_slot=0;
     plan.workspace=static_cast<float*>(workspace);
     plan.pointers.assign(pointers,pointers+count); plan.kinds.assign(kinds,kinds+count);
     std::copy(states,states+3,plan.states);
     plan.dependencies=plan.pointers;
     plan.dependencies.push_back(workspace);
     for (size_t i=0;i<(linear ? 2 : 3);++i) plan.dependencies.push_back(states[i]);
+    if (!linear && d.paged_kv.active) {
+        plan.dependencies.push_back(d.paged_kv.page_table_dev);
+        plan.dependencies.push_back(d.paged_kv.history_dev);
+    }
     if (!linear && parts==2) {
         // (a part's K/V has its head's two planes: the decode mirrors are laid out anew)
         d.kv_planes[states[0]]=2;
@@ -188,6 +201,12 @@ void register_decoder_layer(Device& d,size_t layer,size_t context,void* const* p
     expert.drafter=layer==M::layers;
     plan.dependencies.insert(plan.dependencies.end(),expert.dependencies.begin(),expert.dependencies.end());
     plan.dependencies.push_back(expert.table); plan.dependencies.push_back(expert.workspace);
+    if (!linear && d.paged_kv.active) {
+        // Slot-specific tail dependency pointers (updated by sd_qwen_select_slot) so each slot
+        // gets its own captured graph key while the base pointers above stay intact for sd_release.
+        plan.dependencies.push_back(d.paged_kv.page_table_dev);
+        plan.dependencies.push_back(d.paged_kv.history_dev + size_t(plan.paged_qsa_layer) * size_t(paged_kv_history_rows * 128u));
+    }
     d.decoder.emplace(layer,std::move(plan));
 }
 void register_decoder_layer(Device& d,size_t layer,size_t context,void* const* pointers,const int* kinds,
@@ -363,7 +382,9 @@ void hybrid_decode_span(Device& d,size_t begin,size_t end,size_t position,const 
                 gated_delta<M>(d,pointers+4,kinds+4,plan.states[0],plan.states[1],1,mixed,nullptr,true,residual);
             else
                 qsa_decode_device<M>(d,pointers+4,kinds+4,plan.states[0],plan.states[1],plan.states[2],
-                    plan.context,gpu_position,mixed,nullptr,residual);
+                    plan.context,gpu_position,mixed,nullptr,residual,
+                    paged_kv_desc_for(d,plan.paged_qsa_layer,plan.active_paged_slot),
+                    paged_kv_history_for(d,plan.paged_qsa_layer,plan.active_paged_slot,static_cast<float*>(plan.states[1]),plan.context/4+1));
             hyperconnection<M>(d,pointers+4+attention,kinds+4+attention,1,true,hidden,mixed,true);
             hybrid_route_publish<M>(d,experts,mixed,1,H+4,finish,hybrid_slot_of(layer));
             hybrid_resident_experts<M>(d,experts,mixed,branch);
@@ -468,7 +489,9 @@ void decode_span(Device& d,size_t begin,size_t end,size_t position,const float* 
                 gated_delta<M>(d,pointers+4,kinds+4,plan.states[0],plan.states[1],1,mixed,nullptr,true,residual);
             else
                 qsa_decode_device<M>(d,pointers+4,kinds+4,plan.states[0],plan.states[1],plan.states[2],
-                    plan.context,gpu_position,mixed,nullptr,residual);
+                    plan.context,gpu_position,mixed,nullptr,residual,
+                    paged_kv_desc_for(d,plan.paged_qsa_layer,plan.active_paged_slot),
+                    paged_kv_history_for(d,plan.paged_qsa_layer,plan.active_paged_slot,static_cast<float*>(plan.states[1]),plan.context/4+1));
             hyperconnection<M>(d,pointers+4+attention,kinds+4+attention,1,true,hidden,mixed,true);
             moe_tokens<M>(d,plan.moe,1,mixed,H+4,hidden);
             dflash2_tap_verify<M>(d,layer,hidden,0,1);
@@ -581,7 +604,9 @@ void prefill_span(Device& d,size_t begin,size_t end,size_t position,size_t steps
                 gdn_prefill<QwenLayer<M>>(d,pointers+4,kinds+4,plan.states[0],plan.states[1],steps,chunk,mixed,branch,scratch);
             } else {
                 qsa_prefill<QwenLayer<M>>(d,pointers+4,kinds+4,plan.states[0],plan.states[1],plan.states[2],
-                            plan.context,position,steps,mixed,branch,scratch);
+                            plan.context,position,steps,mixed,branch,scratch,-1,false,
+                            paged_kv_desc_for(d,plan.paged_qsa_layer,plan.active_paged_slot),
+                            paged_kv_history_for(d,plan.paged_qsa_layer,plan.active_paged_slot,static_cast<float*>(plan.states[1]),plan.context/4+1));
                 if (steps>1 && !d.layer_prefill_plan) kv_prefetch_from(d,layer+1,position);
             }
         });

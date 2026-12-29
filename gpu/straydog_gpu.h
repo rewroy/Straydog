@@ -1557,6 +1557,20 @@ int sd_op_linear_relu2(void* handle, const void* weights, int kind, uint64_t row
                        const float* input, uint64_t input_stride, uint64_t steps,
                        float* output, uint64_t output_stride, float clamp);
 
+/* Shared 256-token Paged KV pool for qwen4exp full-resident VRAM-KV (SlotLayout::SharedPaged). */
+int sd_paged_kv_create(void* handle, uint32_t qsa_layers, uint32_t total_pages,
+                       uint32_t max_slots, uint32_t max_pages_per_slot, uint32_t kv_planes,
+                       void** kv_pool_out, void** index_pool_out);
+int sd_paged_kv_destroy(void* handle);
+int sd_paged_kv_set_table(void* handle, uint64_t slot, uint64_t first_page, uint64_t count,
+                          const int32_t* phys_pages);
+int sd_paged_kv_cow_copy(void* handle, uint32_t src_phys, uint32_t dst_phys, uint32_t prefix_tokens);
+int sd_paged_kv_copy_pages(void* handle, uint32_t qsa_layer_idx, const int32_t* phys_pages,
+                           uint64_t page_count, void* host_kv, float* host_idx, int to_device);
+int sd_paged_kv_copy_history(void* handle, uint64_t slot, uint32_t qsa_layer_idx,
+                             float* host_hist, int to_device);
+int sd_paged_kv_oob_check(void* handle, uint32_t* out_flag);
+
 #ifdef __cplusplus
 }
 #endif

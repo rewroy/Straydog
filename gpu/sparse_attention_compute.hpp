@@ -68,7 +68,8 @@ template<class H> constexpr size_t qsa_group_heads=H::query/H::kv;
 template<bool mirrored,class H>
 __global__ void qsa_decode_parts(unsigned kv_row,const kv_t* state,size_t context,size_t base,size_t selected,size_t chunks,
                                  const float* input,float* partial,const uint32_t* position=nullptr,
-                                 const kv_t* mirror=nullptr,size_t mirror_rows=0,size_t steps=1) { SD_KERNEL_ACQUIRE;
+                                 const kv_t* mirror=nullptr,size_t mirror_rows=0,size_t steps=1,
+                                 PagedKvDesc paged={}) { SD_KERNEL_ACQUIRE;
     constexpr size_t G=qsa_group_heads<H>;
     static_assert(G<=16,"eight waves take the heads' statistics in at most two rounds");
     const size_t chunk=blockIdx.x,kv=blockIdx.y,row=blockIdx.z,t=threadIdx.x,lane=t%32,wave=t/32;
@@ -104,10 +105,11 @@ __global__ void qsa_decode_parts(unsigned kv_row,const kv_t* state,size_t contex
             int slot=-1;
             if constexpr (mirrored) slot=slots[lane];
             const bool cached=slot>=0;
-            const kv_t* source=cached ? mirror : state;
-            const size_t capacity=cached ? mirror_rows : context;
+            const kv_t* krow=cached
+                ? mirror+(kv*mirror_rows+size_t(slot))*kv_row
+                : paged_kv_row_const(state,context,kv_row,kv,size_t(token),paged);
             float k[32];
-            kv_load32(source+(kv*capacity+size_t(cached ? slot : token))*kv_row,wave*32,kv_row,k);
+            kv_load32(krow,wave*32,kv_row,k);
             #pragma unroll
             for (size_t d=0;d<32;++d) {
                 #pragma unroll
@@ -141,7 +143,6 @@ __global__ void qsa_decode_parts(unsigned kv_row,const kv_t* state,size_t contex
     __syncthreads();
     // Values: each thread owns one dimension for all the group's heads.
     float accumulator[G]={};
-    const kv_t* values=state+(H::kv+kv)*context*kv_row;
     float v[qsa_decode_chunk];
     #pragma unroll
     for (size_t key=0;key<qsa_decode_chunk;++key) {
@@ -149,9 +150,9 @@ __global__ void qsa_decode_parts(unsigned kv_row,const kv_t* state,size_t contex
         if constexpr (mirrored) {
             const kv_t* cached_values=mirror+(H::kv+kv)*mirror_rows*kv_row;
             const int slot=slots[key];
-            v[key]=token<0 ? 0.0f : slot>=0 ? kv_load(cached_values+size_t(slot)*kv_row,t,kv_row) : kv_load(values+size_t(token)*kv_row,t,kv_row);
+            v[key]=token<0 ? 0.0f : slot>=0 ? kv_load(cached_values+size_t(slot)*kv_row,t,kv_row) : kv_load(paged_kv_row_const(state,context,kv_row,H::kv+kv,size_t(token),paged),t,kv_row);
         } else
-            v[key]=token<0 ? 0.0f : kv_load(values+size_t(token)*kv_row,t,kv_row);
+            v[key]=token<0 ? 0.0f : kv_load(paged_kv_row_const(state,context,kv_row,H::kv+kv,size_t(token),paged),t,kv_row);
     }
     #pragma unroll
     for (size_t key=0;key<qsa_decode_chunk;++key) {
@@ -170,7 +171,8 @@ template<bool mirrored,bool Q8,class H>
 __global__ void __launch_bounds__(256) qsa_decode_parts_staged(
     const kv_t* state,size_t context,size_t base,size_t selected,size_t chunks,
     const float* input,float* partial,const uint32_t* position=nullptr,
-    const kv_t* mirror=nullptr,size_t mirror_rows=0,size_t steps=1) { SD_KERNEL_ACQUIRE;
+    const kv_t* mirror=nullptr,size_t mirror_rows=0,size_t steps=1,
+    PagedKvDesc paged={}) { SD_KERNEL_ACQUIRE;
     constexpr size_t G=qsa_group_heads<H>;
     constexpr unsigned kv_row=Q8 ? kv_row_q8 : kv_row_f16;
     constexpr unsigned pieces=kv_row/16;
@@ -205,7 +207,6 @@ __global__ void __launch_bounds__(256) qsa_decode_parts_staged(
         }
     }
     __syncthreads();
-    const kv_t* state_k=state+kv*context*kv_row;
     const kv_t* mirror_k=mirrored ? mirror+kv*mirror_rows*kv_row : nullptr;
     {
         uint4 ktmp[per_thread];
@@ -219,9 +220,10 @@ __global__ void __launch_bounds__(256) qsa_decode_parts_staged(
                     int slot=-1;
                     if constexpr (mirrored) slot=slots[key];
                     const bool cached=slot>=0;
-                    const kv_t* src=cached ? mirror_k : state_k;
-                    const size_t r=size_t(cached ? slot : token);
-                    ktmp[j]=reinterpret_cast<const uint4*>(src+r*kv_row)[piece];
+                    const kv_t* row_ptr=cached
+                        ? mirror_k+size_t(slot)*kv_row
+                        : paged_kv_row_const(state,context,kv_row,kv,size_t(token),paged);
+                    ktmp[j]=reinterpret_cast<const uint4*>(row_ptr)[piece];
                 }
             }
         }
@@ -248,7 +250,6 @@ __global__ void __launch_bounds__(256) qsa_decode_parts_staged(
         for (size_t h=0;h<G;++h) sums[(wave*G+h)*32+lane]=accumulator[h];
     }
     __syncthreads();
-    const kv_t* state_v=state+(H::kv+kv)*context*kv_row;
     const kv_t* mirror_v=mirrored ? mirror+(H::kv+kv)*mirror_rows*kv_row : nullptr;
     uint4 vtmp[per_thread];
     #pragma unroll
@@ -261,9 +262,10 @@ __global__ void __launch_bounds__(256) qsa_decode_parts_staged(
                 int slot=-1;
                 if constexpr (mirrored) slot=slots[key];
                 const bool cached=slot>=0;
-                const kv_t* src=cached ? mirror_v : state_v;
-                const size_t r=size_t(cached ? slot : token);
-                vtmp[j]=reinterpret_cast<const uint4*>(src+r*kv_row)[piece];
+                const kv_t* row_ptr=cached
+                    ? mirror_v+size_t(slot)*kv_row
+                    : paged_kv_row_const(state,context,kv_row,H::kv+kv,size_t(token),paged);
+                vtmp[j]=reinterpret_cast<const uint4*>(row_ptr)[piece];
             }
         }
     }
@@ -346,7 +348,8 @@ __global__ void qsa_decode_merge(const float* partial,size_t chunks,size_t selec
 constexpr size_t qsa_flash_chunk=64;
 template<class H>
 __global__ void __launch_bounds__(256) qsa_flash(unsigned kv_row,const kv_t* state,size_t context,size_t base,size_t steps,
-                                                 size_t selected,const float* input,float* output,size_t first_token=0) {
+                                                 size_t selected,const float* input,float* output,size_t first_token=0,
+                                                 PagedKvDesc paged={}) {
     constexpr size_t G=qsa_group_heads<H>;
     static_assert(G<=16,"eight waves take the heads' statistics in at most two rounds");
     const size_t token=first_token+blockIdx.x,kv=blockIdx.y,t=threadIdx.x,lane=t%32,wave=t/32;
@@ -361,8 +364,6 @@ __global__ void __launch_bounds__(256) qsa_flash(unsigned kv_row,const kv_t* sta
     for (size_t i=t;i<G*256;i+=256) query[i]=input[(token*H::query+kv*G)*256+i];
     if (t<G) { running[t]=-INFINITY; running[G+t]=0; }
     float accumulator[G]={};
-    const kv_t* keys_base=state+kv*context*kv_row;
-    const kv_t* values_base=state+(H::kv+kv)*context*kv_row;
     for (size_t first=0;first<count;first+=qsa_flash_chunk) {
         if (t<qsa_flash_chunk) {
             const size_t slot=first+t;
@@ -378,8 +379,8 @@ __global__ void __launch_bounds__(256) qsa_flash(unsigned kv_row,const kv_t* sta
         {
             const int key0=tokens[lane],key1=tokens[32+lane];
             float p0[G]={},p1[G]={};
-            const kv_t* k0=keys_base+size_t(key0<0 ? 0 : key0)*kv_row;
-            const kv_t* k1=keys_base+size_t(key1<0 ? 0 : key1)*kv_row;
+            const kv_t* k0=paged_kv_row_const(state,context,kv_row,kv,size_t(key0<0 ? 0 : key0),paged);
+            const kv_t* k1=paged_kv_row_const(state,context,kv_row,kv,size_t(key1<0 ? 0 : key1),paged);
             #pragma unroll 2
             for (size_t d=0;d<32;d+=4) {
                 const size_t c=wave*32+d;
@@ -435,7 +436,7 @@ __global__ void __launch_bounds__(256) qsa_flash(unsigned kv_row,const kv_t* sta
             #pragma unroll
             for (int j=0;j<4;++j) {
                 const int index=tokens[key+j];
-                v[j]=index<0 ? 0.0f : kv_load(values_base+size_t(index)*kv_row,t,kv_row);
+                v[j]=index<0 ? 0.0f : kv_load(paged_kv_row_const(state,context,kv_row,H::kv+kv,size_t(index),paged),t,kv_row);
             }
             #pragma unroll
             for (size_t h=0;h<G;++h) {
@@ -456,7 +457,8 @@ __global__ void __launch_bounds__(256) qsa_flash(unsigned kv_row,const kv_t* sta
 // FP16 rows (1.43).
 template<class H,bool Q8=true>
 __global__ void __launch_bounds__(256) qsa_flash_wide(unsigned kv_row,const kv_t* state,size_t context,size_t base,size_t steps,
-                                                 size_t selected,const float* input,float* output,size_t first_token=0) {
+                                                 size_t selected,const float* input,float* output,size_t first_token=0,
+                                                 PagedKvDesc paged={}) {
     constexpr size_t G=qsa_group_heads<H>;
     static_assert(G<=16,"eight waves take the heads' statistics in at most two rounds");
     const size_t token=first_token+blockIdx.x,kv=blockIdx.y,t=threadIdx.x,lane=t%32,wave=t/32;
@@ -471,8 +473,6 @@ __global__ void __launch_bounds__(256) qsa_flash_wide(unsigned kv_row,const kv_t
     for (size_t i=t;i<G*256;i+=256) query[i]=input[(token*H::query+kv*G)*256+i];
     if (t<G) { running[t]=-INFINITY; running[G+t]=0; }
     float accumulator[G]={};
-    const kv_t* keys_base=state+kv*context*kv_row;
-    const kv_t* values_base=state+(H::kv+kv)*context*kv_row;
     for (size_t first=0;first<count;first+=qsa_flash_chunk) {
         if (t<qsa_flash_chunk) {
             const size_t slot=first+t;
@@ -488,8 +488,8 @@ __global__ void __launch_bounds__(256) qsa_flash_wide(unsigned kv_row,const kv_t
         {
             const int key0=tokens[lane],key1=tokens[32+lane];
             float p0[G]={},p1[G]={};
-            const kv_t* k0=keys_base+size_t(key0<0 ? 0 : key0)*kv_row;
-            const kv_t* k1=keys_base+size_t(key1<0 ? 0 : key1)*kv_row;
+            const kv_t* k0=paged_kv_row_const(state,context,kv_row,kv,size_t(key0<0 ? 0 : key0),paged);
+            const kv_t* k1=paged_kv_row_const(state,context,kv_row,kv,size_t(key1<0 ? 0 : key1),paged);
             float ka[32],kb[32];
             kv_load32c<Q8>(k0,wave*32,ka);
             kv_load32c<Q8>(k1,wave*32,kb);
@@ -547,7 +547,7 @@ __global__ void __launch_bounds__(256) qsa_flash_wide(unsigned kv_row,const kv_t
             #pragma unroll
             for (int j=0;j<4;++j) {
                 const int index=tokens[key+j];
-                v[j]=index<0 ? 0.0f : kv_loadc<Q8>(values_base+size_t(index)*kv_row,t);
+                v[j]=index<0 ? 0.0f : kv_loadc<Q8>(paged_kv_row_const(state,context,kv_row,H::kv+kv,size_t(index),paged),t);
             }
             #pragma unroll
             for (size_t h=0;h<G;++h) {
@@ -590,7 +590,8 @@ __device__ __forceinline__ uint32_t qp_word(const uint4& v, int i) { return i ==
 constexpr unsigned qp_head = 4 * 72 + 1;   // merged: a head's 256 values as [quad q][64 + 8 pad]; + 1 so the 8 rows of a k-step miss each other's banks
 template<class H>
 __global__ void __launch_bounds__(128) qsa_flash_mma(unsigned kv_row, const kv_t* state, size_t context, size_t base, size_t steps,
-                                                    size_t selected, const float* input, float* output, size_t first_token = 0) {
+                                                    size_t selected, const float* input, float* output, size_t first_token = 0,
+                                                    PagedKvDesc paged = {}) {
     constexpr unsigned G = unsigned(qsa_group_heads<H>);
     static_assert(G <= 16, "the heads are the 16 rows of the m-fragments");
     const unsigned t = threadIdx.x, lane = t & 31, wave = t >> 5, gid = lane >> 2, tig = lane & 3;
@@ -613,8 +614,6 @@ __global__ void __launch_bounds__(128) qsa_flash_mma(unsigned kv_row, const kv_t
         for (unsigned i = t; i < G * qp_head; i += 128) merged[i] = 0.0f;
     }
     __syncthreads();
-    const kv_t* keys = state + kv * context * kv_row;
-    const kv_t* values = state + (H::kv + kv) * context * kv_row;
     float o[32][4];
     #pragma unroll
     for (int j = 0; j < 32; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
@@ -633,8 +632,8 @@ __global__ void __launch_bounds__(128) qsa_flash_mma(unsigned kv_row, const kv_t
         const size_t k0 = key_at(first + gid, okk0), k1 = key_at(first + 8 + gid, okk1);
         const size_t r0 = key_at(first + 2 * tig, ok[0]), r1 = key_at(first + 2 * tig + 1, ok[1]);
         const size_t r2 = key_at(first + 2 * tig + 8, ok[2]), r3 = key_at(first + 2 * tig + 9, ok[3]);
-        const kv_t* kr0 = keys + k0 * kv_row;
-        const kv_t* kr1 = keys + k1 * kv_row;
+        const kv_t* kr0 = paged_kv_row_const(state, context, kv_row, kv, k0, paged);
+        const kv_t* kr1 = paged_kv_row_const(state, context, kv_row, kv, k1, paged);
         uint4 ka[4], kb[4], va[4][2];
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -642,7 +641,12 @@ __global__ void __launch_bounds__(128) qsa_flash_mma(unsigned kv_row, const kv_t
             kb[i] = *reinterpret_cast<const uint4*>(kr1 + 64 * tig + 16 * i);
         }
         const uint32_t ksa = *reinterpret_cast<const uint32_t*>(kr0 + 256 + 4 * tig), ksb = *reinterpret_cast<const uint32_t*>(kr1 + 256 + 4 * tig);
-        const kv_t* vr[4] = {values + r0 * kv_row, values + r1 * kv_row, values + r2 * kv_row, values + r3 * kv_row};
+        const kv_t* vr[4] = {
+            paged_kv_row_const(state, context, kv_row, H::kv + kv, r0, paged),
+            paged_kv_row_const(state, context, kv_row, H::kv + kv, r1, paged),
+            paged_kv_row_const(state, context, kv_row, H::kv + kv, r2, paged),
+            paged_kv_row_const(state, context, kv_row, H::kv + kv, r3, paged),
+        };
         __half vs[4];
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
@@ -738,30 +742,30 @@ __global__ void __launch_bounds__(128) qsa_flash_mma(unsigned kv_row, const kv_t
 // verification passes attend through qsa_decode_parts (qsa_attention_rows).
 template<class H>
 void qsa_flash_launch(Device& d,dim3 grid,const kv_t* state,size_t context,size_t base,size_t steps,size_t selected,const float* input,
-                      float* output,size_t first_token=0) {
+                      float* output,size_t first_token=0,PagedKvDesc paged={}) {
 #if !defined(__HIPCC__)
     if (d.kv_row==kv_row_q8) {
         if (d.qsa_mma<0) { const char* mode=std::getenv("STRAYDOG_QSA_MMA"); d.qsa_mma=mode && std::string(mode)=="0" ? 0 : 1; }
         if (d.qsa_mma && d.mma_f16) {
-            qsa_flash_mma<H><<<grid,128,0,d.stream>>>(d.kv_row,state,context,base,steps,selected,input,output,first_token);
+            qsa_flash_mma<H><<<grid,128,0,d.stream>>>(d.kv_row,state,context,base,steps,selected,input,output,first_token,paged);
             return;
         }
-        qsa_flash_wide<H,true><<<grid,256,0,d.stream>>>(d.kv_row,state,context,base,steps,selected,input,output,first_token);
+        qsa_flash_wide<H,true><<<grid,256,0,d.stream>>>(d.kv_row,state,context,base,steps,selected,input,output,first_token,paged);
         return;
     }
     if (d.kv_row==kv_row_f16) {
-        qsa_flash_wide<H,false><<<grid,256,0,d.stream>>>(d.kv_row,state,context,base,steps,selected,input,output,first_token);
+        qsa_flash_wide<H,false><<<grid,256,0,d.stream>>>(d.kv_row,state,context,base,steps,selected,input,output,first_token,paged);
         return;
     }
 #endif
-    qsa_flash<H><<<grid,256,0,d.stream>>>(d.kv_row,state,context,base,steps,selected,input,output,first_token);
+    qsa_flash<H><<<grid,256,0,d.stream>>>(d.kv_row,state,context,base,steps,selected,input,output,first_token,paged);
 }
 template<class H>
 void qsa_attention(Device& d,void* kv,size_t context,size_t base,size_t steps,size_t selected,
                     const float* input,float* output,const uint32_t* position=nullptr,
-                    const kv_t* mirror=nullptr,size_t mirror_rows=0) {
+                    const kv_t* mirror=nullptr,size_t mirror_rows=0,PagedKvDesc paged={}) {
     if (steps>1) {
-        qsa_flash_launch<H>(d,dim3(unsigned(steps),unsigned(H::kv)),static_cast<const kv_t*>(kv),context,base,steps,selected,input,output);
+        qsa_flash_launch<H>(d,dim3(unsigned(steps),unsigned(H::kv)),static_cast<const kv_t*>(kv),context,base,steps,selected,input,output,0,paged);
         return;
     }
     const size_t chunks=(selected+qsa_decode_chunk-1)/qsa_decode_chunk;
@@ -770,26 +774,26 @@ void qsa_attention(Device& d,void* kv,size_t context,size_t base,size_t steps,si
 #if !defined(__HIPCC__)
         if (d.kv_row==kv_row_q8)
             qsa_decode_parts_staged<true,true,H><<<dim3(1,unsigned(H::kv),unsigned(chunks)),256,0,d.stream>>>(
-                static_cast<const kv_t*>(kv),context,base,selected,chunks,input,d.attention_scores,position,mirror,mirror_rows);
+                static_cast<const kv_t*>(kv),context,base,selected,chunks,input,d.attention_scores,position,mirror,mirror_rows,1,paged);
         else if (d.kv_row==kv_row_f16)
             qsa_decode_parts_staged<true,false,H><<<dim3(1,unsigned(H::kv),unsigned(chunks)),256,0,d.stream>>>(
-                static_cast<const kv_t*>(kv),context,base,selected,chunks,input,d.attention_scores,position,mirror,mirror_rows);
+                static_cast<const kv_t*>(kv),context,base,selected,chunks,input,d.attention_scores,position,mirror,mirror_rows,1,paged);
         else
 #endif
         qsa_decode_parts<true,H><<<dim3(unsigned(chunks),unsigned(H::kv)),256,0,d.stream>>>(
-            d.kv_row,static_cast<const kv_t*>(kv),context,base,selected,chunks,input,d.attention_scores,position,mirror,mirror_rows);
+            d.kv_row,static_cast<const kv_t*>(kv),context,base,selected,chunks,input,d.attention_scores,position,mirror,mirror_rows,1,paged);
     } else {
 #if !defined(__HIPCC__)
         if (d.kv_row==kv_row_q8)
             qsa_decode_parts_staged<false,true,H><<<dim3(1,unsigned(H::kv),unsigned(chunks)),256,0,d.stream>>>(
-                static_cast<const kv_t*>(kv),context,base,selected,chunks,input,d.attention_scores,position);
+                static_cast<const kv_t*>(kv),context,base,selected,chunks,input,d.attention_scores,position,nullptr,0,1,paged);
         else if (d.kv_row==kv_row_f16)
             qsa_decode_parts_staged<false,false,H><<<dim3(1,unsigned(H::kv),unsigned(chunks)),256,0,d.stream>>>(
-                static_cast<const kv_t*>(kv),context,base,selected,chunks,input,d.attention_scores,position);
+                static_cast<const kv_t*>(kv),context,base,selected,chunks,input,d.attention_scores,position,nullptr,0,1,paged);
         else
 #endif
         qsa_decode_parts<false,H><<<dim3(unsigned(chunks),unsigned(H::kv)),256,0,d.stream>>>(
-            d.kv_row,static_cast<const kv_t*>(kv),context,base,selected,chunks,input,d.attention_scores,position);
+            d.kv_row,static_cast<const kv_t*>(kv),context,base,selected,chunks,input,d.attention_scores,position,nullptr,0,1,paged);
     }
     qsa_decode_merge<H><<<unsigned(H::query),256,0,d.stream>>>(d.attention_scores,chunks,selected,input,output);
 }
@@ -799,7 +803,8 @@ void qsa_attention(Device& d,void* kv,size_t context,size_t base,size_t steps,si
 template<class H>
 void qsa_attention_rows(Device& d,void* kv,size_t context,size_t steps,size_t selected,
                         const float* input,float* output,const uint32_t* position,
-                        const kv_t* mirror=nullptr,size_t mirror_rows=0,const float* gates=nullptr,size_t gate_stride=0) {
+                        const kv_t* mirror=nullptr,size_t mirror_rows=0,const float* gates=nullptr,size_t gate_stride=0,
+                        PagedKvDesc paged={}) {
     const size_t chunks=(selected+qsa_decode_chunk-1)/qsa_decode_chunk;
     if (chunks>256 || steps*H::query*chunks*258*4>attention_score_bytes)
         throw std::runtime_error("QSA decode selection exceeds the merge capacity");
@@ -807,26 +812,26 @@ void qsa_attention_rows(Device& d,void* kv,size_t context,size_t steps,size_t se
 #if !defined(__HIPCC__)
         if (d.kv_row==kv_row_q8)
             qsa_decode_parts_staged<true,true,H><<<dim3(unsigned(steps),unsigned(H::kv),unsigned(chunks)),256,0,d.stream>>>(
-                static_cast<const kv_t*>(kv),context,0,selected,chunks,input,d.attention_scores,position,mirror,mirror_rows,steps);
+                static_cast<const kv_t*>(kv),context,0,selected,chunks,input,d.attention_scores,position,mirror,mirror_rows,steps,paged);
         else if (d.kv_row==kv_row_f16)
             qsa_decode_parts_staged<true,false,H><<<dim3(unsigned(steps),unsigned(H::kv),unsigned(chunks)),256,0,d.stream>>>(
-                static_cast<const kv_t*>(kv),context,0,selected,chunks,input,d.attention_scores,position,mirror,mirror_rows,steps);
+                static_cast<const kv_t*>(kv),context,0,selected,chunks,input,d.attention_scores,position,mirror,mirror_rows,steps,paged);
         else
 #endif
         qsa_decode_parts<true,H><<<dim3(unsigned(chunks),unsigned(H::kv),unsigned(steps)),256,0,d.stream>>>(
-            d.kv_row,static_cast<const kv_t*>(kv),context,0,selected,chunks,input,d.attention_scores,position,mirror,mirror_rows,steps);
+            d.kv_row,static_cast<const kv_t*>(kv),context,0,selected,chunks,input,d.attention_scores,position,mirror,mirror_rows,steps,paged);
     } else {
 #if !defined(__HIPCC__)
         if (d.kv_row==kv_row_q8)
             qsa_decode_parts_staged<false,true,H><<<dim3(unsigned(steps),unsigned(H::kv),unsigned(chunks)),256,0,d.stream>>>(
-                static_cast<const kv_t*>(kv),context,0,selected,chunks,input,d.attention_scores,position,nullptr,0,steps);
+                static_cast<const kv_t*>(kv),context,0,selected,chunks,input,d.attention_scores,position,nullptr,0,steps,paged);
         else if (d.kv_row==kv_row_f16)
             qsa_decode_parts_staged<false,false,H><<<dim3(unsigned(steps),unsigned(H::kv),unsigned(chunks)),256,0,d.stream>>>(
-                static_cast<const kv_t*>(kv),context,0,selected,chunks,input,d.attention_scores,position,nullptr,0,steps);
+                static_cast<const kv_t*>(kv),context,0,selected,chunks,input,d.attention_scores,position,nullptr,0,steps,paged);
         else
 #endif
         qsa_decode_parts<false,H><<<dim3(unsigned(chunks),unsigned(H::kv),unsigned(steps)),256,0,d.stream>>>(
-            d.kv_row,static_cast<const kv_t*>(kv),context,0,selected,chunks,input,d.attention_scores,position,nullptr,0,steps);
+            d.kv_row,static_cast<const kv_t*>(kv),context,0,selected,chunks,input,d.attention_scores,position,nullptr,0,steps,paged);
     }
     qsa_decode_merge<H><<<dim3(unsigned(H::query),unsigned(steps)),256,0,d.stream>>>(d.attention_scores,chunks,selected,input,output,steps,
                                                                                    gates,gate_stride);
@@ -1108,7 +1113,8 @@ __global__ void __launch_bounds__(qsa_flash_wmma_threads<H>) qsa_flash_wmma(unsi
                                                                  size_t steps, const __half* half_queries,
                                                                  const uint32_t* union_blocks, const uint32_t* union_masks,
                                                                  const uint32_t* union_counts, float* output,
-                                                                 const uint32_t* places = nullptr, unsigned first_group = 0) {
+                                                                 const uint32_t* places = nullptr, unsigned first_group = 0,
+                                                                 PagedKvDesc paged = {}) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     constexpr unsigned G = unsigned(qsa_group_heads<H>);
     constexpr unsigned threads = qsa_flash_wmma_threads<H>, keys_per_tile = qsa_flash_blocks * 4, loads = keys_per_tile * 64;
@@ -1150,9 +1156,11 @@ __global__ void __launch_bounds__(qsa_flash_wmma_threads<H>) qsa_flash_wmma(unsi
             if (first + slot < count) {
                 // (gathered: the block's place in the stage, see qsa_gather_union)
                 const uint32_t block = places ? places[blocks[first + slot]] : blocks[first + slot];
-                const size_t at = (size_t(block) * 4 + i / 64 % 4) * kv_row;
-                k = kv_half4(rows[0] + at, column, kv_row);
-                v = kv_half4(rows[1] + at, column, kv_row);
+                const size_t pos = size_t(block) * 4 + i / 64 % 4;
+                const kv_t* krow = places ? (rows[0] + pos * kv_row) : paged_kv_row_const(state, capacity, kv_row, kv, pos, paged);
+                const kv_t* vrow = places ? (rows[1] + pos * kv_row) : paged_kv_row_const(state, capacity, kv_row, H::kv + kv, pos, paged);
+                k = kv_half4(krow, column, kv_row);
+                v = kv_half4(vrow, column, kv_row);
             }
             half4 kh, vh;
             memcpy(&kh, &k, 8); memcpy(&vh, &v, 8);

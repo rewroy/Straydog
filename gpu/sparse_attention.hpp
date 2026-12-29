@@ -86,7 +86,7 @@ __global__ void qsa_normalize_decode(const float* qgate, const float* key, float
 constexpr size_t qsa_history = 16;
 
 __global__ void qsa_pool(const float* incoming, const float* history, const float* norm,
-                         size_t pool, size_t base, float* blocks) {
+                         size_t pool, size_t base, float* blocks, PagedKvDesc paged = {}) {
     const size_t block=base/4+blockIdx.x, column=threadIdx.x;
     const size_t begin=block*4;
     float x=0;
@@ -104,13 +104,16 @@ __global__ void qsa_pool(const float* incoming, const float* history, const floa
     const float denominator=sqrtf(sums[0]/128.0f+1e-6f);
     const float own=values[column]/denominator;
     const float partner=column<64 ? values[(column+32)%64]/denominator : 0;
-    blocks[column*pool+block]=qsa_rope(own,partner,column,begin);
+    size_t col_stride=pool;
+    float* blk_base=paged_idx_col0_mut(blocks,pool,block,paged,col_stride);
+    blk_base[column*col_stride]=qsa_rope(own,partner,column,begin);
 }
 
 // qsa_pool in a sequence with images: a block turns by the rope position of its first token, whose row of `axes`
 // (three a row, from position `first`) may lie in an image or in the batch before.
 __global__ void qsa_pool_axes(const float* incoming, const float* history, const float* norm,
-                              size_t pool, size_t base, const uint32_t* axes, size_t first, float* blocks) {
+                              size_t pool, size_t base, const uint32_t* axes, size_t first, float* blocks,
+                              PagedKvDesc paged = {}) {
     const size_t block=base/4+blockIdx.x, column=threadIdx.x;
     const size_t begin=block*4;
     float x=0;
@@ -128,7 +131,9 @@ __global__ void qsa_pool_axes(const float* incoming, const float* history, const
     const float denominator=sqrtf(sums[0]/128.0f+1e-6f);
     const float own=values[column]/denominator;
     const float partner=column<64 ? values[(column+32)%64]/denominator : 0;
-    blocks[column*pool+block]=qsa_rope_axes(own,partner,column,axes+(begin-first)*3);
+    size_t col_stride=pool;
+    float* blk_base=paged_idx_col0_mut(blocks,pool,block,paged,col_stride);
+    blk_base[column*col_stride]=qsa_rope_axes(own,partner,column,axes+(begin-first)*3);
 }
 
 __global__ void qsa_save_history(const float* incoming, size_t base, size_t steps, float* history) {
@@ -141,14 +146,16 @@ __global__ void qsa_save_history(const float* incoming, size_t base, size_t step
 
 __global__ void qsa_block_scores(const float* queries, const float* blocks, size_t pool,
                                  size_t base, size_t steps, float* scores, const uint32_t* dynamic_position=nullptr,
-                                 size_t query_stride=512) { SD_KERNEL_ACQUIRE;
+                                 size_t query_stride=512, PagedKvDesc paged = {}) { SD_KERNEL_ACQUIRE;
     if (dynamic_position) base=*dynamic_position;
     const size_t token=blockIdx.y, block=size_t(blockIdx.x)*256+threadIdx.x;
     const size_t complete=(base+token+1)/4;
     if (complete<=512 || block>=complete) return;
+    size_t col_stride=pool;
+    const float* blk_base=paged_idx_col0_const(blocks,pool,block,paged,col_stride);
     float a=0,b=0,c=0,d=0;
     for (size_t col=0;col<128;++col) {
-        const float key=blocks[col*pool+block];
+        const float key=blk_base[col*col_stride];
         const float* query=queries+token*query_stride+col;
         a+=key*query[0]; b+=key*query[128]; c+=key*query[256]; d+=key*query[384];
     }
@@ -247,7 +254,8 @@ __global__ void qsa_select(const float* scores, size_t pool, size_t base, size_t
 // sixteen columns at a time. Every dot product adds its columns in order with the fused
 // multiply-adds of qsa_block_scores, so the scores are the same bits.
 __global__ void __launch_bounds__(256) qsa_block_scores_tiled(const float* queries, const float* blocks, size_t pool,
-                                                              size_t base, size_t steps, float* scores, const unsigned* only = nullptr) {
+                                                              size_t base, size_t steps, float* scores, const unsigned* only = nullptr,
+                                                              PagedKvDesc paged = {}) {
     const size_t first_token = size_t(blockIdx.y) * 32, first_block = size_t(blockIdx.x) * 128;
     const size_t complete = (base + std::min(steps, first_token + 32)) / 4;
     if (complete <= 512 || first_block >= complete) return;
@@ -256,14 +264,38 @@ __global__ void __launch_bounds__(256) qsa_block_scores_tiled(const float* queri
         if (only[256]) for (unsigned i = 0; i < 32; ++i) flagged |= first_token + i < steps && only[first_token + i];
         if (!flagged) return;
     }
+    const size_t col_stride = paged.page_table ? size_t(paged_kv_index_per_page) : pool;
+    const float* half_base[2] = {blocks + first_block, blocks + first_block + 64};
+    if (paged.page_table) {
+        const uint32_t lp0 = uint32_t(first_block >> paged_kv_index_shift);
+        const size_t layer_base = size_t(paged.layer_idx) * size_t(paged.total_pages);
+        #pragma unroll
+        for (uint32_t h = 0; h < 2; ++h) {
+            const uint32_t lp = lp0 + h;
+            if (size_t(lp) * paged_kv_index_per_page < complete) {
+                int32_t phys = lp < paged.max_pages ? paged.page_table[lp] : -1;
+                if (phys < 0) {
+                    if (paged.oob_flag) *paged.oob_flag = 1u;
+                    phys = 0;
+                }
+                half_base[h] = blocks + (layer_base + size_t(phys)) * size_t(128u * paged_kv_index_per_page);
+            } else {
+                half_base[h] = nullptr;
+            }
+        }
+    }
     __shared__ SD_ALIGN(16) float keys[16][128];
     __shared__ SD_ALIGN(16) float query[16][132];   // [column][token * 4 + head], padded against bank conflicts
     const unsigned t = threadIdx.x, lane = t % 32, wave = t / 32;
     float sums[4][4][4] = {};   // token, head, block
     for (size_t k = 0; k < 128; k += 16) {
         for (unsigned i = t; i < 16 * 128; i += 256) {
-            const size_t block = first_block + i % 128;
-            keys[i / 128][i % 128] = block < pool ? blocks[(k + i / 128) * pool + block] : 0.0f;
+            const unsigned b_off = i & 127u;
+            const size_t block = first_block + b_off;
+            const float* base_ptr = half_base[b_off >> 6];
+            keys[i >> 7][b_off] = (block < complete && block < pool && base_ptr)
+                ? base_ptr[(k + (i >> 7)) * col_stride + (b_off & 63u)]
+                : 0.0f;
         }
         for (unsigned i = t; i < 16 * 128; i += 256) {
             const size_t token = first_token + i / 64;
@@ -508,7 +540,7 @@ static_assert(qsa_u16_slices * (qsa_two_bins / 2) == qsa_two_slices * qsa_two_bi
 template <int V>
 __global__ void __launch_bounds__(256) qsa_block_scores_hist_v(const float* queries, const float* blocks, size_t pool,
                                                                const uint32_t* dynamic_position, size_t query_stride,
-                                                               float* scores, uint32_t* hist) { SD_KERNEL_ACQUIRE;
+                                                               float* scores, uint32_t* hist, PagedKvDesc paged = {}) { SD_KERNEL_ACQUIRE;
     static_assert(V >= 1 && V <= 4);
     const size_t base = *dynamic_position;
     const size_t complete_max = (base + size_t(V)) / 4;
@@ -533,10 +565,12 @@ __global__ void __launch_bounds__(256) qsa_block_scores_hist_v(const float* quer
     }
     __syncthreads();
     for (size_t block = first + t; block < last; block += 256) {
+        size_t col_stride = pool;
+        const float* blk_base = paged_idx_col0_const(blocks, pool, block, paged, col_stride);
         float a[V] = {}, b[V] = {}, c[V] = {}, d[V] = {};
         #pragma unroll 4
         for (size_t col = 0; col < 128; ++col) {
-            const float key = blocks[col * pool + block];
+            const float key = blk_base[col * col_stride];
             #pragma unroll
             for (int v = 0; v < V; ++v) {
                 a[v] += key * sq[v][0][col];
@@ -572,7 +606,7 @@ __global__ void __launch_bounds__(256) qsa_block_scores_hist_v(const float* quer
 // Single-token-per-blockIdx.y fallback for V=5..8 using the same 32-slice u16-packed layout.
 __global__ void __launch_bounds__(256) qsa_block_scores_hist_u16(const float* queries, const float* blocks, size_t pool,
                                                                  const uint32_t* dynamic_position, size_t query_stride,
-                                                                 float* scores, uint32_t* hist) { SD_KERNEL_ACQUIRE;
+                                                                 float* scores, uint32_t* hist, PagedKvDesc paged = {}) { SD_KERNEL_ACQUIRE;
     const size_t base = *dynamic_position, token = blockIdx.y;
     const size_t complete = (base + token + 1) / 4;
     if (complete <= 512) return;
@@ -590,10 +624,12 @@ __global__ void __launch_bounds__(256) qsa_block_scores_hist_u16(const float* qu
     __syncthreads();
     float* out_scores = scores + token * pool;
     for (size_t block = first + t; block < last; block += 256) {
+        size_t col_stride = pool;
+        const float* blk_base = paged_idx_col0_const(blocks, pool, block, paged, col_stride);
         float a = 0, b = 0, c = 0, d = 0;
         #pragma unroll 4
         for (size_t col = 0; col < 128; ++col) {
-            const float key = blocks[col * pool + block];
+            const float key = blk_base[col * col_stride];
             a += key * sq[0][col]; b += key * sq[1][col]; c += key * sq[2][col]; d += key * sq[3][col];
         }
         const float s = fmaxf(a, 0.0f) + fmaxf(b, 0.0f) + fmaxf(c, 0.0f) + fmaxf(d, 0.0f);
@@ -881,11 +917,11 @@ void qsa_select_decode(Device& d, const float* scores, size_t pool, size_t steps
 // any is). Rows of up to 6144 blocks select fastest with qsa_select's rereads; longer ones in registers, 256 threads while a row fits them.
 template<class H>
 void qsa_index_exact(Device& d, const float* queries, const float* blocks, size_t pool, size_t base, size_t steps, size_t selected,
-                     float* scores, float* packed, const unsigned* only = nullptr) {
+                     float* scores, float* packed, const unsigned* only = nullptr, PagedKvDesc paged = {}) {
     const size_t complete = (base + steps) / 4;
     if (complete > 512)
         qsa_block_scores_tiled<<<dim3(unsigned((complete + 127) / 128), unsigned((steps + 31) / 32)), 256, 0, d.stream>>>(
-            queries, blocks, pool, base, steps, scores, only);
+            queries, blocks, pool, base, steps, scores, only, paged);
     if (complete <= 6144) qsa_select<H><<<unsigned(steps), 256, 0, d.stream>>>(scores, pool, base, steps, selected, packed, nullptr, only);
     else if (complete <= 256 * qsa_select_run)
         qsa_select_rows<256, H><<<unsigned(steps), 256, 0, d.stream>>>(scores, pool, base, steps, selected, packed, nullptr, only);
@@ -899,20 +935,21 @@ void qsa_index_exact(Device& d, const float* queries, const float* blocks, size_
 constexpr size_t qsa_iv_from = 6144;
 template<class H>
 void qsa_index_chunk(Device& d, const float* queries, const float* blocks, size_t pool, size_t base, size_t steps,
-                     size_t selected, float* scores, float* packed, bool attention_scratch_free = false, size_t* iv_valid = nullptr) {
+                     size_t selected, float* scores, float* packed, bool attention_scratch_free = false, size_t* iv_valid = nullptr,
+                     PagedKvDesc paged = {}) {
 #if defined(__HIPCC__)
     if (attention_scratch_free && d.rdna4 && d.attention_scores && qsa_iv_floats(pool) * 4 <= attention_score_bytes &&
         (base + steps) / 4 > qsa_iv_from) {
         size_t none = 0;
-        qsa_iv_chunk<H>(d, queries, blocks, pool, base, steps, selected, scores, packed, iv_valid ? *iv_valid : none);
+        qsa_iv_chunk<H>(d, queries, blocks, pool, base, steps, selected, scores, packed, iv_valid ? *iv_valid : none, paged);
         qsa_index_exact<H>(d, queries, blocks, pool, base, steps, selected, scores, packed,
-                           reinterpret_cast<const unsigned*>(d.attention_scores + qsa_iv_flags_at(pool)));
+                           reinterpret_cast<const unsigned*>(d.attention_scores + qsa_iv_flags_at(pool)), paged);
         return;
     }
 #else
     (void)attention_scratch_free; (void)iv_valid;
 #endif
-    qsa_index_exact<H>(d, queries, blocks, pool, base, steps, selected, scores, packed);
+    qsa_index_exact<H>(d, queries, blocks, pool, base, steps, selected, scores, packed, nullptr, paged);
 }
 
 __global__ void qsa_gate(float* output, const float* query_gate, size_t count) { SD_KERNEL_ACQUIRE;

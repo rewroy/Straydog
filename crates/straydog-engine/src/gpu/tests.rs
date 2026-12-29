@@ -733,7 +733,7 @@ mod wave4_gpu_tests {
         }
     }
 
-    fn random_blocks(seed: &mut u64, kind: u32, values: usize) -> Vec<u8> {
+    pub(super) fn random_blocks(seed: &mut u64, kind: u32, values: usize) -> Vec<u8> {
         let mut next = || {
             *seed ^= *seed << 13;
             *seed ^= *seed >> 7;
@@ -2046,5 +2046,201 @@ mod head_lora_gpu_tests {
         assert!(err.contains("exceeds the VRAM budget"), "expected VRAM budget error, got: {err}");
         let (rows, extras, _) = gpu.draft_vocabulary_info(vocab as u64, 16).unwrap();
         assert_eq!((rows, extras), (0, 0), "OOM in sd_draft_vocabulary must leave draft_rows=0 and extras=0");
+    }
+
+    /// Phase 3D GPU verification: Shared 256-token Paged KV (`SlotLayout::SharedPaged`) with
+    /// scrambled non-contiguous physical pages must match continuous KV bit-for-bit across:
+    /// - 255->256 KV page & 63->64 Indexer block boundaries
+    /// - >2048 tokens (`complete > 512`) sparse indexer (`qsa_block_scores_tiled`,
+    ///   `qsa_block_scores_hist_v`, `qsa_decode_parts`/`qsa_decode_parts_staged`, `qsa_flash*`)
+    /// - `state_digest` SHA-256 identity
+    /// - Shared tail page Copy-on-Write (`sd_paged_kv_cow_copy`) with zero corruption of source slot
+    /// - `save_positions` / `restore_positions` round-trip onto fresh physical pages
+    /// - `sd_paged_kv_oob_check() == 0` and fail-closed `sd_kv_grow` rejection.
+    #[test]
+    fn paged_kv_matches_continuous_bit_for_bit_across_boundaries_sparse_and_cow() {
+        let Ok(mut gpu_ref) = Backend::new(0, 1024 << 20) else {
+            eprintln!("SKIPPED: paged_kv GPU test requires a CUDA/HIP GPU");
+            return;
+        };
+        let Ok(mut gpu_paged) = Backend::new(0, 1024 << 20) else {
+            eprintln!("SKIPPED: paged_kv GPU test could not create second backend");
+            return;
+        };
+
+        use super::wave4_gpu_tests::random_blocks;
+        let shape = crate::shape::QWEN4;
+        let (h, w, s, r) = (shape.hidden, shape.expert_width, shape.hc_width(), shape.hc_rank);
+        let q_heads = shape.heads; // 16
+        let kv_heads = crate::shape::KV_HEADS; // 2
+        let experts = 16usize;
+        let context = 3072u64; // 12 logical pages (exercises > 2048 sparse top-512 path!)
+        let prefill_cap = 256u64;
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let bank_gate = random_blocks(&mut seed, 8, experts * w * h);
+        let bank_up = random_blocks(&mut seed, 8, experts * w * h);
+        let bank_down = random_blocks(&mut seed, 8, experts * h * w);
+        let sh_gate = random_blocks(&mut seed, 8, w * h);
+        let sh_up = random_blocks(&mut seed, 8, w * h);
+        let sh_down = random_blocks(&mut seed, 8, h * w);
+        let router_f32: Vec<f32> = (0..experts * h).map(|i| (((i * 29 + 3) % 17) as f32 - 8.0) * 0.03125).collect();
+        let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "pkv.router").unwrap();
+        let mix_f32 = vec![0.25f32; h];
+        let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "pkv.mix").unwrap();
+
+        let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+        let hc_down_z = vec![0u8; r * (s / 32) * 34];
+        let hc_up_z = vec![0u8; s * (r / 32) * 34];
+        let hc_bias_f32 = vec![0.25f32; 4 * s];
+        let hc_bias = bytemuck_bytes(&hc_bias_f32).to_vec();
+
+        // Non-trivial Q8_0 QSA projections so attention, Q/K/V, and Indexer scores are active.
+        let w_q = random_blocks(&mut seed, 8, q_heads * 512 * h);
+        let w_k = random_blocks(&mut seed, 8, kv_heads * 256 * h);
+        let w_v = random_blocks(&mut seed, 8, kv_heads * 256 * h);
+        let w_iq = random_blocks(&mut seed, 8, 512 * h);
+        let w_ik = random_blocks(&mut seed, 8, 128 * h);
+        let w_o = random_blocks(&mut seed, 8, h * q_heads * 256);
+        let norm256 = bytemuck_bytes(&vec![1.0f32; 256]).to_vec();
+        let norm128 = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+
+        let moe_ops = [
+            Operand::bytes("pkv.gate", &bank_gate, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("pkv.up", &bank_up, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("pkv.down", &bank_down, 8, (experts * h) as u64, w as u64),
+            Operand::bytes("pkv.sh_gate", &sh_gate, 8, w as u64, h as u64),
+            Operand::bytes("pkv.sh_up", &sh_up, 8, w as u64, h as u64),
+            Operand::bytes("pkv.sh_down", &sh_down, 8, h as u64, w as u64),
+            Operand::bytes("pkv.router", &router_bf16, 30, experts as u64, h as u64),
+            Operand::bytes("pkv.mix", &mix_bf16, 30, 1, h as u64),
+        ];
+        let hc_ops = [
+            Operand::bytes("pkv.hc_norm", &ones_s, 0, 1, s as u64),
+            Operand::bytes("pkv.hc_down", &hc_down_z, 8, r as u64, s as u64),
+            Operand::bytes("pkv.hc_up", &hc_up_z, 8, s as u64, r as u64),
+            Operand::bytes("pkv.hc_bias", &hc_bias, 0, 4, s as u64),
+        ];
+        let layer3_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("pkv.q", &w_q, 8, (q_heads * 512) as u64, h as u64),
+            Operand::bytes("pkv.k", &w_k, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("pkv.v", &w_v, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("pkv.iq", &w_iq, 8, 512, h as u64),
+            Operand::bytes("pkv.ik", &w_ik, 8, 128, h as u64),
+            Operand::bytes("pkv.o", &w_o, 8, h as u64, (q_heads * 256) as u64),
+            Operand::bytes("pkv.qnorm", &norm256, 0, 1, 256),
+            Operand::bytes("pkv.knorm", &norm256, 0, 1, 256),
+            Operand::bytes("pkv.iqnorm", &norm128, 0, 1, 128),
+            Operand::bytes("pkv.iknorm", &norm128, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+
+        // Configure continuous reference backend (layer 3 only).
+        gpu_ref.set_shape(shape).unwrap();
+        gpu_ref.wide_q8_decode().unwrap();
+        gpu_ref.configure_gemm(2, true).unwrap();
+        gpu_ref.reserve_model_state(context, &[3], prefill_cap, false).unwrap();
+        gpu_ref.register_resident_moe("blk.3.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+        gpu_ref.experts_finalize().unwrap();
+        gpu_ref.register_decoder_layer(3, &layer3_ops, context).unwrap();
+
+        // Configure Paged KV backend (layer 3 only, 28 physical pages, 4 slots).
+        gpu_paged.set_shape(shape).unwrap();
+        gpu_paged.wide_q8_decode().unwrap();
+        gpu_paged.configure_gemm(2, true).unwrap();
+        gpu_paged.reserve_model_state_ex(context, &[3], prefill_cap, false, true).unwrap();
+        gpu_paged.register_resident_moe("blk.3.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+        gpu_paged.experts_finalize().unwrap();
+        gpu_paged.create_paged_kv(context, &[3], 28, 4).unwrap();
+        gpu_paged.register_decoder_layer(3, &layer3_ops, context).unwrap();
+        gpu_paged.configure_paged_vram_slots(4).unwrap();
+
+        // Verify fail-closed rejection of sd_kv_grow when Paged KV is active.
+        assert!(gpu_paged.grow_kv(context + 256, 0).is_err(), "sd_kv_grow must fail closed when Paged KV is active");
+
+        // Map slot 0 with deliberately scrambled non-contiguous physical pages [0..12).
+        let slot0_pages: [i32; 12] = [19, 3, 25, 8, 14, 1, 22, 6, 17, 11, 27, 4];
+        gpu_paged.paged_kv_set_table(0, 0, &slot0_pages).unwrap();
+
+        // Deterministic input rows for 2,310 positions (crosses 255->256, 511->512, ..., AND > 2048 sparse threshold!).
+        let make_rows = |start: usize, count: usize, salt: usize| -> Vec<f32> {
+            (0..count * s)
+                .map(|i| {
+                    let pos = start + i / s;
+                    let col = i % s;
+                    let v = ((pos.wrapping_mul(131) ^ col.wrapping_mul(17) ^ salt) % 37) as f32 - 18.0;
+                    v * 0.04
+                })
+                .collect()
+        };
+
+        // 1. Prefill 2,300 tokens in chunks crossing 255->256 and 63->64 boundaries and >2048 sparse selection.
+        let mut pos = 0usize;
+        for chunk in [250usize, 30, 256, 256, 256, 256, 256, 256, 256, 228] {
+            let inp = make_rows(pos, chunk, 0);
+            let out_ref = gpu_ref.prefill_layers(3, 4, Some(&inp), pos as u64, chunk as u64, 4).unwrap();
+            let out_pg = gpu_paged.prefill_layers(3, 4, Some(&inp), pos as u64, chunk as u64, 4).unwrap();
+            assert_eq!(
+                out_pg.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                out_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "prefill chunk pos={pos} len={chunk} must match continuous KV bit-for-bit"
+            );
+            pos += chunk;
+        }
+        assert_eq!(pos, 2300);
+
+        // Compare state_digest(2300) bit-for-bit (SHA-256 across all KV runs, indexer blocks, and rolling history).
+        let digest_ref_2300 = gpu_ref.state_digest(2300).unwrap();
+        let digest_pg_2300 = gpu_paged.state_digest(2300).unwrap();
+        assert_eq!(digest_pg_2300, digest_ref_2300, "Paged KV state_digest(2300) must match continuous SHA-256");
+
+        // 2. Decode (V=1) + Verify (V=4) past >2048 tokens AND crossing 2303->2304 (page boundary 9*256 = 2304!).
+        let dec_in = make_rows(2300, 1, 0);
+        let dec_ref = gpu_ref.decode_span(3, 4, &dec_in, 2300).unwrap();
+        let dec_pg = gpu_paged.decode_span(3, 4, &dec_in, 2300).unwrap();
+        assert_eq!(
+            dec_pg.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            dec_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "decode_span at pos=2300 (>2048 sparse) must match continuous bit-for-bit"
+        );
+
+        let ver_in = make_rows(2301, 4, 0); // covers 2301, 2302, 2303 (page 8), 2304 (page 9)!
+        let ver_ref = gpu_ref.verify_span(3, 4, &ver_in, 2301).unwrap();
+        let ver_pg = gpu_paged.verify_span(3, 4, &ver_in, 2301).unwrap();
+        assert_eq!(
+            ver_pg.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ver_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "verify_span crossing 2303->2304 page boundary must match continuous bit-for-bit"
+        );
+        let digest_ref_2305 = gpu_ref.state_digest(2305).unwrap();
+        let digest_pg_2305 = gpu_paged.state_digest(2305).unwrap();
+        assert_eq!(digest_pg_2305, digest_ref_2305, "state_digest(2305) after boundary verify must match continuous");
+
+        // 3. Copy-on-Write on shared tail page: slot 1 shares logical page 0 (phys=19) and CoW-copies
+        //    logical page 1 prefix [0..20) (tokens 256..276, 5 indexer blocks) from phys=3 to phys=26.
+        gpu_paged.paged_kv_cow_copy(slot0_pages[1] as u32, 26, 20).unwrap();
+        gpu_paged.paged_kv_set_table(1, 0, &[slot0_pages[0], 26]).unwrap();
+        gpu_paged.select_vram_slot(1).unwrap();
+        let fork_in = make_rows(276, 4, 999);
+        let fork_out = gpu_paged.verify_span(3, 4, &fork_in, 276).unwrap();
+        assert!(fork_out.iter().all(|v| v.is_finite()), "CoW forked slot 1 verify must be finite");
+
+        // Verify slot 0 was NOT corrupted by slot 1's CoW writes!
+        gpu_paged.select_vram_slot(0).unwrap();
+        let digest_pg_2305_after = gpu_paged.state_digest(2305).unwrap();
+        assert_eq!(digest_pg_2305_after, digest_ref_2305, "CoW write on slot 1 must not corrupt slot 0");
+
+        // 4. save_positions / restore_positions round-trip onto fresh physical pages on slot 2.
+        let mut saved = gpu_paged.save_positions(0, 300, true).unwrap();
+        let slot0_digest_300 = gpu_paged.state_digest(300).unwrap();
+        gpu_paged.paged_kv_set_table(2, 0, &[20, 21]).unwrap();
+        gpu_paged.select_vram_slot(2).unwrap();
+        gpu_paged.restore_positions(&mut saved).unwrap();
+        let slot2_digest_300 = gpu_paged.state_digest(300).unwrap();
+        assert_eq!(slot2_digest_300, slot0_digest_300, "save_positions/restore_positions round-trip must be bit-exact");
+
+        // 5. Latched OOB sentinel flag must remain 0 throughout all tests.
+        assert_eq!(gpu_paged.paged_kv_oob_check().unwrap(), 0, "Paged KV OOB sentinel must remain 0");
     }
 }

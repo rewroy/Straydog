@@ -150,7 +150,7 @@ __device__ unsigned qsa_iv_kth(const unsigned* a, unsigned n, unsigned k, unsign
 // kappa = |h(k)| and rho = |r(k)| (norms rounded up; both the largest F32 where an element is beyond FP16 or not a number) and the
 // largest of each of the 64 blocks one workgroup takes. Thread 0 of the first workgroup clears the flag of rows left to the exact kernels.
 __global__ void __launch_bounds__(256) qsa_iv_keys(const float* blocks, size_t pool, unsigned complete, unsigned from, float* copy, float2* stats,
-                                                   float2* partial, unsigned* flags) {
+                                                   float2* partial, unsigned* flags, PagedKvDesc paged = {}) { SD_KERNEL_ACQUIRE;
     __shared__ float tile[64][129];
     __shared__ float sk[4][64], sr[4][64];
     __shared__ unsigned sb[4][64];
@@ -161,9 +161,11 @@ __global__ void __launch_bounds__(256) qsa_iv_keys(const float* blocks, size_t p
     if (blockIdx.x == 0 && t == 0) flags[256] = 0;
     float kk = 0, rr = 0;
     unsigned bad = 0;
+    size_t col_stride = pool;
+    const float* blk_base = block < complete ? paged_idx_col0_const(blocks, pool, block, paged, col_stride) : nullptr;
     float loaded[32];
     #pragma unroll
-    for (unsigned j = 0; j < 32; ++j) loaded[j] = block < complete ? blocks[size_t(quarter * 32 + j) * pool + block] : 0.0f;
+    for (unsigned j = 0; j < 32; ++j) loaded[j] = blk_base ? blk_base[size_t(quarter * 32 + j) * col_stride] : 0.0f;
     #pragma unroll
     for (unsigned j = 0; j < 32; ++j) {
         const unsigned column = quarter * 32 + j;
@@ -599,7 +601,7 @@ __global__ void __launch_bounds__(256) qsa_iv_select(const float* queries, const
 // call leaves `valid` at its own complete blocks.
 template <class H>
 void qsa_iv_chunk(Device& d, const float* queries, const float* blocks, size_t pool, size_t base, size_t steps, size_t selected,
-                  float* scores, float* packed, size_t& valid) {
+                  float* scores, float* packed, size_t& valid, PagedKvDesc paged = {}) {
     float* scratch = d.attention_scores;
     const unsigned complete = unsigned((base + steps) / 4), first = unsigned((base + 1) / 4);
     float* copy = scratch + qsa_iv_copy_at(pool);
@@ -614,7 +616,7 @@ void qsa_iv_chunk(Device& d, const float* queries, const float* blocks, size_t p
     const unsigned tiles = (complete + qsa_iv_unit - 1) / qsa_iv_unit;
     const unsigned groups = unsigned((steps + qsa_iv_rows - 1) / qsa_iv_rows);
     const unsigned from = std::min(unsigned(valid) & ~63u, (parts - 1) * 64);
-    qsa_iv_keys<<<parts - from / 64, 256, 0, d.stream>>>(blocks, pool, complete, from, copy, stats, partial, flags);
+    qsa_iv_keys<<<parts - from / 64, 256, 0, d.stream>>>(blocks, pool, complete, from, copy, stats, partial, flags, paged);
     valid = complete;
     qsa_iv_scan<16, true><<<dim3((sample_tiles + 3) / 4, groups), 32 * qsa_iv_waves, 0, d.stream>>>(
         queries, copy, pool, base, steps, info, scores, masks, words, sample, complete, sample_tiles, 4);

@@ -1388,10 +1388,18 @@ static int kv_grow_layer(void* handle, uint64_t layer, uint64_t capacity, uint64
 }
 
 int sd_kv_grow(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, void** state, void** index_state) {
+    try {
+        if (device(handle).paged_kv.active)
+            throw std::runtime_error("sd_kv_grow is disabled in SharedPaged KV mode");
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
     return kv_grow_layer(handle, layer, capacity, valid, false, state, index_state);
 }
 
 int sd_kv_grow_to_host(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, void** state, void** index_state) {
+    try {
+        if (device(handle).paged_kv.active)
+            throw std::runtime_error("sd_kv_grow_to_host is disabled in SharedPaged KV mode");
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
     return kv_grow_layer(handle, layer, capacity, valid, true, state, index_state);
 }
 

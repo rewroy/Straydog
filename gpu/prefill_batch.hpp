@@ -334,7 +334,7 @@ __half* qsa_input_halves(float* scratch, size_t steps) {
 template<class H>
 void qsa_prefill(Device& d, void* const* pointers, const int* kinds, void* kv_state, void* index_state, void* scores,
                  size_t context, size_t base, size_t steps, const float* mixed, float* branch, float* scratch, int part = -1,
-                 bool halves_ready = false) {
+                 bool halves_ready = false, PagedKvDesc paged = {}, float* history_override = nullptr) {
     constexpr size_t Q = H::query * 256, K = H::kv * 256, W = H::hidden;   // a row's attended values (and query rows), its keys, its inputs
     const size_t rows[6] = {2 * Q, K, K, 512, 128, W}, cols[6] = {W, W, W, W, W, Q};
     Matrix matrices[6];
@@ -354,7 +354,7 @@ void qsa_prefill(Device& d, void* const* pointers, const int* kinds, void* kv_st
     phase(d, "qsa_proj_in");
     const size_t pool = context / 4 + 1;
     float* blocks = static_cast<float*>(index_state);
-    float* history = blocks + pool * 128;
+    float* history = history_override ? history_override : blocks + pool * 128;
     // In FP16 mode RDNA4 attends each span of up to 2048 rows at once (qsa_flash_wmma), with the
     // span's queries in FP16 where the projections' FP16 inputs were and the block marks and
     // unions in the decode attention scratch.
@@ -380,6 +380,8 @@ void qsa_prefill(Device& d, void* const* pointers, const int* kinds, void* kv_st
         // (the union of a gathered batch: its blocks' places and the blocks in place order, after the marks. The host waits for the
         // union's size, which a part must not: its exchanges wait for the other part's layer, queued after this one returns.)
         const bool gathered = H::parts == 1 && kv_gathers(d, kv, kv_state, span_rows);
+        if (paged.page_table && (gathered || kv.staged || kv.mirror))
+            throw std::runtime_error("Paged KV cannot be combined with host KV staging or mirrors");
         // (past qsa_prompt_from each token attends its own selection (qsa_prompt_attention): no marks, no unions)
         const bool per_token = batched && !gathered && (kv.staged || !d.host_states.count(kv_state)) && base + span >= qsa_prompt_from;
         uint32_t* places = batched ? union_counts + groups : marks;
@@ -414,22 +416,22 @@ void qsa_prefill(Device& d, void* const* pointers, const int* kinds, void* kv_st
             const size_t completed = (position + count) / 4 - position / 4;
             if (completed && axes)
                 qsa_pool_axes<<<unsigned(completed), 128, 0, d.stream>>>(chunk_ik, history, static_cast<const float*>(pointers[9]), pool, position,
-                    d.rope_rows, d.rope_first, blocks);
+                    d.rope_rows, d.rope_first, blocks, paged);
             else if (completed)
-                qsa_pool<<<unsigned(completed), 128, 0, d.stream>>>(chunk_ik, history, static_cast<const float*>(pointers[9]), pool, position, blocks);
+                qsa_pool<<<unsigned(completed), 128, 0, d.stream>>>(chunk_ik, history, static_cast<const float*>(pointers[9]), pool, position, blocks, paged);
             qsa_save_history<<<unsigned((std::min(count, size_t(4)) * 128 + 255) / 256), 256, 0, d.stream>>>(chunk_ik, position, count, history);
             phase(d, "qsa_prep");
-            if (own) qsa_index_chunk<H>(d, chunk_iq, blocks, pool, position, count, selected, static_cast<float*>(scores), d.input, per_token, &iv_valid);
+            if (own) qsa_index_chunk<H>(d, chunk_iq, blocks, pool, position, count, selected, static_cast<float*>(scores), d.input, per_token, &iv_valid, paged);
             phase(d, "qsa_index");
             write_attention_kv<H><<<unsigned((count * K + 255) / 256), 256, 0, d.stream>>>(d.kv_row, kv.kv, kv.capacity, position, count, d.input,
-                nullptr, nullptr, kv.mirror, kv.mirror_rows);
+                nullptr, nullptr, kv.mirror, kv.mirror_rows, paged);
             phase(d, "qsa_kv");
             if (per_token) {
                 if (own) {
                     if (shared)
                         qsa_send_blocks<H><<<unsigned(count), 128, 0, d.stream>>>(d.input, count, selected, first - span,
                             reinterpret_cast<uint16_t*>(d.sums.peer_inbox), d.sums.state, d.sums.capacity * 2);
-                    qsa_prompt_chunk<H>(d, kv.kv, kv.capacity, position, count, selected, d.input, attended + first * Q);
+                    qsa_prompt_chunk<H>(d, kv.kv, kv.capacity, position, count, selected, d.input, attended + first * Q, paged);
                 }
             } else if (batched) {
                 cast_half<<<unsigned((count * Q + 255) / 256), 256, 0, d.stream>>>(d.input, half + first * Q, count * Q);
@@ -440,7 +442,7 @@ void qsa_prefill(Device& d, void* const* pointers, const int* kinds, void* kv_st
                         reinterpret_cast<uint16_t*>(d.sums.peer_inbox), d.sums.state, d.sums.capacity * 2);
             } else if (gathered) qsa_attention_gathered<H>(d, kv_state, context, position, count, selected, attended + first * Q, places, placed);
             else qsa_attention<H>(d, kv.kv, kv.capacity, position, count, selected, d.input, attended + first * Q, nullptr, kv.mirror,
-                                  kv.mirror_rows);
+                                  kv.mirror_rows, paged);
             phase(d, "qsa_attn");
         }
         if (shared) {
@@ -449,7 +451,7 @@ void qsa_prefill(Device& d, void* const* pointers, const int* kinds, void* kv_st
             const size_t theirs = size_t(1 - part), turns = chunks > theirs ? (chunks - theirs + 1) / 2 : 0;
             if (per_token)
                 qsa_prompt_received<H>(d, kv.kv, kv.capacity, base + span, span_rows, theirs, turns, attended + span * Q,
-                    reinterpret_cast<const uint16_t*>(d.sums.inbox), d.sums.state, d.sums.capacity * 2);
+                    reinterpret_cast<const uint16_t*>(d.sums.inbox), d.sums.state, d.sums.capacity * 2, paged);
             else
                 qsa_mark_received<<<dim3(256, unsigned(turns)), 128, 0, d.stream>>>(base + span, theirs, span_rows, stride, marks,
                     reinterpret_cast<const uint16_t*>(d.sums.inbox), d.sums.state, d.sums.capacity * 2);
@@ -484,7 +486,7 @@ void qsa_prefill(Device& d, void* const* pointers, const int* kinds, void* kv_st
                 }
             } else
                 qsa_flash_wmma<H><<<dim3(unsigned(groups), unsigned(H::kv)), qsa_flash_threads, 0, d.stream>>>(d.kv_row, kv.kv, kv.capacity,
-                    base + span, span_rows, half + span * Q, union_blocks, union_masks, union_counts, attended + span * Q);
+                    base + span, span_rows, half + span * Q, union_blocks, union_masks, union_counts, attended + span * Q, nullptr, 0, paged);
         }
 #endif
         kv_after_prefill(d, kv, kv_state, context, base + span, span_rows);

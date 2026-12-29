@@ -1413,6 +1413,24 @@ impl Model {
             meta.status = SlotStatus::Active;
             meta.last_used = Instant::now();
         }
+        if let Some(alloc) = self.paged_kv.as_mut() {
+            let max_drafts = self.drafts.max(self.copy_drafts);
+            if !alloc.is_slot_active(slot) {
+                let reused = if alloc.is_slot_kept(slot) && !self.history.is_empty() {
+                    alloc.allocated_phys_pages(slot, self.history.len())
+                } else {
+                    Vec::new()
+                };
+                match alloc.try_admit(slot, tokens.len(), max_new, max_drafts, &reused)? {
+                    crate::paged_kv::AdmitOutcome::Admitted { .. } => {}
+                    crate::paged_kv::AdmitOutcome::Deferred { reason } => {
+                        return Err(format!("Straydog SharedPaged KV admission deferred: {reason}"));
+                    }
+                }
+            } else {
+                let _ = alloc.update_slot_reservation(slot, tokens.len(), max_new, max_drafts);
+            }
+        }
         let started = Instant::now();
         self.group.ensure_slots()?;
         let parking = Instant::now();
@@ -2414,7 +2432,36 @@ impl Model {
             // Any surviving Plain task keeps `pending_emitted = true` so E1 runs forward without re-emitting.
             return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
         }
-        let selected = select_e2_participants(&surviving_indices, rr_cursor);
+        // Convergent per-slot Paged KV pre-check: dropping a slot can increase surviving slots'
+        // `slot_cap` on re-selection, so loop until every selected participant's CoW & page
+        // allocation succeeds (never failing the whole E2 batch for one pressured slot).
+        let selected = loop {
+            let candidate = select_e2_participants(&surviving_indices, rr_cursor);
+            if candidate.len() < 2 {
+                return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
+            }
+            if self.paged_kv.is_none() {
+                break candidate;
+            }
+            let mut failed_idx = None;
+            for &(idx, slot_cap) in &candidate {
+                let slot = entries[idx].task.slot;
+                let held_len = self.held_slot(slot).len();
+                let needed_end = held_len.saturating_add(slot_cap).min(self.context);
+                if self.ensure_paged_slot_writable(slot, held_len, needed_end).is_err() {
+                    failed_idx = Some(idx);
+                    break;
+                }
+            }
+            if let Some(drop_idx) = failed_idx {
+                surviving_indices.retain(|&i| i != drop_idx);
+                if surviving_indices.len() < 2 {
+                    return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
+                }
+                continue;
+            }
+            break candidate;
+        };
 
         // Start timing BEFORE per-slot drafting so `decode_seconds` matches E1 apples-to-apples.
         let batch_started = Instant::now();

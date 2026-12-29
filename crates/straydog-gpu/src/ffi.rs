@@ -5433,3 +5433,63 @@ unsafe extern "C" {
         clamp: f32,
     ) -> ::std::os::raw::c_int;
 }
+unsafe extern "C" {
+    pub fn sd_paged_kv_create(
+        handle: *mut ::std::os::raw::c_void,
+        qsa_layers: u32,
+        total_pages: u32,
+        max_slots: u32,
+        max_pages_per_slot: u32,
+        kv_planes: u32,
+        kv_pool_out: *mut *mut ::std::os::raw::c_void,
+        index_pool_out: *mut *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_paged_kv_destroy(
+        handle: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_paged_kv_set_table(
+        handle: *mut ::std::os::raw::c_void,
+        slot: u64,
+        first_page: u64,
+        count: u64,
+        phys_pages: *const i32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_paged_kv_cow_copy(
+        handle: *mut ::std::os::raw::c_void,
+        src_phys: u32,
+        dst_phys: u32,
+        prefix_tokens: u32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_paged_kv_copy_pages(
+        handle: *mut ::std::os::raw::c_void,
+        qsa_layer_idx: u32,
+        phys_pages: *const i32,
+        page_count: u64,
+        host_kv: *mut ::std::os::raw::c_void,
+        host_idx: *mut f32,
+        to_device: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_paged_kv_copy_history(
+        handle: *mut ::std::os::raw::c_void,
+        slot: u64,
+        qsa_layer_idx: u32,
+        host_hist: *mut f32,
+        to_device: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_paged_kv_oob_check(
+        handle: *mut ::std::os::raw::c_void,
+        out_flag: *mut u32,
+    ) -> ::std::os::raw::c_int;
+}

@@ -644,7 +644,10 @@ void verify_layer_part(Device& d, DecoderLayer& plan, size_t steps, const Verify
         for (size_t i = 0; i < 5; ++i) { m[i].output_offset = offset; offset += m[i].rows; }
         gemv(d, m, 5, v.mixed, v.qsa, steps, W + 4, verify_qsa<M>);
         qsa_decode_attend_rows<H>(d, pointers + 4, plan.states[0], plan.states[1], plan.states[2], plan.context, v.positions,
-                                  v.positions + verify_ropes, v.qsa, verify_qsa<M>, v.attended, steps);
+                                  v.positions + verify_ropes, v.qsa, verify_qsa<M>, v.attended, steps,
+                                  paged_kv_desc_for(d, plan.paged_qsa_layer, plan.active_paged_slot),
+                                  paged_kv_history_for(d, plan.paged_qsa_layer, plan.active_paged_slot,
+                                                       static_cast<float*>(plan.states[1]), plan.context / 4 + 1));
         gemv(d, &m[5], 1, v.attended, v.branch, steps, H::query * 256, W);
     }
     hc_operands<M>(pointers + 4 + attention, kinds + 4 + attention, hc);
@@ -705,7 +708,10 @@ void verify_layer_part_batch(Device& d, DecoderLayer& plan, const sd_batch_slot*
             qsa_decode_attend_rows<H>(d, pointers + 4, st.states[0], st.states[1], st.states[2], plan.context,
                                       v.positions + off, v.positions + verify_ropes + off,
                                       v.qsa + off * verify_qsa<M>, verify_qsa<M>,
-                                      v.attended + off * H::query * 256, n_i);
+                                      v.attended + off * H::query * 256, n_i,
+                                      paged_kv_desc_for(d, plan.paged_qsa_layer, st.paged_slot),
+                                      paged_kv_history_for(d, plan.paged_qsa_layer, st.paged_slot,
+                                                           static_cast<float*>(st.states[1]), plan.context / 4 + 1));
         }
         gemv(d, &m[5], 1, v.attended, v.branch, total_steps, H::query * 256, W);
     }
@@ -777,7 +783,10 @@ void prefill_layer_part(Device& d, size_t layer, size_t position, size_t steps, 
                        project_first ? &split : nullptr, halves != nullptr);
     } else {
         qsa_prefill<H>(d, pointers + 4, kinds + 4, plan.states[0], plan.states[1], plan.states[2], plan.context, position, steps, mixed,
-                       branch, scratch, int(plan.part), halves != nullptr);
+                       branch, scratch, int(plan.part), halves != nullptr,
+                       paged_kv_desc_for(d, plan.paged_qsa_layer, plan.active_paged_slot),
+                       paged_kv_history_for(d, plan.paged_qsa_layer, plan.active_paged_slot,
+                                            static_cast<float*>(plan.states[1]), plan.context / 4 + 1));
         if (steps > 1) kv_prefetch_from(d, layer + 1, position);
     }
     void* const* second = pointers + 4 + (linear ? 9 : 10);
