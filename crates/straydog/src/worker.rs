@@ -4218,7 +4218,8 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                                     )
                                 };
                                 match outcome {
-                                    Ok(true) => {
+                                    Ok(true) => {}
+                                    Ok(false) => {
                                         let finished = active_tasks.remove(flush_idx);
                                         let keep = !finished.cancel.load(Ordering::SeqCst);
                                         let slot = finished.slot;
@@ -4250,7 +4251,6 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                                         }
                                         continue;
                                     }
-                                    Ok(false) => {}
                                     Err(failure) => {
                                         let fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
                                         let failed = active_tasks.remove(flush_idx);
