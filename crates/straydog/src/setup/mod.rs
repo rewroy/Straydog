@@ -152,9 +152,20 @@ impl Provision for Pinned {
         }
         // Reuse an already authenticated projector inside `place.bundle` (e.g. placed by `straydog fetch`)
         // instead of downloading a duplicate into `beside` (matches `present_bytes` accounting).
-        if let Some(path) = straydog_provision::existing_qwen_vision(&place.bundle, entry.id.model, progress)? {
-            println!("verified {}", path.display());
-            return Ok(());
+        // If a corrupt/mismatched file sits inside `place.bundle`, repair it in `place.bundle` because
+        // server auto-discovery (`qwen_vision_in`) checks `place.bundle` before `beside`.
+        match straydog_provision::existing_qwen_vision(&place.bundle, entry.id.model, progress)? {
+            straydog_provision::QwenVisionState::Valid(path) => {
+                println!("verified {}", path.display());
+                return Ok(());
+            }
+            straydog_provision::QwenVisionState::Invalid(_) => {
+                if let Some(path) = straydog_provision::fetch_qwen_vision(&place.bundle, entry.id.model, offline, progress)? {
+                    println!("verified {}", path.display());
+                }
+                return Ok(());
+            }
+            straydog_provision::QwenVisionState::Missing => {}
         }
         // (one file for every quantization, beside their directories: a server finds it there)
         let beside = place.bundle.parent().unwrap_or(&place.bundle);

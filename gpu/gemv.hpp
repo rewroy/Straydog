@@ -466,7 +466,13 @@ bool gemv_q8_wide_try(Device& d, const Matrix* matrices, size_t count, const flo
         if (lanes == 2 && min_lanes > 2 && matrices[i].cols / gemv_unit(matrices[i].kind, alignment) >= 32)
             lanes = std::min(32u, min_lanes);
         lanes = gemv_q8_lanes(d, matrices[i], lanes);
-        if (!lanes) return false;
+        if (!lanes) {
+#if defined(__HIPCC__)
+            if (!d.q8_soa.empty() && q8_ptr_in_soa(d, matrices[i].data))
+                throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major wide GEMV");
+#endif
+            return false;
+        }
         list.items[i] = {matrices[i], uint32_t(waves), lanes};
         waves += gemv_waves(matrices[i], lanes);
     }
@@ -474,9 +480,21 @@ bool gemv_q8_wide_try(Device& d, const Matrix* matrices, size_t count, const flo
     list.input_stride = uint32_t(input_stride);
     list.output_stride = uint32_t(output_stride);
 #if defined(__HIPCC__)
+    bool any_q8_soa = false;
+    if (!d.q8_soa.empty()) {
+        for (size_t i = 0; i < count; ++i) {
+            if (q8_ptr_in_soa(d, list.items[i].matrix.data)) {
+                any_q8_soa = true;
+                break;
+            }
+        }
+    }
     if (d.rdna4 && (d.q8_decode || d.q8_wide) && list.items[0].matrix.kind == 8 &&
         !d.q8_soa.empty() && q8_gemv_soa_try(d, list, input, vectors, output, tail)) {
         return true;
+    }
+    if (any_q8_soa) {
+        throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major wide GEMV");
     }
 #endif
     if (gemv_q8_wmma_try(d, list, input, vectors, output, tail)) return true;
@@ -556,7 +574,7 @@ void gemv(Device& d, const Matrix* matrices, size_t count, const float* input, f
         for (size_t i = 0; i < count; ++i) {
             const Matrix& m = list.items[i].matrix;
             if (q8_ptr_in_soa(d, m.data)) {
-                if (!d.rdna4 || (!d.q8_decode && !d.q8_wide) || m.kind != 8 || !q8_is_soa_range(d, m.data, m.rows, m.cols)) {
+                if (!d.rdna4 || (!d.q8_decode && !d.q8_wide) || m.kind != 8 || list.items[i].lanes == 0 || !q8_is_soa_range(d, m.data, m.rows, m.cols)) {
                     throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major GEMV");
                 }
                 any_q8_soa = true;

@@ -2228,9 +2228,72 @@ impl Model {
         entries: &mut [QwenBatchEntry<'_>],
         rr_cursor: usize,
     ) -> Result<QwenBatchResult> {
+        let batch_started = Instant::now();
+        let ple_before = self.weights.row_counts(PLE_TABLE).unwrap_or_default();
+        let gen_before: Vec<u64> = entries
+            .iter()
+            .map(|e| e.task.metrics.get("generated_tokens").and_then(|v| v.as_u64()).unwrap_or(0))
+            .collect();
+        let saved_profile = self.profile.take();
+        self.profile = saved_profile.as_ref().map(|p| Profile::new(p.every));
+        let saved_ple_wait = std::mem::replace(&mut self.ple_wait, 0.0);
+
         let res = self.step_batch_tasks_inner(entries, rr_cursor);
+
+        let batch_profile = std::mem::replace(&mut self.profile, saved_profile);
+        let batch_ple_wait = std::mem::replace(&mut self.ple_wait, saved_ple_wait);
+        let batch_elapsed = batch_started.elapsed().as_secs_f64();
+        let ple_after = self.weights.row_counts(PLE_TABLE).unwrap_or_default();
+        let ple_delta = (
+            ple_after.0.saturating_sub(ple_before.0),
+            ple_after.1.saturating_sub(ple_before.1),
+            ple_after.2.saturating_sub(ple_before.2),
+        );
+
         match &res {
             Ok(batch) => {
+                if batch.ran_batch {
+                    let participants: Vec<(usize, u64)> = entries
+                        .iter()
+                        .zip(&batch.outcomes)
+                        .enumerate()
+                        .filter_map(|(i, (entry, outcome))| {
+                            if matches!(outcome, QwenBatchTaskOutcome::Skipped) {
+                                return None;
+                            }
+                            let gen_now = entry.task.metrics.get("generated_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let delta = gen_now.saturating_sub(gen_before[i]).max(1);
+                            Some((i, delta))
+                        })
+                        .collect();
+                    let total_weight: u64 = participants.iter().map(|&(_, w)| w).sum();
+                    if total_weight > 0 {
+                        let (mut rem0, mut rem1, mut rem2) = ple_delta;
+                        let last_pos = participants.len() - 1;
+                        for (pos, &(idx, weight)) in participants.iter().enumerate() {
+                            let share = weight as f64 / total_weight as f64;
+                            let state = &mut entries[idx].task.profile_state;
+                            let (p0, p1, p2) = if pos == last_pos {
+                                (rem0, rem1, rem2)
+                            } else {
+                                let d0 = (((ple_delta.0 as f64) * share).round() as u64).min(rem0);
+                                let d1 = (((ple_delta.1 as f64) * share).round() as u64).min(rem1);
+                                let d2 = (((ple_delta.2 as f64) * share).round() as u64).min(rem2);
+                                rem0 -= d0;
+                                rem1 -= d1;
+                                rem2 -= d2;
+                                (d0, d1, d2)
+                            };
+                            state.ple_acc.0 = state.ple_acc.0.saturating_add(p0);
+                            state.ple_acc.1 = state.ple_acc.1.saturating_add(p1);
+                            state.ple_acc.2 = state.ple_acc.2.saturating_add(p2);
+                            state.ple_wait += batch_ple_wait * share;
+                            if let (Some(dst), Some(src)) = (state.profile.as_mut(), batch_profile.as_ref()) {
+                                dst.merge_scaled(src, weight as usize, batch_elapsed, share);
+                            }
+                        }
+                    }
+                }
                 for (entry, outcome) in entries.iter_mut().zip(&batch.outcomes) {
                     match outcome {
                         QwenBatchTaskOutcome::Done => entry.task.finalize_profile(self, true),
@@ -3156,6 +3219,19 @@ mod e2_unit_tests {
         a.accumulate_info(&t2, &t3);
         assert_eq!((a.wait_ns, a.cpu_ns, a.layer_ns, a.gpu_experts_ns), (60, 90, 110, 150));
         assert_eq!((a.gpu_experts, a.cpu_experts, a.assisted_experts, a.swapped_experts), (12, 4, 2, 2));
+
+        // Verify E2 batch profile scaling splits phases and pass duration cleanly across participants.
+        let mut batch = Profile::new(true);
+        batch.add("verify: head", 0.010);
+        batch.add("draft: dflash2", 0.002);
+        let mut t_a = Profile::new(true);
+        let mut t_b = Profile::new(true);
+        t_a.merge_scaled(&batch, 3, 0.020, 0.75);
+        t_b.merge_scaled(&batch, 1, 0.020, 0.25);
+        assert!((t_a.phases["verify: head"] - 0.0075).abs() < 1e-9);
+        assert!((t_b.phases["verify: head"] - 0.0025).abs() < 1e-9);
+        assert_eq!((t_a.rows[3].0, t_b.rows[1].0), (1, 1));
+        assert!((t_a.rows[3].1 + t_b.rows[1].1 - 0.020).abs() < 1e-9);
         assert_eq!(a.graph_replays, 7);
         assert_eq!((b.wait_ns, b.cpu_ns, b.layer_ns, b.gpu_experts_ns), (100, 200, 100, 200));
         assert_eq!((b.streamed_experts, b.prompt_cpu_routes, b.graph_replays), (3, 3, 10));

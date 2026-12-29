@@ -3257,6 +3257,7 @@ fn handle_qwen_loop_restart(
     period: usize,
 ) -> Result<bool, Failure> {
     if active.first_metrics.is_none() {
+        active.task.finalize_profile(&mut engine.model, true);
         active.first_metrics = Some(active.task.take_metrics());
     }
     let cut = keep.max(active.sent);

@@ -388,19 +388,30 @@ pub fn fetch_qwen_vision(root: &Path, model: &str, offline: bool, progress: Prog
     Ok(Some(target))
 }
 
+/// Outcome of checking a directory for a pinned Qwen vision projector file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QwenVisionState {
+    /// File exists and matches the pinned size and SHA-256.
+    Valid(PathBuf),
+    /// File exists at the expected path, but does not match the pinned size or SHA-256.
+    Invalid(PathBuf),
+    /// File is not present in the directory.
+    Missing,
+}
+
 /// Check whether `directory` already holds an authenticated copy of `model`'s pinned Qwen vision projector
-/// (non-destructive: returns `Ok(None)` when missing or mismatched, `Ok(Some(path))` when size and SHA-256 match).
-pub fn existing_qwen_vision(directory: &Path, model: &str, progress: Progress) -> Result<Option<PathBuf>, String> {
+/// (non-destructive: distinguishes missing vs present-but-mismatched so callers can repair a corrupt file in `root`).
+pub fn existing_qwen_vision(directory: &Path, model: &str, progress: Progress) -> Result<QwenVisionState, String> {
     let source = bundle::qwen_vision_source(model)?;
     let path = directory.join(&source.asset.name);
     if !path.is_file() {
-        return Ok(None);
+        return Ok(QwenVisionState::Missing);
     }
     let label = format!("authenticating {}", source.asset.name);
     if assets::verify_file(&path, &source.asset, &label, progress).is_ok() {
-        Ok(Some(path))
+        Ok(QwenVisionState::Valid(path))
     } else {
-        Ok(None)
+        Ok(QwenVisionState::Invalid(path))
     }
 }
 
@@ -455,7 +466,7 @@ where
             }
             if offline {
                 eprintln!(
-                    "Straydog warning: {} does not match the pinned vision encoder and was ignored while offline",
+                    "Straydog warning: {} does not match the pinned vision encoder while offline (remove or replace it before starting the server, as auto-discovery checks that path)",
                     in_parent.display()
                 );
                 return Ok(None);
@@ -726,6 +737,14 @@ mod pins_tests {
         let resolved = resolve_dir(rel);
         assert!(resolved.is_absolute());
         assert!(resolved.parent().is_some_and(|p| !p.as_os_str().is_empty()));
+
+        // 7. existing_qwen_vision distinguishes Missing vs Invalid (corrupt file in root).
+        let probe_dir = s1.path().join("probe-existing");
+        fs::create_dir_all(&probe_dir).unwrap();
+        assert_eq!(existing_qwen_vision(&probe_dir, bundle::QWEN4, &nop).unwrap(), QwenVisionState::Missing);
+        let corrupt = probe_dir.join("mmproj-BF16.gguf");
+        fs::write(&corrupt, b"corrupt-mmproj").unwrap();
+        assert_eq!(existing_qwen_vision(&probe_dir, bundle::QWEN4, &nop).unwrap(), QwenVisionState::Invalid(corrupt));
     }
 }
 

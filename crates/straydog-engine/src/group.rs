@@ -1384,21 +1384,22 @@ impl Group {
         Ok(Some((split, self.backends[0].prepare(&lower)?.pointer)))
     }
 
-    /// In-place 16-row SoA repack of `Q8_0` vocabulary heads (`output.weight` on the last GPU and,
-    /// in two-GPU split mode, `output.weight:rows0` on GPU 0) on RDNA4 when Q8 decode is enabled.
-    pub fn repack_head_q8_soa(&mut self) -> Result<()> {
-        if !cfg!(feature = "hip") || !self.q8_enabled {
+    /// In-place 16-row SoA repack of `Q8_0` vocabulary heads (`head_key` on the last GPU and,
+    /// in two-GPU split mode, `{head_key}:rows0` on GPU 0) on RDNA4 when Q8 decode is enabled.
+    pub fn repack_head_q8_soa(&mut self, head_key: &str, head_kind: u32) -> Result<()> {
+        if !cfg!(feature = "hip") || !self.q8_enabled || head_kind != 8 {
             return Ok(());
         }
         let last = self.backends.len() - 1;
-        let repacked_main = self.backends[last].repack_q8_soa_key("output.weight")?;
-        if matches!(repacked_main, Some(false)) && self.backends[last].hybrid_supported().unwrap_or(false) {
-            eprintln!("Straydog warning: output.weight Q8_0 SoA repack was skipped on GPU {last}");
+        let repacked_main = self.backends[last].repack_q8_soa_key(head_key)?;
+        if !matches!(repacked_main, Some(true)) && self.backends[last].hybrid_supported().unwrap_or(false) {
+            eprintln!("Straydog warning: {head_key} Q8_0 SoA repack was not applied ({repacked_main:?}) on GPU {last}");
         }
-        if self.backends.len() >= 2 {
-            let repacked_low = self.backends[0].repack_q8_soa_key("output.weight:rows0")?;
-            if matches!(repacked_low, Some(false)) && self.backends[0].hybrid_supported().unwrap_or(false) {
-                eprintln!("Straydog warning: output.weight:rows0 Q8_0 SoA repack was skipped on GPU 0");
+        if self.backends.len() >= 2 && self.expert_parallel()? && self.linked {
+            let low_key = format!("{head_key}:rows0");
+            let repacked_low = self.backends[0].repack_q8_soa_key(&low_key)?;
+            if !matches!(repacked_low, Some(true)) && self.backends[0].hybrid_supported().unwrap_or(false) {
+                eprintln!("Straydog warning: {low_key} Q8_0 SoA repack was not applied ({repacked_low:?}) on GPU 0");
             }
         }
         Ok(())

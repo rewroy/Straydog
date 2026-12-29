@@ -971,6 +971,26 @@ impl Profile {
             *self.rows[rows].2.entry(name).or_default() += spent;
         }
     }
+
+    /// Merge a scaled share of another `Profile` (e.g. a shared E2 batch pass) into this task's profile.
+    fn merge_scaled(&mut self, other: &Profile, pass_rows: usize, pass_seconds: f64, scale: f64) {
+        if scale <= 0.0 {
+            return;
+        }
+        let r = pass_rows.clamp(1, VERIFY_ROWS);
+        self.rows[r].0 += 1;
+        self.rows[r].1 += pass_seconds * scale;
+        for (&name, &spent) in &other.phases {
+            let part = spent * scale;
+            *self.phases.entry(name).or_default() += part;
+            *self.rows[r].2.entry(name).or_default() += part;
+        }
+        for (&name, &spent) in &other.pass {
+            let part = spent * scale;
+            *self.phases.entry(name).or_default() += part;
+            *self.rows[r].2.entry(name).or_default() += part;
+        }
+    }
 }
 
 /// The assist levels of the next decode passes of one row, the last going on, and where each pass's routes went (see [`Model::assist_script`]).
@@ -2485,6 +2505,7 @@ impl Model {
         }
         // SAFETY of the borrow: the operand points into the weights, which outlive the group.
         let head: Operand<'static> = unsafe { std::mem::transmute(model.projection("output.weight")?) };
+        let (head_key, head_kind) = (head.key.clone(), head.kind);
         model.group.pin_head(&head)?;
         if model.group.parts() {
             // (the head's mixer on every GPU, each half of a verification's head mixing the rows its GPU holds: placed now, not by the
@@ -2509,7 +2530,7 @@ impl Model {
         crate::load::load(loading, &mut model.group, pending, &keep, progress)?;
         load_seconds.push(("read", lap(&mut clock)));
         model.group.experts_finalize()?;
-        model.group.repack_head_q8_soa()?;
+        model.group.repack_head_q8_soa(&head_key, head_kind)?;
         load_seconds.push(("expert layout", lap(&mut clock)));
         crate::host::commit_note("read");
         // Apply opt-in Qwen3.8 routed expert pruning (`--expert-keep` / `STRAYDOG_EXPERT_KEEP`).

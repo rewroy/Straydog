@@ -762,39 +762,60 @@ mod wave4_gpu_tests {
         gpu.wide_q8_decode().unwrap();
 
         let (rows, cols) = (2048usize, crate::shape::QWEN4.hidden);
+        let split = rows / 2;
+        assert_eq!(rows % 16, 0);
+        assert_eq!(split % 16, 0);
         let mut seed = 0x7a1c_9e37_79b9_7f4au64;
         let head_bytes = random_blocks(&mut seed, 8, rows * cols);
-        let head_op = Operand::bytes("track_c.head", &head_bytes, 8, rows as u64, cols as u64);
+        let lower_bytes = &head_bytes[..head_bytes.len() / 2];
+        // Use the exact key convention produced by Model::projection("output.weight") and Group::pin_head.
+        let head_op = Operand::bytes("output.weight:None", &head_bytes, 8, rows as u64, cols as u64);
+        let lower_op = Operand::bytes("output.weight:None:rows0", lower_bytes, 8, split as u64, cols as u64);
         let unmarked_op = Operand::bytes("track_c.unmarked", &head_bytes, 8, rows as u64, cols as u64);
 
-        // Deferred upload path (Model::open): allocate via pin(), fill via write(), then mark_uploaded() for head only.
+        // Deferred upload path (Model::open): allocate via pin(), fill via write(), then mark_uploaded() for head + split head only.
         gpu.defer_uploads();
-        gpu.pin(&[head_op.clone(), unmarked_op.clone()]).unwrap();
+        gpu.pin(&[head_op.clone(), lower_op.clone(), unmarked_op.clone()]).unwrap();
         let pending = gpu.take_pending();
-        assert_eq!(pending.len(), 2);
+        assert_eq!(pending.len(), 3);
         gpu.write(&pending[0], &head_bytes).unwrap();
-        gpu.write(&pending[1], &head_bytes).unwrap();
+        gpu.write(&pending[1], lower_bytes).unwrap();
+        gpu.write(&pending[2], &head_bytes).unwrap();
         gpu.mark_uploaded(pending[0].pointer).unwrap();
+        gpu.mark_uploaded(pending[1].pointer).unwrap();
 
-        // Unmarked allocation must fail closed (never repacked).
+        // Missing bare key must return None; unmarked allocation must fail closed (never repacked).
+        assert_eq!(gpu.repack_q8_soa_key("output.weight").unwrap(), None);
         assert_eq!(gpu.repack_q8_soa_key("track_c.unmarked").unwrap(), Some(false));
-        let repacked = gpu.repack_q8_soa_key("track_c.head").unwrap();
+        let repacked = gpu.repack_q8_soa_key("output.weight:None").unwrap();
+        let repacked_low = gpu.repack_q8_soa_key("output.weight:None:rows0").unwrap();
         #[cfg(feature = "cuda")]
-        assert_eq!(repacked, Some(false), "CUDA must treat repack_q8_soa as no-op");
+        {
+            assert_eq!(repacked, Some(false), "CUDA must treat repack_q8_soa as no-op");
+            assert_eq!(repacked_low, Some(false), "CUDA must treat repack_q8_soa as no-op");
+        }
         #[cfg(feature = "hip")]
         {
-            eprintln!("track_c repack_q8_soa_key={repacked:?}");
-            assert!(matches!(repacked, Some(true | false)), "HIP repack_q8_soa returned unexpected state");
+            eprintln!("track_c repack_q8_soa_key main={repacked:?} low={repacked_low:?}");
+            if gpu.hybrid_supported().unwrap_or(false) {
+                assert_eq!(repacked, Some(true), "RDNA4 HIP must repack output.weight:None into Q8_0 SoA");
+                assert_eq!(repacked_low, Some(true), "RDNA4 HIP must repack output.weight:None:rows0 into Q8_0 SoA");
+            }
         }
 
-        // Compare repacked head projection against unmarked native Q8_0 head (must match within F32/Q8 rounding).
+        // Compare repacked head & split-head projections against unmarked native Q8_0 head.
         let x: Vec<f32> = (0..cols).map(|c| (((c * 19 + 5) % 23) as f32 - 11.0) * 0.1).collect();
         let got_repacked = gpu.project_many(&[(head_op.clone(), &x[..])]).unwrap().remove(0);
+        let got_lower = gpu.project_many(&[(lower_op, &x[..])]).unwrap().remove(0);
         let got_native = gpu.project_many(&[(unmarked_op, &x[..])]).unwrap().remove(0);
         assert_eq!(got_repacked.len(), rows);
+        assert_eq!(got_lower.len(), split);
         for (r, (&a, &b)) in got_repacked.iter().zip(&got_native).enumerate() {
             assert!(a.is_finite() && b.is_finite(), "non-finite logit at row {r}");
             assert!((a - b).abs() <= 1e-4 * b.abs().max(1.0), "row {r} mismatch: repacked={a} vs native={b}");
+        }
+        for (r, (&a, &b)) in got_lower.iter().zip(&got_native[..split]).enumerate() {
+            assert!((a - b).abs() <= 1e-4 * b.abs().max(1.0), "split row {r} mismatch: repacked_low={a} vs native={b}");
         }
 
         // Exercise draft_vocabulary (draft_gather_rows_q8_soa when repacked on RDNA4) on head_op.
@@ -920,6 +941,25 @@ mod wave4_gpu_tests {
             }
             let rel_err = (diff_sq / ref_sq.max(1e-12)).sqrt();
             assert!(rel_err < 2e-2, "down_kind={down_kind}: prefill vs decode rel_err={rel_err:.4e} too large");
+
+            // Also compare SoA-finalized decode against native (non-finalized) decode on the identical weights.
+            let Ok(mut gpu_native) = Backend::new(0, 1024 << 20) else { return };
+            gpu_native.set_shape(shape).unwrap();
+            gpu_native.configure_gemm(2, true).unwrap();
+            gpu_native.prefill_capacity = 16;
+            gpu_native.state("@moe:workspace", 16 * super::MOE_ROW + 65536, 1, false).unwrap();
+            gpu_native.state("@delta:blk.0.", shape.delta_value_heads as u64 * 128, 128, false).unwrap();
+            gpu_native.state("@conv:blk.0.", 4, shape.delta_channels() as u64, false).unwrap();
+            gpu_native.register_resident_moe("blk.0.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+            gpu_native.register_decoder_layer(0, &layer_ops, 256).unwrap();
+            let native_out = gpu_native.decode_span(0, 1, &rows4[..s], 0).unwrap();
+            let (mut ndiff_sq, mut nref_sq) = (0.0f64, 0.0f64);
+            for (&a, &n) in alone[..s].iter().zip(&native_out) {
+                ndiff_sq += f64::from(a - n).powi(2);
+                nref_sq += f64::from(n).powi(2);
+            }
+            let soa_vs_native = (ndiff_sq / nref_sq.max(1e-12)).sqrt();
+            assert!(soa_vs_native < 2e-2, "down_kind={down_kind}: SoA Q8 vs native F32 rel_err={soa_vs_native:.4e} too large");
         }
     }
 }
