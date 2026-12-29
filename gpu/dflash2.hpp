@@ -361,13 +361,12 @@ __global__ void __launch_bounds__(640) dflash2_sum_conv_add_kernel(
     __syncthreads();
     const uint32_t next = sent;
     const size_t slot = size_t(next & 1u) * capacity;
-    float4 own[dflash2_block_max];
     for (uint32_t t = 0; t < block_size; ++t) {
         const size_t idx = size_t(t) * width + col;
-        own[t] = *reinterpret_cast<const float4*>(branch_out + idx);
+        const float4 own_v = *reinterpret_cast<const float4*>(branch_out + idx);
         uint64_t lo, hi;
-        memcpy(&lo, &own[t].x, 8);
-        memcpy(&hi, &own[t].z, 8);
+        memcpy(&lo, &own_v.x, 8);
+        memcpy(&hi, &own_v.z, 8);
         link_send64(peer_inbox + slot + idx, lo);
         link_send64(peer_inbox + slot + idx + 2, hi);
     }
@@ -391,14 +390,15 @@ __global__ void __launch_bounds__(640) dflash2_sum_conv_add_kernel(
     float4 prev = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (uint32_t t = 0; t < block_size; ++t) {
         const size_t idx = size_t(t) * width + col;
+        const float4 own_v = *reinterpret_cast<const float4*>(branch_out + idx);
         const uint64_t rlo = link_load64(inbox + slot + idx);
         const uint64_t rhi = link_load64(inbox + slot + idx + 2);
         float4 theirs;
         memcpy(&theirs.x, &rlo, 8);
         memcpy(&theirs.z, &rhi, 8);
         const float4 cur = part == 0
-            ? make_float4(own[t].x + theirs.x, own[t].y + theirs.y, own[t].z + theirs.z, own[t].w + theirs.w)
-            : make_float4(theirs.x + own[t].x, theirs.y + own[t].y, theirs.z + own[t].z, theirs.w + own[t].w);
+            ? make_float4(own_v.x + theirs.x, own_v.y + theirs.y, own_v.z + theirs.z, own_v.w + theirs.w)
+            : make_float4(theirs.x + own_v.x, theirs.y + own_v.y, theirs.z + own_v.z, theirs.w + own_v.w);
         const size_t dyn_stage = (size_t(t) * 2 + 1) * 2 * groups;
         const float d0 = dyn[dyn_stage + g];
         float4 val = make_float4(
@@ -432,13 +432,12 @@ __global__ void __launch_bounds__(640) dflash2_sum_conv_add_batch_kernel(
     __syncthreads();
     const uint32_t next = sent;
     const size_t slot = size_t(next & 1u) * capacity;
-    float4 own[dflash2_block_max];
     for (uint32_t t = 0; t < total_rows; ++t) {
         const size_t idx = size_t(t) * width + col;
-        own[t] = *reinterpret_cast<const float4*>(branch_out + idx);
+        const float4 own_v = *reinterpret_cast<const float4*>(branch_out + idx);
         uint64_t lo, hi;
-        memcpy(&lo, &own[t].x, 8);
-        memcpy(&hi, &own[t].z, 8);
+        memcpy(&lo, &own_v.x, 8);
+        memcpy(&hi, &own_v.z, 8);
         link_send64(peer_inbox + slot + idx, lo);
         link_send64(peer_inbox + slot + idx + 2, hi);
     }
@@ -462,14 +461,15 @@ __global__ void __launch_bounds__(640) dflash2_sum_conv_add_batch_kernel(
     float4 prev = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (uint32_t t = 0; t < total_rows; ++t) {
         const size_t idx = size_t(t) * width + col;
+        const float4 own_v = *reinterpret_cast<const float4*>(branch_out + idx);
         const uint64_t rlo = link_load64(inbox + slot + idx);
         const uint64_t rhi = link_load64(inbox + slot + idx + 2);
         float4 theirs;
         memcpy(&theirs.x, &rlo, 8);
         memcpy(&theirs.z, &rhi, 8);
         const float4 cur = part == 0
-            ? make_float4(own[t].x + theirs.x, own[t].y + theirs.y, own[t].z + theirs.z, own[t].w + theirs.w)
-            : make_float4(theirs.x + own[t].x, theirs.y + own[t].y, theirs.z + own[t].z, theirs.w + own[t].w);
+            ? make_float4(own_v.x + theirs.x, own_v.y + theirs.y, own_v.z + theirs.z, own_v.w + theirs.w)
+            : make_float4(theirs.x + own_v.x, theirs.y + own_v.y, theirs.z + own_v.z, theirs.w + own_v.w);
         const size_t dyn_stage = (size_t(t) * 2 + 1) * 2 * groups;
         const float d0 = dyn[dyn_stage + g];
         float4 val = make_float4(

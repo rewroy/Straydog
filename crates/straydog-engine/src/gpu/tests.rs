@@ -742,6 +742,9 @@ mod wave4_gpu_tests {
         };
         let (per, bytes) = match kind {
             8 => (32, 34),
+            12 => (256, 144),
+            13 => (256, 176),
+            14 => (256, 210),
             17 => (256, 74),
             18 => (256, 98),
             22 => (256, 82),
@@ -749,7 +752,18 @@ mod wave4_gpu_tests {
         };
         let mut out: Vec<u8> = (0..(values / per) * bytes).map(|_| next() as u8).collect();
         for blk in out.chunks_exact_mut(bytes) {
-            blk[..2].copy_from_slice(&0x2c00u16.to_le_bytes());
+            match kind {
+                12 | 13 => {
+                    blk[..2].copy_from_slice(&0x2c00u16.to_le_bytes());
+                    blk[2..4].copy_from_slice(&0x2800u16.to_le_bytes());
+                }
+                14 => {
+                    blk[208..210].copy_from_slice(&0x2c00u16.to_le_bytes());
+                }
+                _ => {
+                    blk[..2].copy_from_slice(&0x2c00u16.to_le_bytes());
+                }
+            }
         }
         out
     }
@@ -960,6 +974,605 @@ mod wave4_gpu_tests {
             }
             let soa_vs_native = (ndiff_sq / nref_sq.max(1e-12)).sqrt();
             assert!(soa_vs_native < 2e-2, "down_kind={down_kind}: SoA Q8 vs native F32 rel_err={soa_vs_native:.4e} too large");
+        }
+    }
+
+    fn random_q8_scaled(seed: &mut u64, values: usize, scale_f16: u16) -> Vec<u8> {
+        let mut out = random_blocks(seed, 8, values);
+        let sb = scale_f16.to_le_bytes();
+        for blk in out.chunks_exact_mut(34) {
+            blk[0..2].copy_from_slice(&sb);
+        }
+        out
+    }
+
+    fn dequant_q8_0_to_f32_bytes(raw: &[u8]) -> Vec<u8> {
+        assert_eq!(raw.len() % 34, 0, "Q8_0 buffer must be a multiple of 34 bytes");
+        let mut out = Vec::with_capacity((raw.len() / 34) * 32 * 4);
+        for blk in raw.chunks_exact(34) {
+            let d = formats::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            for &b in &blk[2..34] {
+                out.extend_from_slice(&(d * f32::from(b as i8)).to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn qwen4_decode_opt_hc_int8_router_1gpu_and_kq8_down_zero_ulp_parity() {
+        // Exercises the Qwen4 decode optimizations end-to-end on real Qwen4 dimensions (E=256, H=2048, F=512, K=8):
+        // - RDNA4 INT8 v_dot4_i32_iu8 hc_decode_finish_q8 (and CUDA hc_decode_finish_q8_cuda) on both no-inject and inject sites + graph replay.
+        // - 1-GPU moe_qwen4_router_shared Grid=96 (F=512, Q8_0 and Q5_K shared experts).
+        // - resident_expert_down_kq8 skipping unused xs accumulation for Q6_K/Q8_0, and active DeltaNet Q8 SoA (cols=4096) V=1..=8 parity.
+        crate::gpu::load_iq_tables().unwrap();
+        let shape = crate::shape::QWEN4;
+        let (h, w, s, r) = (shape.hidden, shape.expert_width, shape.hc_width(), shape.hc_rank);
+        let experts = shape.experts; // 256
+
+        let cases: &[(u32, u32, u32, bool)] = &[
+            (12, 14, 8, true),   // UD-Q4_K_XL normal layer (Q4_K gate/up, Q6_K down, Q8_0 shared) + active DeltaNet Q8 SoA (cols=4096)
+            (13, 13, 13, false), // Q5_K gate/up + Q5_K down + Q5_K shared (e.g. MTP / blk.40)
+        ];
+
+        for &(gu_kind, down_kind, sh_kind, active_deltanet) in cases {
+            let Ok(mut gpu) = Backend::new(0, 1792 << 20) else { return };
+            gpu.set_shape(shape).unwrap();
+            gpu.wide_q8_decode().unwrap();
+            gpu.configure_gemm(2, true).unwrap();
+            gpu.prefill_capacity = 16;
+            gpu.state("@moe:workspace", 16 * super::MOE_ROW + 65536, 1, false).unwrap();
+            gpu.state("@delta:blk.0.", shape.delta_value_heads as u64 * 128, 128, false).unwrap();
+            gpu.state("@conv:blk.0.", 4, shape.delta_channels() as u64, false).unwrap();
+
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ (u64::from(gu_kind) << 8) ^ u64::from(down_kind);
+            let bank_gate = random_blocks(&mut seed, gu_kind, experts * w * h);
+            let bank_up = random_blocks(&mut seed, gu_kind, experts * w * h);
+            let bank_down = random_blocks(&mut seed, down_kind, experts * h * w);
+            let sh_gate = random_blocks(&mut seed, sh_kind, w * h);
+            let sh_up = random_blocks(&mut seed, sh_kind, w * h);
+            let sh_down = random_blocks(&mut seed, sh_kind, h * w);
+
+            // Bias router weights on columns 0..2 with pseudo-random background weights so tokens share
+            // hot experts while exercising diverse non-trivial top-8 routing across V=1..=8.
+            let mut router_f32 = vec![0.0f32; experts * h];
+            for e in 0..experts {
+                for c in 0..h {
+                    router_f32[e * h + c] = if e < 4 {
+                        if c == 0 { 4.0 } else { 0.0 }
+                    } else if e == 4 {
+                        if c == 1 { 3.5 } else { 0.0 }
+                    } else if e == 5 {
+                        if c == 2 { 3.5 } else { 0.0 }
+                    } else {
+                        (((e * 17 + c * 31 + 5) % 23) as f32 - 11.0) * 0.015625
+                    };
+                }
+            }
+            let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "q4opt.router").unwrap();
+            let mix_f32: Vec<f32> = (0..h).map(|i| (((i * 7 + 3) % 13) as f32 - 6.0) * 0.03125).collect();
+            let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "q4opt.mix").unwrap();
+
+            let moe_ops = [
+                Operand::bytes("q4opt.gate", &bank_gate, gu_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("q4opt.up", &bank_up, gu_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("q4opt.down", &bank_down, down_kind, (experts * h) as u64, w as u64),
+                Operand::bytes("q4opt.sh_gate", &sh_gate, sh_kind, w as u64, h as u64),
+                Operand::bytes("q4opt.sh_up", &sh_up, sh_kind, w as u64, h as u64),
+                Operand::bytes("q4opt.sh_down", &sh_down, sh_kind, h as u64, w as u64),
+                Operand::bytes("q4opt.router", &router_bf16, 30, experts as u64, h as u64),
+                Operand::bytes("q4opt.mix", &mix_bf16, 30, 1, h as u64),
+            ];
+            gpu.register_resident_moe("blk.0.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+
+            // Non-trivial HC weights so hc_decode_q8_partial + hc_decode_finish_q8 exercise real norm/down/SiLU/up/bias/mix on both sites.
+            let hc_norm_f32: Vec<f32> = (0..s).map(|i| 0.75 + ((i % 7) as f32) * 0.08).collect();
+            let hc_norm = bytemuck_bytes(&hc_norm_f32).to_vec();
+            let hc_down = random_blocks(&mut seed, 8, r * s);
+            let hc_up = random_blocks(&mut seed, 8, s * r);
+            let hc_bias_f32: Vec<f32> = (0..4 * s).map(|i| (((i * 11 + 3) % 19) as f32 - 9.0) * 0.05).collect();
+            let hc_bias = bytemuck_bytes(&hc_bias_f32).to_vec();
+
+            let q8_zero = |rows: usize, cols: usize| vec![0u8; rows * (cols / 32) * 34];
+            let (gd_qkv, gd_gate, gd_out, gd_beta, gd_alpha, gd_conv, gd_a, gd_dt) = if active_deltanet {
+                let qkv = random_blocks(&mut seed, 8, shape.delta_channels() * h);
+                let gate = random_blocks(&mut seed, 8, shape.delta_value_heads * 128 * h);
+                let out = random_blocks(&mut seed, 8, h * shape.delta_value_heads * 128);
+                let beta_f32: Vec<f32> = (0..shape.delta_value_heads * h).map(|i| (((i * 5 + 1) % 11) as f32 - 5.0) * 0.015625).collect();
+                let alpha_f32: Vec<f32> = (0..shape.delta_value_heads * h).map(|i| (((i * 7 + 2) % 11) as f32 - 5.0) * 0.015625).collect();
+                let beta = super::narrow_bf16(bytemuck_bytes(&beta_f32), "q4opt.beta").unwrap();
+                let alpha = super::narrow_bf16(bytemuck_bytes(&alpha_f32), "q4opt.alpha").unwrap();
+                let conv = bytemuck_bytes(&vec![0.125f32; shape.delta_channels() * 4]).to_vec();
+                let a = bytemuck_bytes(&vec![0.5f32; shape.delta_value_heads]).to_vec();
+                let dt = bytemuck_bytes(&vec![-0.25f32; shape.delta_value_heads]).to_vec();
+                (qkv, gate, out, beta, alpha, conv, a, dt)
+            } else {
+                (
+                    q8_zero(shape.delta_channels(), h),
+                    q8_zero(shape.delta_value_heads * 128, h),
+                    q8_zero(h, shape.delta_value_heads * 128),
+                    vec![0u8; shape.delta_value_heads * h * 2],
+                    vec![0u8; shape.delta_value_heads * h * 2],
+                    vec![0u8; shape.delta_channels() * 4 * 4],
+                    vec![0u8; shape.delta_value_heads * 4],
+                    vec![0u8; shape.delta_value_heads * 4],
+                )
+            };
+            let gd_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+
+            let op_qkv = Operand::bytes("q4opt.qkv", &gd_qkv, 8, shape.delta_channels() as u64, h as u64);
+            let op_z = Operand::bytes("q4opt.z", &gd_gate, 8, (shape.delta_value_heads * 128) as u64, h as u64);
+            let op_out = Operand::bytes("q4opt.out", &gd_out, 8, h as u64, (shape.delta_value_heads * 128) as u64);
+            let hc_ops = [
+                Operand::bytes("q4opt.hc_norm", &hc_norm, 0, 1, s as u64),
+                Operand::bytes("q4opt.hc_down", &hc_down, 8, r as u64, s as u64),
+                Operand::bytes("q4opt.hc_up", &hc_up, 8, s as u64, r as u64),
+                Operand::bytes("q4opt.hc_bias", &hc_bias, 0, 4, s as u64),
+            ];
+            let layer_ops = [
+                hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+                op_qkv.clone(), op_z.clone(),
+                Operand::bytes("q4opt.beta", &gd_beta, 30, shape.delta_value_heads as u64, h as u64),
+                Operand::bytes("q4opt.alpha", &gd_alpha, 30, shape.delta_value_heads as u64, h as u64),
+                op_out.clone(),
+                Operand::bytes("q4opt.conv", &gd_conv, 0, shape.delta_channels() as u64, 4),
+                Operand::bytes("q4opt.a", &gd_a, 0, 1, shape.delta_value_heads as u64),
+                Operand::bytes("q4opt.dt", &gd_dt, 0, 1, shape.delta_value_heads as u64),
+                Operand::bytes("q4opt.gnorm", &gd_norm, 0, 1, 128),
+                hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            ];
+            gpu.register_decoder_layer(0, &layer_ops, 256).unwrap();
+            if active_deltanet {
+                // Repack dense Q8_0 weights (including 2048x4096 o_proj) into Q8 SoA to exercise the kwave8 path across V=1..=8.
+                gpu.repack_q8_soa_key("q4opt.qkv").unwrap();
+                gpu.repack_q8_soa_key("q4opt.z").unwrap();
+                gpu.repack_q8_soa_key("q4opt.out").unwrap();
+            }
+
+            let mut rows8: Vec<f32> = (0..8 * s)
+                .map(|i| (((i * 29 + 11) % 31) as f32 - 15.0) * 0.04)
+                .collect();
+            for t in 0..8 {
+                for stream in 0..4 {
+                    rows8[t * s + stream * h] = 2.0;
+                    rows8[t * s + stream * h + 1] = if matches!(t, 0 | 2 | 5) { 2.0 } else { -1.0 };
+                    rows8[t * s + stream * h + 2] = if matches!(t, 1 | 6) { 2.0 } else { -1.0 };
+                }
+            }
+
+            // Collect V=1 sequential reference for 1..=8 tokens (with recurrent state reset before run).
+            gpu.reset_state().unwrap();
+            let mut alone = Vec::with_capacity(8 * s);
+            for t in 0..8 {
+                let out = gpu.decode_span(0, 1, &rows8[t * s..(t + 1) * s], t as u64).unwrap();
+                assert!(out.iter().all(|v| v.is_finite()), "V=1 step {t} produced non-finite value");
+                alone.extend_from_slice(&out);
+            }
+            assert!(
+                alone.iter().zip(&rows8).any(|(a, b)| (a - b).abs() > 1e-3),
+                "case ({gu_kind},{down_kind},{sh_kind}): layer output must be non-trivial"
+            );
+
+            // Check every V = 1..=8 (and a second graph replay of V = 8) matches sequential V = 1 bit-for-bit (0-ULP)!
+            for v in 1..=8 {
+                gpu.reset_state().unwrap();
+                let verified = gpu.verify_span(0, 1, &rows8[..v * s], 0).unwrap();
+                assert_eq!(
+                    verified.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    alone[..v * s].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "case ({gu_kind},{down_kind},{sh_kind}) active_dn={active_deltanet} V={v}: verify_span must match V=1 bit-for-bit"
+                );
+                if v == 8 {
+                    gpu.reset_state().unwrap();
+                    let replay = gpu.verify_span(0, 1, &rows8[..v * s], 0).unwrap();
+                    assert_eq!(
+                        replay.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        alone[..v * s].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "case ({gu_kind},{down_kind},{sh_kind}) V=8 graph replay must match V=1 bit-for-bit"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_hc_int8_finish_matches_f32_reference() {
+        // Directly checks numerical accuracy of the Q8_0 INT8-dot HyperConnection path
+        // (hc_decode_q8_partial + hc_decode_finish_q8 on RDNA4 / hc_decode_finish_q8_cuda on CUDA)
+        // against the exact F32 HC path (hc_decode_partial + hc_decode_finish) using dequantized F32
+        // copies of the same hc_down and hc_up weights on both the no-inject (DeltaNet) and inject (MoE) sites.
+        crate::gpu::load_iq_tables().unwrap();
+        let shape = crate::shape::QWEN4;
+        let (h, w, s, r) = (shape.hidden, shape.expert_width, shape.hc_width(), shape.hc_rank);
+        let experts = shape.experts;
+
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        // Use realistic weight scales across MoE, HC, and DeltaNet so the layer stays O(1) without
+        // 1e5 synthetic amplification (Q4_K/Q6_K sub-block scales reach 63x) and directly measures
+        // HC INT8 vs F32 accuracy.
+        let mut bank_gate = random_blocks(&mut seed, 12, experts * w * h);
+        let mut bank_up = random_blocks(&mut seed, 12, experts * w * h);
+        let mut bank_down = random_blocks(&mut seed, 14, experts * h * w);
+        for blk in bank_gate.chunks_exact_mut(144).chain(bank_up.chunks_exact_mut(144)) {
+            blk[0..2].copy_from_slice(&0x0400u16.to_le_bytes());
+            blk[2..4].copy_from_slice(&0x0400u16.to_le_bytes());
+        }
+        for blk in bank_down.chunks_exact_mut(210) {
+            blk[208..210].copy_from_slice(&0x0400u16.to_le_bytes());
+        }
+        let sh_gate = random_q8_scaled(&mut seed, w * h, 0x0800);
+        let sh_up = random_q8_scaled(&mut seed, w * h, 0x0800);
+        let sh_down = random_q8_scaled(&mut seed, h * w, 0x0800);
+
+        // Well-separated router scores for experts 0..8 so small HC rounding differences cannot flip top-8 selection.
+        let mut router_f32 = vec![0.0f32; experts * h];
+        for e in 0..8 {
+            router_f32[e * h] = 10.0 - e as f32 * 0.5;
+        }
+        let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "q4hcref.router").unwrap();
+        let mix_f32: Vec<f32> = (0..h).map(|i| (((i * 7 + 3) % 13) as f32 - 6.0) * 0.03125).collect();
+        let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "q4hcref.mix").unwrap();
+
+        let hc_norm_f32: Vec<f32> = (0..s).map(|i| 0.75 + ((i % 7) as f32) * 0.08).collect();
+        let hc_norm = bytemuck_bytes(&hc_norm_f32).to_vec();
+        // Realistic Q8_0 weight scale (f16 2^-10 ~= 9.77e-4 -> weights in [-0.125, 0.125]) so HC
+        // pre-activations stay in the active sigmoid region rather than saturating at +/-1e4.
+        let hc_down_q8 = random_q8_scaled(&mut seed, r * s, 0x1400);
+        let hc_up_q8 = random_q8_scaled(&mut seed, s * r, 0x1400);
+        let hc_down_f32 = dequant_q8_0_to_f32_bytes(&hc_down_q8);
+        let hc_up_f32 = dequant_q8_0_to_f32_bytes(&hc_up_q8);
+        let hc_bias_f32: Vec<f32> = (0..4 * s).map(|i| (((i * 11 + 3) % 19) as f32 - 9.0) * 0.01).collect();
+        let hc_bias = bytemuck_bytes(&hc_bias_f32).to_vec();
+
+        let gd_qkv = random_q8_scaled(&mut seed, shape.delta_channels() * h, 0x0800);
+        let gd_gate = random_q8_scaled(&mut seed, shape.delta_value_heads * 128 * h, 0x0800);
+        let gd_out = random_q8_scaled(&mut seed, h * shape.delta_value_heads * 128, 0x0800);
+        let beta_f32: Vec<f32> = (0..shape.delta_value_heads * h).map(|i| (((i * 5 + 1) % 11) as f32 - 5.0) * 0.015625).collect();
+        let alpha_f32: Vec<f32> = (0..shape.delta_value_heads * h).map(|i| (((i * 7 + 2) % 11) as f32 - 5.0) * 0.015625).collect();
+        let gd_beta = super::narrow_bf16(bytemuck_bytes(&beta_f32), "q4hcref.beta").unwrap();
+        let gd_alpha = super::narrow_bf16(bytemuck_bytes(&alpha_f32), "q4hcref.alpha").unwrap();
+        let gd_conv = bytemuck_bytes(&vec![0.125f32; shape.delta_channels() * 4]).to_vec();
+        let gd_a = bytemuck_bytes(&vec![0.5f32; shape.delta_value_heads]).to_vec();
+        let gd_dt = bytemuck_bytes(&vec![-0.25f32; shape.delta_value_heads]).to_vec();
+        let gd_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+
+        let mut rows8: Vec<f32> = (0..8 * s)
+            .map(|i| (((i * 29 + 11) % 31) as f32 - 15.0) * 0.04)
+            .collect();
+        for t in 0..8 {
+            for stream in 0..4 {
+                rows8[t * s + stream * h] = 2.0;
+            }
+        }
+
+        let run_mode = |use_f32_hc: bool| -> Option<(Vec<f32>, Vec<f32>)> {
+            let Ok(mut gpu) = Backend::new(0, 1792 << 20) else { return None };
+            gpu.set_shape(shape).unwrap();
+            gpu.wide_q8_decode().unwrap();
+            gpu.configure_gemm(2, true).unwrap();
+            gpu.prefill_capacity = 16;
+            gpu.state("@moe:workspace", 16 * super::MOE_ROW + 65536, 1, false).unwrap();
+            gpu.state("@delta:blk.0.", shape.delta_value_heads as u64 * 128, 128, false).unwrap();
+            gpu.state("@conv:blk.0.", 4, shape.delta_channels() as u64, false).unwrap();
+
+            let moe_ops = [
+                Operand::bytes("q4hcref.gate", &bank_gate, 12, (experts * w) as u64, h as u64),
+                Operand::bytes("q4hcref.up", &bank_up, 12, (experts * w) as u64, h as u64),
+                Operand::bytes("q4hcref.down", &bank_down, 14, (experts * h) as u64, w as u64),
+                Operand::bytes("q4hcref.sh_gate", &sh_gate, 8, w as u64, h as u64),
+                Operand::bytes("q4hcref.sh_up", &sh_up, 8, w as u64, h as u64),
+                Operand::bytes("q4hcref.sh_down", &sh_down, 8, h as u64, w as u64),
+                Operand::bytes("q4hcref.router", &router_bf16, 30, experts as u64, h as u64),
+                Operand::bytes("q4hcref.mix", &mix_bf16, 30, 1, h as u64),
+            ];
+            gpu.register_resident_moe("blk.0.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+
+            let (hc_kind, down_bytes, up_bytes) = if use_f32_hc {
+                (0u32, hc_down_f32.as_slice(), hc_up_f32.as_slice())
+            } else {
+                (8u32, hc_down_q8.as_slice(), hc_up_q8.as_slice())
+            };
+            let hc_ops = [
+                Operand::bytes("q4hcref.hc_norm", &hc_norm, 0, 1, s as u64),
+                Operand::bytes("q4hcref.hc_down", down_bytes, hc_kind, r as u64, s as u64),
+                Operand::bytes("q4hcref.hc_up", up_bytes, hc_kind, s as u64, r as u64),
+                Operand::bytes("q4hcref.hc_bias", &hc_bias, 0, 4, s as u64),
+            ];
+            let layer_ops = [
+                hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+                Operand::bytes("q4hcref.qkv", &gd_qkv, 8, shape.delta_channels() as u64, h as u64),
+                Operand::bytes("q4hcref.z", &gd_gate, 8, (shape.delta_value_heads * 128) as u64, h as u64),
+                Operand::bytes("q4hcref.beta", &gd_beta, 30, shape.delta_value_heads as u64, h as u64),
+                Operand::bytes("q4hcref.alpha", &gd_alpha, 30, shape.delta_value_heads as u64, h as u64),
+                Operand::bytes("q4hcref.out", &gd_out, 8, h as u64, (shape.delta_value_heads * 128) as u64),
+                Operand::bytes("q4hcref.conv", &gd_conv, 0, shape.delta_channels() as u64, 4),
+                Operand::bytes("q4hcref.a", &gd_a, 0, 1, shape.delta_value_heads as u64),
+                Operand::bytes("q4hcref.dt", &gd_dt, 0, 1, shape.delta_value_heads as u64),
+                Operand::bytes("q4hcref.gnorm", &gd_norm, 0, 1, 128),
+                hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            ];
+            gpu.register_decoder_layer(0, &layer_ops, 256).unwrap();
+
+            gpu.reset_state().unwrap();
+            let v1 = gpu.decode_span(0, 1, &rows8[..s], 0).unwrap();
+            gpu.reset_state().unwrap();
+            let v8 = gpu.verify_span(0, 1, &rows8, 0).unwrap();
+            Some((v1, v8))
+        };
+
+        let Some((q8_v1, q8_v8)) = run_mode(false) else { return };
+        let Some((f32_v1, f32_v8)) = run_mode(true) else { return };
+
+        let rel_l2 = |a: &[f32], b: &[f32]| -> f64 {
+            let (mut d2, mut r2) = (0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(b) {
+                d2 += f64::from(x - y).powi(2);
+                r2 += f64::from(y).powi(2);
+            }
+            (d2 / r2.max(1e-12)).sqrt()
+        };
+        let err_v1 = rel_l2(&q8_v1, &f32_v1);
+        let err_v8 = rel_l2(&q8_v8, &f32_v8);
+        let delta_norm: f64 = f32_v1.iter().zip(&rows8[..s]).map(|(&a, &b)| f64::from(a - b).powi(2)).sum::<f64>().sqrt();
+        let ref_norm: f64 = f32_v1.iter().map(|&a| f64::from(a).powi(2)).sum::<f64>().sqrt();
+        eprintln!("Qwen4 HC Q8 vs F32 ref: V=1 rel_err={err_v1:.4e}, V=8 rel_err={err_v8:.4e} (ref_norm={ref_norm:.3e}, delta_norm={delta_norm:.3e})");
+        assert!(
+            delta_norm / ref_norm > 5e-2,
+            "layer delta must be non-trivial relative to residual (delta_norm/ref_norm={:.4e})",
+            delta_norm / ref_norm
+        );
+        assert!(err_v1 < 2e-2, "Qwen4 HC Q8 vs F32 ref V=1 rel_err={err_v1:.4e} exceeds 2e-2");
+        assert!(err_v8 < 2e-2, "Qwen4 HC Q8 vs F32 ref V=8 rel_err={err_v8:.4e} exceeds 2e-2");
+    }
+
+    #[test]
+    fn dflash2_validate_draft_and_tp2_sum_conv_add_parity() {
+        let shape = crate::shape::QWEN4;
+        let hidden = shape.hidden;
+        let feat = 5 * hidden;
+        let q_dim = 2048usize;
+        let kv_dim = 256usize;
+        let inter = 6144usize;
+        let conv_proj = 512usize;
+
+        // Use realistic Q8_0 scale (f16 2^-12 ~= 2.44e-4 -> weights in [-0.031, 0.031], std ~= 0.018)
+        // matching real DFlash2 drafter weights so 5-layer activations stay well-conditioned.
+        let mut seed = 0x4242_1337_cafe_babeu64;
+        let b_fc = random_q8_scaled(&mut seed, hidden * feat, 0x0c00);
+        let b_hnorm = bytemuck_bytes(&vec![1.0f32; hidden]).to_vec();
+        let b_norm = bytemuck_bytes(&vec![1.0f32; hidden]).to_vec();
+        let b_hproj = random_q8_scaled(&mut seed, 256 * hidden, 0x0c00);
+        let b_cbase = bytemuck_bytes(&(0..4 * hidden).map(|i| 0.125 + ((i % 5) as f32) * 0.05).collect::<Vec<_>>()).to_vec();
+        let b_kproj = random_q8_scaled(&mut seed, conv_proj * hidden, 0x0c00);
+        let b_q = random_q8_scaled(&mut seed, q_dim * hidden, 0x0c00);
+        let b_k = random_q8_scaled(&mut seed, kv_dim * hidden, 0x0c00);
+        let b_v = random_q8_scaled(&mut seed, kv_dim * hidden, 0x0c00);
+        let b_o = random_q8_scaled(&mut seed, hidden * q_dim, 0x0c00);
+        let b_qknorm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+        let b_gate = random_q8_scaled(&mut seed, inter * hidden, 0x0c00);
+        let b_up = random_q8_scaled(&mut seed, inter * hidden, 0x0c00);
+        let b_down = random_q8_scaled(&mut seed, hidden * inter, 0x0c00);
+
+        let tap0: Vec<f32> = (0..4 * feat).map(|i| (((i * 11 + 3) % 23) as f32 - 11.0) * 0.03).collect();
+        let tap1: Vec<f32> = (0..4 * feat).map(|i| (((i * 13 + 7) % 23) as f32 - 11.0) * 0.03).collect();
+        let batch_slots = [
+            super::DFlash2BatchSlot { slot: 0, start_pos: 4, block_size: 4 },
+            super::DFlash2BatchSlot { slot: 1, start_pos: 4, block_size: 4 },
+        ];
+        let batch_noise: Vec<f32> = (0..8 * hidden).map(|i| (((i * 5 + 3) % 19) as f32 - 9.0) * 0.05).collect();
+
+        // Run without wide_q8_decode (exact F32 activations in gemv) so TP=2 vs 1-GPU parity directly
+        // isolates dflash2_sum_conv_add_kernel / dflash2_sum_conv_add_batch_kernel to < 1e-4 without
+        // discontinuous INT8 rintf rounding flips across 5 layers.
+        let mut _single_refs: Vec<(usize, Vec<f32>, Vec<f32>, Vec<f32>)> = Vec::new();
+        let (_batch_ref_proj, _batch_ref_hidden);
+        {
+            let Ok(mut gpu) = Backend::new(0, 1536 << 20) else { return };
+            gpu.set_shape(shape).unwrap();
+
+            let op_fc = Operand::bytes("df2v.fc", &b_fc, 8, hidden as u64, feat as u64);
+            let op_hnorm = Operand::bytes("df2v.hnorm", &b_hnorm, 0, 1, hidden as u64);
+            let op_norm = Operand::bytes("df2v.norm", &b_norm, 0, 1, hidden as u64);
+            let op_hproj = Operand::bytes("df2v.hproj", &b_hproj, 8, 256, hidden as u64);
+            let op_conv_base = Operand::bytes("df2v.cbase", &b_cbase, 0, 1, (4 * hidden) as u64);
+            let op_qknorm = Operand::bytes("df2v.qknorm", &b_qknorm, 0, 1, 128);
+
+            // Give each layer distinct keys for Q8_0 matrices because dflash2_maybe_repack repacks
+            // each layer's Q8_0 device buffer in-place when wide_q8_decode is enabled.
+            let mut ops = Vec::with_capacity(crate::gpu::DFLASH2_GPU_OPERANDS);
+            ops.extend([op_fc, op_hnorm.clone(), op_norm, op_hproj]);
+            for l in 0..crate::dflash2::LAYERS {
+                ops.extend([
+                    op_hnorm.clone(),
+                    op_conv_base.clone(),
+                    Operand::bytes(format!("df2v.l{l}.akproj"), &b_kproj, 8, conv_proj as u64, hidden as u64),
+                    Operand::bytes(format!("df2v.l{l}.q"), &b_q, 8, q_dim as u64, hidden as u64),
+                    Operand::bytes(format!("df2v.l{l}.k"), &b_k, 8, kv_dim as u64, hidden as u64),
+                    Operand::bytes(format!("df2v.l{l}.v"), &b_v, 8, kv_dim as u64, hidden as u64),
+                    Operand::bytes(format!("df2v.l{l}.o"), &b_o, 8, hidden as u64, q_dim as u64),
+                    op_qknorm.clone(),
+                    op_qknorm.clone(),
+                    op_hnorm.clone(),
+                    op_conv_base.clone(),
+                    Operand::bytes(format!("df2v.l{l}.fkproj"), &b_kproj, 8, conv_proj as u64, hidden as u64),
+                    Operand::bytes(format!("df2v.l{l}.gate"), &b_gate, 8, inter as u64, hidden as u64),
+                    Operand::bytes(format!("df2v.l{l}.up"), &b_up, 8, inter as u64, hidden as u64),
+                    Operand::bytes(format!("df2v.l{l}.down"), &b_down, 8, hidden as u64, inter as u64),
+                ]);
+            }
+            gpu.dflash2_create(&ops).unwrap();
+
+            // Pre-validation boundary checks for single and batched draft helpers.
+            assert!(gpu.dflash2_validate_draft(1, &vec![0.0; hidden]).is_err());
+            assert!(gpu.dflash2_validate_draft(9, &vec![0.0; 9 * hidden]).is_err());
+            assert!(gpu.dflash2_validate_draft(4, &vec![0.0; 3 * hidden]).is_err());
+            assert!(gpu.dflash2_validate_draft(4, &vec![0.0; 4 * hidden]).is_ok());
+            assert!(gpu.dflash2_validate_batch_with_noise(&batch_slots, &vec![0.0; 7 * hidden]).is_err());
+
+            gpu.configure_vram_slots(2).unwrap();
+            gpu.select_vram_slot(0).unwrap();
+            gpu.dflash2_ingest_host(&tap0, 0, 4).unwrap();
+            gpu.select_vram_slot(1).unwrap();
+            gpu.dflash2_ingest_host(&tap1, 0, 4).unwrap();
+            gpu.select_vram_slot(0).unwrap();
+
+            for block_size in [2usize, 4, 6, 8] {
+                let noise: Vec<f32> = (0..block_size * hidden).map(|i| (((i * 7 + 5) % 19) as f32 - 9.0) * 0.05).collect();
+                let (p1, h1) = gpu.dflash2_draft(4, block_size, &noise, true).unwrap();
+                let (p2, h2) = gpu.dflash2_draft(4, block_size, &noise, true).unwrap();
+                assert!(p1.iter().all(|v| v.is_finite()), "block_size={block_size}: non-finite proj");
+                let h1 = h1.unwrap();
+                let h2 = h2.unwrap();
+                assert!(h1.iter().all(|v| v.is_finite()), "block_size={block_size}: non-finite hidden");
+                assert_eq!(
+                    p1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    p2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "block_size={block_size}: repeated dflash2_draft proj must be bit-identical"
+                );
+                assert_eq!(
+                    h1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    h2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "block_size={block_size}: repeated dflash2_draft hidden must be bit-identical"
+                );
+                _single_refs.push((block_size, noise, p1, h1));
+            }
+
+            assert!(gpu.dflash2_validate_batch_with_noise(&batch_slots, &batch_noise).is_ok());
+            let (bp, bh) = gpu.dflash2_draft_batch(&batch_slots, &batch_noise, true).unwrap();
+            let bh = bh.unwrap();
+            assert!(bp.iter().all(|v| v.is_finite()) && bh.iter().all(|v| v.is_finite()));
+            (_batch_ref_proj, _batch_ref_hidden) = (bp, bh);
+        }
+
+        // On 2-GPU HIP systems, directly verify TP=2 dflash2_sum_conv_add_kernel (single) and
+        // dflash2_sum_conv_add_batch_kernel (batched) against the 1-GPU reference above.
+        #[cfg(feature = "hip")]
+        {
+            let Ok(mut g0) = Backend::new(0, 1024 << 20) else {
+                eprintln!("skipping TP=2 DFlash2 check: GPU 0 unavailable");
+                return;
+            };
+            let Ok(mut g1) = Backend::new(1, 1024 << 20) else {
+                eprintln!("skipping TP=2 DFlash2 check: GPU 1 unavailable");
+                return;
+            };
+            g0.set_shape(shape).unwrap();
+            g1.set_shape(shape).unwrap();
+            Backend::link_sums(&mut g0, &mut g1, (8 * hidden) as u64).unwrap();
+
+            let slice_q8_rows = |raw: &[u8], cols: usize, row_start: usize, row_count: usize| -> Vec<u8> {
+                let rb = (cols / 32) * 34;
+                raw[row_start * rb..(row_start + row_count) * rb].to_vec()
+            };
+            let slice_q8_cols = |raw: &[u8], rows: usize, cols: usize, col_start: usize, col_count: usize| -> Vec<u8> {
+                let rb = (cols / 32) * 34;
+                let off = (col_start / 32) * 34;
+                let sub_rb = (col_count / 32) * 34;
+                let mut out = Vec::with_capacity(rows * sub_rb);
+                for row in 0..rows {
+                    out.extend_from_slice(&raw[row * rb + off..row * rb + off + sub_rb]);
+                }
+                out
+            };
+
+            let (q_half, kv_half, inter_half) = (q_dim / 2, kv_dim / 2, inter / 2);
+            let setup_part = |g: &mut Backend, part: usize| {
+                let pq = slice_q8_rows(&b_q, hidden, part * q_half, q_half);
+                let pk = slice_q8_rows(&b_k, hidden, part * kv_half, kv_half);
+                let pv = slice_q8_rows(&b_v, hidden, part * kv_half, kv_half);
+                let po = slice_q8_cols(&b_o, hidden, q_dim, part * q_half, q_half);
+                let pg = slice_q8_rows(&b_gate, hidden, part * inter_half, inter_half);
+                let pu = slice_q8_rows(&b_up, hidden, part * inter_half, inter_half);
+                let pd = slice_q8_cols(&b_down, hidden, inter, part * inter_half, inter_half);
+
+                let op_fc = Operand::bytes("df2tp.fc", &b_fc, 8, hidden as u64, feat as u64);
+                let op_hnorm = Operand::bytes("df2tp.hnorm", &b_hnorm, 0, 1, hidden as u64);
+                let op_norm = Operand::bytes("df2tp.norm", &b_norm, 0, 1, hidden as u64);
+                let op_hproj = Operand::bytes("df2tp.hproj", &b_hproj, 8, 256, hidden as u64);
+                let op_cbase = Operand::bytes("df2tp.cbase", &b_cbase, 0, 1, (4 * hidden) as u64);
+                let op_qknorm = Operand::bytes("df2tp.qknorm", &b_qknorm, 0, 1, 128);
+
+                let mut ops = Vec::with_capacity(crate::gpu::DFLASH2_GPU_OPERANDS);
+                ops.extend([op_fc, op_hnorm.clone(), op_norm, op_hproj]);
+                for l in 0..crate::dflash2::LAYERS {
+                    ops.extend([
+                        op_hnorm.clone(),
+                        op_cbase.clone(),
+                        Operand::bytes(format!("df2tp.l{l}.akproj"), &b_kproj, 8, conv_proj as u64, hidden as u64),
+                        Operand::bytes(format!("df2tp.l{l}.q"), &pq, 8, q_half as u64, hidden as u64),
+                        Operand::bytes(format!("df2tp.l{l}.k"), &pk, 8, kv_half as u64, hidden as u64),
+                        Operand::bytes(format!("df2tp.l{l}.v"), &pv, 8, kv_half as u64, hidden as u64),
+                        Operand::bytes(format!("df2tp.l{l}.o"), &po, 8, hidden as u64, q_half as u64),
+                        op_qknorm.clone(),
+                        op_qknorm.clone(),
+                        op_hnorm.clone(),
+                        op_cbase.clone(),
+                        Operand::bytes(format!("df2tp.l{l}.fkproj"), &b_kproj, 8, conv_proj as u64, hidden as u64),
+                        Operand::bytes(format!("df2tp.l{l}.gate"), &pg, 8, inter_half as u64, hidden as u64),
+                        Operand::bytes(format!("df2tp.l{l}.up"), &pu, 8, inter_half as u64, hidden as u64),
+                        Operand::bytes(format!("df2tp.l{l}.down"), &pd, 8, hidden as u64, inter_half as u64),
+                    ]);
+                }
+                g.dflash2_create_part(&ops, 2, part).unwrap();
+                g.configure_vram_slots(2).unwrap();
+                g.select_vram_slot(0).unwrap();
+                g.dflash2_ingest_host(&tap0, 0, 4).unwrap();
+                g.select_vram_slot(1).unwrap();
+                g.dflash2_ingest_host(&tap1, 0, 4).unwrap();
+                g.select_vram_slot(0).unwrap();
+            };
+            setup_part(&mut g0, 0);
+            setup_part(&mut g1, 1);
+
+            let rel_l2 = |a: &[f32], b: &[f32]| -> f64 {
+                let (mut d2, mut r2) = (0.0f64, 0.0f64);
+                for (&x, &y) in a.iter().zip(b) {
+                    d2 += f64::from(x - y).powi(2);
+                    r2 += f64::from(y).powi(2);
+                }
+                (d2 / r2.max(1e-12)).sqrt()
+            };
+
+            // Single-request TP=2 (dflash2_sum_conv_add_kernel) across block_size in [2, 4, 6, 8].
+            for (block_size, noise, ref_p, ref_h) in &_single_refs {
+                g0.dflash2_validate_draft(*block_size, noise).unwrap();
+                g1.dflash2_validate_draft(*block_size, noise).unwrap();
+                let (g0_mut, g1_mut) = (&mut g0, &mut g1);
+                let (r0, r1) = std::thread::scope(|s| {
+                    let t0 = s.spawn(move || g0_mut.dflash2_draft_async(4, *block_size, noise));
+                    let t1 = s.spawn(move || g1_mut.dflash2_draft(4, *block_size, noise, true));
+                    (t0.join().unwrap(), t1.join().unwrap())
+                });
+                r0.unwrap();
+                let (tp_p, tp_h) = r1.unwrap();
+                let tp_h = tp_h.unwrap();
+                super::parts_settle(&g0, &g1).unwrap();
+                let ep = rel_l2(&tp_p, ref_p);
+                let eh = rel_l2(&tp_h, ref_h);
+                eprintln!("TP=2 single block_size={block_size}: h_proj rel_l2={ep:.4e}, hidden rel_l2={eh:.4e}");
+                assert!(ep < 1e-4, "TP=2 single block_size={block_size}: h_proj rel_l2={ep:.4e}");
+                assert!(eh < 1e-4, "TP=2 single block_size={block_size}: hidden rel_l2={eh:.4e}");
+            }
+
+            // Batched multi-slot TP=2 (dflash2_sum_conv_add_batch_kernel) for (4, 4).
+            g0.dflash2_validate_batch_with_noise(&batch_slots, &batch_noise).unwrap();
+            g1.dflash2_validate_batch_with_noise(&batch_slots, &batch_noise).unwrap();
+            let (g0_mut, g1_mut) = (&mut g0, &mut g1);
+            let batch_slots_ref = &batch_slots[..];
+            let batch_noise_ref = batch_noise.as_slice();
+            let (r0, r1) = std::thread::scope(|s| {
+                let t0 = s.spawn(move || g0_mut.dflash2_draft_batch_async(batch_slots_ref, batch_noise_ref));
+                let t1 = s.spawn(move || g1_mut.dflash2_draft_batch(batch_slots_ref, batch_noise_ref, true));
+                (t0.join().unwrap(), t1.join().unwrap())
+            });
+            r0.unwrap();
+            let (tp_bp, tp_bh) = r1.unwrap();
+            let tp_bh = tp_bh.unwrap();
+            super::parts_settle(&g0, &g1).unwrap();
+            let ep = rel_l2(&tp_bp, &_batch_ref_proj);
+            let eh = rel_l2(&tp_bh, &_batch_ref_hidden);
+            eprintln!("TP=2 batch (4,4): h_proj rel_l2={ep:.4e}, hidden rel_l2={eh:.4e}");
+            assert!(ep < 1e-4, "TP=2 batch (4,4): h_proj rel_l2={ep:.4e}");
+            assert!(eh < 1e-4, "TP=2 batch (4,4): hidden rel_l2={eh:.4e}");
         }
     }
 }
