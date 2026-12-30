@@ -49,8 +49,8 @@ const void* resident_expert_gemv_kind_22_function(int model) {
     template void resident_expert_launch<M>(Device&, const ResidentMoe&, const MoeGroup*, const int32_t*, bool, const float*, float*, size_t, size_t, \
                                             size_t, bool, const uint8_t*, uint64_t, const int32_t*, unsigned); \
     template TokenMoe token_moe<M>(Device&, void*, size_t); \
-    template void moe_tokens_experts<M>(Device&, const TokenMoe&, size_t, const float*, size_t); \
-    template void moe_tokens<M>(Device&, void*, size_t, const float*, size_t, float*); \
+    template void moe_tokens_experts<M>(Device&, const TokenMoe&, size_t, const float*, size_t, const E2BatchMeta*); \
+    template void moe_tokens<M>(Device&, void*, size_t, const float*, size_t, float*, const E2BatchMeta*); \
     template StepMoe step_moe<M>(Device&, void*, size_t); \
     template void moe_steps_route<M>(Device&, const StepMoe&, size_t, const float*); \
     template void moe_steps_compute<M>(Device&, const StepMoe&, size_t, const float*); \

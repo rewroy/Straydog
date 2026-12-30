@@ -265,7 +265,7 @@ void verify_layer_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slot
     }
     hc_operands<M>(pointers + 4 + attention, kinds + 4 + attention, hc);
     hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, H + 4);
-    moe_tokens<M>(d, plan.moe, total_steps, v.mixed, M::hidden + 4, v.hidden);
+    moe_tokens<M>(d, plan.moe, total_steps, v.mixed, M::hidden + 4, v.hidden, use_e2_meta ? d.e2_meta_dev : nullptr);
     dflash2_tap_verify<M>(d, plan.index, v.hidden, 0, total_steps);
 }
 
@@ -1841,7 +1841,7 @@ void run_small_graph(Device& d, const char* tag, void* const* dependencies, size
     check(cudaStreamIsCapturing(d.stream, &capture));
     if (capture == cudaStreamCaptureStatusNone && !d.phase_on) { run_graph(d, tag, dependencies, count, variant, submit); return; }
 #else
-    (void)tag; (void)dependencies; (void)count; (void)variant;
+    (void)d; (void)tag; (void)dependencies; (void)count; (void)variant;
 #endif
     submit();
 }
@@ -1850,9 +1850,9 @@ void run_small_graph(Device& d, const char* tag, void* const* dependencies, size
 // before are dropped, so that a long conversation's heads (a token past the vocabulary's first rows noted now and then) do not fill the
 // device's graph cache, which the layers' graphs share.
 constexpr size_t output_head_extras_at = 8192, output_head_extras_bits = size_t(0x7fff) * output_head_extras_at;
-inline void output_head_forget(Device& d, size_t variant) {
+inline void output_head_forget(Device& d, size_t variant, const char* prefix = "output-head") {
 #if !defined(__HIPCC__)
-    const std::string tag = "output-head";
+    const std::string tag(prefix);
     for (auto graph = d.graphs.begin(); graph != d.graphs.end();) {
         size_t held = 0;
         if (graph->first.size() >= tag.size() + sizeof(held) && graph->first.compare(0, tag.size(), tag) == 0) {
@@ -1868,7 +1868,7 @@ inline void output_head_forget(Device& d, size_t variant) {
         ++graph;
     }
 #else
-    (void)d; (void)variant;
+    (void)d; (void)variant; (void)prefix;
 #endif
 }
 
@@ -2278,76 +2278,128 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     int32_t* final_tokens = chosen + VMAX;
     const float* hc_in = input ? rows : source;
     if (input) upload(d, rows, input, steps * S * 4);
-    hc_decode_qwen<M>(d, hc, false, hc_in, d.output, mixed, steps, H + 4);
-    total_time.begin();
-    if (!peer_hc) peer_send(d, mixed, steps, H, H + 4, 0);
-    // (WDDM holds what is queued until the stream is asked about: the peer's half waits for these rows, and this device's
-    // kernels below wait for the peer's half, so each stream is asked as soon as its part is queued)
+    float* top = reinterpret_cast<float*>(final_tokens + VMAX);
+    float* ranked = top + 4 * VMAX;
+    float* merged = ranked + TOP_FLOATS;
+    const bool fast_draft = (steps == 1 && confidence != nullptr && top_count == 0 && !logits);
+    const bool pack_verify = !fast_draft && !logits && !top_count && !confidence && !rows_out;
+    uint32_t* packed_dev = reinterpret_cast<uint32_t*>(top + 2 * VMAX);
+    const Matrix own[2] = {{static_cast<const uint8_t*>(pointers[3]) + rows_of.first * row_bytes, row_bytes, high_rows, H, 0, 0, 0, kinds[3]},
+                           {rows_of.extras, row_bytes, rows_of.extra_count, H, 0, high_rows, 0, kinds[3]}};
+
+    // Queue ALL local pre-sync work on `d` (HC + own 270 MB head GEMV + LoRA + local argmax/top-k) and flush
+    // BEFORE switching host context to `peer`, eliminating the ~150-200 us GPU 1 idle bubble on 2xR9700.
+    const bool graph_split = !timed && !want_z && rows_of.extra_count == 0;
+    auto own_local_work = [&]() {
+        hc_decode_qwen<M>(d, hc, false, hc_in, d.output, mixed, steps, H + 4);
+        total_time.begin();
+        if (!peer_hc) {
+            peer_send(d, mixed, steps, H, H + 4, 0);
+            flush_launches(d);
+        }
+        local_time.begin();
+        gemv_qwen(d, own, rows_of.extra_count ? 2 : 1, mixed, d.output, steps, H + 4, own_rows);
+        apply_head_lora(d, mixed, H + 4, d.output, own_rows, steps, H, rows_of.first, high_rows, rows_of.extra_count, rows_of.extra_tokens);
+        local_time.end();
+        if (fast_draft) {
+            if (own_rows <= 65536) {
+                draft_argmax_exp_single<<<1, 1024, 0, d.stream>>>(d.output, own_rows, top, false);
+            } else {
+                draft_argmax_exp_chunks<<<argmax_chunks, 256, 0, d.stream>>>(d.output, own_rows, partial, reinterpret_cast<uint32_t*>(partial + argmax_chunks), partial + 2 * argmax_chunks);
+                draft_argmax_exp_finish<<<1, argmax_chunks, 0, d.stream>>>(partial, reinterpret_cast<uint32_t*>(partial + argmax_chunks), partial + 2 * argmax_chunks, top, false);
+            }
+        } else if (top_count && !confidence && !logits) {
+            row_top(d, d.output, steps, own_rows, own_rows, top_count, ranked + VMAX * 2 * head_top_max, ranked, chosen);
+            if (want_z) row_exp_sum_temp(d, d.output, steps, own_rows, own_rows, chosen, inv_temp, nullptr, partial, top);
+        } else {
+            row_argmax(d, d.output, steps, own_rows, own_rows, partial, chosen);
+            if (confidence) row_exp_sum(d, d.output, steps, own_rows, own_rows, chosen, partial, top);
+            if (top_count) row_top(d, d.output, steps, own_rows, own_rows, top_count, ranked + VMAX * 2 * head_top_max, ranked);
+        }
+        check(hipGetLastError());
+    };
+    if (graph_split && peer_hc) {
+        void* own_deps[10] = {pointers[0], pointers[1], pointers[2], pointers[3], d.input, d.output,
+                              const_cast<float*>(hc_in), d.head_lora.a, d.head_lora.b, d.head_lora.t};
+        const size_t own_var = ((steps & 127u) | (size_t(top_count & 127u) << 7) |
+                               (size_t(confidence != nullptr) << 14) | (size_t(logits != nullptr) << 15) |
+                               (size_t(fast_draft) << 16) | (high_rows << 20))
+                               ^ (rows_of.first * size_t(0x9e3779b97f4a7c15ULL));
+        run_small_graph(d, "split-head-own", own_deps, 10, own_var, own_local_work);
+    } else {
+        own_local_work();
+    }
     flush_launches(d);
+
     float* received = peer_partials(d.link);
     // The logits of the lower half reach the host through this device's inbox only over a direct link (the inbox in its VRAM).
     const bool host_logits = logits && !d.link.direct;
     uint8_t* helper_slots[VMAX] = {};
-    const bool fast_draft = (steps == 1 && confidence != nullptr && top_count == 0 && !logits);
     head_on_device(peer->ordinal, [&]() {
         Device& h = *peer;
         const Matrix low{static_cast<const uint8_t*>(peer_head), row_bytes, low_rows, H, 0, 0, 0, kinds[3]};
         float* scratch = h.input;
         auto* best = reinterpret_cast<int32_t*>(scratch + 2 * VMAX * argmax_chunks);
-        const float* mixed_rows = nullptr;
-        size_t mixed_stride = H;
-        if (peer_hc) {
-            float* local = scratch + 2 * VMAX * argmax_chunks + VMAX + TOP_FLOATS;
-            hc_decode_qwen<M>(h, peer_matrices, false, peer_source, h.output, local, steps, H + 4);
-            mixed_rows = local; mixed_stride = H + 4;
-        } else {
-            peer_receive_rows(h);
-            // (linked through page-locked host memory, as two GPUs without peer access are: every block of the product stages the rows
-            // into its shared memory, and 3,900 blocks reading them over the bus took 2.5 ms of the half's 0.3. They are copied into this
-            // device's memory first, behind the head's other scratch, and the product reads them there: the same values, the same sums.)
-            mixed_rows = peer_inputs(h.link);
-            if (!h.link.direct) {
+        auto peer_local_work = [&]() {
+            const float* mixed_rows = nullptr;
+            size_t mixed_stride = H;
+            if (peer_hc) {
                 float* local = scratch + 2 * VMAX * argmax_chunks + VMAX + TOP_FLOATS;
-                peer_copy<<<unsigned((steps * H + 255) / 256), 256, 0, h.stream>>>(local, mixed_rows, steps, H, H);
-                mixed_rows = local;
-            }
-        }
-        peer_time.begin();
-        gemv_qwen(h, &low, 1, mixed_rows, h.output, steps, mixed_stride, low_rows);
-        apply_head_lora(h, mixed_rows, mixed_stride, h.output, low_rows, steps, H, 0, low_rows);
-        peer_time.end();
-        if (fast_draft) {
-            if (low_rows <= 65536) {
-                draft_argmax_exp_single<<<1, 1024, 0, h.stream>>>(h.output, low_rows, peer_remote_partials(h.link), true);
+                hc_decode_qwen<M>(h, peer_matrices, false, peer_source, h.output, local, steps, H + 4);
+                mixed_rows = local; mixed_stride = H + 4;
             } else {
-                draft_argmax_exp_chunks<<<argmax_chunks, 256, 0, h.stream>>>(h.output, low_rows, scratch, reinterpret_cast<uint32_t*>(scratch + argmax_chunks), scratch + 2 * argmax_chunks);
-                draft_argmax_exp_finish<<<1, argmax_chunks, 0, h.stream>>>(scratch, reinterpret_cast<uint32_t*>(scratch + argmax_chunks), scratch + 2 * argmax_chunks, peer_remote_partials(h.link), true);
+                peer_receive_rows(h);
+                mixed_rows = peer_inputs(h.link);
+                if (!h.link.direct) {
+                    float* local = scratch + 2 * VMAX * argmax_chunks + VMAX + TOP_FLOATS;
+                    peer_copy<<<unsigned((steps * H + 255) / 256), 256, 0, h.stream>>>(local, mixed_rows, steps, H, H);
+                    mixed_rows = local;
+                }
             }
-        } else if (top_count && !confidence && !logits) {
-            static_assert(4 * verify_max_for<M>() <= 64, "peer_remote_partials layout: head_part [0,2*V) + Z [2*V,4*V) <= 64");
-            float* ranked = scratch + 2 * VMAX * argmax_chunks + VMAX;
-            row_top(h, h.output, steps, low_rows, low_rows, top_count, ranked + VMAX * 2 * head_top_max, ranked, best);
-            head_part<<<1, 32, 0, h.stream>>>(h.output, low_rows, best, steps, peer_remote_partials(h.link));
-            if (want_z) row_exp_sum_temp(h, h.output, steps, low_rows, low_rows, best, inv_temp, nullptr, scratch, peer_remote_partials(h.link) + 2 * VMAX);
-            peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, ranked, 1, steps * 2 * top_count, 0);
+            peer_time.begin();
+            gemv_qwen(h, &low, 1, mixed_rows, h.output, steps, mixed_stride, low_rows);
+            apply_head_lora(h, mixed_rows, mixed_stride, h.output, low_rows, steps, H, 0, low_rows);
+            peer_time.end();
+            if (fast_draft) {
+                if (low_rows <= 65536) {
+                    draft_argmax_exp_single<<<1, 1024, 0, h.stream>>>(h.output, low_rows, peer_remote_partials(h.link), true);
+                } else {
+                    draft_argmax_exp_chunks<<<argmax_chunks, 256, 0, h.stream>>>(h.output, low_rows, scratch, reinterpret_cast<uint32_t*>(scratch + argmax_chunks), scratch + 2 * argmax_chunks);
+                    draft_argmax_exp_finish<<<1, argmax_chunks, 0, h.stream>>>(scratch, reinterpret_cast<uint32_t*>(scratch + argmax_chunks), scratch + 2 * argmax_chunks, peer_remote_partials(h.link), true);
+                }
+            } else if (top_count && !confidence && !logits) {
+                static_assert(4 * verify_max_for<M>() <= 64, "peer_remote_partials layout: head_part [0,2*V) + Z [2*V,4*V) <= 64");
+                float* ranked_p = scratch + 2 * VMAX * argmax_chunks + VMAX;
+                row_top(h, h.output, steps, low_rows, low_rows, top_count, ranked_p + VMAX * 2 * head_top_max, ranked_p, best);
+                head_part<<<1, 32, 0, h.stream>>>(h.output, low_rows, best, steps, peer_remote_partials(h.link));
+                if (want_z) row_exp_sum_temp(h, h.output, steps, low_rows, low_rows, best, inv_temp, nullptr, scratch, peer_remote_partials(h.link) + 2 * VMAX);
+                peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, ranked_p, 1, steps * 2 * top_count, 0);
+            } else {
+                static_assert(4 * verify_max_for<M>() <= 64, "peer_remote_partials layout: head_part [0,2*V) + exp_sum [2*V,4*V) <= 64");
+                row_argmax(h, h.output, steps, low_rows, low_rows, scratch, best);
+                head_part<<<1, 32, 0, h.stream>>>(h.output, low_rows, best, steps, peer_remote_partials(h.link));
+                if (confidence) row_exp_sum(h, h.output, steps, low_rows, low_rows, best, scratch, peer_remote_partials(h.link) + 2 * VMAX);
+                if (logits && !host_logits) peer_copy<<<1024, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, h.output, steps, split, split);
+                if (top_count) {
+                    float* ranked_p = scratch + 2 * VMAX * argmax_chunks + VMAX;
+                    row_top(h, h.output, steps, low_rows, low_rows, top_count, ranked_p + VMAX * 2 * head_top_max, ranked_p);
+                    peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, ranked_p, 1, steps * 2 * top_count, 0);
+                }
+            }
+            check(hipGetLastError());
+        };
+        if (graph_split && peer_hc) {
+            void* peer_deps[11] = {peer_hc[0], peer_hc[1], peer_hc[2], peer_head, h.input, h.output,
+                                   const_cast<float*>(peer_source), peer_remote_partials(h.link),
+                                   h.head_lora.a, h.head_lora.b, h.head_lora.t};
+            const size_t peer_var = (steps & 127u) | (size_t(top_count & 127u) << 7) |
+                                    (size_t(confidence != nullptr) << 14) | (size_t(logits != nullptr && !host_logits) << 15) |
+                                    (size_t(fast_draft) << 16) | (low_rows << 20);
+            run_small_graph(h, "split-head-peer", peer_deps, 11, peer_var, peer_local_work);
         } else {
-            static_assert(4 * verify_max_for<M>() <= 64, "peer_remote_partials layout: head_part [0,2*V) + exp_sum [2*V,4*V) <= 64");
-            row_argmax(h, h.output, steps, low_rows, low_rows, scratch, best);
-            head_part<<<1, 32, 0, h.stream>>>(h.output, low_rows, best, steps, peer_remote_partials(h.link));
-            // The lower half's (logit, sum) pairs follow its choices, before the logits at 64.
-            if (confidence) row_exp_sum(h, h.output, steps, low_rows, low_rows, best, scratch, peer_remote_partials(h.link) + 2 * VMAX);
-            if (logits && !host_logits) peer_copy<<<1024, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, h.output, steps, split, split);
-            // (its rows' tops at 64 instead of its logits: a few pairs a row over the link)
-            if (top_count) {
-                float* ranked = scratch + 2 * VMAX * argmax_chunks + VMAX;
-                row_top(h, h.output, steps, low_rows, low_rows, top_count, ranked + VMAX * 2 * head_top_max, ranked);
-                peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, ranked, 1, steps * 2 * top_count, 0);
-            }
+            peer_local_work();
         }
         peer_signal_peer(h, sums);
-        // (the lower half's logits, over a link through host memory: this device reads them back itself, into its own page-locked staging, beside
-        // the owner's read-back of its half. Through the owner's inbox they took a kernel of 409 us writing over the bus and then, on the owner's
-        // stream, a host-to-host copy of 392 us a row, where a read-back of a row's half is 30 us)
         if (host_logits)
             for (size_t row = 0; row < steps; ++row) {
                 helper_slots[row] = io_slot(h, split * 4);
@@ -2356,46 +2408,23 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
         check(hipGetLastError());
         flush_launches(h);
     });
-    const Matrix own[2] = {{static_cast<const uint8_t*>(pointers[3]) + rows_of.first * row_bytes, row_bytes, high_rows, H, 0, 0, 0, kinds[3]},
-                           {rows_of.extras, row_bytes, rows_of.extra_count, H, 0, high_rows, 0, kinds[3]}};
-    local_time.begin();
-    gemv_qwen(d, own, rows_of.extra_count ? 2 : 1, mixed, d.output, steps, H + 4, own_rows);
-    apply_head_lora(d, mixed, H + 4, d.output, own_rows, steps, H, rows_of.first, high_rows, rows_of.extra_count, rows_of.extra_tokens);
-    local_time.end();
-    float* top = reinterpret_cast<float*>(final_tokens + VMAX);
-    float* ranked = top + 4 * VMAX;
-    float* merged = ranked + TOP_FLOATS;
-    const bool pack_verify = !fast_draft && !logits && !top_count && !confidence && !rows_out;
-    uint32_t* packed_dev = reinterpret_cast<uint32_t*>(top + 2 * VMAX);
+
+    peer_receive(d, sums);
     if (fast_draft) {
-        if (own_rows <= 65536) {
-            draft_argmax_exp_single<<<1, 1024, 0, d.stream>>>(d.output, own_rows, top, false);
-        } else {
-            draft_argmax_exp_chunks<<<argmax_chunks, 256, 0, d.stream>>>(d.output, own_rows, partial, reinterpret_cast<uint32_t*>(partial + argmax_chunks), partial + 2 * argmax_chunks);
-            draft_argmax_exp_finish<<<1, argmax_chunks, 0, d.stream>>>(partial, reinterpret_cast<uint32_t*>(partial + argmax_chunks), partial + 2 * argmax_chunks, top, false);
-        }
-        peer_receive(d, sums);
         draft_head_merge<<<1, 32, 0, d.stream>>>(top, received, rows_of.first, high_rows, rows_of.extra_tokens, d.link.counters, packed_dev);
     } else if (top_count && !confidence && !logits) {
-        row_top(d, d.output, steps, own_rows, own_rows, top_count, ranked + VMAX * 2 * head_top_max, ranked, chosen);
-        if (want_z) row_exp_sum_temp(d, d.output, steps, own_rows, own_rows, chosen, inv_temp, nullptr, partial, top);
-        peer_receive(d, sums);
         head_choose<<<1, 32, 0, d.stream>>>(d.output, own_rows, rows_of.first, chosen, received, steps, final_tokens, high_rows,
                                             rows_of.extra_tokens, nullptr, nullptr);
         if (want_z) head_z_merge<<<1, 32, 0, d.stream>>>(top, received + 2 * VMAX, steps, inv_temp, nullptr, top + 2 * VMAX);
         head_top_merge<<<unsigned(steps), 32, 0, d.stream>>>(ranked, received + 64, uint32_t(rows_of.first), uint32_t(high_rows), rows_of.extra_tokens,
                                                              top_count, merged);
     } else {
-        row_argmax(d, d.output, steps, own_rows, own_rows, partial, chosen);
-        peer_receive(d, sums);
         head_choose<<<1, 32, 0, d.stream>>>(d.output, own_rows, rows_of.first, chosen, received, steps, final_tokens, high_rows,
                                             rows_of.extra_tokens, pack_verify ? d.link.counters : nullptr, pack_verify ? packed_dev : nullptr);
         if (confidence) {
-            row_exp_sum(d, d.output, steps, own_rows, own_rows, chosen, partial, top);
             head_confidence<<<1, 32, 0, d.stream>>>(top, received + 2 * VMAX, steps, top + 2 * VMAX);
         }
         if (top_count) {
-            row_top(d, d.output, steps, own_rows, own_rows, top_count, ranked + VMAX * 2 * head_top_max, ranked);
             head_top_merge<<<unsigned(steps), 32, 0, d.stream>>>(ranked, received + 64, uint32_t(rows_of.first), uint32_t(high_rows), rows_of.extra_tokens,
                                                                  top_count, merged);
         }

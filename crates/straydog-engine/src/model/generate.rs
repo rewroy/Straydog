@@ -565,6 +565,7 @@ impl Model {
                 return Ok(Some(pipeline::Hand { generated, token, produced, mtp_hidden, mtp_tokens, mtp_position }));
             }
             let pass_started = Instant::now();
+            let ple_wait_before = self.ple_wait;
             // The assist round holds the width chooser, while CUDA keeps the width already in force.
             let measuring = self.assist_probing();
             let force_single_row = self.assist_force_single_row();
@@ -594,9 +595,23 @@ impl Model {
             };
             let copy_limit = if force_single_row || !open || plan.probe || self.pipeline.no_copy() { 0 } else { copy_most.min(max_new - produced - 1).min(self.context.saturating_sub(self.history.len() + 1)) };
             let (copy, matched) = ngrams.propose(copy_limit);
+            let mut medium_copied = false;
+            let qwen4_full = self.dflash2_active()
+                && self.weights.shape.model == crate::bundle::QWEN4
+                && !self.partial;
             let width = if self.dflash2_active() {
                 if matched >= crate::drafts::QWEN_LONG_MATCH {
-                    policy.width_qwen(matched, copy_limit).min(copy.len())
+                    policy.width_qwen_dflash(matched, copy_limit, qwen4_full).min(copy.len())
+                } else if qwen4_full
+                    && matched >= crate::drafts::QWEN_MEDIUM_MATCH
+                    && !policy.is_resting()
+                    && self
+                        .medium_copy_policy
+                        .should_copy_qwen_medium(matched, self.dflash2_policy.dflash_ms_per_tok())
+                {
+                    let w = policy.width_qwen(matched, copy_limit).min(copy.len());
+                    medium_copied = w > 0;
+                    w
                 } else {
                     0
                 }
@@ -608,6 +623,9 @@ impl Model {
             // (a copied token the request refuses could only be rejected: no row is spent on it)
             let width = held.as_deref().map_or(width, |held| held.allowed_prefix(&copy[..width]));
             let copied = width > 0 && self.forced_rows.is_none();
+            if !copied {
+                medium_copied = false;
+            }
             let suppression = held.as_deref().and_then(Constraint::suppression).cloned();
             let mut dflash2_draft_seconds = 0.0f64;
             let (drafts, proposed) = if let Some(forced) = self.forced_rows.as_ref() {
@@ -640,6 +658,7 @@ impl Model {
             } else {
                 self.draft(&mtp_hidden, &mtp_tokens, mtp_position, limit, sampling, rng, suppression)?
             };
+            let pre_constraint_drafts = drafts.len();
             // (nor past where it stops taking them, nor a point draft it refuses; a drawn one it refuses is left to its masked row)
             let (drafts, proposed) = match held.as_deref().filter(|_| !copied && self.forced_rows.is_none()) {
                 Some(held) => {
@@ -648,6 +667,7 @@ impl Model {
                 }
                 None => (drafts, proposed),
             };
+            let constraint_truncated = drafts.len() < pre_constraint_drafts;
             let rows: Vec<u32> = std::iter::once(token).chain(drafts.iter().copied()).collect();
             let mut clock = Instant::now();
             self.prefetch_ple(&self.history, &rows)?;
@@ -734,7 +754,7 @@ impl Model {
                 eprintln!("Straydog pass: position {position} rows {rows:?} accepted {accepted} following {following}");
             }
             generated.insert(following);
-            if copied {
+            if copied && !medium_copied {
                 policy.record(drafts.len(), accepted);
             }
             ngrams.extend(&drafts[..accepted]);
@@ -771,6 +791,11 @@ impl Model {
             self.metric_count("accepted_tokens", accepted as u64);
             self.metric_add("decode_seconds", pass_started.elapsed().as_secs_f64());
             let seconds = pass_started.elapsed().as_secs_f64();
+            let pass_ple_wait = (self.ple_wait - ple_wait_before).max(0.0);
+            if medium_copied && self.forced_rows.is_none() {
+                self.medium_copy_policy
+                    .record_medium_copy_pass(accepted, (seconds - pass_ple_wait).max(0.0) * 1e3);
+            }
             let seconds = self.pass_clock.as_ref().map_or(seconds, |clock| clock(rows.len()));
             if let Some(mean) = self.pass_seconds.get_mut(rows.len().wrapping_sub(1)) {
                 // (a pass that waited for the drive says nothing of a row's cost)
@@ -779,7 +804,9 @@ impl Model {
             self.passes_with_draft = if rows.len() == 1 { 0 } else { self.passes_with_draft + 1 };
             // What the pass cost and kept goes to the windows the drafts are chosen by; the end of a probe may change them.
             if !measuring && !copied && open && self.forced_rows.is_none() {
-                self.dflash2_record(drafts.len(), accepted, seconds, dflash2_draft_seconds);
+                if !constraint_truncated {
+                    self.dflash2_record(drafts.len(), accepted, seconds, dflash2_draft_seconds, pass_ple_wait);
+                }
                 let outcome = self.width.as_mut().and_then(|chooser| chooser.record(plan, limit, rows.len(), accepted, seconds));
                 if let Some(outcome) = outcome {
                     if outcome.worth_saying() {
@@ -792,7 +819,7 @@ impl Model {
                 }
             }
             // (and what a whole copy cost a token goes to the copies' own windows)
-            if copied && !self.drafts_held && self.forced_rows.is_none() {
+            if copied && !medium_copied && !self.drafts_held && self.forced_rows.is_none() {
                 if let Some(line) = self.copy_width.as_mut().and_then(|copies| copies.record(copy_most, drafts.len(), accepted, seconds)) {
                     eprintln!("{line}");
                 }
@@ -2386,7 +2413,10 @@ struct PreparedE2Slot {
     rows: Vec<u32>,
     drafts: Vec<u32>,
     proposed: Vec<Vec<(f32, u32)>>,
+    kept_pre_probs: Vec<f32>,
     copied: bool,
+    medium_copied: bool,
+    dflash_ran: bool,
     is_plain: bool,
     ple_embeddings: Vec<f32>,
 }
@@ -2985,7 +3015,10 @@ impl Model {
                             rows: vec![token],
                             drafts: Vec::new(),
                             proposed: Vec::new(),
+                            kept_pre_probs: Vec::new(),
                             copied: false,
+                            medium_copied: false,
+                            dflash_ran: false,
                             is_plain: true,
                             ple_embeddings: Vec::new(),
                         }))
@@ -3022,9 +3055,25 @@ impl Model {
                             self.copy_drafts.min(rem_gen).min(rem_ctx).min(cap_drafts)
                         };
                         let (copy, matched) = ng.propose(copy_limit);
+                        let mut medium_copied = false;
+                        let qwen4_full = self.dflash2_active()
+                            && self.weights.shape.model == crate::bundle::QWEN4
+                            && !self.partial;
                         let width = if self.dflash2_active() {
                             if matched >= crate::drafts::QWEN_LONG_MATCH {
-                                pol.width_qwen(matched, copy_limit).min(copy.len())
+                                pol.width_qwen_dflash(matched, copy_limit, qwen4_full).min(copy.len())
+                            } else if qwen4_full
+                                && matched >= crate::drafts::QWEN_MEDIUM_MATCH
+                                && !pol.is_resting()
+                                && self.medium_copy_policy.should_copy_qwen_medium_for(
+                                    matched,
+                                    self.e2_dflash2_policy.dflash_ms_per_tok_per_seat(),
+                                    true,
+                                )
+                            {
+                                let w = pol.width_qwen(matched, copy_limit).min(copy.len());
+                                medium_copied = w > 0;
+                                w
                             } else {
                                 0
                             }
@@ -3035,6 +3084,9 @@ impl Model {
                         };
                         let width = entry.constraint.as_deref().map_or(width, |h| h.allowed_prefix(&copy[..width]));
                         let copied = width > 0;
+                        if !copied {
+                            medium_copied = false;
+                        }
                         let suppression = entry.constraint.as_deref().and_then(Constraint::suppression).cloned();
 
                         if !copied && self.dflash2_active() {
@@ -3069,7 +3121,10 @@ impl Model {
                                 rows,
                                 drafts: Vec::new(),
                                 proposed: Vec::new(),
+                                kept_pre_probs: Vec::new(),
                                 copied: false,
+                                medium_copied: false,
+                                dflash_ran: false,
                                 is_plain: false,
                                 ple_embeddings: Vec::new(),
                             }));
@@ -3123,7 +3178,10 @@ impl Model {
                             rows,
                             drafts,
                             proposed,
+                            kept_pre_probs: Vec::new(),
                             copied,
+                            medium_copied,
+                            dflash_ran: false,
                             is_plain: false,
                             ple_embeddings: Vec::new(),
                         }))
@@ -3141,8 +3199,12 @@ impl Model {
             }
         }
 
-        // Stage 2: Execute collected DFlash2 requests (batched when 2..=4 slots fit in VERIFY_ROWS, else serial).
+        // Stage 2: Execute collected DFlash2 requests (batched when 2..=8 slots fit in VERIFY_ROWS, else serial).
+        let active_seats_total = selected.len();
+        let dflash_slots_executed = dflash_reqs.len();
+        let mut e2_dflash_seconds = 0.0f64;
         if !dflash_reqs.is_empty() {
+            let dflash_started = Instant::now();
             let dflash_total_rows: usize = dflash_reqs.iter().map(|r| r.block_size).sum();
             let dflash_total_pairs: usize = dflash_reqs.iter().map(|r| r.block_size.div_ceil(2)).sum();
             if dflash_reqs.len() >= 2
@@ -3178,6 +3240,7 @@ impl Model {
                     std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
                     std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
 
+                    let seat_stopper = (!self.partial).then(|| self.e2_dflash2_policy.step_stopper(active_seats_total));
                     let select_res: Result<PreparedE2Slot> = (|| {
                         let mut sel_clock = Instant::now();
                         let entry = &mut entries[idx];
@@ -3188,7 +3251,7 @@ impl Model {
                         else {
                             return Err("Straydog E2 DFlash2 participant left Decode stage unexpectedly".into());
                         };
-                        let (drafts, proposed) = self.select_dflash2_drafts(
+                        let (drafts, proposed, mut kept_pre_probs) = self.select_dflash2_drafts(
                             req.token,
                             h_slice,
                             top_slice,
@@ -3198,8 +3261,10 @@ impl Model {
                             req.position as u64,
                             req.suppression,
                             true,
+                            seat_stopper,
                         )?;
                         self.phase("draft: selector", &mut sel_clock);
+                        let pre_constraint_len = drafts.len();
                         let (drafts, proposed) = match entry.constraint.as_deref() {
                             Some(held) => {
                                 let taken = if proposed.is_empty() {
@@ -3211,6 +3276,11 @@ impl Model {
                             }
                             None => (drafts, proposed),
                         };
+                        if drafts.len() < pre_constraint_len {
+                            kept_pre_probs.clear();
+                        } else {
+                            kept_pre_probs.truncate(drafts.len());
+                        }
                         let rows: Vec<u32> = std::iter::once(req.token).chain(drafts.iter().copied()).collect();
                         self.prefetch_ple(self.held_slot(req.slot), &rows)?;
                         Ok(PreparedE2Slot {
@@ -3222,7 +3292,10 @@ impl Model {
                             rows,
                             drafts,
                             proposed,
+                            kept_pre_probs,
                             copied: false,
+                            medium_copied: false,
+                            dflash_ran: true,
                             is_plain: false,
                             ple_embeddings: Vec::new(),
                         })
@@ -3244,6 +3317,7 @@ impl Model {
                     std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
                     std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
 
+                    let seat_stopper = (!self.partial).then(|| self.e2_dflash2_policy.step_stopper(active_seats_total));
                     let serial_res: Result<PreparedE2Slot> = (|| {
                         let entry = &mut entries[idx];
                         let QwenTaskStage::Decode(QwenDecodeInner::Speculative {
@@ -3253,7 +3327,7 @@ impl Model {
                         else {
                             return Err("Straydog E2 DFlash2 participant left Decode stage unexpectedly".into());
                         };
-                        let (drafts, proposed) = self.draft_dflash2_readonly(
+                        let (drafts, proposed, mut kept_pre_probs) = self.draft_dflash2_readonly(
                             req.token,
                             req.limit,
                             &entry.task.sampling,
@@ -3261,7 +3335,9 @@ impl Model {
                             &hand.generated,
                             req.position as u64,
                             req.suppression,
+                            seat_stopper,
                         )?;
+                        let pre_constraint_len = drafts.len();
                         let (drafts, proposed) = match entry.constraint.as_deref() {
                             Some(held) => {
                                 let taken = if proposed.is_empty() {
@@ -3273,6 +3349,11 @@ impl Model {
                             }
                             None => (drafts, proposed),
                         };
+                        if drafts.len() < pre_constraint_len {
+                            kept_pre_probs.clear();
+                        } else {
+                            kept_pre_probs.truncate(drafts.len());
+                        }
                         let rows: Vec<u32> = std::iter::once(req.token).chain(drafts.iter().copied()).collect();
                         self.prefetch_ple(&self.history, &rows)?;
                         Ok(PreparedE2Slot {
@@ -3284,7 +3365,10 @@ impl Model {
                             rows,
                             drafts,
                             proposed,
+                            kept_pre_probs,
                             copied: false,
+                            medium_copied: false,
+                            dflash_ran: true,
                             is_plain: false,
                             ple_embeddings: Vec::new(),
                         })
@@ -3296,6 +3380,7 @@ impl Model {
                     participants.push(serial_res?);
                 }
             }
+            e2_dflash_seconds = dflash_started.elapsed().as_secs_f64();
         }
 
         // Phase 3: Canonical ascending `slot` sort + shared E2 GPU forward pass (Design §3.2).
@@ -3326,6 +3411,7 @@ impl Model {
         let layers = self.weights.shape.layers;
         let last = layers - 1;
 
+        let e2_ple_before = self.ple_wait;
         // Any failure from `verify_batch_queue(0, 1)` through `output_head_chained` MUST abort every
         // participating slot so `d.batch_pending_mask` returns to 0 cleanly even on partial TP=2 failure (Design §3.2 #4).
         let forward_res: Result<(Vec<i32>, Option<Scores>, Vec<f32>)> = (|| {
@@ -3371,7 +3457,10 @@ impl Model {
             }
         };
         let batch_seconds = batch_started.elapsed().as_secs_f64();
+        let e2_ple_wait = (self.ple_wait - e2_ple_before).max(0.0);
         let participant_rows: Vec<(usize, usize)> = participants.iter().map(|p| (p.entry_idx, p.rows.len())).collect();
+        let mut e2_seat_obs: Vec<(usize, usize)> = Vec::with_capacity(participants.len());
+        let mut e2_dflash_emitted = 0usize;
 
         // Phase 4: Per-slot sampling, commit (or isolated single-slot abort), and state sync.
         let hc_w = self.weights.shape.hc_width();
@@ -3644,7 +3733,14 @@ impl Model {
                     }) => {
                         hand.generated.insert(following);
                         if p.copied {
-                            if let Some(pol) = copy_policy.as_mut() {
+                            if p.medium_copied {
+                                if !participants.is_empty() {
+                                    let pure_seat_ms = ((batch_seconds - e2_dflash_seconds - e2_ple_wait).max(0.0) * 1e3)
+                                        / participants.len() as f64;
+                                    self.medium_copy_policy
+                                        .record_medium_copy_pass_for(accepted, pure_seat_ms, true);
+                                }
+                            } else if let Some(pol) = copy_policy.as_mut() {
                                 pol.record(p.drafts.len(), accepted);
                             }
                         }
@@ -3661,6 +3757,12 @@ impl Model {
                             self.metric_count("decode_forward_tokens", 1);
                             self.update_rate();
                             (entry.on_token)(tok);
+                        }
+                        if p.dflash_ran {
+                            e2_dflash_emitted += emitted.len();
+                        }
+                        if !p.copied && !p.kept_pre_probs.is_empty() {
+                            e2_seat_obs.push((p.entry_idx, accepted));
                         }
                         // Claude Note #2: `emitted.len().min(kept)` rows for MTP `Hand` hidden.
                         let mtp_rows = emitted.len().min(kept);
@@ -3710,6 +3812,29 @@ impl Model {
                     outcomes[idx] = QwenBatchTaskOutcome::Failed(err);
                 }
             }
+        }
+
+        if self.dflash2_active() && !self.partial {
+            let obs_refs: Vec<(&[f32], usize)> = participants
+                .iter()
+                .filter(|p| !p.copied && !p.is_plain && !p.kept_pre_probs.is_empty())
+                .filter_map(|p| {
+                    e2_seat_obs
+                        .iter()
+                        .find(|&&(eidx, _)| eidx == p.entry_idx)
+                        .map(|&(_, acc)| (p.kept_pre_probs.as_slice(), acc))
+                })
+                .collect();
+            self.e2_dflash2_policy.record_batch(
+                total_rows,
+                participants.len(),
+                dflash_slots_executed,
+                batch_seconds,
+                e2_dflash_seconds,
+                e2_ple_wait,
+                &obs_refs,
+                e2_dflash_emitted,
+            );
         }
 
         Ok((QwenBatchResult { ran_batch: true, outcomes }, participant_rows))

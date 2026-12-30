@@ -182,6 +182,20 @@ pub const CONV_PROJ_DIM: usize = QWEN38.conv_proj_dim(); // 640
 pub const MASK_TOKEN_ID: u32 = 248_077;
 pub const SELECTOR_RANK: usize = 256;
 pub const SELECTOR_TOP_K: usize = 16;
+
+/// Runtime CandidateSelector top-K width (defaults to [`SELECTOR_TOP_K`], overrideable via
+/// `STRAYDOG_DFLASH_TOPK` within `8..=64` for live A/B verification).
+#[inline]
+pub fn selector_top_k() -> usize {
+    static TOP_K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *TOP_K.get_or_init(|| {
+        std::env::var("STRAYDOG_DFLASH_TOPK")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|k| k.clamp(8, 64))
+            .unwrap_or(SELECTOR_TOP_K)
+    })
+}
 pub const ROPE_THETA: f32 = QWEN38.rope_theta;
 pub const RMS_EPS: f32 = 1e-6;
 pub const VOCABULARY: usize = 248_320;
@@ -355,6 +369,50 @@ pub fn top1_prob(scored: &[(f32, u32)]) -> f32 {
     if sum > 0.0 { (1.0 / sum) as f32 } else { 0.0 }
 }
 
+/// Lossless pre-draw confidence computed strictly BEFORE drawing token `pos` from `rng`:
+/// - Combines filtered proposal top-1 probability with the unread-vocabulary tail coverage
+///   `c_cov = S_in / (S_in + M_tail * exp(raw_floor - l_0))` (when `raw_floor` comes from a full
+///   top-K list of the 248K vocabulary) so multimodal high-certainty steps (`l_0 - raw_floor >> 1`)
+///   are distinguished cleanly from flat-tail uncertainty (`l_0 - raw_floor ~ 1`) from pass 1.
+/// - For speculative sampling (`drawn == true`, `T > 0`), applies smooth temperature exponent
+///   `beta(T) = (1.0 - 0.5 * T).clamp(0.5, 1.0)` (continuous at `T -> 0+`: `beta(0) = 1.0`),
+///   reflecting that rejection sampling over multiple valid modes accepts far above single-mode `top_prob`.
+#[inline]
+pub fn pre_draw_confidence(
+    scored: &[(f32, u32)],
+    raw_floor: Option<f32>,
+    drawn: bool,
+    sampling: &crate::sampling::Sampling,
+) -> f32 {
+    let Some(&(max_l, _)) = scored.first() else {
+        return 0.0;
+    };
+    if !max_l.is_finite() {
+        return 0.0;
+    }
+    let c_cov = if let Some(floor_l) = raw_floor.filter(|f| f.is_finite()) {
+        let s_in: f64 = scored
+            .iter()
+            .filter(|&&(s, _)| s.is_finite())
+            .map(|&(s, _)| f64::from(s - max_l).exp())
+            .sum();
+        let t_tail = 4.0 * f64::from((floor_l - max_l).min(0.0)).exp();
+        let denom = s_in + t_tail;
+        if denom > 0.0 { (s_in / denom).clamp(0.0, 1.0) } else { 1.0 }
+    } else {
+        1.0
+    };
+    if !drawn {
+        let p = f64::from(top1_prob(scored)).clamp(0.0, 1.0);
+        (p * c_cov).clamp(0.0, 1.0) as f32
+    } else {
+        let p = f64::from(crate::sampling::top_prob(scored, sampling)).clamp(0.0, 1.0);
+        let t = f64::from(sampling.temperature.max(0.0));
+        let beta = (1.0 - 0.5 * t).clamp(0.5, 1.0);
+        (p.powf(beta) * c_cov).clamp(0.0, 1.0) as f32
+    }
+}
+
 /// Online expectation-optimal speculative width policy for full-residency DFlash2.
 ///
 /// Tracks per-width EMA pass latency `T(k)` (`k` drafts = `k + 1` verify rows) while
@@ -375,6 +433,11 @@ pub struct Policy {
     last_len: usize,
     /// Running mean of net milliseconds saved per drafted round (`(1 + accepted) * T(0) - pass_ms`).
     net_saved_ema: f64,
+    /// Decayed sum of pure pass ms and emitted tokens on DFlash2 rounds (`ms_sum / tok_sum` avoids
+    /// Jensen's inequality bias from averaging per-pass ratios `ms / (1 + accepted)`).
+    dflash_ms_sum: f64,
+    dflash_tok_sum: f64,
+    dflash_mpt_samples: u32,
     drafted_rounds: u32,
     unprofitable_streak: u32,
     pause_left: u32,
@@ -390,6 +453,7 @@ impl Default for Policy {
 impl Policy {
     const INITIAL_PAUSE: u32 = 6;
     const MAX_PAUSE: u32 = 24;
+    const PROBE_PERIOD: u32 = 32;
 
     pub fn new() -> Self {
         Self {
@@ -399,11 +463,13 @@ impl Policy {
             draft_ema_ms: 0.0,
             draft_counts: 0,
             draft_warmed: false,
-            // Mild initial power calibration: p=0.98 -> 0.968, p=0.85 -> 0.771, p=0.60 -> 0.442.
-            gamma: 1.6,
+            gamma: 1.0,
             last_probs: [0.0; MAX_DRAFTS],
             last_len: 0,
             net_saved_ema: 0.0,
+            dflash_ms_sum: 0.0,
+            dflash_tok_sum: 0.0,
+            dflash_mpt_samples: 0,
             drafted_rounds: 0,
             unprofitable_streak: 0,
             pause_left: 0,
@@ -411,13 +477,14 @@ impl Policy {
         }
     }
 
-    /// Clear transient pause state at the start of a new request while preserving learned timings.
+    /// Clear transient domain/pause calibration at the start of a new request while preserving learned hardware timings.
     pub fn begin_request(&mut self) {
         self.pause_left = 0;
         self.unprofitable_streak = 0;
         self.pause_len = Self::INITIAL_PAUSE;
         self.net_saved_ema = 0.0;
         self.drafted_rounds = 0;
+        self.gamma = 1.0;
     }
 
     /// Whether to run the 5-layer denoiser on this decode step (false while paused after sustained
@@ -430,10 +497,32 @@ impl Policy {
         true
     }
 
-    /// Current power-scaling exponent `gamma in [1.0, 4.0]`.
+    /// Current power-scaling exponent `gamma in [0.45, 4.0]`.
     #[inline]
     pub fn gamma(&self) -> f64 {
         self.gamma
+    }
+
+    /// Effective calibrated step-`pos` acceptance estimate for pre-draw probability `raw_prob`.
+    #[inline]
+    pub fn effective_prob(&self, _pos: usize, raw_prob: f32) -> f64 {
+        let p = f64::from(raw_prob).clamp(0.0, 1.0);
+        if p <= 0.0 {
+            return 0.0;
+        }
+        p.powf(self.gamma).clamp(0.0, 0.985)
+    }
+
+    /// Learned pure `ms / token` (`E[ms] / E[tok]`) of DFlash2 rounds once warmed (>= 2 samples), for medium-match gating.
+    #[inline]
+    pub fn dflash_ms_per_tok(&self) -> Option<f64> {
+        (self.dflash_mpt_samples >= 2 && self.dflash_tok_sum > 0.0).then_some(self.dflash_ms_sum / self.dflash_tok_sum)
+    }
+
+    /// Periodic full-width probe trigger while fewer than 3 distinct multi-row widths are warmed.
+    #[inline]
+    pub fn probe_due(&self) -> bool {
+        self.drafted_rounds > 0 && self.drafted_rounds % Self::PROBE_PERIOD == 0
     }
 
     /// Apply Andrew's lower convex hull to `curve[0..n]` and linearly interpolate between hull
@@ -472,13 +561,16 @@ impl Policy {
     }
 
     /// Build a strictly monotone, lower-convex predicted latency curve `T(0..=MAX_DRAFTS)` in ms.
+    /// Fits the multi-row slope `b` exclusively on `k in 1..=MAX_DRAFTS` (`V = 2..8`) when warmed
+    /// so the one-time `V=1 -> V>=2` kernel-transition jump (`T(1) - T(0)`) never inflates `b`
+    /// and locks out wider draft widths `k = 4..7`.
     fn latency_curve(&self) -> [f64; BLOCK_SIZE] {
-        // Fit a weighted linear baseline `a + b * x` across all warmed widths.
         let mut sw = 0.0f64;
         let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
-        let mut distinct = 0usize;
-        let mut only = None;
-        for (i, &c) in self.counts.iter().enumerate() {
+        let mut distinct_multi = 0usize;
+        let mut only_multi: Option<(f64, f64)> = None;
+        for i in 1..BLOCK_SIZE {
+            let c = self.counts[i];
             if c > 0 {
                 let w = c.min(16) as f64;
                 let x = i as f64;
@@ -488,44 +580,63 @@ impl Policy {
                 sy += w * y;
                 sxx += w * x * x;
                 sxy += w * x * y;
-                distinct += 1;
-                only = Some((x, y));
+                distinct_multi += 1;
+                only_multi = Some((x, y));
             }
         }
-        let (a, b) = if distinct >= 2 {
+        let (a, b) = if distinct_multi >= 2 {
             let denom = sw * sxx - sx * sx;
             if denom > 1e-9 {
-                let b = ((sw * sxy - sx * sy) / denom).clamp(0.5, 10.0);
+                let b = ((sw * sxy - sx * sy) / denom).clamp(0.12, 10.0);
                 let a = ((sy - b * sx) / sw).max(2.0);
                 (a, b)
             } else {
-                (11.0, 2.0)
+                (7.0, 0.55)
             }
-        } else if let Some((x0, y0)) = only {
-            let a = (y0 / (1.0 + 0.18 * x0)).max(2.0);
-            let b = (0.18 * a).max(0.5);
+        } else if let Some((x1, y1)) = only_multi {
+            if self.counts[0] > 0 && x1 >= 2.0 {
+                let y0 = self.ema_ms[0];
+                let b = ((y1 - y0) / (x1 + 0.8)).clamp(0.12, 3.0);
+                let a = (y1 - b * x1).max(y0.max(2.0));
+                (a, b)
+            } else {
+                let b = (0.08 * y1).clamp(0.18, 1.5);
+                let a = (y1 - b * x1).max(2.0);
+                (a, b)
+            }
+        } else if self.counts[0] > 0 {
+            let y0 = self.ema_ms[0];
+            let b = (0.08 * y0).clamp(0.18, 1.5);
+            let a = (y0 + b).max(2.0);
             (a, b)
         } else {
-            (11.0, 2.0)
+            (7.0, 0.55)
         };
 
         let mut curve = [0.0f64; BLOCK_SIZE];
-        for (i, slot) in curve.iter_mut().enumerate() {
+        let min_step = (0.25 * b).max(0.12);
+        for (i, slot) in curve.iter_mut().enumerate().skip(1) {
             let lin = a + b * i as f64;
             *slot = if self.counts[i] >= 2 {
-                // Allow real non-linear steps (e.g. HC 4->5 row split) while guarding against outliers.
-                self.ema_ms[i].clamp((lin - 2.0).max(2.0), lin + 3.0)
+                self.ema_ms[i].clamp((lin - 2.0).max(2.0), lin + 2.5)
             } else {
                 lin
             };
         }
-        let min_step = (0.45 * b).max(0.5);
+        curve[0] = if self.counts[0] >= 1 {
+            self.ema_ms[0].clamp(1.5, (curve[1] - min_step).max(1.5))
+        } else {
+            (a - 0.5 * b).max(2.0).min((curve[1] - min_step).max(1.5))
+        };
         for i in 1..BLOCK_SIZE {
             if curve[i] < curve[i - 1] + min_step {
                 curve[i] = curve[i - 1] + min_step;
             }
         }
-        Self::convexify_lower_hull(&mut curve);
+        // Apply lower convex hull strictly to the multi-row regime `curve[1..]` (`V = 2..8`) so the
+        // one-time `V=1 -> V>=2` kernel-transition step `curve[1] - curve[0]` is NEVER smeared across
+        // `k = 1..7` (which would artificially inflate marginal multi-row slope `b` by +25-30%).
+        Self::convexify_lower_hull(&mut curve[1..]);
         curve
     }
 
@@ -540,7 +651,21 @@ impl Policy {
             k: 0,
             chain: 1.0,
             expected_acc: 0.0,
+            force_first: false,
+            force_all: false,
         }
+    }
+
+    /// Pre-draw sequential stopper for a pass where the 5-layer GPU denoiser has ALREADY run:
+    /// evaluates `(curve[k] + draft_sunk) / (1 + E[acc])` strictly from pre-draw confidences without
+    /// forcing unprofitable `k == 0` drafts; wires `probe_due()` every 32 rounds while fewer than 3
+    /// distinct multi-row widths are warmed so wider widths refresh cleanly.
+    pub fn step_stopper_for_drafted_pass(&self) -> StepStopper {
+        let mut st = self.step_stopper();
+        if self.probe_due() && self.counts[1..].iter().filter(|&&c| c >= 2).count() < 3 {
+            st.force_all = true;
+        }
+        st
     }
 
     /// Record the pre-draw probabilities of the drafts actually kept by sequential stopping.
@@ -577,7 +702,7 @@ impl Policy {
         let mut expected_acc = 0.0f64;
         for k in 1..=max_k {
             let p = f64::from(step_probs[k - 1]).clamp(0.0, 1.0);
-            let q = if p > 0.0 { p.powf(gamma) } else { 0.0 };
+            let q = if p > 0.0 { p.powf(gamma).clamp(0.0, 0.985) } else { 0.0 };
             chain *= q;
             expected_acc += chain;
             let ms_per_tok = (curve[k] + draft_sunk) / (1.0 + expected_acc);
@@ -605,16 +730,32 @@ impl Policy {
         self.record_pass(drafts, accepted, pass_seconds, 0.0);
     }
 
-    /// Record a completed pass with the drafter's own duration separated out:
-    /// - Always subtracts `draft_seconds` before updating `ema_ms[k]` so the latency curve models
-    ///   pure verify latency across `k = 0..=MAX_DRAFTS` without a fixed-overhead jump at `k = 0 -> 1`,
-    ///   while `draft_ema_ms` tracks the fixed sunk draft cost separately.
-    /// - Tracks realized net milliseconds saved on drafted rounds and pauses drafting with backoff
-    ///   only when drafting is consistently slower than 1-row decoding.
+    /// Record a completed pass with the drafter's own duration separated out.
     pub fn record_pass(&mut self, drafts: usize, accepted: usize, pass_seconds: f64, draft_seconds: f64) {
+        self.record_pass_ex(drafts, accepted, pass_seconds, draft_seconds, 0.0);
+    }
+
+    /// Record a completed pass separating out both `draft_seconds` and transient host `ple_wait_seconds`:
+    /// - Isolates cold host PLE shard page-fault stalls from both `ema_ms[k]` and `net_saved_ema`.
+    /// - Uses faster downward EMA recovery (`alpha = 0.35`) when current latency is lower than EMA.
+    /// - Calibrates `gamma in [0.45, 4.0]` via Wald's identity on the exact pre-draw confidences.
+    pub fn record_pass_ex(
+        &mut self,
+        drafts: usize,
+        accepted: usize,
+        pass_seconds: f64,
+        draft_seconds: f64,
+        ple_wait_seconds: f64,
+    ) {
         let k = drafts.min(MAX_DRAFTS);
         let baseline_ms = self.latency_curve()[0];
-        let total_ms = pass_seconds * 1e3;
+        let ple_s = if ple_wait_seconds.is_finite() && ple_wait_seconds > 0.0 {
+            ple_wait_seconds
+        } else {
+            0.0
+        };
+        let pure_pass_s = (pass_seconds - ple_s).max(0.0);
+        let total_ms = pure_pass_s * 1e3;
         let draft_ms = draft_seconds * 1e3;
         if draft_ms.is_finite() && draft_ms > 0.05 && draft_ms < 100.0 {
             if !self.draft_warmed {
@@ -625,15 +766,21 @@ impl Policy {
                 if c == 0 {
                     self.draft_ema_ms = draft_ms;
                 } else {
-                    let capped = draft_ms.min(2.0 * self.draft_ema_ms);
-                    let alpha = if c < 4 { 1.0 / (c + 1) as f64 } else { 0.15 };
+                    let capped = draft_ms.min(1.6 * self.draft_ema_ms);
+                    let alpha = if draft_ms < self.draft_ema_ms {
+                        0.35
+                    } else if c < 4 {
+                        1.0 / (c + 1) as f64
+                    } else {
+                        0.15
+                    };
                     self.draft_ema_ms += alpha * (capped - self.draft_ema_ms);
                 }
                 self.draft_counts = c.saturating_add(1);
             }
         }
         let curve_ms = if draft_seconds > 0.0 {
-            (pass_seconds - draft_seconds).max(0.0) * 1e3
+            (pure_pass_s - draft_seconds).max(0.0) * 1e3
         } else {
             total_ms
         };
@@ -646,31 +793,43 @@ impl Policy {
                 if c == 0 {
                     self.ema_ms[k] = curve_ms;
                 } else {
-                    let capped = curve_ms.min(1.6 * self.ema_ms[k]);
-                    let alpha = if c < 4 { 1.0 / (c + 1) as f64 } else { 0.15 };
+                    let capped = curve_ms.min(1.45 * self.ema_ms[k]);
+                    let alpha = if curve_ms < self.ema_ms[k] {
+                        0.35
+                    } else if c < 4 {
+                        1.0 / (c + 1) as f64
+                    } else {
+                        0.15
+                    };
                     self.ema_ms[k] += alpha * (capped - self.ema_ms[k]);
                 }
                 self.counts[k] = c.saturating_add(1);
             }
         }
         if drafts > 0 && drafts == self.last_len {
-            // Wald-unbiased online Newton update on gamma:
-            // f(gamma) = sum_{j < tested} p_j^gamma - accepted, f'(gamma) = sum_{j < tested} p_j^gamma * ln(p_j) <= 0.
+            // Wald-unbiased online Newton update on gamma in [0.45, 4.0]:
             let tested = (accepted + 1).min(drafts);
             let mut pred_sum = 0.0f64;
             let mut neg_deriv = 0.0f64;
             for &raw in &self.last_probs[..tested] {
                 let p = f64::from(raw).clamp(1e-4, 1.0);
-                let q = p.powf(self.gamma);
+                let q = p.powf(self.gamma).min(0.985);
                 pred_sum += q;
-                neg_deriv += q * (-p.ln());
+                if q < 0.985 {
+                    neg_deriv += q * (-p.ln());
+                }
             }
             if neg_deriv > 1e-3 {
-                let step = (0.08 * (pred_sum - accepted as f64) / neg_deriv.max(0.25)).clamp(-0.25, 0.25);
-                self.gamma = (self.gamma + step).clamp(1.0, 4.0);
+                let step = (0.12 * (pred_sum - accepted as f64) / neg_deriv.max(0.20)).clamp(-0.25, 0.25);
+                self.gamma = (self.gamma + step).clamp(0.45, 4.0);
             }
         }
-        if draft_seconds > 0.0 && total_ms.is_finite() && total_ms < 500.0 {
+        if draft_seconds > 0.0 && total_ms.is_finite() && total_ms > 0.5 && total_ms < 500.0 {
+            const DECAY: f64 = 0.85;
+            self.dflash_ms_sum = self.dflash_ms_sum * DECAY + total_ms;
+            self.dflash_tok_sum = self.dflash_tok_sum * DECAY + (1 + accepted) as f64;
+            self.dflash_mpt_samples = self.dflash_mpt_samples.saturating_add(1);
+
             let saved = (1 + accepted) as f64 * baseline_ms - total_ms;
             self.drafted_rounds = self.drafted_rounds.saturating_add(1);
             let alpha = if self.drafted_rounds <= 4 { 1.0 / self.drafted_rounds as f64 } else { 0.25 };
@@ -681,8 +840,12 @@ impl Policy {
                 -0.5
             };
             if saved >= 0.0 {
-                self.unprofitable_streak = 0;
-                self.pause_len = Self::INITIAL_PAUSE;
+                if self.net_saved_ema > 0.0 {
+                    self.unprofitable_streak = 0;
+                    self.pause_len = Self::INITIAL_PAUSE;
+                } else {
+                    self.unprofitable_streak = self.unprofitable_streak.saturating_sub(1);
+                }
             } else if self.drafted_rounds >= 4 && self.net_saved_ema < pause_threshold {
                 self.unprofitable_streak = self.unprofitable_streak.saturating_add(1);
                 if self.unprofitable_streak >= 4 {
@@ -707,18 +870,40 @@ pub struct StepStopper {
     k: usize,
     chain: f64,
     expected_acc: f64,
+    force_first: bool,
+    force_all: bool,
 }
 
 impl StepStopper {
+    /// Deterministically advance internal `(k, chain, expected_acc)` using `pre_draw_prob`
+    /// without checking marginal latency (used for `k == 0` when DFlash2 cost is already sunk
+    /// and on periodic full-width probe passes).
+    #[inline]
+    pub fn force_advance(&mut self, pre_draw_prob: f32) -> bool {
+        if self.k >= MAX_DRAFTS {
+            return false;
+        }
+        let p = f64::from(pre_draw_prob).clamp(0.0, 1.0);
+        let q = if p > 0.0 { p.powf(self.gamma).clamp(0.0, 0.985) } else { 0.0 };
+        self.chain *= q;
+        self.expected_acc += self.chain;
+        self.k += 1;
+        true
+    }
+
     /// Returns `true` iff proposing draft at position `self.k` improves expected `ms/token`
-    /// under the convexified latency curve, advancing internal state when accepted.
+    /// under the convexified latency curve (or is deterministically forced pre-draw), advancing
+    /// internal state when accepted.
     pub fn should_continue(&mut self, pre_draw_prob: f32) -> bool {
         if self.k >= MAX_DRAFTS {
             return false;
         }
+        if self.force_all || (self.k == 0 && self.force_first && pre_draw_prob >= 0.12) {
+            return self.force_advance(pre_draw_prob);
+        }
         let cur_mpt = (self.curve[self.k] + self.draft_sunk) / (1.0 + self.expected_acc);
         let p = f64::from(pre_draw_prob).clamp(0.0, 1.0);
-        let q = if p > 0.0 { p.powf(self.gamma) } else { 0.0 };
+        let q = if p > 0.0 { p.powf(self.gamma).clamp(0.0, 0.985) } else { 0.0 };
         let next_chain = self.chain * q;
         let next_acc = self.expected_acc + next_chain;
         let next_mpt = (self.curve[self.k + 1] + self.draft_sunk) / (1.0 + next_acc);
@@ -729,6 +914,231 @@ impl StepStopper {
             true
         } else {
             false
+        }
+    }
+}
+
+/// Unbiased online whole-batch E2 DFlash2 width policy (`T_E2(V) = a_E2 + b_E2 * V`).
+///
+/// Regresses whole-batch pure verify duration directly against total batch rows `V in [2..=64]`
+/// so fixed batch overhead `(a_E2 + T_draft_E2) / A` is amortized across the `A` participating
+/// seats while marginal row slope `b_E2` is never diluted by `1 / A`.
+#[derive(Debug, Clone)]
+pub struct E2DFlash2Policy {
+    sw: f64,
+    sx: f64,
+    sy: f64,
+    sxx: f64,
+    sxy: f64,
+    samples: u32,
+    outlier_streak: u32,
+    /// Per-`(num_slots, total_rows)` cold HIP/CUDA graph-capture warmup bitmap (`8 x 64` bits).
+    warmed_mask: [u64; 8],
+    /// Per-`num_slots` (`1..=8`) cold batched-DFlash2 warmup bitmap.
+    draft_warmed_mask: u8,
+    draft_ema_ms: f64,
+    draft_samples: u32,
+    gamma: f64,
+    seat_ms_sum: f64,
+    seat_tok_sum: f64,
+    seat_mpt_samples: u32,
+    batches: u32,
+}
+
+impl Default for E2DFlash2Policy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl E2DFlash2Policy {
+    const PROBE_PERIOD: u32 = 32;
+
+    pub fn new() -> Self {
+        Self {
+            sw: 0.0,
+            sx: 0.0,
+            sy: 0.0,
+            sxx: 0.0,
+            sxy: 0.0,
+            samples: 0,
+            outlier_streak: 0,
+            warmed_mask: [0; 8],
+            draft_warmed_mask: 0,
+            draft_ema_ms: 2.2,
+            draft_samples: 0,
+            gamma: 1.0,
+            seat_ms_sum: 0.0,
+            seat_tok_sum: 0.0,
+            seat_mpt_samples: 0,
+            batches: 0,
+        }
+    }
+
+    #[inline]
+    pub fn gamma(&self) -> f64 {
+        self.gamma
+    }
+
+    /// Learned per-seat `ms / token` (`E[seat_ms] / E[seat_tok]`) on E2 DFlash2 batches (for medium-match copy comparison).
+    #[inline]
+    pub fn dflash_ms_per_tok_per_seat(&self) -> Option<f64> {
+        (self.seat_mpt_samples >= 2 && self.seat_tok_sum > 0.0).then_some(self.seat_ms_sum / self.seat_tok_sum)
+    }
+
+    /// Fitted `(a_E2, b_E2)` in ms for whole-batch verify latency `T_E2(V) = a_E2 + b_E2 * V`.
+    pub fn fitted_line(&self) -> (f64, f64) {
+        if self.samples >= 3 {
+            let denom = self.sw * self.sxx - self.sx * self.sx;
+            if denom > 1e-6 {
+                let b = ((self.sw * self.sxy - self.sx * self.sy) / denom).clamp(0.10, 4.0);
+                let a = ((self.sy - b * self.sx) / self.sw).clamp(3.0, 60.0);
+                return (a, b);
+            }
+        }
+        // Conservative initial RDNA4 E2 prior: ~10.5 ms fixed + ~0.22 ms/row.
+        (10.5, 0.22)
+    }
+
+    /// Construct a lossless pre-draw `StepStopper` for one of `active_seats` (`A >= 1`) seats:
+    /// `mpt(k) = ((a_E2 + T_draft_E2) / A + b_E2 * (1 + k)) / (1 + E[acc_k])`.
+    pub fn step_stopper(&self, active_seats: usize) -> StepStopper {
+        let a_seats = active_seats.max(1) as f64;
+        let (a_e2, b_e2) = self.fitted_line();
+        let mut curve = [0.0f64; BLOCK_SIZE];
+        for (k, slot) in curve.iter_mut().enumerate() {
+            *slot = (a_e2 / a_seats) + b_e2 * (1 + k) as f64;
+        }
+        StepStopper {
+            curve,
+            draft_sunk: self.draft_ema_ms / a_seats,
+            gamma: self.gamma,
+            k: 0,
+            chain: 1.0,
+            expected_acc: 0.0,
+            force_first: true,
+            force_all: self.batches > 0 && self.batches % Self::PROBE_PERIOD == 0,
+        }
+    }
+
+    /// Record a completed E2 batch verify pass and per-seat DFlash2 acceptance observations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_batch(
+        &mut self,
+        total_rows: usize,
+        num_slots: usize,
+        dflash_slots_executed: usize,
+        batch_seconds: f64,
+        dflash_seconds: f64,
+        ple_wait_seconds: f64,
+        seat_observations: &[(&[f32], usize)],
+        dflash_tokens_emitted: usize,
+    ) {
+        let ple_s = if ple_wait_seconds.is_finite() && ple_wait_seconds > 0.0 {
+            ple_wait_seconds
+        } else {
+            0.0
+        };
+        let pure_batch_s = (batch_seconds - ple_s).max(0.0);
+        let dflash_s = dflash_seconds.clamp(0.0, pure_batch_s);
+        let verify_ms = (pure_batch_s - dflash_s).max(0.0) * 1e3;
+        let draft_ms = dflash_s * 1e3;
+
+        let slot_idx = num_slots.clamp(1, 8) - 1;
+        let row_bit = 1u64 << (total_rows.clamp(1, 64) - 1);
+        let shape_warmed = (self.warmed_mask[slot_idx] & row_bit) != 0;
+        self.warmed_mask[slot_idx] |= row_bit;
+
+        if dflash_slots_executed > 0 && draft_ms.is_finite() && draft_ms > 0.05 && draft_ms < 100.0 {
+            let draft_bit = 1u8 << (dflash_slots_executed.clamp(1, 8) - 1);
+            let draft_shape_warmed = (self.draft_warmed_mask & draft_bit) != 0;
+            self.draft_warmed_mask |= draft_bit;
+            if draft_shape_warmed {
+                if self.draft_samples == 0 {
+                    self.draft_ema_ms = draft_ms.min(15.0);
+                } else {
+                    let alpha = if draft_ms < self.draft_ema_ms { 0.30 } else { 0.15 };
+                    self.draft_ema_ms += alpha * (draft_ms.min(1.5 * self.draft_ema_ms) - self.draft_ema_ms);
+                }
+                self.draft_samples = self.draft_samples.saturating_add(1);
+            }
+        }
+        if shape_warmed && total_rows >= 2 && verify_ms.is_finite() && verify_ms > 1.0 && verify_ms < 500.0 {
+            let x = total_rows as f64;
+            let (a_cur, b_cur) = self.fitted_line();
+            let pred = (a_cur + b_cur * x).max(8.0);
+            // Exclude transient OS/driver stall outliers (> 1.60x predicted) for up to 2 consecutive batches;
+            // if 3+ consecutive slow batches occur (e.g., sustained long-context shift), fold in clamped at 1.45x.
+            let sample_y = if self.samples >= 3 {
+                if verify_ms > 1.60 * pred {
+                    self.outlier_streak = self.outlier_streak.saturating_add(1);
+                    if self.outlier_streak >= 3 {
+                        self.outlier_streak = 0;
+                        Some(verify_ms.min(1.45 * pred))
+                    } else {
+                        None
+                    }
+                } else {
+                    self.outlier_streak = 0;
+                    Some(verify_ms.min(1.20 * pred))
+                }
+            } else if verify_ms <= 60.0 {
+                Some(verify_ms)
+            } else {
+                None
+            };
+            if let Some(y) = sample_y {
+                let decay = 0.94;
+                self.sw = self.sw * decay + 1.0;
+                self.sx = self.sx * decay + x;
+                self.sy = self.sy * decay + y;
+                self.sxx = self.sxx * decay + x * x;
+                self.sxy = self.sxy * decay + x * y;
+                self.samples = self.samples.saturating_add(1);
+            }
+        }
+        // Per-DFlash2-seat ms/token (works cleanly on both pure-DFlash2 and mixed copy/Plain batches):
+        // seat verify share (`verify_ms / num_slots`) + seat draft share (`draft_ms / dflash_slots_executed`)
+        // divided by mean tokens emitted per DFlash2 seat (`dflash_tokens_emitted / dflash_slots_executed`).
+        if shape_warmed
+            && num_slots > 0
+            && dflash_slots_executed > 0
+            && dflash_tokens_emitted > 0
+            && verify_ms > 0.0
+        {
+            let dflash_seat_ms =
+                (verify_ms / num_slots as f64) + (draft_ms / dflash_slots_executed as f64);
+            let avg_dflash_toks = (dflash_tokens_emitted as f64 / dflash_slots_executed as f64).max(1.0);
+            const DECAY: f64 = 0.85;
+            self.seat_ms_sum = self.seat_ms_sum * DECAY + dflash_seat_ms;
+            self.seat_tok_sum = self.seat_tok_sum * DECAY + avg_dflash_toks;
+            self.seat_mpt_samples = self.seat_mpt_samples.saturating_add(1);
+        }
+
+        let mut pred_sum = 0.0f64;
+        let mut neg_deriv = 0.0f64;
+        let mut acc_sum = 0.0f64;
+        for &(probs, accepted) in seat_observations {
+            if probs.is_empty() {
+                continue;
+            }
+            let tested = (accepted + 1).min(probs.len());
+            acc_sum += accepted as f64;
+            for &raw in &probs[..tested] {
+                let p = f64::from(raw).clamp(1e-4, 1.0);
+                let q = p.powf(self.gamma).min(0.985);
+                pred_sum += q;
+                if q < 0.985 {
+                    neg_deriv += q * (-p.ln());
+                }
+            }
+        }
+        if neg_deriv > 1e-3 {
+            let step = (0.12 * (pred_sum - acc_sum) / neg_deriv.max(0.20)).clamp(-0.25, 0.25);
+            self.gamma = (self.gamma + step).clamp(0.45, 4.0);
+        }
+        if !seat_observations.is_empty() {
+            self.batches = self.batches.saturating_add(1);
         }
     }
 }
@@ -1348,5 +1758,259 @@ mod tests {
                 .map(|i| ((counts[i] as f64 / DRAWS as f64) - target_p[i]).abs())
                 .sum::<f64>();
         assert!(tvd < 0.005, "lossless sequential stopping TVD too large: {tvd:.6}");
+    }
+
+    #[test]
+    fn sequential_pre_draw_stopping_is_lossless_across_two_step_joint_distribution() {
+        use crate::model::Rng;
+        // Design §2.2 & §Phase E: Fixed-seed 250,000-sample statistical proof checking BOTH:
+        //   1. Single-step 8-outcome marginal TVD < 0.004
+        //   2. Two-step 8x8 = 64-outcome joint distribution TVD < 0.008
+        // under `step_stopper_for_drafted_pass()` with state-dependent
+        // conditional distributions P_1(. | t0), Q_1(. | t0) and adversarial pre-draw confidences.
+        const V: usize = 8;
+        const SAMPLES: usize = 250_000;
+        let p0: [f64; V] = [0.28, 0.21, 0.16, 0.12, 0.09, 0.06, 0.05, 0.03];
+        let q0: [f64; V] = [0.19, 0.25, 0.14, 0.15, 0.10, 0.07, 0.06, 0.04];
+
+        let mut p1 = [[0.0f64; V]; V];
+        let mut q1 = [[0.0f64; V]; V];
+        for prev in 0..V {
+            let mut sp = 0.0;
+            let mut sq = 0.0;
+            for j in 0..V {
+                p1[prev][j] = 1.0 / (1.0 + ((j + prev * 3) % V) as f64);
+                q1[prev][j] = 1.0 / (1.2 + ((j * 5 + prev) % V) as f64);
+                sp += p1[prev][j];
+                sq += q1[prev][j];
+            }
+            for j in 0..V {
+                p1[prev][j] /= sp;
+                q1[prev][j] /= sq;
+            }
+        }
+        // Adversarial pre-draw confidence at step 1 (depends ONLY on committed prev token x0, never x1):
+        let conf1: [f32; V] = [0.95, 0.88, 0.55, 0.35, 0.18, 0.08, 0.04, 0.01];
+
+        let mut policy = Policy::new();
+        for _ in 0..4 {
+            policy.record_pass(0, 0, 7.2 / 1e3, 0.0);
+            policy.record_pass(1, 1, 9.0 / 1e3, 1.5 / 1e3);
+            policy.record_pass(2, 1, 9.3 / 1e3, 1.5 / 1e3);
+            policy.record_pass(4, 2, 9.8 / 1e3, 1.5 / 1e3);
+        }
+
+        let draw_cat = |probs: &[f64; V], u: f64| -> usize {
+            let mut acc = 0.0;
+            for (i, &p) in probs.iter().enumerate() {
+                acc += p;
+                if u < acc {
+                    return i;
+                }
+            }
+            V - 1
+        };
+        let reject_or_accept = |p: &[f64; V], q: &[f64; V], x: usize, rng: &mut Rng| -> (bool, usize) {
+            let acc_p = (p[x] / q[x]).min(1.0);
+            if rng.random() < acc_p {
+                (true, x)
+            } else {
+                let mut res = [0.0f64; V];
+                let mut s = 0.0;
+                for i in 0..V {
+                    res[i] = (p[i] - q[i]).max(0.0);
+                    s += res[i];
+                }
+                for r in &mut res {
+                    *r /= s;
+                }
+                (false, draw_cat(&res, rng.random()))
+            }
+        };
+
+        let mut rng = Rng::new(0xA11C_E55E_D025_0000);
+        let mut counts_1d = [0u64; V];
+        let mut counts_2d = [[0u64; V]; V];
+        let c0 = q0.iter().copied().fold(0.0f64, f64::max) as f32;
+
+        for iter in 0..SAMPLES {
+            let mut stopper = policy.step_stopper_for_drafted_pass();
+            // Alternate pre-draw step-0 confidence between profitable (`c0`) and unprofitable (`0.01`)
+            // regimes (deterministic pre-draw state independent of drawn tokens) so both the 0-draft
+            // fallback and 1..2-draft rejection branches are proven jointly lossless across all 64 outcomes!
+            let pre0 = if iter % 5 == 0 { 0.01f32 } else { c0 };
+            let (t0, t1) = if stopper.should_continue(pre0) {
+                let x0 = draw_cat(&q0, rng.random());
+                let proposed_second = stopper.should_continue(conf1[x0]);
+                let x1_opt = proposed_second.then(|| draw_cat(&q1[x0], rng.random()));
+
+                let (acc0, t0) = reject_or_accept(&p0, &q0, x0, &mut rng);
+                let t1 = if acc0 {
+                    if let Some(x1) = x1_opt {
+                        reject_or_accept(&p1[t0], &q1[t0], x1, &mut rng).1
+                    } else {
+                        draw_cat(&p1[t0], rng.random())
+                    }
+                } else {
+                    draw_cat(&p1[t0], rng.random())
+                };
+                (t0, t1)
+            } else {
+                let t0 = draw_cat(&p0, rng.random());
+                let t1 = draw_cat(&p1[t0], rng.random());
+                (t0, t1)
+            };
+            counts_1d[t0] += 1;
+            counts_2d[t0][t1] += 1;
+        }
+
+        let tvd_1d: f64 = 0.5
+            * (0..V)
+                .map(|i| ((counts_1d[i] as f64 / SAMPLES as f64) - p0[i]).abs())
+                .sum::<f64>();
+        let mut tvd_2d = 0.0f64;
+        for i in 0..V {
+            for j in 0..V {
+                let emp = counts_2d[i][j] as f64 / SAMPLES as f64;
+                let exact = p0[i] * p1[i][j];
+                tvd_2d += 0.5 * (emp - exact).abs();
+            }
+        }
+        assert!(tvd_1d < 0.004, "1-step marginal TVD exceeded 0.004: {tvd_1d:.6}");
+        assert!(tvd_2d < 0.008, "2-step 64-outcome joint TVD exceeded 0.008: {tvd_2d:.6}");
+    }
+
+    #[test]
+    fn multimodal_gamma_unlock_and_ple_wait_isolation_keep_wide_drafts() {
+        let mut policy = Policy::new();
+        // Warm realistic 2xR9700 curve (~7.3 ms + 0.25 ms/draft, draft = 1.5 ms) WITH a huge 25 ms
+        // host PLE page-fault stall on k=6 that previously froze ema_ms[6] forever.
+        for round in 0..12 {
+            let ple_spike = if round <= 2 { 0.025 } else { 0.0 };
+            policy.record_kept_probs(&[0.36, 0.34, 0.33, 0.32, 0.30, 0.28]);
+            policy.record_pass_ex(
+                6,
+                4,
+                (7.3 + 6.0 * 0.25 + 1.5) / 1e3 + ple_spike,
+                1.5 / 1e3,
+                ple_spike,
+            );
+            policy.record_pass_ex(1, 1, (7.3 + 0.25 + 1.5) / 1e3, 1.5 / 1e3, 0.0);
+        }
+        assert!(
+            policy.gamma() < 0.95 && policy.effective_prob(0, 0.36) > 0.58,
+            "multimodal calibration must lift accepted positions above raw top-1 while keeping low-p tails bounded, gamma={} eff0={}",
+            policy.gamma(),
+            policy.effective_prob(0, 0.36)
+        );
+        assert!(
+            policy.effective_prob(5, 0.015) < 0.16,
+            "low-confidence tail token p=0.015 must remain strongly damped, got {}",
+            policy.effective_prob(5, 0.015)
+        );
+        assert!(
+            policy.predict_ms(6) < 11.0,
+            "host PLE wait must not poison predict_ms(6), got {}",
+            policy.predict_ms(6)
+        );
+        let mut st = policy.step_stopper_for_drafted_pass();
+        let mut kept = 0usize;
+        for &p in &[0.36f32, 0.34, 0.33, 0.32, 0.30, 0.28, 0.26] {
+            if st.should_continue(p) {
+                kept += 1;
+            } else {
+                break;
+            }
+        }
+        assert!(kept >= 4, "expected >= 4 drafts kept on multimodal T=0.7, got {kept}");
+    }
+
+    #[test]
+    fn e2_policy_amortizes_fixed_cost_without_diluting_row_slope() {
+        let mut e2 = E2DFlash2Policy::new();
+        // True batch verify latency T_E2(V) = 12.0 + 0.25 * V ms, draft = 2.0 ms.
+        for _ in 0..10 {
+            let probs = [0.75f32, 0.65, 0.55, 0.45];
+            let obs = [(probs.as_slice(), 3usize); 8];
+            e2.record_batch(16, 8, 8, (12.0 + 0.25 * 16.0 + 2.0) / 1e3, 2.0 / 1e3, 0.0, &obs, 32);
+            e2.record_batch(40, 8, 8, (12.0 + 0.25 * 40.0 + 2.0) / 1e3, 2.0 / 1e3, 0.0, &obs, 32);
+        }
+        let (a, b) = e2.fitted_line();
+        assert!((a - 12.0).abs() < 0.5, "a_E2 mismatch: {a}");
+        assert!((b - 0.25).abs() < 0.05, "b_E2 must stay undiluted (~0.25), got {b}");
+    }
+
+    #[test]
+    fn e2_policy_ignores_per_shape_graph_capture_outliers() {
+        let mut e2 = E2DFlash2Policy::new();
+        let probs = [0.75f32, 0.65, 0.55, 0.45];
+        let obs = [(probs.as_slice(), 3usize); 8];
+        // First time each (num_slots, total_rows) pair appears, inject a 120 ms cold HIP graph capture:
+        for &(slots, rows) in &[(8usize, 16usize), (8, 24), (8, 32), (8, 40), (4, 16)] {
+            e2.record_batch(rows, slots, slots, 0.120, 0.015, 0.0, &obs[..slots], slots * 4);
+        }
+        // Subsequent warm passes follow T_E2(V) = 12.0 + 0.25 * V ms, plus one 92 ms stall and one +13 ms jitter:
+        for round in 0..8 {
+            let jitter16 = if round == 5 { 0.013 } else { 0.0 };
+            e2.record_batch(16, 8, 8, (12.0 + 0.25 * 16.0 + 2.0) / 1e3 + jitter16, 2.0 / 1e3, 0.0, &obs, 32);
+            let extra = if round == 3 { 0.070 } else { 0.0 };
+            e2.record_batch(40, 8, 8, (12.0 + 0.25 * 40.0 + 2.0) / 1e3 + extra, 2.0 / 1e3, 0.0, &obs, 32);
+        }
+        let (a, b) = e2.fitted_line();
+        assert!((a - 12.0).abs() < 0.8, "cold graph captures must not poison a_E2: {a}");
+        assert!((b - 0.25).abs() < 0.05, "cold graph captures must not poison b_E2: {b}");
+        // Also verify sustained regime shift (3+ consecutive slow long-context batches) recovers instead of freezing:
+        let before_a = a;
+        for _ in 0..5 {
+            e2.record_batch(16, 8, 8, 0.048, 0.002, 0.0, &obs, 32);
+            e2.record_batch(40, 8, 8, 0.060, 0.002, 0.0, &obs, 32);
+        }
+        let (after_a, _) = e2.fitted_line();
+        assert!(after_a > before_a + 1.5, "sustained regime shift must adapt upward: {before_a} -> {after_a}");
+    }
+
+    #[test]
+    fn pre_draw_confidence_separates_multimodal_certainty_from_flat_tail() {
+        let sampling = crate::sampling::Sampling {
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: 20,
+            ..crate::sampling::Sampling::recommended(false)
+        };
+        // Case 1: 4 strong valid synonyms well above 16th candidate (floor = 4.5).
+        let mut multimodal = vec![(18.5f32, 10u32), (18.3, 11), (18.1, 12), (17.9, 13)];
+        for i in 4..16 {
+            multimodal.push((6.0 - 0.1 * i as f32, 100 + i as u32));
+        }
+        let c_multi = pre_draw_confidence(&multimodal, Some(4.5), true, &sampling);
+        // Case 2: Flat uncertain position-5 tail across top-16 (floor = 5.9).
+        let flat: Vec<(f32, u32)> = (0..16).map(|i| (7.2 - 0.085 * i as f32, 200 + i as u32)).collect();
+        let c_flat = pre_draw_confidence(&flat, Some(5.9), true, &sampling);
+        assert!(
+            c_multi > 0.42 && c_flat < 0.32,
+            "multimodal high-certainty ({c_multi:.4}) must strongly separate from flat tail ({c_flat:.4})"
+        );
+    }
+
+    #[test]
+    fn latency_curve_isolates_v1_transition_jump_from_multi_row_slope() {
+        let mut policy = Policy::new();
+        // Realistic 2xR9700 V=1 -> V=2 transition jump (+1.71 ms) while multi-row slope is ~0.60 ms/row:
+        // Only k=0 and k=1 observed initially — convexifying `curve[1..]` must keep T(1) exact AND
+        // prevent the V=1->V=2 jump from smearing into k=1..7!
+        for _ in 0..4 {
+            policy.record_pass(0, 0, 5.77 / 1e3, 0.0);
+            policy.record_pass(1, 1, (7.48 + 1.50) / 1e3, 1.50 / 1e3);
+        }
+        let t0 = policy.predict_ms(0);
+        let t1 = policy.predict_ms(1);
+        let t7 = policy.predict_ms(7);
+        let multi_slope = (t7 - t1) / 6.0;
+        assert!((t0 - 5.77).abs() < 0.05, "T(0) drifted: {t0}");
+        assert!((t1 - 7.48).abs() < 0.05, "T(1) must not be smeared down by convex hull over k=0: {t1}");
+        assert!(
+            multi_slope < 0.65 && t7 < 11.5,
+            "V=1->V=2 jump must not inflate multi-row slope (got slope={multi_slope:.3}, T(7)={t7:.2})"
+        );
     }
 }

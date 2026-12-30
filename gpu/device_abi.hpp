@@ -596,11 +596,18 @@ void* sd_create(int ordinal, uint64_t budget) {
             value->route_counter = static_cast<unsigned*>(allocate(*value, 4));
             check(hipMemsetAsync(value->route_counter, 0, 4, value->stream));
         }
-        constexpr size_t q8_stage_cap = size_t(2) << 20; // 2 MiB: holds up to 16 x 32768 Q8 vectors
+        constexpr size_t q8_stage_cap = size_t(4) << 20; // 4 MiB: holds up to 64 x 16384 Q8 vectors or 576 MoE routes
         if (budget_available(*value) >= q8_stage_cap + allocation_tail) {
             value->q8_stage = static_cast<uint32_t*>(allocate(*value, q8_stage_cap));
             value->q8_stage_bytes = q8_stage_cap;
         }
+#if defined(__HIPCC__)
+        constexpr size_t moe_wl_cap = 4096;
+        if (budget_available(*value) >= moe_wl_cap + allocation_tail) {
+            value->moe_decode_worklist = static_cast<MoeDecodeWorklist*>(allocate(*value, moe_wl_cap));
+            check(hipMemsetAsync(value->moe_decode_worklist, 0, moe_wl_cap, value->stream));
+        }
+#endif
         constexpr size_t q4k_tile_done_cap = 8192; // 32 KiB: self-resetting split-K completion counters (up to 131,072 rows)
         if (budget_available(*value) >= q4k_tile_done_cap * sizeof(uint32_t) + allocation_tail) {
             value->q4k_tile_done = static_cast<uint32_t*>(allocate(*value, q4k_tile_done_cap * sizeof(uint32_t)));

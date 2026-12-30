@@ -2450,23 +2450,43 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
         const bool reduced = d.draft_rows && d.draft_rows < vocabulary;
         const size_t read_vocab = reduced ? d.draft_rows : vocabulary;
         const size_t extra_count = reduced ? d.draft_extra_count : 0;
+#if !defined(__HIPCC__)
+        const size_t extra_read = extra_count && d.draft_extra_capacity >= extra_count
+            ? std::min(d.draft_extra_capacity, ((extra_count + 1023) / 1024) * 1024)
+            : extra_count;
+#else
+        const size_t extra_read = extra_count;
+#endif
         const uint8_t* extras = reduced ? d.draft_extras : nullptr;
         const int32_t* extra_tokens = reduced ? d.draft_extra_tokens : nullptr;
-        const size_t read = read_vocab + extra_count;
-        if (rows * read > d.output_capacity || qwen_head_top_floats > d.input_capacity)
+        const size_t read = read_vocab + extra_read;
+        if (rows * read > d.output_capacity || qwen_head_top_floats > d.input_capacity || extra_read > 0x7fffu)
             throw std::runtime_error("DFlash2 head exceeds device scratch capacity");
         const Matrix own[2] = {
             {static_cast<const uint8_t*>(head_weight), row_bytes, read_vocab, width, 0, 0, 0, head_kind},
-            {extras, row_bytes, extra_count, width, 0, read_vocab, 0, head_kind},
+            {extras, row_bytes, extra_read, width, 0, read_vocab, 0, head_kind},
         };
-        gemv_qwen(d, own, extra_count ? 2 : 1, hidden, d.output, rows, width, read);
-        apply_head_lora(d, hidden, width, d.output, read, rows, width, 0, read_vocab, extra_count, extra_tokens);
-        row_top(d, d.output, rows, read, read, top_count, d.input + qwen_verify_max * 2 * head_top_max, d.input);
-        if (extra_count) {
-            dflash2_extra_tokens_kernel<<<unsigned(rows), 64, 0, d.stream>>>(
-                d.input, uint32_t(rows), uint32_t(read_vocab), extra_tokens, uint32_t(extra_count), top_count);
-        }
-        check(hipGetLastError());
+        auto launches = [&]() {
+            gemv_qwen(d, own, extra_read ? 2 : 1, hidden, d.output, rows, width, read);
+            apply_head_lora(d, hidden, width, d.output, read, rows, width, 0, read_vocab, extra_read, extra_tokens);
+#if !defined(__HIPCC__)
+            if (extra_read) {
+                head_mask_unused<<<unsigned((extra_read + 255) / 256), 256, 0, d.stream>>>(
+                    d.output, rows, read, read_vocab, extra_tokens, extra_read);
+            }
+#endif
+            row_top(d, d.output, rows, read, read, top_count, d.input + qwen_verify_max * 2 * head_top_max, d.input);
+            if (extra_read) {
+                dflash2_extra_tokens_kernel<<<unsigned(rows), 64, 0, d.stream>>>(
+                    d.input, uint32_t(rows), uint32_t(read_vocab), extra_tokens, uint32_t(extra_read), top_count);
+            }
+            check(hipGetLastError());
+        };
+        void* deps[9] = {const_cast<void*>(head_weight), const_cast<uint8_t*>(extras), const_cast<int32_t*>(extra_tokens),
+                         const_cast<float*>(hidden), d.input, d.output, d.head_lora.a, d.head_lora.b, d.head_lora.t};
+        const size_t variant = rows + 64 * top_count + output_head_extras_at * extra_read + (read_vocab << 32);
+        if (extra_read) output_head_forget(d, variant, "dflash2-head");
+        run_small_graph(d, "dflash2-head", deps, 9, variant, launches);
         if (hidden_proj_out) {
             Piece pieces[2] = {
                 {best_out, d.input, rows * 2 * top_count * sizeof(float)},
@@ -2526,13 +2546,27 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
 
     const bool tp2_local = d.dflash2->parts == 2 && peer->dflash2 && peer->dflash2->parts == 2;
     const bool sums = tp2_local && d.sums.peer == peer && peer->sums.peer == &d;
-    if (!tp2_local) peer_send(d, hidden, rows, width, width, 0);
+    if (!tp2_local) {
+        peer_send(d, hidden, rows, width, width, 0);
+        flush_launches(d);
+    }
+    const Matrix own[2] = {
+        {static_cast<const uint8_t*>(head_weight) + rows_of.first * row_bytes, row_bytes, high_rows, width, 0, 0, 0, head_kind},
+        {rows_of.extras, row_bytes, rows_of.extra_count, width, 0, high_rows, 0, head_kind},
+    };
+    float* ranked = d.input;
+    float* merged = ranked + qwen_head_top_floats;
+    gemv_qwen(d, own, rows_of.extra_count ? 2 : 1, hidden, d.output, rows, width, own_rows);
+    apply_head_lora(d, hidden, width, d.output, own_rows, rows, width, rows_of.first, high_rows, rows_of.extra_count, rows_of.extra_tokens);
+    row_top(d, d.output, rows, own_rows, own_rows, top_count, ranked + qwen_verify_max * 2 * head_top_max, ranked);
+    check(hipGetLastError());
     flush_launches(d);
+
     float* received = peer_partials(d.link);
     head_on_device(peer->ordinal, [&]() {
         Device& h = *peer;
         const Matrix low{static_cast<const uint8_t*>(peer_head), row_bytes, low_rows, width, 0, 0, 0, head_kind};
-        float* ranked = h.input;
+        float* ranked_p = h.input;
         const float* mixed_rows = nullptr;
         if (tp2_local) {
             mixed_rows = h.dflash2->active_draft_hidden;
@@ -2540,28 +2574,19 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
             peer_receive_rows(h);
             mixed_rows = peer_inputs(h.link);
             if (!h.link.direct) {
-                float* local = ranked + qwen_head_top_floats;
+                float* local = ranked_p + qwen_head_top_floats;
                 peer_copy<<<unsigned((rows * width + 255) / 256), 256, 0, h.stream>>>(local, mixed_rows, rows, width, width);
                 mixed_rows = local;
             }
         }
         gemv_qwen(h, &low, 1, mixed_rows, h.output, rows, width, low_rows);
         apply_head_lora(h, mixed_rows, width, h.output, low_rows, rows, width, 0, low_rows);
-        row_top(h, h.output, rows, low_rows, low_rows, top_count, ranked + qwen_verify_max * 2 * head_top_max, ranked);
-        peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, ranked, 1, rows * 2 * top_count, 0);
+        row_top(h, h.output, rows, low_rows, low_rows, top_count, ranked_p + qwen_verify_max * 2 * head_top_max, ranked_p);
+        peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, ranked_p, 1, rows * 2 * top_count, 0);
         peer_signal_peer(h, sums);
         check(hipGetLastError());
         flush_launches(h);
     });
-    const Matrix own[2] = {
-        {static_cast<const uint8_t*>(head_weight) + rows_of.first * row_bytes, row_bytes, high_rows, width, 0, 0, 0, head_kind},
-        {rows_of.extras, row_bytes, rows_of.extra_count, width, 0, high_rows, 0, head_kind},
-    };
-    gemv_qwen(d, own, rows_of.extra_count ? 2 : 1, hidden, d.output, rows, width, own_rows);
-    apply_head_lora(d, hidden, width, d.output, own_rows, rows, width, rows_of.first, high_rows, rows_of.extra_count, rows_of.extra_tokens);
-    float* ranked = d.input;
-    float* merged = ranked + qwen_head_top_floats;
-    row_top(d, d.output, rows, own_rows, own_rows, top_count, ranked + qwen_verify_max * 2 * head_top_max, ranked);
     peer_receive(d, sums);
     head_top_merge<<<unsigned(rows), 32, 0, d.stream>>>(
         ranked, received + 64, uint32_t(rows_of.first), uint32_t(high_rows), rows_of.extra_tokens, top_count, merged);

@@ -375,10 +375,11 @@ __global__ void __launch_bounds__(256) q8_soa_sdot4_kwave8_wide_kernel(
 #endif
 }
 
-// ---- Multi-tile T = 4 tiles (128 threads = 64 rows/block) for large matrices (total_tiles > 128) ----
-// USE_LDS == true: single-launch in-kernel LDS quantization; USE_LDS == false: global stage (1 tile/wave).
+// ---- Multi-tile T = 4 tiles (128 threads = 64 rows/block) for large matrices ----
+// Both USE_LDS == true and USE_LDS == false use 128 threads (4 waves/WG) so RDNA4 reaches 64 waves/WGP
+// (32-thread 1-wave WGs were previously hard-capped at 16 WGs/WGP = 25% wave occupancy!).
 template <int V, bool LINKED, bool USE_LDS>
-__global__ void __launch_bounds__(USE_LDS ? 128 : 32) q8_soa_sdot4_mtile_kernel(
+__global__ void __launch_bounds__(128) q8_soa_sdot4_mtile_kernel(
     Q8SoaGemvList list,
     uint32_t total_tiles,
     size_t units,
@@ -399,9 +400,9 @@ __global__ void __launch_bounds__(USE_LDS ? 128 : 32) q8_soa_sdot4_mtile_kernel(
         stage = lds;
     }
 
-    const unsigned wave = USE_LDS ? (threadIdx.x >> 5) : 0u;
+    const unsigned wave = threadIdx.x >> 5;
     const unsigned lane = threadIdx.x & 31u;
-    const uint32_t blk_tile = USE_LDS ? (blockIdx.x * 4u + wave) : blockIdx.x;
+    const uint32_t blk_tile = blockIdx.x * 4u + wave;
     if (blk_tile < total_tiles) {
         const Q8SoaGemvItem it = list.items[q8_soa_find_item(list, blk_tile)];
         const size_t local_tile = size_t(blk_tile - it.tile_start);
@@ -470,10 +471,11 @@ __global__ void __launch_bounds__(USE_LDS ? 128 : 32) q8_soa_sdot4_mtile_kernel(
 #endif
 }
 
-// Runtime-V (9 <= vectors <= 16) W = 1 wide kernel (global stage, 1x weight read, 0-ULP parity with mtile).
+// Runtime-V (9 <= vectors <= 16) T = 4 tiles (128 threads = 4 waves/WG, 64 waves/WGP occupancy) wide kernel.
 template <bool LINKED>
-__global__ void __launch_bounds__(32) q8_soa_sdot4_mtile_wide_kernel(
+__global__ void __launch_bounds__(128) q8_soa_sdot4_mtile_wide_kernel(
     Q8SoaGemvList list,
+    uint32_t total_tiles,
     size_t units,
     int vectors,
     const uint32_t* __restrict__ stage,
@@ -483,60 +485,63 @@ __global__ void __launch_bounds__(32) q8_soa_sdot4_mtile_wide_kernel(
     SD_KERNEL_ACQUIRE;
 #if defined(__gfx1200__) || defined(__gfx1201__)
     const size_t groups = units * 2;
-    const uint32_t blk_tile = blockIdx.x;
-    const Q8SoaGemvItem it = list.items[q8_soa_find_item(list, blk_tile)];
-    const size_t local_tile = size_t(blk_tile - it.tile_start);
-    const unsigned lane = threadIdx.x;
-    const unsigned r = lane & 15u;
-    const unsigned half = lane >> 4;
-    const size_t row = local_tile * Q8_SOA_TILE_ROWS + size_t(r);
+    const unsigned wave = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const uint32_t blk_tile = blockIdx.x * 4u + wave;
+    if (blk_tile < total_tiles) {
+        const Q8SoaGemvItem it = list.items[q8_soa_find_item(list, blk_tile)];
+        const size_t local_tile = size_t(blk_tile - it.tile_start);
+        const unsigned r = lane & 15u;
+        const unsigned half = lane >> 4;
+        const size_t row = local_tile * Q8_SOA_TILE_ROWS + size_t(r);
 
-    float acc[16];
-    #pragma unroll
-    for (int v = 0; v < 16; ++v) acc[v] = 0.0f;
+        float acc[16];
+        #pragma unroll
+        for (int v = 0; v < 16; ++v) acc[v] = 0.0f;
 
-    const uint8_t* tb = it.data + (local_tile * units) * Q8_SOA_UNIT_BYTES;
-    for (size_t u = 0; u < units; ++u) {
-        const uint8_t* utb = tb + u * Q8_SOA_UNIT_BYTES;
-        const uint32_t dp = *reinterpret_cast<const uint32_t*>(utb + size_t(r) * 4);
-        const uint4 q0 = *reinterpret_cast<const uint4*>(utb + 64 + size_t(lane) * 16);
-        const uint4 q1 = *reinterpret_cast<const uint4*>(utb + 576 + size_t(lane) * 16);
-        const float dw = q8_soa_half(half ? (dp >> 16) : (dp & 0xffffu));
-        const size_t g = 2 * u + size_t(half);
-        #pragma unroll
-        for (int v = 0; v < 8; ++v) {
-            const uint32_t* xq_v = stage + size_t(v) * stride_words;
-            const float* xd_v = reinterpret_cast<const float*>(xq_v + groups * 8);
-            const uint4* xp = reinterpret_cast<const uint4*>(xq_v + g * 8);
-            const int dot = q8_soa_dot8(q0, q1, xp[0], xp[1]);
-            acc[v] = fmaf(dw * xd_v[g], float(dot), acc[v]);
-        }
-        #pragma unroll
-        for (int v = 8; v < 16; ++v) {
-            if (v < vectors) {
+        const uint8_t* tb = it.data + (local_tile * units) * Q8_SOA_UNIT_BYTES;
+        for (size_t u = 0; u < units; ++u) {
+            const uint8_t* utb = tb + u * Q8_SOA_UNIT_BYTES;
+            const uint32_t dp = *reinterpret_cast<const uint32_t*>(utb + size_t(r) * 4);
+            const uint4 q0 = *reinterpret_cast<const uint4*>(utb + 64 + size_t(lane) * 16);
+            const uint4 q1 = *reinterpret_cast<const uint4*>(utb + 576 + size_t(lane) * 16);
+            const float dw = q8_soa_half(half ? (dp >> 16) : (dp & 0xffffu));
+            const size_t g = 2 * u + size_t(half);
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
                 const uint32_t* xq_v = stage + size_t(v) * stride_words;
                 const float* xd_v = reinterpret_cast<const float*>(xq_v + groups * 8);
                 const uint4* xp = reinterpret_cast<const uint4*>(xq_v + g * 8);
                 const int dot = q8_soa_dot8(q0, q1, xp[0], xp[1]);
                 acc[v] = fmaf(dw * xd_v[g], float(dot), acc[v]);
             }
+            #pragma unroll
+            for (int v = 8; v < 16; ++v) {
+                if (v < vectors) {
+                    const uint32_t* xq_v = stage + size_t(v) * stride_words;
+                    const float* xd_v = reinterpret_cast<const float*>(xq_v + groups * 8);
+                    const uint4* xp = reinterpret_cast<const uint4*>(xq_v + g * 8);
+                    const int dot = q8_soa_dot8(q0, q1, xp[0], xp[1]);
+                    acc[v] = fmaf(dw * xd_v[g], float(dot), acc[v]);
+                }
+            }
         }
-    }
 
-    GemvResidual res = list.residual;
-    if constexpr (LINKED) res.peer = link_tail_slot(tail);
-    #pragma unroll
-    for (int v = 0; v < 16; ++v) {
-        if (v < vectors) {
-            const float total = acc[v] + __shfl_xor(acc[v], 16, 32);
-            if (half == 0u) {
-                q8_soa_store_vec(it, row, v, total, output, list.output_stride, res, list.relu_clamp);
+        GemvResidual res = list.residual;
+        if constexpr (LINKED) res.peer = link_tail_slot(tail);
+        #pragma unroll
+        for (int v = 0; v < 16; ++v) {
+            if (v < vectors) {
+                const float total = acc[v] + __shfl_xor(acc[v], 16, 32);
+                if (half == 0u) {
+                    q8_soa_store_vec(it, row, v, total, output, list.output_stride, res, list.relu_clamp);
+                }
             }
         }
     }
     if constexpr (LINKED) link_tail(tail);
 #else
-    (void)list; (void)units; (void)vectors; (void)stage; (void)stride_words; (void)output; (void)tail;
+    (void)list; (void)total_tiles; (void)units; (void)vectors; (void)stage; (void)stride_words; (void)output; (void)tail;
 #endif
 }
 
@@ -602,8 +607,8 @@ inline void launch_q8_soa_group(
                 glist, units, int(vectors), stage, stride_words, output, lt);
         }
     } else {
+        const unsigned blocks = (total_tiles + 3u) / 4u;
         if (use_lds) {
-            const unsigned blocks = (total_tiles + 3u) / 4u;
             #define SD_Q8_MT_LDS(NV) q8_soa_sdot4_mtile_kernel<NV, LINKED, true><<<blocks, 128, stage_bytes, d.stream>>>(glist, total_tiles, units, input, input_offset, input_stride, nullptr, stride_words, output, lt)
             switch (vectors) {
                 case 1: SD_Q8_MT_LDS(1); break;
@@ -617,7 +622,7 @@ inline void launch_q8_soa_group(
             }
             #undef SD_Q8_MT_LDS
         } else if (vectors <= 8) {
-            #define SD_Q8_MT_GLB(NV) q8_soa_sdot4_mtile_kernel<NV, LINKED, false><<<total_tiles, 32, 0, d.stream>>>(glist, total_tiles, units, nullptr, 0, 0, stage, stride_words, output, lt)
+            #define SD_Q8_MT_GLB(NV) q8_soa_sdot4_mtile_kernel<NV, LINKED, false><<<blocks, 128, 0, d.stream>>>(glist, total_tiles, units, nullptr, 0, 0, stage, stride_words, output, lt)
             switch (vectors) {
                 case 1: SD_Q8_MT_GLB(1); break;
                 case 2: SD_Q8_MT_GLB(2); break;
@@ -630,8 +635,8 @@ inline void launch_q8_soa_group(
             }
             #undef SD_Q8_MT_GLB
         } else {
-            q8_soa_sdot4_mtile_wide_kernel<LINKED><<<total_tiles, 32, 0, d.stream>>>(
-                glist, units, int(vectors), stage, stride_words, output, lt);
+            q8_soa_sdot4_mtile_wide_kernel<LINKED><<<blocks, 128, 0, d.stream>>>(
+                glist, total_tiles, units, int(vectors), stage, stride_words, output, lt);
         }
     }
     check(hipGetLastError());

@@ -561,6 +561,19 @@ struct E2BatchMeta {
     uint32_t page_table_stride;
 };
 static_assert(sizeof(E2BatchMeta) <= 1024, "E2BatchMeta must fit within 1 KiB");
+// Device-side routed expert deduplication worklist for multi-row Qwen4 E2/decode verification.
+// Default activation threshold is 17 rows (inactive until Phase C lifts `qwen_verify_max` from 16 to 64;
+// explicitly activatable for 2..=16 rows via `STRAYDOG_MOE_GROUPED_DECODE=1` for 0-ULP parity testing; 4 KiB cap).
+struct alignas(16) MoeDecodeWorklist {
+    uint32_t unique_count;
+    uint32_t total_held_routes;
+    uint32_t valid_steps;
+    uint32_t pad;
+    uint16_t active_experts[256];
+    uint16_t expert_offsets[257];
+    uint16_t packed_routes[512];
+};
+static_assert(sizeof(MoeDecodeWorklist) <= 4096, "MoeDecodeWorklist must fit within 4 KiB");
 struct DecoderLayer {
     std::vector<void*> pointers,dependencies;
     std::vector<int> kinds;
@@ -1086,6 +1099,7 @@ struct Device {
     // Pre-quantized Q8 GEMV input staging in L2-resident device memory (zero LDS overhead for wide V / large cols).
     uint32_t* q8_stage = nullptr;
     size_t q8_stage_bytes = 0;
+    MoeDecodeWorklist* moe_decode_worklist = nullptr;
     // 16-row SoA Q4_K / Q8_0 weight registries (in-place repacked static uploads on RDNA4) and self-resetting split-K tile counters.
     struct Q4kSoaMeta { size_t rows = 0; size_t cols = 0; };
     std::unordered_map<const uint8_t*, Q4kSoaMeta> q4k_soa;

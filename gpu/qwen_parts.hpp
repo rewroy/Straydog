@@ -337,8 +337,6 @@ void qwen_sum_rows(Device& d, const float* part, size_t steps, float* hidden, co
 #if defined(__HIPCC__)
     constexpr unsigned one = unsigned(M::hidden / 4), half = unsigned(M::hidden / 8);   // (Qwen3.8: 640 and 320 threads)
     const QwenExpertPart experts = part ? QwenExpertPart{} : QwenExpertPart{moe->outputs, moe->probabilities, moe->selected, moe->groups, moe->plan->shared};
-    // (Qwen4's HyperConnection, 4.5 MB of Q8_0, fits the R9700's L2 with room: its passes 0.13-0.16 ms shorter after 4K-90K-token
-    // prompts. Qwen3.8's, about 7 MB, made its passes 0.25-0.5 ms longer after a 20K-token prompt: it reads nothing ahead.)
     if constexpr (M::id != Qwen4::id) next = nullptr;
     QwenAhead ahead{};
     if (next)
@@ -730,7 +728,7 @@ void verify_layer_part_batch(Device& d, DecoderLayer& plan, const sd_batch_slot*
     qwen_sum_rows<M>(d, v.branch, total_steps, v.hidden, v.mixed, W + 4, nullptr, hc);
     hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, W + 4);
     const TokenMoe moe = token_moe<M>(d, plan.moe, total_steps);
-    moe_tokens_experts<M>(d, moe, total_steps, v.mixed, W + 4);
+    moe_tokens_experts<M>(d, moe, total_steps, v.mixed, W + 4, use_e2_meta ? d.e2_meta_dev : nullptr);
     Matrix after[4];
     if (next) hc_operands<M>(next->pointers.data(), next->kinds.data(), after);
     qwen_sum_rows<M>(d, nullptr, total_steps, v.hidden, v.mixed, W + 4, &moe, next ? after : nullptr);
