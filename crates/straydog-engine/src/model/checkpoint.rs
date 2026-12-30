@@ -584,14 +584,6 @@ impl Model {
         rows
     }
 
-    /// Compute PLE embeddings for `tokens` following an arbitrary slot's `history` (trigram depends on last 2 tokens).
-    pub(super) fn ple_embeddings_for(&mut self, history: &[u32], tokens: &[u32]) -> Result<Vec<f32>> {
-        let started = Instant::now();
-        let rows = self.weights.rows(PLE_TABLE, &self.ple_indices(history, tokens)?);
-        self.ple_wait += started.elapsed().as_secs_f64();
-        rows
-    }
-
     /// Add the time since `clock` to the profile's `name` and restart the clock (with DS41_PROFILE; a partially resident model's
     /// profile without it keeps the [`decode_part`]s alone, but the clock restarts at every phase all the same).
     pub(super) fn phase(&mut self, name: &'static str, clock: &mut Instant) {

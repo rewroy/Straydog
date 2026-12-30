@@ -116,3 +116,66 @@ fn qwen4_grouped_moe_matches_v1_bit_for_bit() {
         .expect("spawn grouped MoE 0-ULP child test");
     assert!(status.success(), "STRAYDOG_MOE_GROUPED_DECODE=1 0-ULP parity failed: {status}");
 }
+
+#[test]
+fn qwen4_tp2_prefill_254_255_256_rows_no_deadlock() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(root) = common::model_env("STRAYDOG_MODEL", "Qwen4-35B-A3B's UD-Q4_K_XL bundle directory") else { return };
+    let root = PathBuf::from(root);
+    let bundle = straydog_engine::bundle::Id::find(Some(straydog_engine::bundle::QWEN4), None, "UD-Q4_K_XL").unwrap();
+    let mut weights = Weights::open(&root, bundle, None, straydog_engine::host::host_memory_bytes(), &|_, _, _| {}).unwrap();
+    let trees = root.join(".straydog");
+    if trees.is_dir() {
+        weights.open_trees(&trees).unwrap();
+    }
+    let budget = 30u64 << 30;
+    let mut group = Group::new(&[0, 1], &[budget, budget], SplitMode::Experts, weights.shape).unwrap();
+    group.configure_gemm(2, true).unwrap();
+    let settings = Settings {
+        context: 4096,
+        state_budget_bytes: 4 << 30,
+        prefill_batch_size: straydog_engine::model::DERIVED_BATCH,
+        speculative: 0,
+        cpu_threads: 0,
+        row_cache_bytes: None,
+    };
+    let mut model = Model::new_with_parallel(
+        weights,
+        group,
+        &settings,
+        straydog_engine::arch::served::ParallelMode::Fixed(2),
+        &|_, _, _| {},
+    )
+    .unwrap();
+    assert!(!model.partial, "TP=2 prefill boundary test requires fully resident placement");
+    // 1) Single-request TP=2 prefill across the 128-row per-GPU `moe_rows` threshold (254/255/256 rows).
+    for len in [254usize, 255, 256] {
+        model.release_slot(0).unwrap();
+        model.switch_slot(0).unwrap();
+        let mut prompt: Vec<u32> = (0..len).map(|i| 1000u32 + ((i + len * 7) % 500) as u32).collect();
+        prompt[0] = 248045;
+        let mut out = Vec::new();
+        model
+            .generate(&prompt, 2, &Sampling::GREEDY, 0, &|| false, &mut |_, _| {}, true, false, &mut |t| out.push(t))
+            .unwrap_or_else(|e| panic!("TP=2 prefill len={len} failed: {e}"));
+        assert!(!out.is_empty(), "TP=2 prefill len={len} produced no tokens");
+    }
+    // 2) Multi-slot batched TP=2 prefill (`prefill_layer_part_multi`) across 255 (128+127) and 256 (128+128) total rows.
+    for (len_a, len_b) in [(128usize, 127usize), (128, 128)] {
+        model.release_slot(0).unwrap();
+        model.release_slot(1).unwrap();
+        let mut pa: Vec<u32> = (0..len_a).map(|i| 2000u32 + ((i + len_b * 3) % 500) as u32).collect();
+        let mut pb: Vec<u32> = (0..len_b).map(|i| 3000u32 + ((i + len_a * 5) % 500) as u32).collect();
+        pa[0] = 248045;
+        pb[0] = 248045;
+        let mut ta = model.start_task_on_slot(0, &pa, 2, &Sampling::GREEDY, 0, true, false).unwrap();
+        let mut tb = model.start_task_on_slot(1, &pb, 2, &Sampling::GREEDY, 0, true, false).unwrap();
+        let mut entries = [
+            straydog_engine::model::QwenPrefillBatchEntry { task: &mut ta, cancelled: &|| false, on_progress: &mut |_, _| {} },
+            straydog_engine::model::QwenPrefillBatchEntry { task: &mut tb, cancelled: &|| false, on_progress: &mut |_, _| {} },
+        ];
+        let res = model.step_prefill_batch_tasks(&mut entries, 0).unwrap();
+        assert!(res.ran_batch, "TP=2 multi-slot prefill ({len_a}+{len_b}) must run batched");
+        assert!(res.failed_entries.is_empty(), "TP=2 multi-slot prefill ({len_a}+{len_b}) failed: {:?}", res.failed_entries);
+    }
+}

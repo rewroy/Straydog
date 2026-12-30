@@ -1943,15 +1943,8 @@ impl QwenTask {
                         return Ok(StepOutcome::Done);
                     }
                     if model.paged_kv.is_some() && prefill.fed < prefill.tokens.len() {
-                        let next_stop = prefill
-                            .plan
-                            .iter()
-                            .map(|(at, _)| *at)
-                            .find(|&at| at > prefill.fed)
-                            .unwrap_or(prefill.tokens.len())
-                            .min(prefill.tokens.len());
-                        // Match `prefill_read` wide-batch sizing (MEDIUM-3) so pre-allocation covers
-                        // the full batch that `prefill_preemptible` is about to execute.
+                        // Match `prefill_read` wide-batch sizing (MEDIUM-3) so both `captured_last`
+                        // and pre-allocation agree with the exact batch `prefill_preemptible` runs.
                         let mut batch_cap = model.prefill_batch_size.max(1);
                         if !model.images.is_empty() {
                             batch_cap = batch_cap.max(2);
@@ -1963,6 +1956,28 @@ impl QwenTask {
                         {
                             batch_cap = model.wide_batch_size;
                         }
+                        let captured_last = prefill
+                            .plan
+                            .last()
+                            .filter(|(at, _)| {
+                                let seg_start = prefill
+                                    .plan
+                                    .iter()
+                                    .rev()
+                                    .skip(1)
+                                    .map(|(p, _)| *p)
+                                    .find(|&p| p > prefill.fed)
+                                    .unwrap_or(prefill.fed);
+                                model.capture_possible(*at, prefill.fed, seg_start, prefill.tokens.len(), batch_cap)
+                            })
+                            .map(|(at, _)| *at);
+                        let next_stop = prefill
+                            .plan
+                            .iter()
+                            .map(|(at, _)| *at)
+                            .find(|&at| at > prefill.fed && captured_last != Some(at))
+                            .unwrap_or(prefill.tokens.len())
+                            .min(prefill.tokens.len());
                         let batch_take = (next_stop - prefill.fed).min(batch_cap);
                         let needed_end = (prefill.fed + batch_take).min(model.context);
                         match model.ensure_paged_slot_writable(self.slot, prefill.fed, needed_end) {
@@ -2542,10 +2557,21 @@ struct PreparedE2Slot {
     medium_copied: bool,
     dflash_ran: bool,
     is_plain: bool,
-    ple_embeddings: Vec<f32>,
 }
 
 impl Model {
+    fn append_slot_commit(&mut self, slot: usize, tokens: &[u32], last_hidden: Vec<f32>) {
+        if slot == self.active_slot {
+            self.history.extend_from_slice(tokens);
+            self.final_hidden = Some(last_hidden);
+        } else {
+            let meta = &mut self.slot_meta[slot];
+            meta.history.extend_from_slice(tokens);
+            meta.final_hidden = Some(last_hidden);
+        }
+        self.draft_note(tokens);
+    }
+
     fn slot_images_empty(&self, slot: usize) -> bool {
         if slot == self.active_slot {
             self.images.is_empty()
@@ -2609,11 +2635,21 @@ impl Model {
             }
             if let QwenTaskStage::Prefill(p) = &entry.task.stage {
                 if p.fed < p.tokens.len() {
+                    // In multi-slot batched prefill (`>= 2` concurrent prompts), skip tiny trailing
+                    // `turn`/`step` checkpoints (`at < 256` within `CAPTURE_TAIL` of prompt end) so
+                    // short prompts finish in 1 batched prefill pass instead of 2 full 40-layer passes
+                    // just to overwrite each other's shared `turn` checkpoint. All `root` checkpoints
+                    // and all `>= 256`-token multi-turn checkpoints are preserved intact.
                     let next_stop = p
                         .plan
                         .iter()
+                        .find(|(at, kinds)| {
+                            *at > p.fed
+                                && !(*at < 256
+                                    && p.tokens.len().saturating_sub(*at) <= CAPTURE_TAIL
+                                    && !kinds.contains(&"root"))
+                        })
                         .map(|(at, _)| *at)
-                        .find(|&at| at > p.fed)
                         .unwrap_or(p.tokens.len())
                         .min(p.tokens.len());
                     raw_cands.push((idx, p.fed, next_stop, p.tokens.len()));
@@ -3143,7 +3179,6 @@ impl Model {
             token: u32,
             block_size: usize,
             limit: usize,
-            noise: Vec<f32>,
             suppression: Option<Suppression>,
         }
         enum Stage1Outcome {
@@ -3151,11 +3186,18 @@ impl Model {
             DFlash2(DFlash2BatchReq),
         }
 
+        // Fast path when VRAM slots + DFlash2 are active and no legacy `parked` / pending KV
+        // migration exists: Stage 1 reads `held_slot(slot)` directly with ZERO GPU `switch_slot`
+        // round-trips (eliminating 8x `sd_qwen_select_slot` + HashMap rebuilds per E2 round).
+        let fast_no_switch =
+            self.vram_slots >= 2 && self.dflash2_active() && self.parked.is_none() && !self.kv_place_pending;
         let mut participants: Vec<PreparedE2Slot> = Vec::with_capacity(selected.len());
         let mut dflash_reqs: Vec<DFlash2BatchReq> = Vec::new();
         for &(idx, slot_cap) in &selected {
             let slot = entries[idx].task.slot;
-            self.switch_slot(slot)?;
+            if !fast_no_switch {
+                self.switch_slot(slot)?;
+            }
             let saved_seed = self.sample_seed;
             self.sample_seed = entries[idx].task.seed;
             std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
@@ -3163,12 +3205,11 @@ impl Model {
 
             let stage1_res: Result<Stage1Outcome> = (|| {
                 let entry = &mut entries[idx];
-                let position = self.history.len();
+                let position = self.held_slot(slot).len();
                 let rope_delta = self.slot_rope_delta(slot, position);
                 match &mut entry.task.stage {
                     QwenTaskStage::Decode(QwenDecodeInner::Plain(st)) => {
                         let token = st.next_token.ok_or("Straydog plain E2 missing pending token")?;
-                        self.prefetch_ple(&self.history, &[token])?;
                         Ok(Stage1Outcome::Ready(PreparedE2Slot {
                             entry_idx: idx,
                             slot,
@@ -3183,7 +3224,6 @@ impl Model {
                             medium_copied: false,
                             dflash_ran: false,
                             is_plain: true,
-                            ple_embeddings: Vec::new(),
                         }))
                     }
                     QwenTaskStage::Decode(QwenDecodeInner::Speculative {
@@ -3194,13 +3234,12 @@ impl Model {
                     }) => {
                         let ng = ngrams.get_or_insert_with(|| {
                             let mut n = Ngrams::new();
-                            n.extend(&self.history);
+                            n.extend(self.held_slot(slot));
                             n
                         });
                         let pass_rows = self.pass_rows();
                         let pol = copy_policy.get_or_insert_with(|| Policy::new(pass_rows));
                         let token = hand.token;
-                        self.prefetch_ple(&self.history, &[token])?;
                         ng.push(token);
 
                         let open = entry.constraint.as_deref().is_none_or(Constraint::takes_drafts);
@@ -3255,12 +3294,17 @@ impl Model {
                         if !copied && self.dflash2_active() {
                             if limit > 0 && self.dflash2_policy.should_draft_readonly() {
                                 let block_size = (limit + 1).min(crate::dflash2::BLOCK_SIZE);
-                                let mut block_ids = Vec::with_capacity(block_size);
-                                block_ids.push(token);
-                                block_ids.resize(block_size, crate::dflash2::MASK_TOKEN_ID);
-                                let noise = self.token_embeddings(&block_ids)?;
-                                self.ensure_kv((self.history.len() + block_size).min(self.context))?;
-                                self.protect(self.history.len(), self.history.len() + block_size)?;
+                                let target_end = (position + block_size).min(self.context);
+                                if fast_no_switch {
+                                    // Phase 1 already called `ensure_paged_slot_writable(slot, position, position + slot_cap)`
+                                    // and `block_size <= slot_cap`; verify allocated `kv_capacity` bound directly.
+                                    if target_end > self.kv_capacity {
+                                        return Err("Straydog prompt plus output exceeds the allocated context".into());
+                                    }
+                                } else {
+                                    self.ensure_kv(target_end)?;
+                                    self.protect(position, position + block_size)?;
+                                }
                                 return Ok(Stage1Outcome::DFlash2(DFlash2BatchReq {
                                     entry_idx: idx,
                                     slot,
@@ -3269,12 +3313,10 @@ impl Model {
                                     token,
                                     block_size,
                                     limit,
-                                    noise,
                                     suppression,
                                 }));
                             }
                             let rows = vec![token];
-                            self.prefetch_ple(&self.history, &rows)?;
                             return Ok(Stage1Outcome::Ready(PreparedE2Slot {
                                 entry_idx: idx,
                                 slot,
@@ -3289,7 +3331,6 @@ impl Model {
                                 medium_copied: false,
                                 dflash_ran: false,
                                 is_plain: false,
-                                ple_embeddings: Vec::new(),
                             }));
                         }
 
@@ -3331,7 +3372,6 @@ impl Model {
                             None => (drafts, proposed),
                         };
                         let rows: Vec<u32> = std::iter::once(token).chain(drafts.iter().copied()).collect();
-                        self.prefetch_ple(&self.history, &rows)?;
                         Ok(Stage1Outcome::Ready(PreparedE2Slot {
                             entry_idx: idx,
                             slot,
@@ -3346,7 +3386,6 @@ impl Model {
                             medium_copied,
                             dflash_ran: false,
                             is_plain: false,
-                            ple_embeddings: Vec::new(),
                         }))
                     }
                     _ => Err("Straydog E2 participant left Decode stage unexpectedly".into()),
@@ -3375,99 +3414,103 @@ impl Model {
                 && dflash_total_rows <= self.e2_verify_rows()
                 && dflash_total_pairs <= crate::gpu::DFLASH2_BATCH_MAX_PAIRS
             {
+                let hidden_dim = self.weights.shape.hidden;
+                let anchors: Vec<u32> = dflash_reqs.iter().map(|r| r.token).collect();
+                let anchor_embs = self.token_embeddings(&anchors)?;
+                let mask_emb = self.dflash2_mask_embedding()?;
                 let mut batch_descs = Vec::with_capacity(dflash_reqs.len());
-                let mut noise_all = Vec::with_capacity(dflash_total_rows * self.weights.shape.hidden);
-                for req in &dflash_reqs {
+                let mut noise_all = Vec::with_capacity(dflash_total_rows * hidden_dim);
+                for (i, req) in dflash_reqs.iter().enumerate() {
                     batch_descs.push(crate::gpu::DFlash2BatchSlot {
                         slot: req.slot as u64,
                         start_pos: req.position as u64,
                         block_size: req.block_size as u64,
                     });
-                    noise_all.extend_from_slice(&req.noise);
+                    noise_all.extend_from_slice(&anchor_embs[i * hidden_dim..(i + 1) * hidden_dim]);
+                    for _ in 1..req.block_size {
+                        noise_all.extend_from_slice(mask_emb);
+                    }
                 }
                 let mut gpu_clock = Instant::now();
                 let (all_h_proj, all_top_k) = self.draft_dflash2_batch_gpu(&batch_descs, &noise_all)?;
                 self.phase("draft: dflash2", &mut gpu_clock);
 
+                let seat_stopper = (!self.partial).then(|| self.e2_dflash2_policy.step_stopper(active_seats_total));
+
+                // Build disjoint mutable borrows into `entries` (all `req.entry_idx` are unique via `seen_slots`).
+                let mut sel_clock = Instant::now();
+                let mut entry_slots: Vec<Option<&mut QwenBatchEntry<'_>>> =
+                    entries.iter_mut().map(Some).collect();
                 let mut gamma_off = 0usize;
-                for req in dflash_reqs {
+                let mut seat_inputs = Vec::with_capacity(dflash_reqs.len());
+                for req in &mut dflash_reqs {
                     let gamma = req.block_size - 1;
                     let h_slice = &all_h_proj
                         [gamma_off * crate::dflash2::SELECTOR_RANK..(gamma_off + gamma) * crate::dflash2::SELECTOR_RANK];
                     let top_slice = &all_top_k[gamma_off..gamma_off + gamma];
                     gamma_off += gamma;
+                    let entry = entry_slots[req.entry_idx]
+                        .take()
+                        .ok_or("Straydog E2 DFlash2 duplicate entry index")?;
+                    let QwenTaskStage::Decode(QwenDecodeInner::Speculative {
+                        hand: Some(hand),
+                        ..
+                    }) = &entry.task.stage
+                    else {
+                        return Err("Straydog E2 DFlash2 participant left Decode stage unexpectedly".into());
+                    };
+                    seat_inputs.push(super::dflash2::E2DFlash2SelectSeat {
+                        anchor: req.token,
+                        h_proj: h_slice,
+                        top_k: top_slice,
+                        sampling: &entry.task.sampling,
+                        rng: &mut entry.task.rng,
+                        generated: &hand.generated,
+                        seed: entry.task.seed,
+                        position: req.position as u64,
+                        suppression: req.suppression.take(),
+                    });
+                }
+                let selected_drafts = self.select_dflash2_drafts_batch(&mut seat_inputs, seat_stopper)?;
+                drop(seat_inputs);
+                drop(entry_slots);
+                self.phase("draft: selector", &mut sel_clock);
 
+                for (req, (drafts, proposed, mut kept_pre_probs)) in dflash_reqs.into_iter().zip(selected_drafts) {
                     let idx = req.entry_idx;
-                    let saved_seed = self.sample_seed;
-                    self.sample_seed = entries[idx].task.seed;
-                    std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
-                    std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
-
-                    let seat_stopper = (!self.partial).then(|| self.e2_dflash2_policy.step_stopper(active_seats_total));
-                    let select_res: Result<PreparedE2Slot> = (|| {
-                        let mut sel_clock = Instant::now();
-                        let entry = &mut entries[idx];
-                        let QwenTaskStage::Decode(QwenDecodeInner::Speculative {
-                            hand: Some(hand),
-                            ..
-                        }) = &entry.task.stage
-                        else {
-                            return Err("Straydog E2 DFlash2 participant left Decode stage unexpectedly".into());
-                        };
-                        let (drafts, proposed, mut kept_pre_probs) = self.select_dflash2_drafts(
-                            req.token,
-                            h_slice,
-                            top_slice,
-                            &entry.task.sampling,
-                            &mut entry.task.rng,
-                            &hand.generated,
-                            req.position as u64,
-                            req.suppression,
-                            true,
-                            seat_stopper,
-                        )?;
-                        self.phase("draft: selector", &mut sel_clock);
-                        let pre_constraint_len = drafts.len();
-                        let (drafts, proposed) = match entry.constraint.as_deref() {
-                            Some(held) => {
-                                let taken = if proposed.is_empty() {
-                                    held.allowed_prefix(&drafts)
-                                } else {
-                                    held.open_prefix(&drafts)
-                                };
-                                (drafts[..taken].to_vec(), proposed[..taken.min(proposed.len())].to_vec())
-                            }
-                            None => (drafts, proposed),
-                        };
-                        if drafts.len() < pre_constraint_len {
-                            kept_pre_probs.clear();
-                        } else {
-                            kept_pre_probs.truncate(drafts.len());
+                    let pre_constraint_len = drafts.len();
+                    let (drafts, proposed) = match entries[idx].constraint.as_deref() {
+                        Some(held) => {
+                            let taken = if proposed.is_empty() {
+                                held.allowed_prefix(&drafts)
+                            } else {
+                                held.open_prefix(&drafts)
+                            };
+                            (drafts[..taken].to_vec(), proposed[..taken.min(proposed.len())].to_vec())
                         }
-                        let rows: Vec<u32> = std::iter::once(req.token).chain(drafts.iter().copied()).collect();
-                        self.prefetch_ple(self.held_slot(req.slot), &rows)?;
-                        Ok(PreparedE2Slot {
-                            entry_idx: idx,
-                            slot: req.slot,
-                            position: req.position,
-                            rope_delta: req.rope_delta,
-                            row_off: 0,
-                            rows,
-                            drafts,
-                            proposed,
-                            kept_pre_probs,
-                            copied: false,
-                            medium_copied: false,
-                            dflash_ran: true,
-                            is_plain: false,
-                            ple_embeddings: Vec::new(),
-                        })
-                    })();
-
-                    std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
-                    std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
-                    self.sample_seed = saved_seed;
-                    participants.push(select_res?);
+                        None => (drafts, proposed),
+                    };
+                    if drafts.len() < pre_constraint_len {
+                        kept_pre_probs.clear();
+                    } else {
+                        kept_pre_probs.truncate(drafts.len());
+                    }
+                    let rows: Vec<u32> = std::iter::once(req.token).chain(drafts.iter().copied()).collect();
+                    participants.push(PreparedE2Slot {
+                        entry_idx: idx,
+                        slot: req.slot,
+                        position: req.position,
+                        rope_delta: req.rope_delta,
+                        row_off: 0,
+                        rows,
+                        drafts,
+                        proposed,
+                        kept_pre_probs,
+                        copied: false,
+                        medium_copied: false,
+                        dflash_ran: true,
+                        is_plain: false,
+                    });
                 }
             } else {
                 // Serial fallback (1 DFlash2 slot or total_rows > VERIFY_ROWS):
@@ -3518,7 +3561,6 @@ impl Model {
                             kept_pre_probs.truncate(drafts.len());
                         }
                         let rows: Vec<u32> = std::iter::once(req.token).chain(drafts.iter().copied()).collect();
-                        self.prefetch_ple(&self.history, &rows)?;
                         Ok(PreparedE2Slot {
                             entry_idx: idx,
                             slot: req.slot,
@@ -3533,7 +3575,6 @@ impl Model {
                             medium_copied: false,
                             dflash_ran: true,
                             is_plain: false,
-                            ple_embeddings: Vec::new(),
                         })
                     })();
 
@@ -3551,6 +3592,7 @@ impl Model {
         let mut total_rows = 0usize;
         let mut batch_slots = Vec::with_capacity(participants.len());
         let mut all_tokens = Vec::with_capacity(e2_max_rows);
+        let mut all_ple_indices = Vec::with_capacity(e2_max_rows);
         for p in &mut participants {
             p.row_off = total_rows;
             batch_slots.push(crate::gpu::BatchSlot {
@@ -3561,8 +3603,14 @@ impl Model {
                 rope_delta: p.rope_delta,
             });
             all_tokens.extend_from_slice(&p.rows);
+            // Slot-specific trigram PLE indices using ONLY the 2-token history tail (zero history clone!).
+            let hist = self.held_slot(p.slot);
+            let tail = &hist[hist.len().saturating_sub(2)..];
+            all_ple_indices.extend(self.ple_indices(tail, &p.rows)?);
             total_rows += p.rows.len();
         }
+        // Single batched PLE prefetch overlaps with `token_embeddings` and layer 0 GPU execution.
+        self.weights.prefetch_rows(PLE_TABLE, &all_ple_indices)?;
         let head_specs: Vec<(&Sampling, bool)> = participants
             .iter()
             .map(|p| (&entries[p.entry_idx].task.sampling, entries[p.entry_idx].constraint.is_some()))
@@ -3577,7 +3625,7 @@ impl Model {
         let e2_ple_before = self.ple_wait;
         // Any failure from `verify_batch_queue(0, 1)` through `output_head_chained` MUST abort every
         // participating slot so `d.batch_pending_mask` returns to 0 cleanly even on partial TP=2 failure (Design §3.2 #4).
-        let forward_res: Result<(Vec<i32>, Option<Scores>, Vec<f32>)> = (|| {
+        let forward_res: Result<(Vec<i32>, Option<Scores>, Vec<f32>, Vec<f32>)> = (|| {
             let mut ph_clock = Instant::now();
             // Layer 0 (`begin == 0` arms `d.batch_pending_mask` on GPUs).
             self.group.verify_batch_queue(0, 1, &batch_slots, Some(&hidden_in))?;
@@ -3585,14 +3633,9 @@ impl Model {
             if FAIL_NEXT_E2_PLE.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 return Err(format!("injected E2 PLE failure {}", crate::rows::ROW_READ_REFUSED));
             }
-            let mut all_ple = Vec::with_capacity(total_rows * self.weights.shape.hidden);
-            for p in &mut participants {
-                // Slot-specific trigram PLE embeddings (Design §3.2 #2: never hash across slot boundaries!).
-                let slot_hist = self.held_slot(p.slot).to_vec();
-                let ple_rows = self.ple_embeddings_for(&slot_hist, &p.rows)?;
-                all_ple.extend_from_slice(&ple_rows);
-                p.ple_embeddings = ple_rows;
-            }
+            let ple_started = Instant::now();
+            let all_ple = self.weights.rows(PLE_TABLE, &all_ple_indices)?;
+            self.ple_wait += ple_started.elapsed().as_secs_f64();
             self.phase("verify: PLE rows wait", &mut ph_clock);
             self.with_operands(Model::ple_operands, |group, operands| {
                 group.ple_front_batch("blk.1.", &batch_slots, &all_ple, operands)
@@ -3604,10 +3647,10 @@ impl Model {
                 group.output_head_chained(operands, last, total_rows, head_sampling, head_top, false, head_inv_temp)
             })?;
             self.phase("verify: head", &mut ph_clock);
-            Ok((targets, scores, hidden))
+            Ok((targets, scores, hidden, all_ple))
         })();
 
-        let (targets, mut scores, hidden) = match forward_res {
+        let (targets, mut scores, hidden, all_ple) = match forward_res {
             Ok(res) => res,
             Err(err) => {
                 for p in &participants {
@@ -3891,14 +3934,19 @@ impl Model {
             let gdn_res = self.group.verify_batch_commit_many(0, layers, &commit_slots);
             self.phase("commit: DeltaNet replay", &mut p4_clock);
             let ple_res = gdn_res.and_then(|()| {
-                for s in &sampled {
-                    let p = &participants[s.p_idx];
-                    if s.kept < p.rows.len() {
-                        let ple_kept = &p.ple_embeddings[..s.kept * self.weights.shape.hidden];
-                        self.with_operands(Model::ple_operands, |group, operands| {
-                            group.ple_replay_batch("blk.1.", p.slot, p.row_off, s.kept, ple_kept, operands)
-                        })?;
-                    }
+                let any_ple_replay = sampled.iter().any(|s| s.kept < participants[s.p_idx].rows.len());
+                if any_ple_replay {
+                    let hidden_dim = self.weights.shape.hidden;
+                    self.with_operands(Model::ple_operands, |group, operands| {
+                        for s in &sampled {
+                            let p = &participants[s.p_idx];
+                            if s.kept < p.rows.len() {
+                                let ple_kept = &all_ple[p.row_off * hidden_dim..(p.row_off + s.kept) * hidden_dim];
+                                group.ple_replay_batch("blk.1.", p.slot, p.row_off, s.kept, ple_kept, operands)?;
+                            }
+                        }
+                        Ok(())
+                    })?;
                 }
                 Ok(())
             });
@@ -3949,11 +3997,14 @@ impl Model {
             let emitted = s.emitted;
             let ended = s.ended;
 
-            if let Err(err) = self.switch_slot(p.slot) {
-                let _ = self.reset_vram_slot(p.slot);
-                entries[idx].task.stage = QwenTaskStage::Done;
-                outcomes[idx] = QwenBatchTaskOutcome::Failed(err);
-                continue;
+            let use_direct_vram_meta = self.vram_slots >= 2;
+            if !use_direct_vram_meta {
+                if let Err(err) = self.switch_slot(p.slot) {
+                    let _ = self.reset_vram_slot(p.slot);
+                    entries[idx].task.stage = QwenTaskStage::Done;
+                    outcomes[idx] = QwenBatchTaskOutcome::Failed(err);
+                    continue;
+                }
             }
             let saved_seed = self.sample_seed;
             self.sample_seed = entries[idx].task.seed;
@@ -3961,11 +4012,26 @@ impl Model {
             std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
 
             let post_commit_res: Result<QwenBatchTaskOutcome> = (|| {
-                // Claude Note #4: update authoritative `self.history`, `draft_note`, `self.final_hidden`, `mark_reply`.
-                self.history.extend_from_slice(&p.rows[..kept]);
-                self.draft_note(&p.rows[..kept]);
-                self.final_hidden = Some(slot_hidden[(kept - 1) * hc_w..kept * hc_w].to_vec());
-                self.mark_reply()?;
+                // Claude Note #4: update authoritative slot `history`, `draft_note`, `final_hidden`, `mark_reply`.
+                // When `vram_slots >= 2`, update slot metadata directly with ZERO GPU `switch_slot` calls,
+                // switching GPU slot only on the ~0.4% of rounds where `mark_reply` or MTP catch-up fires.
+                if use_direct_vram_meta {
+                    self.append_slot_commit(
+                        p.slot,
+                        &p.rows[..kept],
+                        slot_hidden[(kept - 1) * hc_w..kept * hc_w].to_vec(),
+                    );
+                    let new_len = self.held_slot(p.slot).len();
+                    if new_len >= self.mark_at && new_len % 4 == 0 {
+                        self.switch_slot(p.slot)?;
+                        self.mark_reply()?;
+                    }
+                } else {
+                    self.history.extend_from_slice(&p.rows[..kept]);
+                    self.draft_note(&p.rows[..kept]);
+                    self.final_hidden = Some(slot_hidden[(kept - 1) * hc_w..kept * hc_w].to_vec());
+                    self.mark_reply()?;
+                }
 
                 let entry = &mut entries[idx];
                 if p.is_plain {
@@ -4036,6 +4102,9 @@ impl Model {
                     _ => return Err("Straydog E2 speculative stage missing on commit".into()),
                 };
                 if let Some((mtp_h, mtp_t, mtp_pos)) = mtp_catchup {
+                    if use_direct_vram_meta {
+                        self.switch_slot(p.slot)?;
+                    }
                     self.draft(
                         &mtp_h,
                         &mtp_t,

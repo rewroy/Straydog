@@ -558,6 +558,8 @@ __global__ void __launch_bounds__(640) dflash2_sum_conv_add_kernel(
 // Slot-isolated TP=2 All-Reduce (SumLink) + 2-tap dynamic causal conv (stage=1) + residual add for E2 batch.
 // Fixed-grid graph safe: reads live `meta->total_rows` inside the kernel for both send and receive loops while
 // unconditionally executing the single SumLink barrier across all threads.
+// Multi-block 1-row/block TP=2 AllReduce + 2-tap causal conv + residual add for DFlash2 batch (`gridDim.x = b_pad <= 64`).
+// Spreads all `total_rows` across CUs in parallel with exact 0-ULP parity vs serial 1-block execution.
 __global__ void __launch_bounds__(640) dflash2_sum_conv_add_batch_kernel(
     const float* branch_out, const float* dyn, const float* base_kernel, const DFlash2BatchMeta* meta,
     float* hidden, uint32_t max_rows, uint32_t part,
@@ -572,7 +574,7 @@ __global__ void __launch_bounds__(640) dflash2_sum_conv_add_batch_kernel(
     __syncthreads();
     const uint32_t next = sent;
     const size_t slot = size_t(next & 1u) * capacity;
-    for (uint32_t t = 0; t < total_rows; ++t) {
+    for (uint32_t t = blockIdx.x; t < total_rows; t += gridDim.x) {
         const size_t idx = size_t(t) * width + col;
         const float4 own_v = *reinterpret_cast<const float4*>(branch_out + idx);
         uint64_t lo, hi;
@@ -584,9 +586,18 @@ __global__ void __launch_bounds__(640) dflash2_sum_conv_add_batch_kernel(
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (!threadIdx.x) {
-        state[0] = next;
-        __threadfence_system();
-        peer_store(peer_flag, next);
+        if (gridDim.x > 1u) {
+            if (atomicAdd(state + 3, 1u) == gridDim.x - 1u) {
+                state[3] = 0;
+                state[0] = next;
+                __threadfence_system();
+                peer_store(peer_flag, next);
+            }
+        } else {
+            state[0] = next;
+            __threadfence_system();
+            peer_store(peer_flag, next);
+        }
         const uint64_t start = peer_clock();
         while (int32_t(peer_flag_load(state + 1) - next) < 0) {
             if (peer_clock() - start > timeout) { state[2] = next; break; }
@@ -598,8 +609,7 @@ __global__ void __launch_bounds__(640) dflash2_sum_conv_add_batch_kernel(
     const size_t base_stage = 2 * width;
     const float4 bw0 = *reinterpret_cast<const float4*>(base_kernel + base_stage + col);
     const float4 bw1 = *reinterpret_cast<const float4*>(base_kernel + base_stage + width + col);
-    float4 prev = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (uint32_t t = 0; t < total_rows; ++t) {
+    for (uint32_t t = blockIdx.x; t < total_rows; t += gridDim.x) {
         const size_t idx = size_t(t) * width + col;
         const float4 own_v = *reinterpret_cast<const float4*>(branch_out + idx);
         const uint64_t rlo = link_load64(inbox + slot + idx);
@@ -615,6 +625,16 @@ __global__ void __launch_bounds__(640) dflash2_sum_conv_add_batch_kernel(
         float4 val = make_float4(
             (bw0.x + d0) * cur.x, (bw0.y + d0) * cur.y, (bw0.z + d0) * cur.z, (bw0.w + d0) * cur.w);
         if (meta->row_local_t[t] > 0) {
+            const size_t pidx = size_t(t - 1u) * width + col;
+            const float4 p_own = *reinterpret_cast<const float4*>(branch_out + pidx);
+            const uint64_t plo = link_load64(inbox + slot + pidx);
+            const uint64_t phi = link_load64(inbox + slot + pidx + 2);
+            float4 p_theirs;
+            memcpy(&p_theirs.x, &plo, 8);
+            memcpy(&p_theirs.z, &phi, 8);
+            const float4 prev = part == 0
+                ? make_float4(p_own.x + p_theirs.x, p_own.y + p_theirs.y, p_own.z + p_theirs.z, p_own.w + p_theirs.w)
+                : make_float4(p_theirs.x + p_own.x, p_theirs.y + p_own.y, p_theirs.z + p_own.z, p_theirs.w + p_own.w);
             const float d1 = dyn[dyn_stage + groups + g];
             val.x = fmaf(bw1.x + d1, prev.x, val.x);
             val.y = fmaf(bw1.y + d1, prev.y, val.y);
@@ -625,7 +645,6 @@ __global__ void __launch_bounds__(640) dflash2_sum_conv_add_batch_kernel(
         float4 h = *dst;
         h.x += val.x; h.y += val.y; h.z += val.z; h.w += val.w;
         *dst = h;
-        prev = cur;
     }
 }
 #endif
@@ -2892,7 +2911,11 @@ void dflash2_draft_batch(Device& d, const sd_dflash2_batch_slot* slots, size_t n
             dflash2_project(d, &ly.o_proj, 1, attn_out, branch_out, b_pad, q_dim, width, q8_xq, q8_xd, q8_o);
 #if defined(__HIPCC__)
             if (s.parts == 2) {
-                dflash2_sum_conv_add_batch_kernel<<<1, unsigned(width / 4), 0, d.stream>>>(
+                const unsigned sum_threads = unsigned(width / 4);
+                const unsigned wgps = std::max<unsigned>(1u, (d.compute_units ? d.compute_units : 64u) / 2u);
+                const unsigned max_coop = std::max<unsigned>(1u, wgps * (64u / ((sum_threads + 31u) / 32u)));
+                const unsigned sum_grid = std::min<unsigned>(unsigned(b_pad), max_coop);
+                dflash2_sum_conv_add_batch_kernel<<<sum_grid, sum_threads, 0, d.stream>>>(
                     branch_out, dyn, ly.attn_base, meta, hidden, uint32_t(b_pad), uint32_t(s.part),
                     d.sums.state, d.sums.peer_flag, d.sums.peer_inbox, d.sums.inbox, d.sums.capacity, d.await_timeout, width, groups);
             } else
@@ -2928,7 +2951,11 @@ void dflash2_draft_batch(Device& d, const sd_dflash2_batch_slot* slots, size_t n
             dflash2_project(d, &ly.down_proj, 1, mlp_prod, branch_out, b_pad, inter, width, q8_xq, q8_xd, q8_down);
 #if defined(__HIPCC__)
             if (s.parts == 2) {
-                dflash2_sum_conv_add_batch_kernel<<<1, unsigned(width / 4), 0, d.stream>>>(
+                const unsigned sum_threads = unsigned(width / 4);
+                const unsigned wgps = std::max<unsigned>(1u, (d.compute_units ? d.compute_units : 64u) / 2u);
+                const unsigned max_coop = std::max<unsigned>(1u, wgps * (64u / ((sum_threads + 31u) / 32u)));
+                const unsigned sum_grid = std::min<unsigned>(unsigned(b_pad), max_coop);
+                dflash2_sum_conv_add_batch_kernel<<<sum_grid, sum_threads, 0, d.stream>>>(
                     branch_out, dyn, ly.ffn_base, meta, hidden, uint32_t(b_pad), uint32_t(s.part),
                     d.sums.state, d.sums.peer_flag, d.sums.peer_inbox, d.sums.inbox, d.sums.capacity, d.await_timeout, width, groups);
             } else

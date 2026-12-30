@@ -1923,7 +1923,19 @@ impl Model {
         // The plan's last checkpoint, where it stands a few rows before the end (a turn's, before the generation prompt), is taken inside the
         // batch that reaches it, not by ending a batch there: a second batch of those rows streamed their experts again (a partially resident
         // model, read serially; CAPTURE_TAIL).
-        let capture = plan.last().filter(|(at, _)| self.capture_possible(*at, position, tokens.len())).map(|(at, kinds)| (*at, kinds.clone()));
+        let capture = plan
+            .last()
+            .filter(|(at, _)| {
+                let seg_start = plan
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .map(|(p, _)| *p)
+                    .find(|&p| p > position)
+                    .unwrap_or(position);
+                self.capture_possible(*at, position, seg_start, tokens.len(), batch)
+            })
+            .map(|(at, kinds)| (*at, kinds.clone()));
         let stops: Vec<usize> = plan.iter().map(|(at, _)| *at).filter(|at| capture.as_ref().is_none_or(|(taken, _)| taken != at))
             .chain([tokens.len()]).collect();
         for stop in stops {
@@ -2039,12 +2051,33 @@ impl Model {
         layer_tail_capture_range(position, end, layer_end, plan, segment)
     }
 
-    /// Whether a read from `position` to `end` takes its checkpoint at `at` inside a batch ([`Model::prefill_batches`]): a partially resident
-    /// text prompt read serially, the checkpoint at most [`CAPTURE_TAIL`] rows before the end and after where the read begins, and a spare
-    /// checkpoint buffer on every device. STRAYDOG_CAPTURE=0 (development) ends a batch there as before.
-    pub(super) fn capture_possible(&self, at: usize, position: usize, end: usize) -> bool {
-        self.capture && self.partial && at > position && at < end && end - at <= CAPTURE_TAIL && self.images.is_empty() && !self.deferred
-            && !self.group.mtp_parts() && !self.overlap_possible() && self.warm_stop.is_none() && self.group.can_capture()
+    /// Whether a read from `position` (`seg_start` for the final segment) to `end` in batches of `batch` rows takes its last checkpoint
+    /// at `at` inside a batch ([`Model::prefill_batches`]): the actual batch containing `at` runs through `prefill_layers`
+    /// (`batch_end - batch_start > VERIFIED_PREFILL`), `at` stands at most [`CAPTURE_TAIL`] rows before `end`, every device has a spare
+    /// capture buffer, and on fully resident placements the read does not enter `pipelined_prefill` (keeping identical batch boundaries
+    /// across undrafted, MTP, and DFlash2 runs). STRAYDOG_CAPTURE=0 (development) ends a batch there as before.
+    pub(super) fn capture_possible(&self, at: usize, position: usize, seg_start: usize, end: usize, batch: usize) -> bool {
+        let could_pipeline = self.resident
+            && end.saturating_sub(position) > self.prefill_batch_size
+            && (self.group.backends.len() == 2
+                || (self.group.backends.len() == 1 && self.group.keeps_mtp_rows()));
+        if !(self.capture
+            && at > seg_start
+            && at < end
+            && end - at <= CAPTURE_TAIL
+            && batch > 0
+            && self.images.is_empty()
+            && !self.deferred
+            && !could_pipeline
+            && !self.overlap_possible()
+            && self.warm_stop.is_none()
+            && self.group.can_capture())
+        {
+            return false;
+        }
+        let batch_start = seg_start + ((at - 1 - seg_start) / batch) * batch;
+        let batch_end = (batch_start + batch).min(end);
+        batch_end - batch_start > VERIFIED_PREFILL
     }
 
     /// Whether a partially resident read may take both devices' layers at once (see [`Model::prefill_overlapped`]): two NVIDIA GPUs, a text prompt,

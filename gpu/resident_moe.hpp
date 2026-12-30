@@ -647,19 +647,26 @@ __device__ __forceinline__ void moe_kq8_block_multi_dot(
             uint32_t scales, mins;
             gemv_pair_scale_min(int(pair), header.y, header.z, header.w, scales, mins);
             const uint32_t unit = blk_idx * 4u + pair;
-            const uint32_t codes[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+            const uint32_t lo0 = q0.x & 0x0F0F0F0Fu, lo1 = q0.y & 0x0F0F0F0Fu, lo2 = q0.z & 0x0F0F0F0Fu, lo3 = q0.w & 0x0F0F0F0Fu;
+            const uint32_t lo4 = q1.x & 0x0F0F0F0Fu, lo5 = q1.y & 0x0F0F0F0Fu, lo6 = q1.z & 0x0F0F0F0Fu, lo7 = q1.w & 0x0F0F0F0Fu;
+            const uint32_t hi0 = (q0.x >> 4) & 0x0F0F0F0Fu, hi1 = (q0.y >> 4) & 0x0F0F0F0Fu, hi2 = (q0.z >> 4) & 0x0F0F0F0Fu, hi3 = (q0.w >> 4) & 0x0F0F0F0Fu;
+            const uint32_t hi4 = (q1.x >> 4) & 0x0F0F0F0Fu, hi5 = (q1.y >> 4) & 0x0F0F0F0Fu, hi6 = (q1.z >> 4) & 0x0F0F0F0Fu, hi7 = (q1.w >> 4) & 0x0F0F0F0Fu;
             const float sc0 = float(scales & 255u), sc1 = float(scales >> 8);
             const float mn0 = float(mins & 255u), mn1 = float(mins >> 8);
             #pragma unroll
             for (int ri = 0; ri < MAX_R; ++ri) {
                 if (uint32_t(ri) < n_routes) {
-                    const uint32_t* x = xq_list[ri] + unit * 16u;
+                    const uint4* x4 = reinterpret_cast<const uint4*>(xq_list[ri] + unit * 16u);
+                    const uint4 xa = x4[0], xb = x4[1], xc = x4[2], xd_q = x4[3];
                     int s0 = 0, s1 = 0;
-                    #pragma unroll
-                    for (int m = 0; m < 8; ++m) {
-                        s0 = gemv_dot_u8s8(codes[m] & 0x0F0F0F0Fu, x[m], s0);
-                        s1 = gemv_dot_u8s8((codes[m] >> 4) & 0x0F0F0F0Fu, x[8 + m], s1);
-                    }
+                    s0 = gemv_dot_u8s8(lo0, xa.x, s0); s0 = gemv_dot_u8s8(lo1, xa.y, s0);
+                    s0 = gemv_dot_u8s8(lo2, xa.z, s0); s0 = gemv_dot_u8s8(lo3, xa.w, s0);
+                    s0 = gemv_dot_u8s8(lo4, xb.x, s0); s0 = gemv_dot_u8s8(lo5, xb.y, s0);
+                    s0 = gemv_dot_u8s8(lo6, xb.z, s0); s0 = gemv_dot_u8s8(lo7, xb.w, s0);
+                    s1 = gemv_dot_u8s8(hi0, xc.x, s1); s1 = gemv_dot_u8s8(hi1, xc.y, s1);
+                    s1 = gemv_dot_u8s8(hi2, xc.z, s1); s1 = gemv_dot_u8s8(hi3, xc.w, s1);
+                    s1 = gemv_dot_u8s8(hi4, xd_q.x, s1); s1 = gemv_dot_u8s8(hi5, xd_q.y, s1);
+                    s1 = gemv_dot_u8s8(hi6, xd_q.z, s1); s1 = gemv_dot_u8s8(hi7, xd_q.w, s1);
                     const float* xd = xd_list[ri] + 2u * unit;
                     const float* xs = xs_list[ri] + 2u * unit;
                     loc[ri] += moe_q4k_pair_term(d, dmin, sc0, sc1, mn0, mn1, xd[0], xd[1], xs[0], xs[1], s0, s1);

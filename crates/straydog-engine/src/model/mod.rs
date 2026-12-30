@@ -2106,8 +2106,10 @@ pub struct Model {
     copy_width: Option<width::CopyWidth>,
     /// Full-residency DFlash2 online expectation-optimal draft width policy (`T(k) / E(k)`).
     dflash2_policy: crate::dflash2::Policy,
-    /// Dedicated whole-batch E2 DFlash2 width policy (`T_E2(V) = a_E2 + b_E2 * V`).
+    /// Dedicated whole-batch E2 DFlash2 width policy (`T_E2(V) = a_E2 + b_E2 * V` + per-bucket warmup filter).
     e2_dflash2_policy: crate::dflash2::E2DFlash2Policy,
+    /// Lazily cached token embedding row for `dflash2::MASK_TOKEN_ID` (immutable per model).
+    dflash2_mask_emb: Option<Vec<f32>>,
     /// Persistent Solo/E2 Qwen4 medium-match (`4..=7`) copy vs DFlash2 `ms/tok` telemetry across requests.
     medium_copy_policy: crate::drafts::Policy,
     /// The drafts were held by [`Model::pin_drafts`] (a test, or STRAYDOG_PIPELINE_DRAFTS): no width an earlier run chose is taken then.
@@ -2684,6 +2686,7 @@ impl Model {
             copy_width: None,
             dflash2_policy: crate::dflash2::Policy::new(),
             e2_dflash2_policy: crate::dflash2::E2DFlash2Policy::new(),
+            dflash2_mask_emb: None,
             medium_copy_policy: crate::drafts::Policy::new(QWEN_VERIFY_MAX),
             drafts_held: false,
             pass_clock: None,
