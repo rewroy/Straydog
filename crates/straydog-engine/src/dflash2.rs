@@ -932,8 +932,8 @@ pub struct E2DFlash2Policy {
     sxy: f64,
     samples: u32,
     outlier_streak: u32,
-    /// Per-`(num_slots, total_rows)` cold HIP/CUDA graph-capture warmup bitmap (`8 x 64` bits).
-    warmed_mask: [u64; 8],
+    /// Per-fixed-grid-bucket (`B_pad in {8, 16, 24, 32, 48, 64}`) cold HIP/CUDA graph-capture warmup bitmap.
+    warmed_mask: u8,
     /// Per-`num_slots` (`1..=8`) cold batched-DFlash2 warmup bitmap.
     draft_warmed_mask: u8,
     draft_ema_ms: f64,
@@ -963,7 +963,7 @@ impl E2DFlash2Policy {
             sxy: 0.0,
             samples: 0,
             outlier_streak: 0,
-            warmed_mask: [0; 8],
+            warmed_mask: 0,
             draft_warmed_mask: 0,
             draft_ema_ms: 2.2,
             draft_samples: 0,
@@ -1044,10 +1044,17 @@ impl E2DFlash2Policy {
         let verify_ms = (pure_batch_s - dflash_s).max(0.0) * 1e3;
         let draft_ms = dflash_s * 1e3;
 
-        let slot_idx = num_slots.clamp(1, 8) - 1;
-        let row_bit = 1u64 << (total_rows.clamp(1, 64) - 1);
-        let shape_warmed = (self.warmed_mask[slot_idx] & row_bit) != 0;
-        self.warmed_mask[slot_idx] |= row_bit;
+        let bucket_idx = match total_rows {
+            0..=8 => 0u8,
+            9..=16 => 1,
+            17..=24 => 2,
+            25..=32 => 3,
+            33..=48 => 4,
+            _ => 5,
+        };
+        let row_bit = 1u8 << bucket_idx;
+        let shape_warmed = (self.warmed_mask & row_bit) != 0;
+        self.warmed_mask |= row_bit;
 
         if dflash_slots_executed > 0 && draft_ms.is_finite() && draft_ms > 0.05 && draft_ms < 100.0 {
             let draft_bit = 1u8 << (dflash_slots_executed.clamp(1, 8) - 1);
@@ -1134,7 +1141,8 @@ impl E2DFlash2Policy {
             }
         }
         if neg_deriv > 1e-3 {
-            let step = (0.12 * (pred_sum - acc_sum) / neg_deriv.max(0.20)).clamp(-0.25, 0.25);
+            let floor_denom = (0.20 * seat_observations.len().max(1) as f64).max(0.20);
+            let step = (0.12 * (pred_sum - acc_sum) / neg_deriv.max(floor_denom)).clamp(-0.20, 0.20);
             self.gamma = (self.gamma + step).clamp(0.45, 4.0);
         }
         if !seat_observations.is_empty() {
@@ -1945,8 +1953,8 @@ mod tests {
         let mut e2 = E2DFlash2Policy::new();
         let probs = [0.75f32, 0.65, 0.55, 0.45];
         let obs = [(probs.as_slice(), 3usize); 8];
-        // First time each (num_slots, total_rows) pair appears, inject a 120 ms cold HIP graph capture:
-        for &(slots, rows) in &[(8usize, 16usize), (8, 24), (8, 32), (8, 40), (4, 16)] {
+        // First time each fixed-grid B_pad bucket ({8, 16, 24, 32, 48, 64}) appears, inject a 120 ms cold graph capture:
+        for &(slots, rows) in &[(4usize, 8usize), (8, 16), (8, 24), (8, 32), (8, 40), (8, 64)] {
             e2.record_batch(rows, slots, slots, 0.120, 0.015, 0.0, &obs[..slots], slots * 4);
         }
         // Subsequent warm passes follow T_E2(V) = 12.0 + 0.25 * V ms, plus one 92 ms stall and one +13 ms jitter:

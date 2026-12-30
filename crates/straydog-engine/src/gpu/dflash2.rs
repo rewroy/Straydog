@@ -7,11 +7,12 @@ use crate::dflash2::{LAYERS, SELECTOR_RANK, SLIDING_WINDOW};
 use super::{check, top_pairs, Backend, Operand, Result, QWEN_VERIFY_MAX, VERIFY_MAX, VOCABULARY};
 
 pub use straydog_gpu::ffi::sd_dflash2_batch_slot as DFlash2BatchSlot;
+pub use straydog_gpu::ffi::sd_dflash2_ingest_slot as DFlash2IngestSlot;
 
-/// Maximum participating slots in one batched DFlash2 draft pass (E2 `QWEN_VERIFY_MAX = 16`).
+/// Maximum participating slots in one batched DFlash2 draft pass (E2 `QWEN_VERIFY_MAX = 64`).
 pub const DFLASH2_BATCH_MAX_SLOTS: usize = 8;
-/// Maximum attention row-pairs across participating slots (`sum ceil(b_i / 2) <= 10` for `sum b_i <= 16`).
-pub const DFLASH2_BATCH_MAX_PAIRS: usize = 10;
+/// Maximum attention row-pairs across participating slots (`sum ceil(b_i / 2) <= 36` for <= 8 slots, `sum b_i <= 64`).
+pub const DFLASH2_BATCH_MAX_PAIRS: usize = 36;
 
 /// Active DFlash2 sliding KV ring snapshot saved across S1 slot switches.
 pub struct DFlash2RingSnapshot {
@@ -249,6 +250,34 @@ impl Backend {
         // SAFETY: live device handle; slot and row range validated by native code.
         check(unsafe {
             ffi::sd_dflash2_ingest_verify_slot(self.handle, slot as u64, row_off as u64, base_pos, rows as u64)
+        })?;
+        Ok(())
+    }
+
+    /// E2: single batched verify-tap ingest across `1..=8` committed slots (reads `fc` and 5x `k/v` weights once).
+    pub fn dflash2_ingest_verify_batch(&self, slots: &[DFlash2IngestSlot]) -> Result<()> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        let limit = self.dflash2_block_limit();
+        let mut total_rows = 0usize;
+        for s in slots {
+            let row_off = s.row_off as usize;
+            let rows = s.rows as usize;
+            if row_off.saturating_add(rows) > limit {
+                return Err("invalid Straydog DFlash2 batch verify ingest row range".into());
+            }
+            total_rows = total_rows.saturating_add(rows);
+        }
+        if total_rows == 0 {
+            return Ok(());
+        }
+        if slots.len() > DFLASH2_BATCH_MAX_SLOTS || total_rows > limit {
+            return Err("invalid Straydog DFlash2 batch verify ingest".into());
+        }
+        // SAFETY: live device handle and valid `DFlash2IngestSlot` slice; validated on native side.
+        check(unsafe {
+            ffi::sd_dflash2_ingest_verify_batch(self.handle, slots.as_ptr(), slots.len() as u64)
         })?;
         Ok(())
     }

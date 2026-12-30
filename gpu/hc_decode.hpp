@@ -1042,9 +1042,291 @@ void hc_decode(Device& d, const Matrix* matrices, bool has_inject, const float* 
         default: throw std::runtime_error("invalid Straydog HyperConnection vector count");
     }
 }
-// Qwen4 multi-row HyperConnection supporting up to 16 vectors (`qwen_verify_max`): vectors <= 8
-// dispatches directly to `hc_decode()`, while 9..=16 splits into 8 + (vectors - 8) with `copy`
-// executed once on the first chunk.
+// Wide (9 <= vectors <= 64) 0-ULP 1-read Qwen4 HyperConnection staged in `d.q8_stage`:
+// Stage 1: per-(stream, vector) RMS + inject dots + INT8 quantization of x*norm (bit-exact with hc_decode_q8_partial).
+// Stage 2: 1-read Q8_0 `down` projection across all V vectors (1 row/wave, loads u0=lane and u1=lane+32 once -> ~32 VGPRs, 0 B spill).
+// Stage 3a: per-vector 4-stream mean + SiLU + inject outputs + low-rank staging in d.q8_stage (INT8 on HIP, F32 on CUDA).
+// Stage 3b: 1-read Q8_0 `up` projection + HcCopy + sigmoid-gated residual mix (bit-exact with hc_decode_finish_q8 / _cuda).
+constexpr size_t hc_wide_stream_words = 512 + 64; // H/4 uint32_t xq + H/32 float xd per (vector, stream)
+
+template<class M, int inject_kind>
+__global__ void __launch_bounds__(256) hc_q8_wide_quant_kernel(
+    Matrix inject, bool has_inject, const float* x, const float* norm,
+    uint32_t* q8_stage, float* partial, float* inverse) { SD_KERNEL_ACQUIRE;
+    constexpr size_t H = M::hidden, R = M::hc_rank, S = hc_decode_stride<M>;
+    static_assert(H == 2048 && R == 256, "Qwen4 H=2048 R=256 wide HC stage 1");
+    const uint32_t t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    const uint32_t stream = blockIdx.x;
+    const uint32_t v = blockIdx.y;
+    __shared__ float reduce[8];
+    __shared__ float ireduce[4][8];
+    const float* ns = norm + size_t(stream) * H;
+    const float4 n0 = gemv_load4(ns + t * 8u), n1 = gemv_load4(ns + t * 8u + 4u);
+    const float* xs = x + size_t(v) * 4u * H + size_t(stream) * H + t * 8u;
+    const float4 a0 = gemv_load4(xs), a1 = gemv_load4(xs + 4u);
+    float sq = ((a0.x * a0.x + a0.y * a0.y) + (a0.z * a0.z + a0.w * a0.w))
+             + ((a1.x * a1.x + a1.y * a1.y) + (a1.z * a1.z + a1.w * a1.w));
+    for (unsigned off = 16; off; off >>= 1) sq += __shfl_xor(sq, off, 32);
+    if (lane == 0) reduce[wave] = sq;
+    const float4 p0 = make_float4(a0.x * n0.x, a0.y * n0.y, a0.z * n0.z, a0.w * n0.w);
+    const float4 p1 = make_float4(a1.x * n1.x, a1.y * n1.y, a1.z * n1.z, a1.w * n1.w);
+    if (has_inject) {
+        #pragma unroll
+        for (uint32_t k = 0; k < 4u; ++k) {
+            float iw[8];
+            hc_load8<inject_kind>(inject.data + size_t(k) * inject.row_bytes, size_t(stream) * (H / 8) + t, iw);
+            float idot = fmaf(iw[0], p0.x, fmaf(iw[1], p0.y, fmaf(iw[2], p0.z, iw[3] * p0.w)))
+                       + fmaf(iw[4], p1.x, fmaf(iw[5], p1.y, fmaf(iw[6], p1.z, iw[7] * p1.w)));
+            for (unsigned off = 16; off; off >>= 1) idot += __shfl_xor(idot, off, 32);
+            if (lane == 0) ireduce[k][wave] = idot;
+        }
+    }
+    float top = fmaxf(fmaxf(fmaxf(fabsf(p0.x), fabsf(p0.y)), fmaxf(fabsf(p0.z), fabsf(p0.w))),
+                      fmaxf(fmaxf(fabsf(p1.x), fabsf(p1.y)), fmaxf(fabsf(p1.z), fabsf(p1.w))));
+    top = fmaxf(top, __shfl_xor(top, 1, 32));
+    top = fmaxf(top, __shfl_xor(top, 2, 32));
+    const float inv_q = top > 0.0f ? 127.0f / top : 0.0f;
+    uint32_t* st = q8_stage + (size_t(v) * 4u + size_t(stream)) * hc_wide_stream_words;
+    st[2u * t] = hc_q8_pack4(p0, inv_q);
+    st[2u * t + 1u] = hc_q8_pack4(p1, inv_q);
+    if ((t & 3u) == 0u) reinterpret_cast<float*>(st + 512)[t >> 2] = top * (1.0f / 127.0f);
+    __syncthreads();
+    if (t == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) total += reduce[i];
+        const float scale = 1.0f / sqrtf(total / float(H) + 1e-6f);
+        inverse[size_t(v) * hc_decode_scratch<M> + stream] = scale;
+        if (has_inject) {
+            #pragma unroll
+            for (uint32_t k = 0; k < 4u; ++k) {
+                float itot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) itot += ireduce[k][i];
+                partial[size_t(v) * hc_decode_scratch<M> + size_t(stream) * S + R + k] = itot * scale;
+            }
+        }
+    }
+}
+
+template<class M>
+__global__ void __launch_bounds__(256) hc_q8_wide_down_kernel(
+    Matrix down, const uint32_t* q8_stage, const float* inverse, float* partial, uint32_t vectors) { SD_KERNEL_ACQUIRE;
+    constexpr size_t H = M::hidden, R = M::hc_rank, S = hc_decode_stride<M>;
+    static_assert(H == 2048 && R == 256, "Qwen4 H=2048 R=256 wide HC stage 2");
+    const uint32_t t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    const uint32_t stream = blockIdx.x >> 5;   // 4 streams
+    const uint32_t blk = blockIdx.x & 31u;     // 32 blocks x 8 rows = 256 rows
+    const uint32_t row = blk * 8u + wave;
+    const uint8_t* ptr = down.data + size_t(row) * down.row_bytes + size_t(stream) * 64u * 34u;
+    float da, db;
+    uint32_t qa[8], qb[8];
+    hc_load_q8_block(ptr + lane * 34u, da, qa);
+    hc_load_q8_block(ptr + (lane + 32u) * 34u, db, qb);
+    const uint32_t v_chunk = (vectors + gridDim.y - 1u) / gridDim.y;
+    const uint32_t v0 = blockIdx.y * v_chunk;
+    const uint32_t v_end = (v0 + v_chunk < vectors) ? (v0 + v_chunk) : vectors;
+    #pragma unroll 1
+    for (uint32_t v = v0; v < v_end; ++v) {
+        const uint32_t* st = q8_stage + (size_t(v) * 4u + size_t(stream)) * hc_wide_stream_words;
+        const float* xd = reinterpret_cast<const float*>(st + 512);
+        const uint4* x4a = reinterpret_cast<const uint4*>(st + lane * 8u);
+        const uint4* x4b = reinterpret_cast<const uint4*>(st + (lane + 32u) * 8u);
+        const uint4 xa0 = x4a[0], xa1 = x4a[1];
+        int acca = 0;
+        acca = gemv_dot_s8s8(qa[0], xa0.x, acca); acca = gemv_dot_s8s8(qa[1], xa0.y, acca);
+        acca = gemv_dot_s8s8(qa[2], xa0.z, acca); acca = gemv_dot_s8s8(qa[3], xa0.w, acca);
+        acca = gemv_dot_s8s8(qa[4], xa1.x, acca); acca = gemv_dot_s8s8(qa[5], xa1.y, acca);
+        acca = gemv_dot_s8s8(qa[6], xa1.z, acca); acca = gemv_dot_s8s8(qa[7], xa1.w, acca);
+        float sum = fmaf(da * xd[lane], float(acca), 0.0f);
+        const uint4 xb0 = x4b[0], xb1 = x4b[1];
+        int accb = 0;
+        accb = gemv_dot_s8s8(qb[0], xb0.x, accb); accb = gemv_dot_s8s8(qb[1], xb0.y, accb);
+        accb = gemv_dot_s8s8(qb[2], xb0.z, accb); accb = gemv_dot_s8s8(qb[3], xb0.w, accb);
+        accb = gemv_dot_s8s8(qb[4], xb1.x, accb); accb = gemv_dot_s8s8(qb[5], xb1.y, accb);
+        accb = gemv_dot_s8s8(qb[6], xb1.z, accb); accb = gemv_dot_s8s8(qb[7], xb1.w, accb);
+        sum = fmaf(db * xd[lane + 32u], float(accb), sum);
+        for (unsigned off = 16; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
+        if (lane == 0) {
+            const float sc = inverse[size_t(v) * hc_decode_scratch<M> + stream];
+            partial[size_t(v) * hc_decode_scratch<M> + size_t(stream) * S + row] = sum * sc;
+        }
+    }
+}
+
+#if defined(__HIPCC__)
+constexpr size_t hc_wide_low_words = 64 + 8; // R/4 uint32_t low_q + R/32 float low_d per vector
+
+template<class M>
+__global__ void __launch_bounds__(256) hc_q8_wide_low_kernel(
+    bool has_inject, const float* partial, uint32_t* low_stage, float* output, size_t output_stride) { SD_KERNEL_ACQUIRE;
+    constexpr size_t H = M::hidden, R = M::hc_rank, S = hc_decode_stride<M>;
+    const uint32_t v = blockIdx.x, t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    const float* own = partial + size_t(v) * hc_decode_scratch<M>;
+    const float mean = ((own[t] + own[S + t]) + (own[2u * S + t] + own[3u * S + t])) * 0.25f;
+    const float lv = mean * hc_sigmoid(mean);
+    float top = fabsf(lv);
+    top = fmaxf(top, __shfl_xor(top, 16, 32));
+    top = fmaxf(top, __shfl_xor(top, 8, 32));
+    top = fmaxf(top, __shfl_xor(top, 4, 32));
+    top = fmaxf(top, __shfl_xor(top, 2, 32));
+    top = fmaxf(top, __shfl_xor(top, 1, 32));
+    const float inv_q = top > 0.0f ? 127.0f / top : 0.0f;
+    const uint32_t b = uint32_t(int(rintf(lv * inv_q)) & 255);
+    const uint32_t b1 = __shfl_down(b, 1, 32);
+    const uint32_t b2 = __shfl_down(b, 2, 32);
+    const uint32_t b3 = __shfl_down(b, 3, 32);
+    uint32_t* dst = low_stage + size_t(v) * hc_wide_low_words;
+    if ((lane & 3u) == 0u) dst[wave * 8u + (lane >> 2)] = b | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    if (lane == 0u) reinterpret_cast<float*>(dst + 64)[wave] = top * (1.0f / 127.0f);
+    if (has_inject && t < 4u) {
+        const size_t k = R + t;
+        const float val = (own[k] + own[S + k]) + (own[2u * S + k] + own[3u * S + k]);
+        output[size_t(v) * output_stride + H + t] = 2.0f * hc_sigmoid(val * 0.25f);
+    }
+}
+
+template<class M>
+__global__ void __launch_bounds__(256) hc_q8_wide_finish_kernel(
+    Matrix up, const uint32_t* low_stage, const float* inverse,
+    const float* x, const float* norm, float* output, size_t output_stride,
+    uint32_t vectors, HcCopy copy) { SD_KERNEL_ACQUIRE;
+    constexpr size_t H = M::hidden, R = M::hc_rank;
+    static_assert(H == 2048 && R == 256, "Qwen4 H=2048 R=256 wide HC stage 3");
+    if (copy.count && blockIdx.x >= copy.first_block) {
+        if (blockIdx.y == 0u) (void)hc_copy_block(copy);
+        return;
+    }
+    const uint32_t v_chunk = (vectors + gridDim.y - 1u) / gridDim.y;
+    const uint32_t v0 = blockIdx.y * v_chunk;
+    const uint32_t v_end = (v0 + v_chunk < vectors) ? (v0 + v_chunk) : vectors;
+    const uint32_t t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    const uint32_t stream = lane >> 3, sub = lane & 7u;
+    #pragma unroll 1
+    for (uint32_t j = 0; j < 2u; ++j) {
+        const uint32_t col = blockIdx.x * 16u + wave * 2u + j;
+        const size_t row = size_t(stream) * H + col;
+        const uint8_t* blk = up.data + row * up.row_bytes + size_t(sub) * 34u;
+        const float d = gemv_half(*reinterpret_cast<const uint16_t*>(blk));
+        const gemv_word4 q0 = *reinterpret_cast<const gemv_word4_u*>(blk + 2);
+        const gemv_word4 q1 = *reinterpret_cast<const gemv_word4_u*>(blk + 18);
+        const float nr = (sub == 0u) ? norm[row] : 0.0f;
+        #pragma unroll 1
+        for (uint32_t v = v0; v < v_end; ++v) {
+            const uint32_t* lst = low_stage + size_t(v) * hc_wide_low_words;
+            const uint4* x4 = reinterpret_cast<const uint4*>(lst + sub * 8u);
+            const uint4 xa = x4[0], xb = x4[1];
+            const float ld = reinterpret_cast<const float*>(lst + 64)[sub];
+            int acc = 0;
+            acc = gemv_dot_s8s8(q0[0], xa.x, acc); acc = gemv_dot_s8s8(q0[1], xa.y, acc);
+            acc = gemv_dot_s8s8(q0[2], xa.z, acc); acc = gemv_dot_s8s8(q0[3], xa.w, acc);
+            acc = gemv_dot_s8s8(q1[0], xb.x, acc); acc = gemv_dot_s8s8(q1[1], xb.y, acc);
+            acc = gemv_dot_s8s8(q1[2], xb.z, acc); acc = gemv_dot_s8s8(q1[3], xb.w, acc);
+            float total = (d * ld) * float(acc);
+            total += __shfl_xor(total, 4, 32);
+            total += __shfl_xor(total, 2, 32);
+            total += __shfl_xor(total, 1, 32);
+            float value = 0.0f;
+            if (sub == 0u) {
+                const float inv = inverse[size_t(v) * hc_decode_scratch<M> + stream];
+                value = hc_sigmoid(total) * (x[size_t(v) * 4u * H + row] * inv * nr);
+            }
+            value += __shfl_xor(value, 8, 32);
+            value += __shfl_xor(value, 16, 32);
+            if (lane == 0u) output[size_t(v) * output_stride + col] = value * 0.25f;
+        }
+    }
+}
+#else
+template<class M>
+__global__ void __launch_bounds__(256) hc_q8_wide_low_cuda_kernel(
+    bool has_inject, const float* partial, float* low_stage, float* output, size_t output_stride) { SD_KERNEL_ACQUIRE;
+    constexpr size_t H = M::hidden, R = M::hc_rank, S = hc_decode_stride<M>;
+    const uint32_t v = blockIdx.x, t = threadIdx.x;
+    const float* own = partial + size_t(v) * hc_decode_scratch<M>;
+    const float mean = ((own[t] + own[S + t]) + (own[2u * S + t] + own[3u * S + t])) * 0.25f;
+    low_stage[size_t(v) * R + t] = mean * hc_sigmoid(mean);
+    if (has_inject && t < 4u) {
+        const size_t k = R + t;
+        const float val = (own[k] + own[S + k]) + (own[2u * S + k] + own[3u * S + k]);
+        output[size_t(v) * output_stride + H + t] = 2.0f * hc_sigmoid(val * 0.25f);
+    }
+}
+
+template<class M>
+__global__ void __launch_bounds__(256) hc_q8_wide_finish_cuda_kernel(
+    Matrix up, const float* low_stage, const float* inverse,
+    const float* x, const float* norm, float* output, size_t output_stride,
+    uint32_t vectors, HcCopy copy) { SD_KERNEL_ACQUIRE;
+    constexpr size_t H = M::hidden, R = M::hc_rank;
+    constexpr uint32_t row_bytes = 272u;
+    constexpr uint32_t stream_stride_u32 = 548u;
+    static_assert(H == 2048 && R == 256, "Qwen4 H=2048 R=256 wide CUDA HC stage 3");
+    if (copy.count && blockIdx.x >= copy.first_block) {
+        if (blockIdx.y == 0u) (void)hc_copy_block(copy);
+        return;
+    }
+    const uint32_t t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    const uint32_t ls = t >> 6, lt = t & 63u;
+    const uint4* up_src = reinterpret_cast<const uint4*>(up.data + (size_t(ls) * H + size_t(blockIdx.x) * 8u) * row_bytes);
+    __shared__ __align__(16) uint32_t up_lds[4][stream_stride_u32];
+    uint4* up_dst = reinterpret_cast<uint4*>(up_lds[ls]);
+    up_dst[lt] = up_src[lt];
+    up_dst[64u + lt] = up_src[64u + lt];
+    if (lt < 8u) up_dst[128u + lt] = up_src[128u + lt];
+    __syncthreads();
+
+    const uint32_t stream = lane >> 3, sub = lane & 7u;
+    const uint32_t col = blockIdx.x * 8u + wave;
+    const size_t row = size_t(stream) * H + col;
+    const float nr = (sub == 0u) ? norm[row] : 0.0f;
+    const uint32_t byte_off = wave * row_bytes + sub * 34u;
+    const uint32_t* wptr = &up_lds[stream][byte_off >> 2];
+    const bool odd = (sub & 1u) != 0u;
+    uint32_t w_words[8];
+    uint32_t w_prev = wptr[0];
+    const float d = gemv_half(odd ? (w_prev >> 16) : w_prev);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t w_cur = wptr[i + 1];
+        w_words[i] = odd ? w_cur : __funnelshift_r(w_prev, w_cur, 16);
+        w_prev = w_cur;
+    }
+    const uint32_t v_chunk = (vectors + gridDim.y - 1u) / gridDim.y;
+    const uint32_t v0 = blockIdx.y * v_chunk;
+    const uint32_t v_end = (v0 + v_chunk < vectors) ? (v0 + v_chunk) : vectors;
+    #pragma unroll 1
+    for (uint32_t v = v0; v < v_end; ++v) {
+        const float* lv = low_stage + size_t(v) * R + size_t(sub) * 32u;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t p = w_words[i];
+            const float4 a = *reinterpret_cast<const float4*>(lv + uint32_t(i) * 4u);
+            dot = fmaf(float(int8_t(uint8_t(p))), a.x, dot);
+            dot = fmaf(float(int8_t(uint8_t(p >> 8))), a.y, dot);
+            dot = fmaf(float(int8_t(uint8_t(p >> 16))), a.z, dot);
+            dot = fmaf(float(int8_t(uint8_t(p >> 24))), a.w, dot);
+        }
+        float total = d * dot;
+        total += __shfl_xor(total, 4, 32);
+        total += __shfl_xor(total, 2, 32);
+        total += __shfl_xor(total, 1, 32);
+        float value = 0.0f;
+        if (sub == 0u) {
+            const float inv = inverse[size_t(v) * hc_decode_scratch<M> + stream];
+            value = hc_sigmoid(total) * (x[size_t(v) * 4u * H + row] * inv * nr);
+        }
+        value += __shfl_xor(value, 8, 32);
+        value += __shfl_xor(value, 16, 32);
+        if (lane == 0u) output[size_t(v) * output_stride + col] = value * 0.25f;
+    }
+}
+#endif
+
+// Qwen4 multi-row HyperConnection supporting up to 64 vectors (`qwen_verify_max`):
+// - `vectors <= 8`: dispatches directly to `hc_decode()` (V=1..8 untouched).
+// - `9..=64`: 0-ULP 3-stage 1-read wide path via `d.q8_stage` when eligible; otherwise 8-row chunks (`copy` once).
 template<class M>
 void hc_decode_qwen(Device& d, const Matrix* matrices, bool has_inject, const float* x, float* scratch, float* output,
                     size_t vectors = 1, size_t output_stride = M::hidden + 4, const HcCopy& copy = {}) {
@@ -1052,9 +1334,59 @@ void hc_decode_qwen(Device& d, const Matrix* matrices, bool has_inject, const fl
         hc_decode<M>(d, matrices, has_inject, x, scratch, output, vectors, output_stride, copy);
         return;
     }
-    if (vectors > 16) throw std::runtime_error("invalid Straydog Qwen HyperConnection vector count");
-    hc_decode<M>(d, matrices, has_inject, x, scratch, output, 8, output_stride, copy);
-    hc_decode<M>(d, matrices, has_inject, x + 8 * 4 * M::hidden, scratch, output + 8 * output_stride,
-                 vectors - 8, output_stride, HcCopy{});
+    if (vectors > 64) throw std::runtime_error("invalid Straydog Qwen HyperConnection vector count");
+    if constexpr (M::id == Qwen4::id) {
+        const Matrix& down = matrices[1];
+        const Matrix& up = matrices[2];
+        const Matrix inject = has_inject ? matrices[3] : matrices[1];
+        const bool backend_ok =
+#if defined(__HIPCC__)
+            d.rdna4;
+#else
+            up.row_bytes == 272 && (reinterpret_cast<uintptr_t>(up.data) & 15u) == 0u;
+#endif
+        if (backend_ok && hc_q8_enabled() && d.q8_stage &&
+            d.q8_stage_bytes >= vectors * 4 * hc_wide_stream_words * 4 &&
+            d.stream != d.side_stream && d.stream != d.helper_stream &&
+            down.kind == 8 && up.kind == 8 && (!has_inject || inject.kind == 0 || inject.kind == 30)) {
+            const float* norm = reinterpret_cast<const float*>(matrices[0].data);
+            float* partial = scratch;
+            float* inverse = scratch + 4 * hc_decode_stride<M>;
+            if (has_inject && inject.kind == 0)
+                hc_q8_wide_quant_kernel<M, 0><<<dim3(4u, unsigned(vectors)), 256, 0, d.stream>>>(
+                    inject, true, x, norm, d.q8_stage, partial, inverse);
+            else
+                hc_q8_wide_quant_kernel<M, 30><<<dim3(4u, unsigned(vectors)), 256, 0, d.stream>>>(
+                    inject, has_inject, x, norm, d.q8_stage, partial, inverse);
+            const unsigned v_tiles = vectors > 16 ? 2u : 1u;
+            hc_q8_wide_down_kernel<M><<<dim3(128u, v_tiles), 256, 0, d.stream>>>(
+                down, d.q8_stage, inverse, partial, uint32_t(vectors));
+            constexpr unsigned columns = unsigned(M::hidden);
+            const unsigned copy_blocks = copy.count ? 4u : 0u;
+#if defined(__HIPCC__)
+            HcCopy own = copy;
+            own.first_block = columns / 16u;
+            hc_q8_wide_low_kernel<M><<<unsigned(vectors), 256, 0, d.stream>>>(
+                has_inject, partial, d.q8_stage, output, output_stride);
+            hc_q8_wide_finish_kernel<M><<<dim3(columns / 16u + copy_blocks, v_tiles), 256, 0, d.stream>>>(
+                up, d.q8_stage, inverse, x, norm, output, output_stride, uint32_t(vectors), own);
+#else
+            HcCopy own_wide = copy;
+            own_wide.first_block = columns / 8u;
+            float* low_f = reinterpret_cast<float*>(d.q8_stage);
+            hc_q8_wide_low_cuda_kernel<M><<<unsigned(vectors), 256, 0, d.stream>>>(
+                has_inject, partial, low_f, output, output_stride);
+            hc_q8_wide_finish_cuda_kernel<M><<<dim3(columns / 8u + copy_blocks, v_tiles), 256, 0, d.stream>>>(
+                up, low_f, inverse, x, norm, output, output_stride, uint32_t(vectors), own_wide);
+#endif
+            check(hipGetLastError());
+            return;
+        }
+    }
+    for (size_t off = 0; off < vectors; off += 8) {
+        const size_t chunk = std::min<size_t>(8, vectors - off);
+        hc_decode<M>(d, matrices, has_inject, x + off * 4 * M::hidden, scratch,
+                     output + off * output_stride, chunk, output_stride, off == 0 ? copy : HcCopy{});
+    }
 }
 

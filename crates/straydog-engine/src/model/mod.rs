@@ -41,7 +41,7 @@ use crate::width;
 /// that cost no drafting and are nearly always accepted: all accepted, 20K, milliseconds a token by the pass's rows 4.21 at four,
 /// 3.47 at eight.
 pub const MAX_DRAFTS: usize = crate::gpu::VERIFY_MAX - 1;
-/// Qwen4-35B-A3B expanded verification capacity (`qwen_verify_max = 16`, `<= 14` rows per slot).
+/// Qwen4-35B-A3B expanded verification capacity (`qwen_verify_max = 64`, `<= 14` rows per slot).
 pub const QWEN_VERIFY_MAX: usize = crate::gpu::QWEN_VERIFY_MAX;
 /// Qwen4-35B-A3B maximum per-slot drafts (`13` drafts + `1` token = `14` rows, preserving `qsa_history = 16`).
 pub const QWEN_MAX_DRAFTS: usize = 13;
@@ -715,7 +715,7 @@ fn starting_kv_named(value: Option<&str>, context: usize) -> usize {
 
 /// A verification's buffers beside partially resident layers (`verify_reserve`), and the VRAM for expert slots a drafter must
 /// leave to stay: a pass of rows the CPU would mostly compute gains little.
-const VERIFY_BYTES: u64 = 130 << 20;
+const VERIFY_BYTES: u64 = 160 << 20;
 const DRAFTER_SLOT_ROOM: u64 = 128 << 20;
 /// Speed first for a partially resident model: STRAYDOG_EXPERT_FLOOR, a router weight below which a route the CPU would run is
 /// left out of its token (its weight taken as 0). Unset or 0: every route runs.
@@ -1017,7 +1017,6 @@ fn drawn_cut(pass_seconds: &[f64], at: usize) -> f32 {
 /// phase with DS41_PROFILE set, else a partially resident model's [`decode_part`]s alone. The host's
 /// clock alone: every call a phase covers returns after its device work, so no extra synchronization
 /// is added.
-#[derive(Default)]
 struct Profile {
     /// Every phase is timed and reported (DS41_PROFILE).
     every: bool,
@@ -1027,6 +1026,18 @@ struct Profile {
     rows: [(u64, f64, BTreeMap<&'static str, f64>); QWEN_VERIFY_MAX + 1],
     /// A partially resident model's export wait and CPU seconds so far, for what each pass adds.
     hybrid: (f64, f64),
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            every: false,
+            phases: BTreeMap::new(),
+            pass: BTreeMap::new(),
+            rows: std::array::from_fn(|_| (0, 0.0, BTreeMap::new())),
+            hybrid: (0.0, 0.0),
+        }
+    }
 }
 
 impl Profile {
@@ -2166,11 +2177,19 @@ impl Model {
         self.weights.shape
     }
 
-    /// Number of independent full-context VRAM slots (`>= 2` enables O(1) VRAM switching and E2 batching).
-    /// Maximum total rows in one E2 batched verification/DFlash2 pass (`16` for full-resident Qwen4, `8` otherwise).
+    /// Maximum total rows in one E2 batched verification/DFlash2 pass: up to `QWEN_VERIFY_MAX` (64)
+    /// for full-resident Qwen4, clamped to the largest E2 fixed-grid bucket `{8, 16, 24, 32, 48, 64}`
+    /// that fits `self.prefill_batch_size` (so small `--batch-size < 64` never exceeds MoE plan capacity),
+    /// and `VERIFY_ROWS` (8) otherwise.
     pub(super) fn e2_verify_rows(&self) -> usize {
         if self.weights.shape.model == crate::bundle::QWEN4 && !self.partial {
-            QWEN_VERIFY_MAX
+            let cap = self.prefill_batch_size.min(QWEN_VERIFY_MAX);
+            for &bucket in &[64usize, 48, 32, 24, 16, 8] {
+                if bucket <= cap {
+                    return bucket;
+                }
+            }
+            VERIFY_ROWS
         } else {
             VERIFY_ROWS
         }

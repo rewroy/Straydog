@@ -921,6 +921,29 @@ impl Backend {
         .map(drop)
     }
 
+    /// Commit multiple participating E2 slots across `(begin..end)` in a single batched DeltaNet replay kernel.
+    pub fn verify_batch_commit_many(
+        &mut self,
+        begin: usize,
+        end: usize,
+        slots: &[VerifyCommitSlot],
+    ) -> Result<()> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: live device handle and valid `VerifyCommitSlot` slice; validated on native side.
+        check(unsafe {
+            ffi::sd_verify_batch_commit_many(
+                self.handle,
+                begin as u64,
+                end as u64,
+                slots.as_ptr(),
+                slots.len() as u64,
+            )
+        })
+        .map(drop)
+    }
+
     /// Abort one participating slot from the pending E2 batch mask (non-fatal per-slot or full-batch failure).
     pub fn verify_batch_abort(&mut self, begin: usize, end: usize, slot: usize) -> Result<()> {
         // SAFETY: live device handle.

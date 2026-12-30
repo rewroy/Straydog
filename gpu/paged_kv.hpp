@@ -30,7 +30,7 @@ __device__ __forceinline__ const kv_t* paged_kv_row_const(
     const uint32_t lp = uint32_t(pos >> paged_kv_page_shift);
     int32_t phys = lp < p.max_pages ? p.page_table[lp] : -1;
     if (phys < 0) {
-        if (p.oob_flag) *p.oob_flag = 1u;
+        if (p.oob_flag) atomicOr(p.oob_flag, 1u << 0);
         phys = 0;
     }
     const size_t off = (((size_t(p.layer_idx) * size_t(p.total_pages) + size_t(phys)) * size_t(p.kv_planes) + plane)
@@ -54,7 +54,7 @@ __device__ __forceinline__ const float* paged_idx_col0_const(
     const uint32_t lp = uint32_t(blk >> paged_kv_index_shift);
     int32_t phys = lp < p.max_pages ? p.page_table[lp] : -1;
     if (phys < 0) {
-        if (p.oob_flag) *p.oob_flag = 1u;
+        if (p.oob_flag) atomicOr(p.oob_flag, 1u << 1);
         phys = 0;
     }
     col_stride = size_t(paged_kv_index_per_page);

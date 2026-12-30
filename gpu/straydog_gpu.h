@@ -733,9 +733,25 @@ int sd_qwen_clear_vram_slots(void* handle);
 int sd_verify_batch_queue(void* handle, uint64_t begin, uint64_t end, const sd_batch_slot* slots, uint64_t num_slots, const float* input);
 int sd_ple_front_batch(void* handle, void* const* pointers, const int* kinds, const sd_batch_slot* slots, uint64_t num_slots, void* kept, uint64_t layer, const float* embeddings);
 int sd_ple_replay_batch(void* handle, void* const* pointers, const int* kinds, uint64_t slot, uint64_t row_off, uint64_t kept_rows, void* kept, const float* embeddings);
+typedef struct {
+    uint64_t slot;
+    uint64_t row_off;
+    uint64_t rows_fed;
+    uint64_t kept;
+} sd_verify_commit_slot;
+
+typedef struct {
+    uint64_t slot;
+    uint64_t row_off;
+    uint64_t base_pos;
+    uint64_t rows;
+} sd_dflash2_ingest_slot;
+
 int sd_verify_batch_commit(void* handle, uint64_t begin, uint64_t end, uint64_t slot, uint64_t row_off, uint64_t rows_fed, uint64_t kept);
+int sd_verify_batch_commit_many(void* handle, uint64_t begin, uint64_t end, const sd_verify_commit_slot* slots, uint64_t num_slots);
 int sd_verify_batch_abort(void* handle, uint64_t begin, uint64_t end, uint64_t slot);
 int sd_dflash2_ingest_verify_slot(void* handle, uint64_t slot, uint64_t row_off, uint64_t base_pos, uint64_t rows);
+int sd_dflash2_ingest_verify_batch(void* handle, const sd_dflash2_ingest_slot* slots, uint64_t num_slots);
 
 /* Multi-request batched prefill (Phase 4C) */
 typedef struct {

@@ -513,10 +513,8 @@ __device__ __forceinline__ float moe_kq8_block_dot(const uint8_t* block, uint32_
 
 #if defined(__HIPCC__)
 // Minimum decode/verify batch size for worklist-grouped MoE (`moe_grouped_*_kq8`):
-// - Unset (default): `17` (Phase C readiness: inactive while `qwen_verify_max == 16`, automatically
-//   activates on `17..=64`-row wide E2 batches once Phase C expands `qwen_verify_max`, `down_q8_max`,
-//   `expert_q8_rows_most`, and `router_shared_fused` to 64; `1..=16` rows stay on low-overhead 2-kernel decode).
-// - `STRAYDOG_MOE_GROUPED_DECODE=1`: `2` (explicitly activates grouped MoE at 2..=16 rows in Phase A for 0-ULP parity testing).
+// - Unset (default): `17` (activates on `17..=64`-row wide Qwen4 E2 batches; `1..=16` rows stay on 2-kernel decode).
+// - `STRAYDOG_MOE_GROUPED_DECODE=1`: `2` (explicitly activates grouped MoE at 2..=16 rows for 0-ULP parity testing).
 // - `STRAYDOG_MOE_GROUPED_DECODE=0`: `SIZE_MAX` (disabled).
 inline size_t moe_grouped_decode_min_tokens() {
     static const size_t min_tok = []() -> size_t {
@@ -1425,6 +1423,224 @@ __global__ void __launch_bounds__(256) moe_qwen4_router_shared(Matrix router, Ma
         val += __shfl_xor(val, 2, 32); val += __shfl_xor(val, 1, 32);
         const float other = __shfl_xor(val, 16, 32);
         if (lane == 0) product[size_t(v) * (K + 1) * F + K * F + row] = val * hc_sigmoid(val) * other;
+    }
+}
+// Wide (9 <= tokens <= 64) Qwen4 1-read Router + Mix + Top-8 + Q8 quant + 16-lane Shared Gate/Up+SiLU.
+// Preserves exact 32-lane BF16 FMA order (Router/Mix) and 16-lane Q8_0/Q5_K order (Shared) for 0-ULP parity with V=1.
+template<class M>
+__global__ void __launch_bounds__(256) moe_qwen4_quant_inputs_kernel(
+    const float* input, size_t input_stride, uint32_t* q8_rows) { SD_KERNEL_ACQUIRE;
+    constexpr size_t H = 2048, groups = H / 32, row_words = expert_q8_row_words(H);
+    const uint32_t v = blockIdx.x, t = threadIdx.x;
+    if (t >= 64u) return;
+    uint32_t* row_xq = q8_rows + size_t(v) * row_words;
+    float* row_xd = reinterpret_cast<float*>(row_xq + H / 4);
+    float* sums_base = reinterpret_cast<float*>(q8_rows + expert_q8_sums_words());
+    gemv_q8_group(input + size_t(v) * input_stride + size_t(t) * 32u,
+                  row_xq + size_t(t) * 8u, row_xd + t, sums_base + size_t(v) * groups + t);
+}
+
+// Wide tiled fused router + shared expert (9..=64 tokens): 8-vector tiles along blockIdx.y with
+// pure VGPR accumulators (0 B LDS accumulation, 0 B spill, 0-ULP parity with moe_qwen4_router_shared<M, 8>).
+// Router + shared weights (~3 MB) stay L2-resident across y-tiles while multiplying CU occupancy 8x.
+template<class M, int sh_kind>
+__global__ void __launch_bounds__(256) moe_qwen4_router_shared_wide(
+    Matrix router, Matrix mix, Matrix sh_gate, Matrix sh_up,
+    const float* input, size_t input_stride,
+    float* scores_buf, int32_t* selected, float* probabilities,
+    float* product, const uint32_t* q8_rows, uint32_t* barrier_rt,
+    uint32_t tokens) { SD_KERNEL_ACQUIRE;
+    static_assert(M::id == Qwen4::id && M::hidden == 2048 && M::top_k == 8 && M::ffn == 512 &&
+                  (sh_kind == 8 || sh_kind == 13));
+    constexpr size_t H = 2048, K = 8, F = 512, E = 256, groups = H / 32, row_words = expert_q8_row_words(H);
+    const uint32_t t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    const uint32_t tile = blockIdx.y;
+    const uint32_t v0 = tile * 8u;
+    if (v0 >= tokens) return;
+    const uint32_t v_rem = tokens - v0;
+    const uint32_t v_cnt = v_rem < 8u ? v_rem : 8u;
+    uint32_t* tile_barrier = barrier_rt + tile;
+
+    if (blockIdx.x < 32u) {
+        __shared__ float mred[8];
+        __shared__ uint32_t is_last;
+        const uint32_t row = blockIdx.x * 8u + wave;
+        const uint8_t* rptr = router.data + size_t(row) * router.row_bytes;
+        float sum[8];
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) sum[v] = 0.0f;
+        #pragma unroll 1
+        for (uint32_t u = lane; u < 256u; u += 32u) {
+            const uint4 w4 = *reinterpret_cast<const uint4*>(rptr + u * 16u);
+            const float w0 = __uint_as_float((w4.x & 0xFFFFu) << 16);
+            const float w1 = __uint_as_float(w4.x & 0xFFFF0000u);
+            const float w2 = __uint_as_float((w4.y & 0xFFFFu) << 16);
+            const float w3 = __uint_as_float(w4.y & 0xFFFF0000u);
+            const float w4f = __uint_as_float((w4.z & 0xFFFFu) << 16);
+            const float w5 = __uint_as_float(w4.z & 0xFFFF0000u);
+            const float w6 = __uint_as_float((w4.w & 0xFFFFu) << 16);
+            const float w7 = __uint_as_float(w4.w & 0xFFFF0000u);
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                if (uint32_t(v) < v_cnt) {
+                    const float* xv = input + size_t(v0 + uint32_t(v)) * input_stride + u * 8u;
+                    const float4 a0 = gemv_load4(xv), a1 = gemv_load4(xv + 4u);
+                    float acc = sum[v];
+                    acc = fmaf(w0, a0.x, acc); acc = fmaf(w1, a0.y, acc); acc = fmaf(w2, a0.z, acc); acc = fmaf(w3, a0.w, acc);
+                    acc = fmaf(w4f, a1.x, acc); acc = fmaf(w5, a1.y, acc); acc = fmaf(w6, a1.z, acc); acc = fmaf(w7, a1.w, acc);
+                    sum[v] = acc;
+                }
+            }
+        }
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            if (uint32_t(v) < v_cnt) {
+                float s = sum[v];
+                s += __shfl_xor(s, 16, 32); s += __shfl_xor(s, 8, 32); s += __shfl_xor(s, 4, 32);
+                s += __shfl_xor(s, 2, 32); s += __shfl_xor(s, 1, 32);
+                if (lane == 0) scores_buf[size_t(v0 + uint32_t(v)) * 257u + row] = s;
+            }
+        }
+        if (blockIdx.x == 0u) {
+            const uint4 w4 = *reinterpret_cast<const uint4*>(mix.data + size_t(t) * 16u);
+            const float w0 = __uint_as_float((w4.x & 0xFFFFu) << 16);
+            const float w1 = __uint_as_float(w4.x & 0xFFFF0000u);
+            const float w2 = __uint_as_float((w4.y & 0xFFFFu) << 16);
+            const float w3 = __uint_as_float(w4.y & 0xFFFF0000u);
+            const float w4f = __uint_as_float((w4.z & 0xFFFFu) << 16);
+            const float w5 = __uint_as_float(w4.z & 0xFFFF0000u);
+            const float w6 = __uint_as_float((w4.w & 0xFFFFu) << 16);
+            const float w7 = __uint_as_float(w4.w & 0xFFFF0000u);
+            #pragma unroll 1
+            for (uint32_t v = 0; v < v_cnt; ++v) {
+                const float* xv = input + size_t(v0 + v) * input_stride + size_t(t) * 8u;
+                const float4 a0 = gemv_load4(xv), a1 = gemv_load4(xv + 4u);
+                float ms = fmaf(w0, a0.x, fmaf(w1, a0.y, fmaf(w2, a0.z, w3 * a0.w)))
+                         + fmaf(w4f, a1.x, fmaf(w5, a1.y, fmaf(w6, a1.z, w7 * a1.w)));
+                for (unsigned off = 16; off; off >>= 1) ms += __shfl_xor(ms, off, 32);
+                if (lane == 0) mred[wave] = ms;
+                __syncthreads();
+                if (t == 0) {
+                    float tot = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) tot += mred[i];
+                    scores_buf[size_t(v0 + v) * 257u + E] = tot;
+                }
+                __syncthreads();
+            }
+        }
+        __threadfence();
+        __syncthreads();
+        if (t == 0) is_last = (atomicAdd(tile_barrier, 1u) == 31u) ? 1u : 0u;
+        __syncthreads();
+        if (!is_last) return;
+        if (t == 0) *tile_barrier = 0u;
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        if (wave < v_cnt) {
+            const uint32_t v_abs = v0 + wave;
+            const float* sc = scores_buf + size_t(v_abs) * 257u;
+            float vals[8]; int idxs[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t e = lane + 32u * uint32_t(j);
+                vals[j] = sc[e]; idxs[j] = int(e);
+            }
+            float top[K]; int top_idx[K];
+            #pragma unroll 1
+            for (int round = 0; round < int(K); ++round) {
+                float bv = vals[0]; int bi = idxs[0];
+                #pragma unroll
+                for (int j = 1; j < 8; ++j) {
+                    if (route_better(vals[j], idxs[j], bv, bi)) { bv = vals[j]; bi = idxs[j]; }
+                }
+                route_best(bv, bi);
+                top[round] = bv; top_idx[round] = bi;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if (idxs[j] == bi) { vals[j] = -INFINITY; idxs[j] = 0x7fffffff; }
+                }
+            }
+            if (lane == 0) {
+                float sm = 0.0f, w[K];
+                #pragma unroll
+                for (size_t i = 0; i < K; ++i) { w[i] = expf(top[i] - top[0]); sm += w[i]; }
+                const float inv_sm = 1.0f / sm;
+                #pragma unroll
+                for (size_t i = 0; i < K; ++i) {
+                    selected[size_t(v_abs) * K + i] = top_idx[i] < int(E) ? top_idx[i] : int(i);
+                    probabilities[size_t(v_abs) * (K + 1) + i] = w[i] * inv_sm;
+                }
+                probabilities[size_t(v_abs) * (K + 1) + K] = hc_sigmoid(sc[E]);
+            }
+        }
+        return;
+    }
+
+    const uint32_t sblk = blockIdx.x - 32u;
+    const uint32_t row = sblk * 8u + wave;
+    const bool is_up = lane >= 16u;
+    const uint32_t sub = lane & 15u;
+    const uint8_t* ptr = (is_up ? sh_up.data : sh_gate.data) + size_t(row) * (is_up ? sh_up.row_bytes : sh_gate.row_bytes);
+    const float* sums_base = reinterpret_cast<const float*>(q8_rows + expert_q8_sums_words());
+    float sum[8];
+    #pragma unroll
+    for (int v = 0; v < 8; ++v) sum[v] = 0.0f;
+    if constexpr (sh_kind == 8) {
+        #pragma unroll 1
+        for (uint32_t u = sub; u < 64u; u += 16u) {
+            const uint8_t* blk = ptr + u * 34u;
+            const float d = gemv_half(*reinterpret_cast<const uint16_t*>(blk));
+            const gemv_word4 q0 = *reinterpret_cast<const gemv_word4_u*>(blk + 2);
+            const gemv_word4 q1 = *reinterpret_cast<const gemv_word4_u*>(blk + 18);
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                if (uint32_t(v) < v_cnt) {
+                    const uint32_t* row_xq = q8_rows + size_t(v0 + uint32_t(v)) * row_words;
+                    const float* row_xd = reinterpret_cast<const float*>(row_xq + H / 4);
+                    const uint4* x4 = reinterpret_cast<const uint4*>(row_xq + u * 8u);
+                    const uint4 xa = x4[0], xb = x4[1];
+                    int acc = 0;
+                    acc = gemv_dot_s8s8(q0[0], xa.x, acc); acc = gemv_dot_s8s8(q0[1], xa.y, acc);
+                    acc = gemv_dot_s8s8(q0[2], xa.z, acc); acc = gemv_dot_s8s8(q0[3], xa.w, acc);
+                    acc = gemv_dot_s8s8(q1[0], xb.x, acc); acc = gemv_dot_s8s8(q1[1], xb.y, acc);
+                    acc = gemv_dot_s8s8(q1[2], xb.z, acc); acc = gemv_dot_s8s8(q1[3], xb.w, acc);
+                    sum[v] = fmaf(d * row_xd[u], float(acc), sum[v]);
+                }
+            }
+        }
+    } else {
+        #pragma unroll 1
+        for (uint32_t u = sub; u < 32u; u += 16u) {
+            const uint8_t* blk = ptr + size_t(u >> 2) * 176u;
+            const uint4 header = *reinterpret_cast<const uint4*>(blk);
+            const uint4 h0 = reinterpret_cast<const uint4*>(blk + 16u)[0];
+            const uint4 h1 = reinterpret_cast<const uint4*>(blk + 16u)[1];
+            const uint4* packed = reinterpret_cast<const uint4*>(blk + 48u + 32u * (u & 3u));
+            const GemvQ8<13>::Unit unit{header, packed[0], packed[1], h0, h1};
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                if (uint32_t(v) < v_cnt) {
+                    const uint32_t v_abs = v0 + uint32_t(v);
+                    const uint32_t* row_xq = q8_rows + size_t(v_abs) * row_words;
+                    const float* row_xd = reinterpret_cast<const float*>(row_xq + H / 4);
+                    const float* row_xs = sums_base + size_t(v_abs) * groups;
+                    const GemvQ8Input in{row_xq, row_xd, row_xs, 0};
+                    float r[1];
+                    GemvQ8<13>::template dots<1>(unit, u, GemvQ8<13>::Staged<0>{in, u}, r);
+                    sum[v] += r[0];
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        if (uint32_t(v) < v_cnt) {
+            float val = sum[v];
+            val += __shfl_xor(val, 8, 32); val += __shfl_xor(val, 4, 32);
+            val += __shfl_xor(val, 2, 32); val += __shfl_xor(val, 1, 32);
+            const float other = __shfl_xor(val, 16, 32);
+            if (lane == 0) product[size_t(v0 + uint32_t(v)) * (K + 1) * F + K * F + row] = val * hc_sigmoid(val) * other;
+        }
     }
 }
 #endif
@@ -2413,7 +2629,7 @@ TokenMoe token_moe(Device& d,void* handle,size_t tokens) {
         hybrid_ok = p.experts > 0;
         for (size_t e = 0; hybrid_ok && e < p.experts; ++e) hybrid_ok = p.slot_of[e] >= 0;
     }
-    constexpr size_t max_tokens = M::id == Qwen4::id ? size_t(16) : size_t(gemv_wide_vectors);
+    constexpr size_t max_tokens = M::id == Qwen4::id ? size_t(64) : size_t(gemv_wide_vectors);
     if (found==d.resident.end() || !tokens || tokens>max_tokens || tokens>found->second->capacity || !hybrid_ok)
         throw std::runtime_error("invalid resident MoE token batch");
     ResidentMoe& plan=*found->second;
@@ -2436,7 +2652,8 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
     float* gate_up=plan.workspace; float* product=gate_up+routes*2*F;
     // Layers in parts (qwen_parts.hpp): the shared expert's half, gate and up, runs in the router's launch (the same row read;
     // one launch a layer less), the scores after the decode workspace with the gate and up rows' stride.
-    const size_t room=tokens<=4 ? 4 : tokens<=size_t(gemv_wide_vectors) ? size_t(gemv_wide_vectors) : size_t(16), scores=room*(K+1)*(2*F+F+H)+512;
+    const size_t room = tokens <= 4 ? 4 : tokens <= 8 ? 8 : tokens <= 16 ? 16 : tokens <= 32 ? 32 : 64;
+    const size_t scores = room * (K + 1) * (2 * F + F + H) + (room > 16 ? 2048 : 512);
     const auto scratch=d.allocations.find(plan.workspace);
     // (Qwen4 alone on one RDNA4 device, its layers whole: the router, the mix and the whole shared expert's gate and up in that launch too,
     //  then the K-quant pairs and down kernels of the layers in parts, which take the shared expert at its whole width)
@@ -2486,52 +2703,54 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
         // (every pass up to eight rows, a verification's most: a row's sums are the same whatever the rows beside it, so a pass of drafts
         // or of a copy leaves the bits of one-token decoding; at four, passes of five to eight rows took the unfused router and shared
         // expert, whose sums are in another order, and a copy changed the next turn's answer)
-        if (together && pairs_q8 && moe_router_fused_enabled() && !plan.router_bias && !plan.active_mask_dev && tokens >= 1 && tokens <= 16 && experts == 256 &&
+        if (together && pairs_q8 && moe_router_fused_enabled() && !plan.router_bias && !plan.active_mask_dev && tokens >= 1 && tokens <= 64 && experts == 256 &&
             projections[0].kind == 30 && projections[1].kind == 30 && (sh_q8 || sh_q5k) &&
             (sh_g.rows == F / 2 || sh_g.rows == F) && sh_u.rows == sh_g.rows &&
             reinterpret_cast<uintptr_t>(projections[0].data) % 16 == 0 && reinterpret_cast<uintptr_t>(projections[1].data) % 16 == 0 &&
             projections[0].row_bytes % 16 == 0 && projections[1].row_bytes % 16 == 0 &&
             d.stream != d.side_stream && d.stream != d.helper_stream) {
             // 32 blocks for router/mix/top-8 + sh_rows/8 blocks for shared gate/up+SiLU (64 on TP=2, 96 on 1-GPU).
-            // For tokens in 9..=16, run 8 + (tokens - 8) chunks with `row_base = 8` on the second chunk while
-            // keeping `q8_rows` base constant so `sums_base = q8_rows + expert_q8_sums_words()` stays aligned.
             const unsigned grid_blocks = 32u + unsigned(sh_g.rows / 8);
             uint32_t* br = d.flags + moe_router_barrier_word;
-            auto launch_chunk = [&](size_t chunk, uint32_t row_base) {
-                const float* in_ptr = input + size_t(row_base) * input_stride;
-                float* sc_ptr = gate_up + size_t(row_base) * 257u;
-                int32_t* sel_ptr = moe.selected + size_t(row_base) * K;
-                float* prob_ptr = moe.probabilities + size_t(row_base) * (K + 1);
-                float* prod_ptr = product + size_t(row_base) * (K + 1) * F;
+            if (tokens <= 8) {
+                const float* in_ptr = input;
+                float* sc_ptr = gate_up;
+                int32_t* sel_ptr = moe.selected;
+                float* prob_ptr = moe.probabilities;
+                float* prod_ptr = product;
                 if (sh_q8) {
-                    switch (chunk) {
-                        case 1: moe_qwen4_router_shared<M, 1, 8><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, row_base); break;
-                        case 2: moe_qwen4_router_shared<M, 2, 8><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, row_base); break;
-                        case 3: moe_qwen4_router_shared<M, 3, 8><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, row_base); break;
-                        case 4: moe_qwen4_router_shared<M, 4, 8><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, row_base); break;
-                        case 5: moe_qwen4_router_shared<M, 5, 8><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, row_base); break;
-                        case 6: moe_qwen4_router_shared<M, 6, 8><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, row_base); break;
-                        case 7: moe_qwen4_router_shared<M, 7, 8><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, row_base); break;
-                        case 8: moe_qwen4_router_shared<M, 8, 8><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, row_base); break;
+                    switch (tokens) {
+                        case 1: moe_qwen4_router_shared<M, 1, 8><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, 0u); break;
+                        case 2: moe_qwen4_router_shared<M, 2, 8><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, 0u); break;
+                        case 3: moe_qwen4_router_shared<M, 3, 8><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, 0u); break;
+                        case 4: moe_qwen4_router_shared<M, 4, 8><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, 0u); break;
+                        case 5: moe_qwen4_router_shared<M, 5, 8><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, 0u); break;
+                        case 6: moe_qwen4_router_shared<M, 6, 8><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, 0u); break;
+                        case 7: moe_qwen4_router_shared<M, 7, 8><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, 0u); break;
+                        case 8: moe_qwen4_router_shared<M, 8, 8><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, 0u); break;
                     }
                 } else {
-                    switch (chunk) {
-                        case 1: moe_qwen4_router_shared<M, 1, 13><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, row_base); break;
-                        case 2: moe_qwen4_router_shared<M, 2, 13><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, row_base); break;
-                        case 3: moe_qwen4_router_shared<M, 3, 13><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, row_base); break;
-                        case 4: moe_qwen4_router_shared<M, 4, 13><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, row_base); break;
-                        case 5: moe_qwen4_router_shared<M, 5, 13><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, row_base); break;
-                        case 6: moe_qwen4_router_shared<M, 6, 13><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, row_base); break;
-                        case 7: moe_qwen4_router_shared<M, 7, 13><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, row_base); break;
-                        case 8: moe_qwen4_router_shared<M, 8, 13><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, row_base); break;
+                    switch (tokens) {
+                        case 1: moe_qwen4_router_shared<M, 1, 13><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, 0u); break;
+                        case 2: moe_qwen4_router_shared<M, 2, 13><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, 0u); break;
+                        case 3: moe_qwen4_router_shared<M, 3, 13><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, 0u); break;
+                        case 4: moe_qwen4_router_shared<M, 4, 13><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, 0u); break;
+                        case 5: moe_qwen4_router_shared<M, 5, 13><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, 0u); break;
+                        case 6: moe_qwen4_router_shared<M, 6, 13><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, 0u); break;
+                        case 7: moe_qwen4_router_shared<M, 7, 13><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, 0u); break;
+                        case 8: moe_qwen4_router_shared<M, 8, 13><<<grid_blocks, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, in_ptr, input_stride, sc_ptr, sel_ptr, prob_ptr, prod_ptr, q8_rows, br, 0u); break;
                     }
                 }
-            };
-            if (tokens <= 8) {
-                launch_chunk(tokens, 0u);
             } else {
-                launch_chunk(8, 0u);
-                launch_chunk(tokens - 8, 8u);
+                moe_qwen4_quant_inputs_kernel<M><<<unsigned(tokens), 256, 0, d.stream>>>(input, input_stride, q8_rows);
+                const unsigned v_tiles = unsigned((tokens + 7) / 8);
+                if (sh_q8) {
+                    moe_qwen4_router_shared_wide<M, 8><<<dim3(grid_blocks, v_tiles), 256, 0, d.stream>>>(
+                        projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br, uint32_t(tokens));
+                } else {
+                    moe_qwen4_router_shared_wide<M, 13><<<dim3(grid_blocks, v_tiles), 256, 0, d.stream>>>(
+                        projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br, uint32_t(tokens));
+                }
             }
             check(hipGetLastError());
             router_shared_fused = true;
@@ -2576,8 +2795,8 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
                              sh_down.cols % 256 == 0 && sh_down.row_bytes % 16 == 0 &&
                              (!sh_down.data || reinterpret_cast<uintptr_t>(sh_down.data) % 16 == 0))) &&
                             sh_down.rows == H && (sh_down.cols == F / 2 || sh_down.cols == F);
-    // Defensive bound matching token_moe's decode/verify limit (16 for Qwen4, 8 for Qwen3.8).
-    constexpr size_t down_q8_max = M::id == Qwen4::id ? size_t(16) : size_t(8);
+    // Defensive bound matching token_moe's decode/verify limit (64 for Qwen4, 8 for Qwen3.8).
+    constexpr size_t down_q8_max = M::id == Qwen4::id ? size_t(64) : size_t(8);
     const bool down_q8 = together && d.rdna4 && d.q8_wide && expert_down_q8_enabled() &&
         tokens >= 1 && tokens <= down_q8_max &&
         !plan.mapped[2] && (down_kind == 20 || down_kind == 42 ||

@@ -156,9 +156,12 @@ impl Model {
     pub(super) fn verify_chained(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         let mut clock = Instant::now();
         crate::progress::touch();
+        self.ensure_kv(self.history.len() + tokens.len())?;
         self.protect(self.history.len(), self.history.len() + tokens.len())?;
         let position = self.history.len() as u64;
+        let ple_pre = Instant::now();
         self.prefetch_ple(&self.history, tokens)?;
+        self.ple_wait += ple_pre.elapsed().as_secs_f64();
         let hidden = tile(&self.token_embeddings(tokens)?, self.weights.shape);
         self.phase("verify: protect, PLE prefetch, embeddings", &mut clock);
         self.group.verify_queue(0, 1, &hidden, position)?;
@@ -190,7 +193,9 @@ impl Model {
         self.ensure_kv(self.history.len() + tokens.len())?;
         self.protect(self.history.len(), self.history.len() + tokens.len())?;
         let position = self.history.len() as u64;
+        let ple_pre = Instant::now();
         self.prefetch_ple(&self.history, tokens)?;
+        self.ple_wait += ple_pre.elapsed().as_secs_f64();
         let hidden = tile(&self.token_embeddings(tokens)?, self.weights.shape);
         self.phase("verify: protect, PLE prefetch, embeddings", &mut clock);
         let chained = self.front_chained();
@@ -587,6 +592,7 @@ impl Model {
             // The token's PLE rows read while the drafter runs; the drafts' while layer 0 does.
             let mut clock = Instant::now();
             self.prefetch_ple(&self.history, &[token])?;
+            self.ple_wait += clock.elapsed().as_secs_f64();
             self.phase("PLE prefetch", &mut clock);
             ngrams.push(token);
             // (a partially resident model's copies take one draft or the most a pass takes by what they cost a token, unless the drafts
@@ -673,6 +679,7 @@ impl Model {
             let rows: Vec<u32> = std::iter::once(token).chain(drafts.iter().copied()).collect();
             let mut clock = Instant::now();
             self.prefetch_ple(&self.history, &rows)?;
+            self.ple_wait += clock.elapsed().as_secs_f64();
             self.phase("PLE prefetch", &mut clock);
             if self.history.len() + rows.len() > self.context {
                 return Err("Straydog prompt plus output exceeds the allocated context".into());
@@ -2193,10 +2200,8 @@ pub struct QwenBatchResult {
 /// Pure fair round-robin participant selector and row-cap allocator for E2.
 /// Rotates `eligible` starting at the first index `>= rr_cursor` (wrapping around) and caps to
 /// `VERIFY_ROWS` (8) participants.
-/// - For `max_rows == 16` (Qwen4 full-resident 16-row E2):
-///   - `A = 2` -> `8 + 8` (`total = 16`)
-///   - `A = 3..=4` -> `4` each (`total = 12` or `16`)
-///   - `A = 5..=8` -> `2` each (`1-draft 16-row`, empirically proven +6.3% agg / +13.7% per-req at @8)
+/// - For `max_rows >= QWEN_VERIFY_MAX` (Qwen4 full-resident 64-row E2):
+///   - `A = 2..=8` -> `8` rows per seat (`total = 16..=64` rows, full DFlash2 7-draft burst on every seat).
 /// - For `max_rows == 8` (default): distributes `8` fairly (`base + 1` to the first `rem` participants).
 pub(crate) fn select_e2_participants(
     eligible: &[usize],
@@ -2214,12 +2219,7 @@ pub(crate) fn select_e2_participants(
     }
     let k = ordered.len();
     if max_rows >= QWEN_VERIFY_MAX {
-        let cap = match k {
-            2 => 8,
-            3 | 4 => 4,
-            _ => 2,
-        };
-        return ordered.into_iter().map(|idx| (idx, cap)).collect();
+        return ordered.into_iter().map(|idx| (idx, 8)).collect();
     }
     let base = max_rows / k;
     let rem = max_rows % k;
@@ -3440,8 +3440,10 @@ impl Model {
         // Any failure from `verify_batch_queue(0, 1)` through `output_head_chained` MUST abort every
         // participating slot so `d.batch_pending_mask` returns to 0 cleanly even on partial TP=2 failure (Design §3.2 #4).
         let forward_res: Result<(Vec<i32>, Option<Scores>, Vec<f32>)> = (|| {
+            let mut ph_clock = Instant::now();
             // Layer 0 (`begin == 0` arms `d.batch_pending_mask` on GPUs).
             self.group.verify_batch_queue(0, 1, &batch_slots, Some(&hidden_in))?;
+            self.phase("verify: first layer", &mut ph_clock);
             if FAIL_NEXT_E2_PLE.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 return Err(format!("injected E2 PLE failure {}", crate::rows::ROW_READ_REFUSED));
             }
@@ -3453,13 +3455,17 @@ impl Model {
                 all_ple.extend_from_slice(&ple_rows);
                 p.ple_embeddings = ple_rows;
             }
+            self.phase("verify: PLE rows wait", &mut ph_clock);
             self.with_operands(Model::ple_operands, |group, operands| {
                 group.ple_front_batch("blk.1.", &batch_slots, &all_ple, operands)
             })?;
+            self.phase("verify: PLE layer", &mut ph_clock);
             self.group.verify_batch_queue(1, layers, &batch_slots, None)?;
+            self.phase("verify: layers (queued)", &mut ph_clock);
             let ((targets, scores, _), hidden) = self.with_operands(Model::head_operands, |group, operands| {
                 group.output_head_chained(operands, last, total_rows, head_sampling, head_top, false, head_inv_temp)
             })?;
+            self.phase("verify: head", &mut ph_clock);
             Ok((targets, scores, hidden))
         })();
 
@@ -3487,16 +3493,27 @@ impl Model {
         let mut e2_seat_obs: Vec<(usize, usize)> = Vec::with_capacity(participants.len());
         let mut e2_dflash_emitted = 0usize;
 
-        // Phase 4: Per-slot sampling, commit (or isolated single-slot abort), and state sync.
+        // Phase 4: Step 4a per-slot sampling (isolated abort on error), Step 4b single batched GPU
+        // commit (`verify_batch_commit_many` + 0-recompute `ple_replay_batch` + `dflash2_ingest_verify_batch`),
+        // Step 4c per-slot authoritative host metadata & token emission.
+        struct SampledE2Slot {
+            p_idx: usize,
+            accepted: usize,
+            following: u32,
+            kept: usize,
+            emitted: Vec<u32>,
+            ended: bool,
+        }
         let hc_w = self.weights.shape.hc_width();
-        for p in &participants {
+        let mut p4_clock = Instant::now();
+        let mut sampled: Vec<SampledE2Slot> = Vec::with_capacity(participants.len());
+        for (p_idx, p) in participants.iter().enumerate() {
             let idx = p.entry_idx;
             let row_off = p.row_off;
             let rows_fed = p.rows.len();
             let slot_targets = &targets[row_off..row_off + rows_fed];
             let slot_hidden = &hidden[row_off * hc_w..(row_off + rows_fed) * hc_w];
 
-            self.switch_slot(p.slot)?;
             let saved_seed = self.sample_seed;
             self.sample_seed = entries[idx].task.seed;
             std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
@@ -3668,15 +3685,27 @@ impl Model {
                 ))
             })();
 
+            std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
+            std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
+            self.sample_seed = saved_seed;
+
             let (accepted, following) = match sample_res {
                 Ok(pair) => pair,
                 Err(err) => {
                     // Isolated single-slot abort + reset (sibling slots continue unaffected!).
-                    std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
-                    std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
-                    self.sample_seed = saved_seed;
-                    self.group.verify_batch_abort(0, layers, p.slot)?;
-                    self.reset_vram_slot(p.slot)?;
+                    // If abort/reset itself fails (device error), best-effort abort+reset ALL
+                    // remaining participants before returning Err so `batch_pending_mask` never leaks.
+                    let cleanup_res = self
+                        .group
+                        .verify_batch_abort(0, layers, p.slot)
+                        .and_then(|()| self.reset_vram_slot(p.slot));
+                    if let Err(cleanup_err) = cleanup_res {
+                        for other in &participants {
+                            let _ = self.group.verify_batch_abort(0, layers, other.slot);
+                            let _ = self.reset_vram_slot(other.slot);
+                        }
+                        return Err(cleanup_err);
+                    }
                     entries[idx].task.stage = QwenTaskStage::Done;
                     outcomes[idx] = QwenBatchTaskOutcome::Failed(err);
                     continue;
@@ -3695,41 +3724,104 @@ impl Model {
                 let did_end = em.len() < accepted + 1;
                 (k, em, did_end)
             };
+            sampled.push(SampledE2Slot {
+                p_idx,
+                accepted,
+                following,
+                kept,
+                emitted,
+                ended,
+            });
+        }
+        self.phase("accept", &mut p4_clock);
 
-            // Step 4a: GPU commit (`verify_batch_commit` + PLE replay + DFlash2 ingest).
-            // Failure here means this slot (and any later slots) did not clear `batch_pending_mask`:
-            // abort & reset `rem.slot >= p.slot` before propagating the error.
-            let gpu_commit_res: Result<()> = (|| {
-                self.group.verify_batch_commit(0, layers, p.slot, row_off, rows_fed, kept)?;
-                if kept < rows_fed {
-                    let ple_kept = &p.ple_embeddings[..kept * self.weights.shape.hidden];
-                    self.with_operands(Model::ple_operands, |group, operands| {
-                        group.ple_replay_batch("blk.1.", p.slot, row_off, kept, ple_kept, operands)
-                    })?;
-                }
-                if self.dflash2_active() {
-                    self.group
-                        .dflash2_ingest_verify_slot(p.slot, row_off, self.history.len() as u64, kept)?;
-                }
-                Ok(())
-            })();
-            if let Err(err) = gpu_commit_res {
-                std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
-                std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
-                self.sample_seed = saved_seed;
-                for rem in &participants {
-                    if rem.slot >= p.slot {
-                        let _ = self.group.verify_batch_abort(0, layers, rem.slot);
-                        let _ = self.reset_vram_slot(rem.slot);
+        // Step 4b: Batched GPU commit across all surviving participants (`verify_batch_commit_many` +
+        // 0-recompute `ple_replay_batch` + single batched `dflash2_ingest_verify_batch`).
+        if !sampled.is_empty() {
+            let commit_slots: Vec<crate::gpu::VerifyCommitSlot> = sampled
+                .iter()
+                .map(|s| {
+                    let p = &participants[s.p_idx];
+                    crate::gpu::VerifyCommitSlot {
+                        slot: p.slot as u64,
+                        row_off: p.row_off as u64,
+                        rows_fed: p.rows.len() as u64,
+                        kept: s.kept as u64,
+                    }
+                })
+                .collect();
+            let gdn_res = self.group.verify_batch_commit_many(0, layers, &commit_slots);
+            self.phase("commit: DeltaNet replay", &mut p4_clock);
+            let ple_res = gdn_res.and_then(|()| {
+                for s in &sampled {
+                    let p = &participants[s.p_idx];
+                    if s.kept < p.rows.len() {
+                        let ple_kept = &p.ple_embeddings[..s.kept * self.weights.shape.hidden];
+                        self.with_operands(Model::ple_operands, |group, operands| {
+                            group.ple_replay_batch("blk.1.", p.slot, p.row_off, s.kept, ple_kept, operands)
+                        })?;
                     }
                 }
-                return Err(err);
+                Ok(())
+            });
+            self.phase("commit: PLE replay", &mut p4_clock);
+            let gpu_commit_res = ple_res.and_then(|()| {
+                if self.dflash2_active() {
+                    let ingest_slots: Vec<crate::gpu::DFlash2IngestSlot> = sampled
+                        .iter()
+                        .map(|s| {
+                            let p = &participants[s.p_idx];
+                            crate::gpu::DFlash2IngestSlot {
+                                slot: p.slot as u64,
+                                row_off: p.row_off as u64,
+                                base_pos: p.position as u64,
+                                rows: s.kept as u64,
+                            }
+                        })
+                        .collect();
+                    self.group.dflash2_ingest_verify_batch(&ingest_slots)?;
+                }
+                Ok(())
+            });
+            self.phase("commit: dflash2 ingest", &mut p4_clock);
+            if let Err(err) = gpu_commit_res {
+                for s in &sampled {
+                    let p = &participants[s.p_idx];
+                    let _ = self.group.verify_batch_abort(0, layers, p.slot);
+                    let _ = self.reset_vram_slot(p.slot);
+                    entries[p.entry_idx].task.stage = QwenTaskStage::Done;
+                    outcomes[p.entry_idx] = QwenBatchTaskOutcome::Failed(err.clone());
+                }
+                return Ok((QwenBatchResult { ran_batch: true, outcomes }, Vec::new()));
             }
+        }
 
-            // Step 4b: Authoritative host metadata + post-commit work (`mark_reply`, final MTP catch-up).
-            // GPU commit for `p.slot` already succeeded (`batch_pending_mask` bit cleared), so any non-fatal
-            // post-commit error (e.g. `HOST_NO_MEMORY` in `mark_reply` -> `save_history`) isolates strictly to
-            // `p.slot` without harming sibling or unrelated tasks (Claude P1-2).
+        // Step 4c: Authoritative host metadata + post-commit work (`mark_reply`, token emit, final MTP catch-up).
+        // GPU commit already succeeded (`batch_pending_mask` cleared), so any non-fatal post-commit error
+        // (e.g. `HOST_NO_MEMORY` in `mark_reply` -> `save_history`) isolates strictly to `p.slot` (Claude P1-2).
+        for s in sampled {
+            let p = &participants[s.p_idx];
+            let idx = p.entry_idx;
+            let row_off = p.row_off;
+            let rows_fed = p.rows.len();
+            let slot_hidden = &hidden[row_off * hc_w..(row_off + rows_fed) * hc_w];
+            let accepted = s.accepted;
+            let following = s.following;
+            let kept = s.kept;
+            let emitted = s.emitted;
+            let ended = s.ended;
+
+            if let Err(err) = self.switch_slot(p.slot) {
+                let _ = self.reset_vram_slot(p.slot);
+                entries[idx].task.stage = QwenTaskStage::Done;
+                outcomes[idx] = QwenBatchTaskOutcome::Failed(err);
+                continue;
+            }
+            let saved_seed = self.sample_seed;
+            self.sample_seed = entries[idx].task.seed;
+            std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
+            std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
+
             let post_commit_res: Result<QwenBatchTaskOutcome> = (|| {
                 // Claude Note #4: update authoritative `self.history`, `draft_note`, `self.final_hidden`, `mark_reply`.
                 self.history.extend_from_slice(&p.rows[..kept]);
@@ -3832,12 +3924,16 @@ impl Model {
                 Ok(out) => outcomes[idx] = out,
                 Err(err) => {
                     // Isolate post-commit error to this slot only: reset this slot cleanly and let siblings finish.
-                    self.reset_vram_slot(p.slot)?;
+                    let final_err = match self.reset_vram_slot(p.slot) {
+                        Ok(()) => err,
+                        Err(reset_err) => format!("{err}; slot reset failed: {reset_err}"),
+                    };
                     entries[idx].task.stage = QwenTaskStage::Done;
-                    outcomes[idx] = QwenBatchTaskOutcome::Failed(err);
+                    outcomes[idx] = QwenBatchTaskOutcome::Failed(final_err);
                 }
             }
         }
+        self.phase("commit: post", &mut p4_clock);
 
         if self.dflash2_active() && !self.partial {
             let obs_refs: Vec<(&[f32], usize)> = participants
@@ -3925,13 +4021,13 @@ mod e2_unit_tests {
         assert_eq!(chosen.len(), VERIFY_ROWS);
         assert_eq!(chosen, vec![(7, 1), (8, 1), (9, 1), (0, 1), (1, 1), (2, 1), (3, 1), (4, 1)]);
 
-        // 16-row Qwen4 E2 caps: A=2 -> 8+8, A=3..4 -> 4 each, A=5..8 -> 2 each (1-draft 16-row).
+        // 64-row Qwen4 E2 caps: A=2..=8 -> 8 rows per seat (16..=64 total rows).
         assert_eq!(select_e2_participants(&[0, 1], 0, QWEN_VERIFY_MAX), vec![(0, 8), (1, 8)]);
-        assert_eq!(select_e2_participants(&[0, 1, 2], 1, QWEN_VERIFY_MAX), vec![(1, 4), (2, 4), (0, 4)]);
-        assert_eq!(select_e2_participants(&[0, 1, 2, 3], 0, QWEN_VERIFY_MAX), vec![(0, 4), (1, 4), (2, 4), (3, 4)]);
+        assert_eq!(select_e2_participants(&[0, 1, 2], 1, QWEN_VERIFY_MAX), vec![(1, 8), (2, 8), (0, 8)]);
+        assert_eq!(select_e2_participants(&[0, 1, 2, 3], 0, QWEN_VERIFY_MAX), vec![(0, 8), (1, 8), (2, 8), (3, 8)]);
         assert_eq!(
             select_e2_participants(&ten, 6, QWEN_VERIFY_MAX),
-            vec![(6, 2), (7, 2), (8, 2), (9, 2), (0, 2), (1, 2), (2, 2), (3, 2)]
+            vec![(6, 8), (7, 8), (8, 8), (9, 8), (0, 8), (1, 8), (2, 8), (3, 8)]
         );
     }
 

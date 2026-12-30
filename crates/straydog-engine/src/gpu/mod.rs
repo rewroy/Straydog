@@ -41,7 +41,7 @@ pub use cpu_experts::{
     cpu_error, expert_bytes, load_iq_tables, CpuExperts, SpanAbort, SPAN_ABORTED,
 };
 pub use dflash2::{
-    dflash2_copy_tap, DFlash2BatchSlot, DFlash2RingSnapshot, DFLASH2_BATCH_MAX_PAIRS,
+    dflash2_copy_tap, DFlash2BatchSlot, DFlash2IngestSlot, DFlash2RingSnapshot, DFLASH2_BATCH_MAX_PAIRS,
     DFLASH2_BATCH_MAX_SLOTS, DFLASH2_GPU_OPERANDS,
 };
 #[allow(unused_imports)]
@@ -59,6 +59,7 @@ use host_rows::*;
 pub use ledger::{Held, Parts};
 pub use straydog_gpu::ffi::sd_batch_slot as BatchSlot;
 pub use straydog_gpu::ffi::sd_prefill_slot as PrefillSlot;
+pub use straydog_gpu::ffi::sd_verify_commit_slot as VerifyCommitSlot;
 
 /// Per-VRAM-slot device state buffers owned by [`Backend`] when `vram_slots >= 2` (Design §3.1).
 /// Slot 1+ buffers are NOT inserted into `Backend.states` under `@delta:`/`@conv:`/`@ple:` keys

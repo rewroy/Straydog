@@ -52,6 +52,10 @@ fn qwen_e2_devices() -> (Vec<usize>, Vec<u64>) {
 }
 
 fn open_qwen_e2_model(speculative: usize) -> Option<(Model, Text)> {
+    open_qwen_e2_model_with_parallel(speculative, ParallelMode::Fixed(2))
+}
+
+fn open_qwen_e2_model_with_parallel(speculative: usize, parallel: ParallelMode) -> Option<(Model, Text)> {
     let root = common::model_env("STRAYDOG_QWEN_E2", "a Qwen3.8 or Qwen4 GGUF bundle directory")?;
     let root = PathBuf::from(&root);
     let lower = root.to_string_lossy().to_ascii_lowercase();
@@ -93,7 +97,7 @@ fn open_qwen_e2_model(speculative: usize) -> Option<(Model, Text)> {
         cpu_threads: 0,
         row_cache_bytes: None,
     };
-    let model = Model::new_with_parallel(weights, group, &settings, ParallelMode::Fixed(2), &|_, _, _| {})
+    let model = Model::new_with_parallel(weights, group, &settings, parallel, &|_, _, _| {})
         .expect("place Qwen E2 model");
     Some((model, text))
 }
@@ -550,4 +554,206 @@ fn e2_plain_parity_and_e2_to_e1_transition() {
     assert_eq!(out_a, solo_a, "Plain E2 slot 0 must match Solo A (zero double-emit/drop)");
     assert_eq!(out_b, solo_b, "Plain E2 slot 1 must match Solo B after pending_emitted E2->E1 fallback");
     eprintln!("PASS [4] Plain E2 parity + pending_emitted E2->E1 fallback ({e2_rounds} rounds)");
+}
+
+#[test]
+fn e2_64row_8slot_parity_and_same_bucket_seat_mutation() {
+    let Some((mut model, text)) =
+        open_qwen_e2_model_with_parallel(straydog_engine::dflash2::MAX_DRAFTS, ParallelMode::Fixed(8))
+    else {
+        return;
+    };
+    assert!(
+        model.supports_e2_batch() && model.vram_slots() >= 8,
+        "8-slot Qwen4 E2 test requires >= 8 VRAM slots (got {})",
+        model.vram_slots()
+    );
+
+    const PROMPTS: [&str; 8] = [
+        PROMPT_A,
+        PROMPT_B,
+        PROMPT_C,
+        "Explain the difference between stack and heap memory allocation in Rust in four short sentences.",
+        "Compute the first eight Fibonacci numbers starting from 1, 1 and show their sum.",
+        "Describe three key advantages of B-tree indexes over hash indexes in relational databases.",
+        "List the planets of the solar system in order from the sun and name the largest one.",
+        "Write a four-line explanation of how HTTPS uses asymmetric and symmetric encryption together.",
+    ];
+    // Staggered generation lengths exercise 8 -> 7 -> 6 -> 5 -> 4 -> 3 -> 2 -> 1 active seats
+    // across all B_pad buckets {64, 48, 32, 24, 16}.
+    const LENS: [usize; 8] = [56, 48, 44, 36, 32, 28, 20, 16];
+
+    let encoded: Vec<Vec<u32>> = PROMPTS.iter().map(|p| encode_chat(&text, p)).collect();
+    let solos: Vec<Vec<u32>> = encoded
+        .iter()
+        .zip(LENS.iter())
+        .map(|(p, &len)| run_solo_greedy(&mut model, p, len))
+        .collect();
+
+    // 1. 8-slot 64-row E2 parity across dynamic seat shrinkage.
+    for slot in 0..8 {
+        model.release_slot(slot).unwrap();
+    }
+    let mut tasks: Vec<QwenTask> = (0..8)
+        .map(|slot| {
+            model
+                .start_task_on_slot(slot, &encoded[slot], LENS[slot], &Sampling::GREEDY, 0, true, false)
+                .unwrap()
+        })
+        .collect();
+    let mut outs: Vec<Vec<u32>> = (0..8).map(|_| Vec::new()).collect();
+    let mut done = [false; 8];
+    for slot in 0..8 {
+        if !prefill_to_decode(&mut model, &mut tasks[slot], &mut outs[slot]) {
+            done[slot] = true;
+        }
+    }
+
+    let mut rounds_8 = 0usize;
+    let mut total_rounds = 0usize;
+    let mut rr = 0usize;
+    while done.iter().any(|&d| !d) {
+        let active: Vec<usize> = (0..8).filter(|&i| !done[i]).collect();
+        if active.len() >= 2 {
+            if active.len() == 8 {
+                rounds_8 += 1;
+            }
+            // Split mutable borrows for active indices via Option extraction.
+            let mut held_tasks: Vec<Option<QwenTask>> = tasks.into_iter().map(Some).collect();
+            let mut active_tasks: Vec<QwenTask> =
+                active.iter().map(|&i| held_tasks[i].take().unwrap()).collect();
+            let mut active_outs: Vec<Vec<u32>> = active.iter().map(|_| Vec::new()).collect();
+            let res = {
+                let mut cbs: Vec<Box<dyn FnMut(u32) + '_>> = active_outs
+                    .iter_mut()
+                    .map(|out_buf| Box::new(move |tok| out_buf.push(tok)) as Box<dyn FnMut(u32) + '_>)
+                    .collect();
+                let mut entries: Vec<QwenBatchEntry<'_>> = active_tasks
+                    .iter_mut()
+                    .zip(cbs.iter_mut())
+                    .map(|(task, cb)| QwenBatchEntry {
+                        task,
+                        constraint: None,
+                        cancelled: &|| false,
+                        on_token: cb.as_mut(),
+                    })
+                    .collect();
+                model.step_batch_tasks(&mut entries, rr).unwrap()
+            };
+            assert!(res.ran_batch, "expected E2 batch round for {} active seats", active.len());
+            total_rounds += 1;
+            rr = (rr + 1) % active.len();
+            for ((&idx, outcome), buf) in active.iter().zip(res.outcomes.iter()).zip(active_outs.into_iter()) {
+                outs[idx].extend_from_slice(&buf);
+                assert!(
+                    !matches!(outcome, QwenBatchTaskOutcome::Failed(_)),
+                    "E2 slot {idx} failed: {outcome:?}"
+                );
+                if matches!(outcome, QwenBatchTaskOutcome::Done) {
+                    done[idx] = true;
+                }
+            }
+            for (&idx, task) in active.iter().zip(active_tasks.into_iter()) {
+                held_tasks[idx] = Some(task);
+            }
+            tasks = held_tasks.into_iter().map(|t| t.unwrap()).collect();
+        } else {
+            let idx = active[0];
+            match tasks[idx]
+                .step(&mut model, StepBudget::Tokens(8), &|| false, &|| false, &mut |_, _| {}, &mut |t| outs[idx].push(t), None)
+                .unwrap()
+            {
+                StepOutcome::Done => done[idx] = true,
+                StepOutcome::Yield { .. } => {}
+            }
+        }
+    }
+    assert!(rounds_8 >= 2, "expected multiple 8-slot 64-row E2 rounds, got {rounds_8}");
+    for slot in 0..8 {
+        assert_eq!(outs[slot], solos[slot], "64-row E2 slot {slot} must match Solo bit-for-bit");
+    }
+    eprintln!("PASS [5] 8-slot 64-row E2 parity ({rounds_8} 8-seat rounds, {total_rounds} total E2 rounds)");
+
+    // 2. Same-B_pad seat-mutation stress (`2 seats -> 8 seats -> 4 seats -> 2 seats` on fixed-grid graphs):
+    // verifies zero stale `num_slots` / `total_groups` / `total_pairs` baked into captured graphs.
+    for slot in 0..8 {
+        model.release_slot(slot).unwrap();
+    }
+    let mut tasks: Vec<QwenTask> = (0..8)
+        .map(|slot| {
+            model
+                .start_task_on_slot(slot, &encoded[slot], LENS[slot], &Sampling::GREEDY, 0, true, false)
+                .unwrap()
+        })
+        .collect();
+    let mut outs: Vec<Vec<u32>> = (0..8).map(|_| Vec::new()).collect();
+    let mut done = [false; 8];
+    for slot in 0..8 {
+        if !prefill_to_decode(&mut model, &mut tasks[slot], &mut outs[slot]) {
+            done[slot] = true;
+        }
+    }
+    let patterns: [&[usize]; 7] = [
+        &[0, 1],
+        &[0, 1, 2, 3, 4, 5, 6],
+        &[0, 1, 2, 3, 4, 5, 6, 7],
+        &[0, 2, 4],
+        &[0, 2, 4, 6],
+        &[1, 3, 5, 7],
+        &[0, 1],
+    ];
+    for (step_idx, pat) in patterns.iter().enumerate() {
+        let active: Vec<usize> = pat.iter().copied().filter(|&i| !done[i]).collect();
+        assert_eq!(
+            active.len(),
+            pat.len(),
+            "seat-mutation step {step_idx} ({pat:?}) must not silently skip finished slots"
+        );
+        let mut held_tasks: Vec<Option<QwenTask>> = tasks.into_iter().map(Some).collect();
+        let mut active_tasks: Vec<QwenTask> = active.iter().map(|&i| held_tasks[i].take().unwrap()).collect();
+        let mut active_outs: Vec<Vec<u32>> = active.iter().map(|_| Vec::new()).collect();
+        let res = {
+            let mut cbs: Vec<Box<dyn FnMut(u32) + '_>> = active_outs
+                .iter_mut()
+                .map(|out_buf| Box::new(move |tok| out_buf.push(tok)) as Box<dyn FnMut(u32) + '_>)
+                .collect();
+            let mut entries: Vec<QwenBatchEntry<'_>> = active_tasks
+                .iter_mut()
+                .zip(cbs.iter_mut())
+                .map(|(task, cb)| QwenBatchEntry {
+                    task,
+                    constraint: None,
+                    cancelled: &|| false,
+                    on_token: cb.as_mut(),
+                })
+                .collect();
+            model.step_batch_tasks(&mut entries, step_idx % active.len()).unwrap()
+        };
+        assert!(res.ran_batch, "seat-mutation step {step_idx} ({pat:?}) must run E2 batch");
+        for ((&idx, outcome), buf) in active.iter().zip(res.outcomes.iter()).zip(active_outs.into_iter()) {
+            outs[idx].extend_from_slice(&buf);
+            assert!(!matches!(outcome, QwenBatchTaskOutcome::Failed(_)));
+            if matches!(outcome, QwenBatchTaskOutcome::Done) {
+                done[idx] = true;
+            }
+        }
+        for (&idx, task) in active.iter().zip(active_tasks.into_iter()) {
+            held_tasks[idx] = Some(task);
+        }
+        tasks = held_tasks.into_iter().map(|t| t.unwrap()).collect();
+    }
+    // Finish remaining tokens per slot and assert exact parity on all 8 slots.
+    for slot in 0..8 {
+        while !done[slot] {
+            match tasks[slot]
+                .step(&mut model, StepBudget::Tokens(8), &|| false, &|| false, &mut |_, _| {}, &mut |t| outs[slot].push(t), None)
+                .unwrap()
+            {
+                StepOutcome::Done => done[slot] = true,
+                StepOutcome::Yield { .. } => {}
+            }
+        }
+        assert_eq!(outs[slot], solos[slot], "seat-mutation E2 slot {slot} must match Solo bit-for-bit");
+    }
+    eprintln!("PASS [6] Same-B_pad fixed-grid seat-mutation parity across 2->8->4->4->2 seats");
 }

@@ -43,6 +43,20 @@ __global__ void ple_convolve(float* hidden,const float* gated,const float* norma
     for (size_t row=0;row<10;++row)
         history[row*S+col]=steps+row<10 ? history[(steps+row)*S+col] : normalized[(steps+row-10)*S+col];
 }
+// 0-ULP bit-exact history-only rollback for E2 partial-accept PLE replay:
+// commits the first `kept_rows` cached `normalized` rows onto `snapshot` without recomputing projections/gating.
+template<class M>
+__global__ void __launch_bounds__(256) ple_history_commit_kernel(
+    float* history, const float* snapshot, const float* normalized, size_t kept_rows) { SD_KERNEL_ACQUIRE;
+    constexpr size_t S = 4 * M::hidden;
+    const size_t col = size_t(blockIdx.x) * 256 + threadIdx.x;
+    if (col >= S) return;
+    for (size_t row = 0; row < 10; ++row) {
+        history[row * S + col] = kept_rows + row < 10
+            ? snapshot[(kept_rows + row) * S + col]
+            : normalized[(kept_rows + row - 10) * S + col];
+    }
+}
 // A Qwen model's (M) PLE layer of `steps` tokens: embeddings rows of hidden values, hidden rows of four streams (4 x hidden).
 // resident!=nullptr updates those device rows in place instead of copying hidden/output.
 // exact (at most gemv_wide_vectors rows) projects every row with the one-row GEMV arithmetic,
@@ -75,7 +89,7 @@ void ple(Device& d,void* const* pointers,const int* kinds,void* history,size_t s
     auto launches=[&]() {
         Matrix descriptors[2][max_batch]{};
         if (exact) {
-            if (steps>16) throw std::runtime_error("invalid exact PLE rows");
+            if (steps>qwen_verify_max) throw std::runtime_error("invalid exact PLE rows");
             gemv_qwen(d,&matrices[0],1,d.input,key,steps,H,S);
             gemv_qwen(d,&matrices[1],1,d.input,value,steps,H,H);
         } else {

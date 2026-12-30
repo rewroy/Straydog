@@ -278,7 +278,7 @@ __global__ void __launch_bounds__(256) qsa_block_scores_tiled(const float* queri
             if (size_t(lp) * paged_kv_index_per_page < complete) {
                 int32_t phys = lp < paged.max_pages ? paged.page_table[lp] : -1;
                 if (phys < 0) {
-                    if (paged.oob_flag) *paged.oob_flag = 1u;
+                    if (paged.oob_flag) atomicOr(paged.oob_flag, 1u << 2);
                     phys = 0;
                 }
                 half_base[h] = blocks + (layer_base + size_t(phys)) * size_t(paged_kv_index_page_floats);
@@ -539,7 +539,7 @@ __device__ __forceinline__ void qsa_select_row_small(const float* scores, size_t
 // adding into it), then places the blocks as qsa_select_rows does: the same threshold, the same count of its equals, the same
 // order, so the same indices. A shorter row is qsa_select_rows' in the second launch.
 constexpr unsigned qsa_two_slices = 16, qsa_u16_slices = 32;
-constexpr size_t qsa_two_rows = 16, qsa_two_from = 2048, qsa_two_bins = 2048;
+constexpr size_t qsa_two_rows = 64, qsa_two_from = 2048, qsa_two_bins = 2048;
 constexpr size_t qsa_two_bytes = qsa_two_rows * qsa_two_slices * qsa_two_bins * 4;
 static_assert(qsa_u16_slices * (qsa_two_bins / 2) == qsa_two_slices * qsa_two_bins, "32 u16 slices fit in qsa_two_bytes");
 // Multi-token (V=1..4) fused block scores + 32-slice u16-packed top-11-bit histogram:
@@ -582,7 +582,7 @@ __global__ void __launch_bounds__(256) qsa_block_scores_hist_v(const float* quer
             if (block >= complete_max) break;
             int32_t phys = lp < paged.max_pages ? paged.page_table[lp] : -1;
             if (phys < 0) {
-                if (paged.oob_flag) *paged.oob_flag = 1u;
+                if (paged.oob_flag) atomicOr(paged.oob_flag, 1u << 3);
                 phys = 0;
             }
             const float* blk_base = layer_blocks + size_t(phys) * size_t(paged_kv_index_page_floats) + size_t(boff);
@@ -681,7 +681,7 @@ __global__ void __launch_bounds__(256) qsa_block_scores_hist_u16(const float* qu
             if (block >= complete) break;
             int32_t phys = lp < paged.max_pages ? paged.page_table[lp] : -1;
             if (phys < 0) {
-                if (paged.oob_flag) *paged.oob_flag = 1u;
+                if (paged.oob_flag) atomicOr(paged.oob_flag, 1u << 4);
                 phys = 0;
             }
             const float* blk_base = layer_blocks + size_t(phys) * size_t(paged_kv_index_page_floats) + size_t(boff);
@@ -853,6 +853,7 @@ __global__ void __launch_bounds__(256) qsa_block_scores_hist_batch(
     const float* queries, const float* blocks, size_t pool, size_t query_stride,
     float* scores, uint32_t* hist, const E2BatchMeta* __restrict__ meta, PagedKvDesc paged_base) {
     SD_KERNEL_ACQUIRE;
+    if (blockIdx.y >= meta->total_groups) return;
     const E2RowGroupMeta grp = meta->groups[blockIdx.y];
     const uint32_t nrows = grp.group_rows;
     size_t comp[4] = {0, 0, 0, 0};
@@ -902,7 +903,7 @@ __global__ void __launch_bounds__(256) qsa_block_scores_hist_batch(
         if (block >= complete_max) break;
         int32_t phys = lp < paged_base.max_pages ? pt[lp] : -1;
         if (phys < 0) {
-            if (paged_base.oob_flag) *paged_base.oob_flag = 1u;
+            if (paged_base.oob_flag) atomicOr(paged_base.oob_flag, 1u << 5);
             phys = 0;
         }
         const float* blk_base = layer_blocks + size_t(phys) * size_t(paged_kv_index_page_floats) + size_t(boff);
@@ -948,7 +949,12 @@ __global__ void __launch_bounds__(1024) qsa_select_finish_u16_batch(
     const E2BatchMeta* __restrict__ meta, const uint32_t* hist) {
     SD_KERNEL_ACQUIRE;
     constexpr unsigned threads = 1024, waves = threads / 32;
-    const size_t token = blockIdx.x, position = size_t(meta->positions[token]), complete = (position + 1) / 4;
+    const size_t token = blockIdx.x;
+    if (token >= size_t(meta->total_steps)) {
+        if (threadIdx.x == 0) packed[steps * H::packed + steps * selected + token] = 0.0f;
+        return;
+    }
+    const size_t position = size_t(meta->positions[token]), complete = (position + 1) / 4;
     __shared__ unsigned counts[4 * threads], bins[qsa_two_bins], partial[waves], cand[1024], cand_n, threshold, remaining;
     if (complete <= qsa_two_from) {
         qsa_select_row_small_pos<threads, H>(scores, pool, position, steps, selected, packed, token, counts, partial, threshold, remaining);
