@@ -2100,26 +2100,44 @@ GPU library addresses; its state takes 23,936 bytes a token.
   on 12 prompts), and matches CUDA's `hc_decode_finish_q8_cuda` by restricting `inverse`, `norm`, `x`, and `hc_sigmoid(total)`
   loads/evaluations to `sub == 0` lanes (87.5% reduction). `resident_expert_down_kq8` skips `xs` accumulation when not required by
   Q6_K/Q8_0.
-- **Step B full optimization (SharedPaged KV, 16-row verify, 8-seat E2, batched prefill).**
+- **Step B full optimization (64-row 8-seat E2, real physical VRAM SharedPaged, Host Park preemption, batched prefill).**
   - *Transport & lossless stopping.* HTTP listener enables `TCP_NODELAY`; `dflash2::Policy` builds a lower-convex predicted latency
     curve `T(k)` (`StepStopper`) with greedy `top_prob` NaN guard and sequential pre-draw stopping so speculative acceptance remains
     mathematically lossless.
-  - *Shared 256-token Paged KV (`SlotLayout::SharedPaged`).* Full-residency Qwen4 allocates a shared physical KV + sparse-indexer
-    page pool (`PAGE_TOKENS = 256`, `+256 B` GDDR6 channel pad, LDS `k_ptrs`/`v_ptrs` cache, strided 128-group scan, `SD_KERNEL_ACQUIRE`
-    device-scope coherence, OOB guard flag verified on slot completion) across up to 8 VRAM-resident seats (e.g., 8 seats / 2048 pages
-    on 2×R9700, 4 seats on 1×R9700). `PagedKvAllocator` tracks `Active`/`Cached`/`Free` states, atomic prefix CoW, per-slot
-    `pending_initial` reservation, and synchronized checkpoint renames/swaps (`root` ↔ `root_before`, `turn` → `prior`, `mark` →
-    `mark_before`), falling back cleanly to continuous KV if setup fails.
-  - *16-row verify & 8-seat meta-driven E2 batching.* GPU verify capacity expands to `qwen_verify_max = 16` across GEMV, HC, F16
-    `HeadLora`, PLE, MoE, QSA, and DFlash2. E2 decode uses split static/dynamic `E2StaticTable` + `E2BatchMeta` (`<= 1 KiB`), a
-    bounded 64-entry LRU graph cache (`hipStreamSynchronize` before destroy), `gdn_tokens_batch`, and max-4-row-group
-    `qsa_decode_attend_batch` (0 B `gfx1201` register spill), serving 2..=8 concurrent seats up to 16 total rows (5..=8 seats use
-    1-draft 16-row cap). Verbatim n-gram long matches (`QWEN_LONG_MATCH`) allow up to 13 copied drafts (`<= 14` rows), while DFlash2
-    stays locked at its empirically optimal trained `block_size = 8` (`7` drafts).
+  - *Shared 256-token Paged KV (`SlotLayout::SharedPaged`) & GPU0 Vision protection.* Full-residency Qwen4 sizes its shared physical
+    KV + sparse-indexer page pool (`PAGE_TOKENS = 256`, `+256 B` GDDR6 channel pad, LDS `k_ptrs`/`v_ptrs` cache, strided 128-group
+    scan, `SD_KERNEL_ACQUIRE` device-scope coherence, OOB guard flag verified on slot completion) from real physical VRAM headroom
+    (including `--parallel auto`), unlocking up to 8 VRAM-resident seats on both 2×R9700 (`57.4 / 61.0 GiB`) and 1×R9700
+    (`28.3 / 30.5 GiB`) while reserving Vision encoder + scratch headroom on GPU0 so `--mmproj` stays resident without evicting KV
+    seats. `PagedKvAllocator` tracks `Active`/`Cached`/`Free` states, atomic prefix CoW, per-slot `pending_initial` reservation, and
+    synchronized checkpoint renames/swaps (`root` ↔ `root_before`, `turn` → `prior`, `mark` → `mark_before`), falling back cleanly to
+    continuous KV if setup fails.
+  - *64-row verify, 6-bucket fixed-grid E2 graphs, & wide MoE/WMMA.* GPU verify capacity expands to `qwen_verify_max = 64` across
+    GEMV, `hc_q8_wide`, F16 `HeadLora`, PLE, Expert-Grouped MoE (`moe_build_decode_worklist_kernel`, `moe_grouped_pairs_kq8`,
+    `moe_grouped_down_kq8`, `moe_shared_down_wide_kq8`), QSA, and DFlash2 (all 389 audited RDNA4 release kernels at 0 B scratch
+    spill). E2 decode serves 2..=8 concurrent seats at full DFlash2 width (`8 × 8 = 64` rows) using fixed-grid 6-bucket graphs
+    (`B_pad ∈ {8, 16, 24, 32, 48, 64}`) keyed without seat-count fragmentation, split static/dynamic `E2StaticTable` + `E2BatchMeta`,
+    batched Phase 4 commits (`ple_history_commit`, `gdn_tokens_batch`, `dflash2` ring updates), and E2-only pass-boundary yields
+    (zero per-token yield overhead when `active == 1`). Verbatim n-gram long matches (`QWEN_LONG_MATCH`) allow up to 13 copied drafts
+    (`<= 14` rows), while DFlash2 stays locked at its empirically optimal trained `block_size = 8` (`7` drafts).
+  - *SharedPaged Host Park preemption & automatic restore.* Under pool exhaustion with concurrent sessions, `PagedKvAllocator` issues
+    persistent `ParkTicket`s (`admit_seq`, `slab_bytes`, `worst_pages`, `initial_committed_pages`) and selects the youngest
+    non-Pinned ticket-holder as victim; `park_slot_to_host` copies active KV/indexer/GDN/PLE/DFlash2 ring state via D2H into a
+    pre-allocated 4-byte-aligned host `Box<[u32]>` slab (allocated outside `engine.lock()`), freeing VRAM pages for surviving seats,
+    and automatically restores parked tasks in `admit_seq` order (`try_admit_restoring`, `defer_restore_until_release` anti-thrash
+    latch, fail-closed restore cleanup, `MAX_BYPASS_SKIPS = 8` bounded bypass, `ram_low` solo-1 guarantee).
   - *Multi-request batched prefill.* `prefill_span_multi` / `prefill_span_parts_multi` / `prefill_ple_multi` batch 2..=8 text
     prefills in one 3-stage pass (shared FP16 input projections & Grouped MoE → per-slot DeltaNet/PLE/Paged QSA → shared FP16 output
     projections), dynamically capping prefill chunks to `min(batch, 1024)` when decode is active, flushing ready first-token logits
     immediately (`needs_first_token_flush`) before E2 entry, and isolating per-slot post-processing errors.
+  - *Measured BetterBench (`--with-cache --passes 10 --reasoning-effort none`, `UD-Q4_K_XL` + DFlash2 + `langfix-ja` LoRA).*
+    2×R9700 (`--parallel 8`): single-stream combined **343.0 tok/s** (TTFT p50 59 ms, update p99 12.0 ms), concurrency aggregate
+    **289.8 / 377.8 / 491.0 / 591.5 tok/s** at levels 1/2/4/8 (48/48 OK, 104.3 tok/s per-req median at level 8), prefill
+    **7,600 → 10,352 tok/s** (2K → 64K), multi-turn cache **99% hit** (TTFT 46.5–56.8 ms). 1×R9700 (`--parallel 8` / `--parallel auto`):
+    single-stream combined **257.2 / 261.6 tok/s** (TTFT p50 72 ms), concurrency aggregate **224.4 / 285.9 / 365.7 / 459.7 tok/s**
+    (`--parallel 8`) and **225.4 / 289.4 / 372.6 / 453.7 tok/s** (`--parallel auto`) at levels 1/2/4/8 (48/48 OK), prefill
+    **6,092 → 6,632 tok/s** (2K → 64K), multi-turn cache **99% hit** (TTFT 61.7–63.3 ms), live `--mmproj` Vision image encode
+    resident on GPU0 (`room 0.00 s`, 1.40 s).
 - **CUDA.** The Q8_0 HyperConnection decode multiplies with dp4a.
 - **CPU.** A partially resident placement's experts (K-quants) on AVX2 and AVX-512; setup finds a 4 GiB GPU holds it on Linux.
 

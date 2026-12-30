@@ -323,7 +323,7 @@ mod placement_candidate_tests {
         let drafter = vec![("mtp.fc_hidden.weight".into(), 4096), ("blk.48.ffn_gate_exps.weight".into(), 1u64 << 30)];
         assert_eq!(partial_drafter_requirements(target.clone(), drafter),
                    [target[0].clone(), ("mtp.fc_hidden.weight".into(), 4096),
-                    ("@verify:buffers".into(), 136_314_880), ("@hybrid:slots".into(), 134_217_728)]);
+                    ("@verify:buffers".into(), 167_772_160), ("@hybrid:slots".into(), 134_217_728)]);
     }
 
     /// The same real placement gate used before reserve: a short context newly eligible for

@@ -247,11 +247,11 @@ mod wide_batch_workspace_tests {
     #[test]
     fn a_layer_in_parts_takes_a_third_less_of_the_experts_workspace_and_none_more_for_a_wide_batch() {
         assert_eq!(MOE_PART_ROW, 32982);
-        for rows in [24, 256, 1024, 2048, 4095, 4096] {
+        for rows in [96, 256, 1024, 2048, 4095, 4096] {
             assert_eq!(moe_workspace_floats(rows, true), rows * MOE_PART_ROW + 65536, "{rows} rows");
         }
-        // (up to sixteen rows keep the size they had)
-        for rows in 1..=16 {
+        // (up to sixty-four rows keep the full decode layout for 64-row E2)
+        for rows in 1..=64 {
             assert_eq!(moe_workspace_floats(rows, true), rows * MOE_ROW + 65536, "{rows} rows");
         }
         // (4096 rows' 808 MB are 540: the room a wide batch's rows take; 8192 and up to 10300 rows' other scratch is within the chunk's)
@@ -1401,9 +1401,9 @@ mod wave4_gpu_tests {
             }
             gpu.dflash2_create(&ops).unwrap();
 
-            // Pre-validation boundary checks for single and batched draft helpers.
+            // Pre-validation boundary checks for single and batched draft helpers (Qwen4 limit = QWEN_VERIFY_MAX = 64).
             assert!(gpu.dflash2_validate_draft(1, &vec![0.0; hidden]).is_err());
-            assert!(gpu.dflash2_validate_draft(9, &vec![0.0; 9 * hidden]).is_err());
+            assert!(gpu.dflash2_validate_draft(65, &vec![0.0; 65 * hidden]).is_err());
             assert!(gpu.dflash2_validate_draft(4, &vec![0.0; 3 * hidden]).is_err());
             assert!(gpu.dflash2_validate_draft(4, &vec![0.0; 4 * hidden]).is_ok());
             assert!(gpu.dflash2_validate_batch_with_noise(&batch_slots, &vec![0.0; 7 * hidden]).is_err());
@@ -1763,7 +1763,8 @@ mod head_lora_gpu_tests {
             "native validation failure in sd_set_head_lora must preserve previous LoRA"
         );
         // 4b) Tight-budget device where `dev_a` succeeds and `dev_b` hits budget OOM inside C++ `sd_set_head_lora`.
-        if let Ok(mut tight) = Backend::new(0, 64 << 20) {
+        // 320 MiB accommodates full 64-row device workspaces (~273.5 MiB) while leaving ~36 MiB free (< 63.6 MiB for B).
+        if let Ok(mut tight) = Backend::new(0, 320 << 20) {
             tight.set_shape(shape).unwrap();
             let t_ops = make_hc_ops(shape, vocab, &hc_norm, &hc_down, &hc_up, &head);
             let a1 = vec![0.01f32; h];
