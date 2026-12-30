@@ -778,7 +778,10 @@ void verify_layer_part_batch(Device& d, DecoderLayer& plan, const sd_batch_slot*
     const size_t attention = linear ? 9 : 10;
     Matrix hc[4];
     hc_operands<M>(pointers, kinds, hc);
-    hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, W + 4, HcCopy{});
+    const E2BatchMeta* meta_ptr = use_e2_meta ? d.e2_meta_dev : nullptr;
+    const HcCopyBatch batch_copy = (use_e2_meta && linear) ? gdn_history_copy_batch<M>(d, uint32_t(plan.index), 2) : HcCopyBatch{};
+    const bool conv_copied = hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, W + 4, HcCopy{},
+                                               meta_ptr, (use_e2_meta && linear) ? &batch_copy : nullptr);
     dflash2_tap_input_verify<M>(d, plan.index, v.mixed, W + 4, 0, total_steps);
     Matrix m[6];
     qwen_part_matrices<M>(plan, linear, m);
@@ -788,7 +791,7 @@ void verify_layer_part_batch(Device& d, DecoderLayer& plan, const sd_batch_slot*
         gemv_qwen(d, m, 4, v.mixed, plan.projections, total_steps, W + 4, H::projection);
         void* const* p = pointers + 4;
         if (use_e2_meta) {
-            gdn_tokens_batch<M, H>(d, uint32_t(plan.index), 2, num_slots, p, plan.projections, H::projection, v.post, total_steps);
+            gdn_tokens_batch<M, H>(d, uint32_t(plan.index), 2, num_slots, p, plan.projections, H::projection, v.post, total_steps, conv_copied);
         } else {
             for (size_t s = 0; s < num_slots; ++s) {
                 const DecoderSlotState& st = plan.slot_states[slots[s].slot];
@@ -830,9 +833,8 @@ void verify_layer_part_batch(Device& d, DecoderLayer& plan, const sd_batch_slot*
         gemv_qwen(d, &m[5], 1, v.attended, v.branch, total_steps, H::query * 256, W);
     }
     hc_operands<M>(pointers + 4 + attention, kinds + 4 + attention, hc);
-    const E2BatchMeta* meta_ptr = use_e2_meta ? d.e2_meta_dev : nullptr;
     qwen_sum_rows<M>(d, v.branch, total_steps, v.hidden, v.mixed, W + 4, nullptr, hc, nullptr, meta_ptr);
-    hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, W + 4);
+    hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, W + 4, HcCopy{}, meta_ptr);
     const TokenMoe moe = token_moe<M>(d, plan.moe, total_steps);
     moe_tokens_experts<M>(d, moe, total_steps, v.mixed, W + 4, meta_ptr);
     Matrix after[4];

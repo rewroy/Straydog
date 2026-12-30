@@ -213,7 +213,10 @@ void verify_layer_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slot
     const size_t attention = linear ? 9 : 10;
     Matrix hc[4];
     hc_operands<M>(pointers, kinds, hc);
-    hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, H + 4, HcCopy{});
+    const E2BatchMeta* meta_ptr = use_e2_meta ? d.e2_meta_dev : nullptr;
+    const HcCopyBatch batch_copy = (use_e2_meta && linear) ? gdn_history_copy_batch<M>(d, uint32_t(plan.index), 1) : HcCopyBatch{};
+    const bool conv_copied = hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, H + 4, HcCopy{},
+                                               meta_ptr, (use_e2_meta && linear) ? &batch_copy : nullptr);
     dflash2_tap_input_verify<M>(d, plan.index, v.mixed, H + 4, 0, total_steps);
     const GemvResidual residual{v.hidden, v.mixed, 4 * H, H + 4};
     if (linear) {
@@ -228,7 +231,7 @@ void verify_layer_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slot
         gemv_qwen(d, m, 4, v.mixed, plan.projections, total_steps, H + 4, verify_projection<M>);
         void* const* p = pointers + 4;
         if (use_e2_meta) {
-            gdn_tokens_batch<M, L>(d, uint32_t(plan.index), 1, num_slots, p, plan.projections, verify_projection<M>, v.post, total_steps);
+            gdn_tokens_batch<M, L>(d, uint32_t(plan.index), 1, num_slots, p, plan.projections, verify_projection<M>, v.post, total_steps, conv_copied);
         } else {
             for (size_t s = 0; s < num_slots; ++s) {
                 const DecoderSlotState& st = plan.slot_states[slots[s].slot];
@@ -272,8 +275,8 @@ void verify_layer_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slot
         gemv_qwen(d, &m[5], 1, v.attended, nullptr, total_steps, L::query * 256, 0, residual);
     }
     hc_operands<M>(pointers + 4 + attention, kinds + 4 + attention, hc);
-    hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, H + 4);
-    moe_tokens<M>(d, plan.moe, total_steps, v.mixed, M::hidden + 4, v.hidden, use_e2_meta ? d.e2_meta_dev : nullptr);
+    hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, H + 4, HcCopy{}, meta_ptr);
+    moe_tokens<M>(d, plan.moe, total_steps, v.mixed, M::hidden + 4, v.hidden, meta_ptr);
     dflash2_tap_verify<M>(d, plan.index, v.hidden, 0, total_steps);
 }
 
