@@ -8,7 +8,7 @@ use std::time::Instant;
 use memmap2::Mmap;
 use straydog_engine::dflash2::{
     self, CandidateSelector, TensorRole, BLOCK_SIZE, CONV_GROUP, CONV_GROUPS, CONV_PROJ_DIM,
-    FILE_NAME, GGML_F32, HEAD_DIM, HIDDEN, INTERMEDIATE, KV_DIM, KV_HEADS, LAYERS, Q_DIM, Q_HEADS,
+    FILE_NAME, GGML_F32, GGML_Q8_0, HEAD_DIM, HIDDEN, INTERMEDIATE, KV_DIM, KV_HEADS, LAYERS, Q_DIM, Q_HEADS,
     RMS_EPS, ROPE_THETA, SELECTOR_RANK, SELECTOR_TOP_K, SLIDING_WINDOW, TARGET_FEATURE_DIM,
 };
 use straydog_engine::formats;
@@ -718,6 +718,8 @@ fn dflash2_real_q8_gguf_matches_dequantized_reference_and_benchmarks() {
     let (q8_rel_h, q8_max_h) = rel_l2(&q8_hidden.unwrap(), &ref_hidden);
     let (q8_rel_p, q8_max_p) = rel_l2(&q8_hproj, &ref_hproj);
     eprintln!("real Q8_0 + wide_q8_decode vs CPU ref: hidden rel_l2={q8_rel_h:.3e} max_abs={q8_max_h:.3e} | h_proj rel_l2={q8_rel_p:.3e} max_abs={q8_max_p:.3e}");
+    assert!(q8_rel_h < 1.2e-1, "real Q8_0 + wide_q8_decode hidden rel_l2 too high: {q8_rel_h}");
+    assert!(q8_rel_p < 1.2e-1, "real Q8_0 + wide_q8_decode h_proj rel_l2 too high: {q8_rel_p}");
     backend.dflash2_reset(0).unwrap();
     backend.dflash2_ingest_host(&prefill_tap, 0, 512).unwrap();
     for _ in 0..3 {
@@ -798,5 +800,201 @@ fn dflash2_real_q8_gguf_matches_dequantized_reference_and_benchmarks() {
             "real Q8_0 A/B {label} (ctx=512): serial={ser_ms:.3} ms vs batch={bat_ms:.3} ms ({:.2}x speedup)",
             ser_ms / bat_ms
         );
+    }
+}
+
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        return sign;
+    }
+    sign | ((e as u16) << 10) | ((mant >> 13) as u16)
+}
+
+fn quantize_q8_0_bytes(w: &[f32]) -> Vec<u8> {
+    assert_eq!(w.len() % 32, 0);
+    let blocks = w.len() / 32;
+    let mut out = Vec::with_capacity(blocks * 34);
+    for blk in w.chunks_exact(32) {
+        let mut amax = 0.0f32;
+        for &v in blk {
+            amax = amax.max(v.abs());
+        }
+        let d = amax / 127.0;
+        let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        out.extend_from_slice(&f32_to_f16_bits(d).to_le_bytes());
+        for &v in blk {
+            let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            out.push(q as u8);
+        }
+    }
+    out
+}
+
+#[test]
+fn dflash2_q8_soa16_wide_parity_and_expand() {
+    let mut backend = Backend::new(0, 3u64 << 30).expect("GPU device 0");
+    backend.set_shape(straydog_engine::shape::QWEN4).expect("set_shape QWEN4");
+    backend.wide_q8_decode().expect("wide_q8_decode");
+    let dr = &dflash2::QWEN4;
+    let hidden = dr.hidden;
+    let inter = dr.intermediate;
+    let q_dim = dr.q_dim();
+    let kv_dim = dr.kv_dim();
+    let conv_proj = dr.conv_proj_dim();
+    let feat_dim = dr.target_feature_dim();
+    let mut seed = 0x50a1_6c80_df1a542u64;
+    let s = 0.04f32;
+    let mut blobs: Vec<(String, Vec<u8>, u32, u64, u64)> = Vec::with_capacity(DFLASH2_GPU_OPERANDS);
+    blobs.push(("fc".into(), quantize_q8_0_bytes(&prng_vec(&mut seed, hidden * feat_dim, s)), GGML_Q8_0, hidden as u64, feat_dim as u64));
+    blobs.push(("hnorm".into(), f32_bytes(&prng_vec(&mut seed, hidden, 0.4).into_iter().map(|v| v + 1.0).collect::<Vec<_>>()), GGML_F32, 1, hidden as u64));
+    blobs.push(("norm".into(), f32_bytes(&prng_vec(&mut seed, hidden, 0.4).into_iter().map(|v| v + 1.0).collect::<Vec<_>>()), GGML_F32, 1, hidden as u64));
+    blobs.push(("hproj".into(), quantize_q8_0_bytes(&prng_vec(&mut seed, SELECTOR_RANK * hidden, s)), GGML_Q8_0, SELECTOR_RANK as u64, hidden as u64));
+    for l in 0..LAYERS {
+        let p = |n: &str| format!("l{l}.{n}");
+        blobs.push((p("an"), f32_bytes(&prng_vec(&mut seed, hidden, 0.4).into_iter().map(|v| v + 1.0).collect::<Vec<_>>()), GGML_F32, 1, hidden as u64));
+        blobs.push((p("ab"), f32_bytes(&prng_vec(&mut seed, 4 * hidden, 0.5)), GGML_F32, 1, (4 * hidden) as u64));
+        blobs.push((p("ak"), quantize_q8_0_bytes(&prng_vec(&mut seed, conv_proj * hidden, s)), GGML_Q8_0, conv_proj as u64, hidden as u64));
+        blobs.push((p("q"), quantize_q8_0_bytes(&prng_vec(&mut seed, q_dim * hidden, s)), GGML_Q8_0, q_dim as u64, hidden as u64));
+        blobs.push((p("k"), quantize_q8_0_bytes(&prng_vec(&mut seed, kv_dim * hidden, s)), GGML_Q8_0, kv_dim as u64, hidden as u64));
+        blobs.push((p("v"), quantize_q8_0_bytes(&prng_vec(&mut seed, kv_dim * hidden, s)), GGML_Q8_0, kv_dim as u64, hidden as u64));
+        blobs.push((p("o"), quantize_q8_0_bytes(&prng_vec(&mut seed, hidden * q_dim, s)), GGML_Q8_0, hidden as u64, q_dim as u64));
+        blobs.push((p("qn"), f32_bytes(&prng_vec(&mut seed, HEAD_DIM, 0.4).into_iter().map(|v| v + 1.0).collect::<Vec<_>>()), GGML_F32, 1, HEAD_DIM as u64));
+        blobs.push((p("kn"), f32_bytes(&prng_vec(&mut seed, HEAD_DIM, 0.4).into_iter().map(|v| v + 1.0).collect::<Vec<_>>()), GGML_F32, 1, HEAD_DIM as u64));
+        blobs.push((p("fn"), f32_bytes(&prng_vec(&mut seed, hidden, 0.4).into_iter().map(|v| v + 1.0).collect::<Vec<_>>()), GGML_F32, 1, hidden as u64));
+        blobs.push((p("fb"), f32_bytes(&prng_vec(&mut seed, 4 * hidden, 0.5)), GGML_F32, 1, (4 * hidden) as u64));
+        blobs.push((p("fk"), quantize_q8_0_bytes(&prng_vec(&mut seed, conv_proj * hidden, s)), GGML_Q8_0, conv_proj as u64, hidden as u64));
+        blobs.push((p("g"), quantize_q8_0_bytes(&prng_vec(&mut seed, inter * hidden, s)), GGML_Q8_0, inter as u64, hidden as u64));
+        blobs.push((p("u"), quantize_q8_0_bytes(&prng_vec(&mut seed, inter * hidden, s)), GGML_Q8_0, inter as u64, hidden as u64));
+        blobs.push((p("d"), quantize_q8_0_bytes(&prng_vec(&mut seed, hidden * inter, s)), GGML_Q8_0, hidden as u64, inter as u64));
+    }
+    let operands: Vec<Operand> = blobs
+        .iter()
+        .map(|(k, b, kind, r, c)| Operand::bytes(k.clone(), b.as_slice(), *kind, *r, *c))
+        .collect();
+    backend.dflash2_create(&operands).expect("dflash2_create Q8_0");
+    backend.configure_vram_slots(8).expect("configure_vram_slots(8)");
+
+    // 1. Verify layout=2 prefill expand (hipblasGemmEx >= gemm_min_batch) agrees with chunked WMMA/sdot4 ingest
+    // directly on the resulting KV ring (pre-softmax) as well as end-to-end draft output.
+    let prefill_rows = 128usize;
+    let prefill_tap = prng_vec(&mut seed, prefill_rows * feat_dim, 0.5);
+    backend.select_vram_slot(0).unwrap();
+    backend.dflash2_reset(0).unwrap();
+    backend.dflash2_ingest_host(&prefill_tap, 0, prefill_rows).unwrap();
+    let ring0 = backend.dflash2_save_ring().unwrap();
+    backend.select_vram_slot(1).unwrap();
+    backend.dflash2_reset(0).unwrap();
+    for chunk_start in (0..prefill_rows).step_by(16) {
+        let slice = &prefill_tap[chunk_start * feat_dim..(chunk_start + 16) * feat_dim];
+        backend.dflash2_ingest_host(slice, chunk_start as u64, 16).unwrap();
+    }
+    let ring1 = backend.dflash2_save_ring().unwrap();
+    assert_eq!(ring0.data.len(), ring1.data.len());
+    let f16_to_f32 = |b: &[u8]| -> Vec<f32> {
+        b.chunks_exact(2)
+            .map(|c| {
+                let bits = u16::from_le_bytes([c[0], c[1]]);
+                let sign = ((bits & 0x8000) as u32) << 16;
+                let exp = ((bits >> 10) & 0x1f) as i32;
+                let mant = (bits & 0x03ff) as u32;
+                let fbits = if exp == 0 {
+                    sign
+                } else if exp == 31 {
+                    sign | 0x7f80_0000 | (mant << 13)
+                } else {
+                    sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13)
+                };
+                f32::from_bits(fbits)
+            })
+            .collect()
+    };
+    let (ring_rel, ring_max) = rel_l2(&f16_to_f32(&ring0.data), &f16_to_f32(&ring1.data));
+    eprintln!("Q8_0 layout=2 prefill expand vs chunked ingest KV ring: rel_l2={ring_rel:.3e} max_abs={ring_max:.3e}");
+    assert!(ring_rel < 1.5e-2, "expand KV ring rel_l2 too high: {ring_rel}");
+    let probe_noise = prng_vec(&mut seed, BLOCK_SIZE * hidden, 0.5);
+    backend.select_vram_slot(0).unwrap();
+    let (h0, hid0) = backend.dflash2_draft(prefill_rows as u64, BLOCK_SIZE, &probe_noise, true).unwrap();
+    backend.select_vram_slot(1).unwrap();
+    let (h1, hid1) = backend.dflash2_draft(prefill_rows as u64, BLOCK_SIZE, &probe_noise, true).unwrap();
+    let (exp_rel_p, _) = rel_l2(&h0, &h1);
+    let (exp_rel_h, _) = rel_l2(&hid0.unwrap(), &hid1.unwrap());
+    eprintln!("Q8_0 layout=2 prefill expand vs chunked ingest draft: hidden rel_l2={exp_rel_h:.3e}, h_proj rel_l2={exp_rel_p:.3e}");
+    assert!(exp_rel_h < 1e-1, "expand hidden rel_l2 too high: {exp_rel_h}");
+    assert!(exp_rel_p < 1e-1, "expand h_proj rel_l2 too high: {exp_rel_p}");
+
+    // Populate slots 2..8 with distinct small contexts.
+    let mut slot_pos = [prefill_rows as u64; 8];
+    for slot in 2..8usize {
+        let rows = 4 + slot;
+        let tap = prng_vec(&mut seed, rows * feat_dim, 0.5);
+        backend.select_vram_slot(slot).unwrap();
+        backend.dflash2_reset(0).unwrap();
+        backend.dflash2_ingest_host(&tap, 0, rows).unwrap();
+        slot_pos[slot] = rows as u64;
+    }
+
+    // 2. Verify wide batched WMMA (V = 9, 16, 17, 24, 33, 64 across all B_pad buckets including partial M-tile 24)
+    // matches serial V <= 8 sdot4 bit-for-bit (0-ULP on HIP RDNA4).
+    let wide_cases: &[(&str, &[(usize, usize)])] = &[
+        ("V9_bpad16", &[(0, 5), (2, 4)]),
+        ("V16_bpad16", &[(0, 8), (3, 8)]),
+        ("V17_bpad24_partial_mtile", &[(0, 6), (2, 6), (4, 5)]),
+        ("V24_bpad24_partial_mtile", &[(0, 8), (2, 8), (5, 8)]),
+        ("V33_bpad48", &[(0, 7), (2, 7), (3, 7), (4, 6), (6, 6)]),
+        ("V64_bpad64_full", &[(0, 8), (1, 8), (2, 8), (3, 8), (4, 8), (5, 8), (6, 8), (7, 8)]),
+    ];
+    for &(label, spec) in wide_cases {
+        let slots: Vec<DFlash2BatchSlot> = spec
+            .iter()
+            .map(|&(slot, bs)| DFlash2BatchSlot {
+                slot: slot as u64,
+                start_pos: slot_pos[slot],
+                block_size: bs as u64,
+            })
+            .collect();
+        let total_rows: usize = spec.iter().map(|&(_, bs)| bs).sum();
+        let noise = prng_vec(&mut seed, total_rows * hidden, 0.5);
+        let (b_hproj, b_hidden) = backend.dflash2_draft_batch(&slots, &noise, true).unwrap();
+        let b_hidden = b_hidden.unwrap();
+        let mut row_off = 0usize;
+        let mut gamma_off = 0usize;
+        for &(slot, bs) in spec {
+            let gamma = bs - 1;
+            backend.select_vram_slot(slot).unwrap();
+            let (s_hproj, s_hidden) = backend
+                .dflash2_draft(slot_pos[slot], bs, &noise[row_off * hidden..(row_off + bs) * hidden], true)
+                .unwrap();
+            let s_hidden = s_hidden.unwrap();
+            let bh = &b_hidden[gamma_off * hidden..(gamma_off + gamma) * hidden];
+            let bp = &b_hproj[gamma_off * SELECTOR_RANK..(gamma_off + gamma) * SELECTOR_RANK];
+            let h_diff = bh.iter().zip(s_hidden.iter()).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            let p_diff = bp.iter().zip(s_hproj.iter()).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            let (rel_h, _) = rel_l2(bh, &s_hidden);
+            let (rel_p, _) = rel_l2(bp, &s_hproj);
+            assert!(
+                rel_h < 1e-5 && rel_p < 1e-5,
+                "{label} slot={slot} mismatch: h_diff={h_diff} rel_h={rel_h:.3e}, p_diff={p_diff} rel_p={rel_p:.3e}"
+            );
+            #[cfg(feature = "hip")]
+            assert_eq!(
+                (h_diff, p_diff),
+                (0, 0),
+                "{label} slot={slot} expected 0-ULP parity between V<=8 sdot4 and V>8 WMMA"
+            );
+            row_off += bs;
+            gamma_off += gamma;
+        }
+        eprintln!("PASS Q8_0 SoA16 wide parity {label} (total_rows={total_rows})");
     }
 }

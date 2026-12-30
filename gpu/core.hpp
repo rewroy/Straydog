@@ -256,7 +256,7 @@ struct Matrix {
     const uint8_t* data;
     size_t row_bytes, rows, cols, input_offset, output_offset, launch_offset;
     int kind;
-    uint32_t layout=0;   // Qwen routed gate/up: 0 native, 1 capacity-preserving SoA.
+    uint32_t layout=0;   // 0 native, 1 capacity-preserving SoA (routed MoE / DFlash2 4-row), 2 unified 16-row Q8_0 SoA.
 };
 static_assert(sizeof(Matrix)==64);
 struct ExpertBankLayout { int kind; size_t rows,cols,count; uint32_t layout; bool packing=false; };
