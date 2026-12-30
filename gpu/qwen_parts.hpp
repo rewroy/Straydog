@@ -61,10 +61,10 @@ __device__ __forceinline__ void qwen_read_ahead(const QwenAhead& ahead, uint32_t
 }
 // Vectorized 2-rank all-reduce + residual stream update for 1..=64 decode/verify rows (hidden / 4 float4s per row).
 // Single row (multi == false): 1 block x hidden / 4 threads (1 float4/thread, zero grid-barrier atomic).
-// Multiple rows (multi == true): min(2*steps, 64) blocks x hidden / 8 threads in two clean phases
-// (Phase 1: all slices send + cache `own` in `branch_cache` when experts==true; single 64-WG barrier;
-//  Phase 2: all slices receive + residual update) so 64 rows never overflow CU occupancy or deadlock.
-template<class M, bool experts, bool multi>
+// Multiple rows <= 32 (multi == true, single_slice == true): 2*steps blocks x hidden / 8 threads, single slice per block
+// (zero loop, zero branch_cache, single merged __syncthreads before send — exact pre-Phase-C fast path).
+// Wide rows > 32 (multi == true, single_slice == false): 64 blocks x hidden / 8 threads in two phases using branch_cache.
+template<class M, bool experts, bool multi, bool single_slice = true>
 __global__ void __launch_bounds__(multi ? M::hidden / 8 : M::hidden / 4) qwen_part_sum(
     const float* part, float* branch_cache, QwenExpertPart moe, uint32_t steps, float* hidden,
     const float* mixed, size_t mixed_stride, uint32_t* state, uint32_t* peer_flag,
@@ -78,18 +78,96 @@ __global__ void __launch_bounds__(multi ? M::hidden / 8 : M::hidden / 4) qwen_pa
     __shared__ bool held[K];
     __shared__ float prob[K + 1];
     if (!threadIdx.x) sent = state[0] + 1;
+    if constexpr (single_slice) {
+        const uint32_t token = multi ? (blockIdx.x >> 1) : 0u;
+        const uint32_t col4 = multi ? ((blockIdx.x & 1u) * (H / 8) + threadIdx.x) : threadIdx.x;
+        const uint32_t col = col4 * 4u;
+        if constexpr (experts) {
+            if (threadIdx.x < K) {
+                held[threadIdx.x] = moe.groups[moe.selected[token * K + threadIdx.x]].weights[2].data != nullptr;
+                prob[threadIdx.x] = moe.probabilities[token * (K + 1) + threadIdx.x];
+            } else if (threadIdx.x == K) {
+                prob[K] = moe.probabilities[token * (K + 1) + K];
+            }
+        }
+        __syncthreads();
+        const uint32_t next = sent;
+        const size_t slot = size_t(next & 1) * capacity;
+        const uint32_t idx = token * H + col, at = token * uint32_t(qwen_inbox_row) + col;
+        float4 own;
+        if constexpr (experts) {
+            own = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            #pragma unroll
+            for (size_t route = 0; route < K; ++route) {
+                if (held[route]) {
+                    const float p = prob[route];
+                    const float4 v = *reinterpret_cast<const float4*>(moe_route_output<M>(moe.outputs, steps, false, token, route) + col);
+                    own.x += p * v.x; own.y += p * v.y; own.z += p * v.z; own.w += p * v.w;
+                }
+            }
+            if (moe.shared) {
+                const float p = prob[K];
+                const float4 v = *reinterpret_cast<const float4*>(moe.outputs + (token * (K + 1) + K) * H + col);
+                own.x += p * v.x; own.y += p * v.y; own.z += p * v.z; own.w += p * v.w;
+            }
+        } else {
+            own = *reinterpret_cast<const float4*>(part + idx);
+        }
+        uint64_t lo, hi;
+        memcpy(&lo, &own.x, 8);
+        memcpy(&hi, &own.z, 8);
+        link_send64(peer_inbox + slot + at, lo);
+        link_send64(peer_inbox + slot + at + 2, hi);
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        __syncthreads();
+        if (!threadIdx.x) {
+            if constexpr (multi) {
+                if (atomicAdd(state + 3, 1u) == sum_blocks - 1) {
+                    state[3] = 0;
+                    state[0] = next;
+                    __threadfence_system();
+                    peer_store(peer_flag, next);
+                }
+            } else {
+                state[0] = next;
+                __threadfence_system();
+                peer_store(peer_flag, next);
+            }
+            const uint64_t start = peer_clock();
+            while (int32_t(peer_flag_load(state + 1) - next) < 0) {
+                if (peer_clock() - start > timeout) { state[2] = next; break; }
+                __builtin_amdgcn_s_sleep(1);
+            }
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        }
+        __syncthreads();
+        const uint64_t rlo = link_load64(inbox + slot + at);
+        const uint64_t rhi = link_load64(inbox + slot + at + 2);
+        float4 theirs;
+        memcpy(&theirs.x, &rlo, 8);
+        memcpy(&theirs.z, &rhi, 8);
+        const float4 total = make_float4(own.x + theirs.x, own.y + theirs.y, own.z + theirs.z, own.w + theirs.w);
+        const float* mix = mixed + token * mixed_stride + H;
+        #pragma unroll
+        for (uint32_t stream = 0; stream < 4; ++stream) {
+            float4* dst = reinterpret_cast<float4*>(hidden + token * 4 * H + stream * H + col);
+            float4 h = *dst;
+            const float m = mix[stream];
+            h.x += m * total.x; h.y += m * total.y; h.z += m * total.z; h.w += m * total.w;
+            *dst = h;
+        }
+        return;
+    }
     __syncthreads();
     const uint32_t next = sent;
     const size_t slot = size_t(next & 1) * capacity;
-    const uint32_t total_slices = multi ? (steps * 2u) : 1u;
-    const uint32_t slice_step = multi ? sum_blocks : 1u;
-    const bool single_slice = !multi || (blockIdx.x + slice_step >= total_slices);
-    float4 own_reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const uint32_t total_slices = steps * 2u;
+    const uint32_t slice_step = sum_blocks;
 
-    // Phase 1: compute and send all slices owned by this workgroup (caching `own` in `branch_cache` if > 1 slice).
-    for (uint32_t slice = multi ? blockIdx.x : 0u; slice < total_slices; slice += slice_step) {
-        const uint32_t token = multi ? (slice >> 1) : 0u;
-        const uint32_t col4 = multi ? ((slice & 1u) * (H / 8) + threadIdx.x) : threadIdx.x;
+    // Phase 1: compute and send all slices owned by this workgroup (caching `own` in `branch_cache`).
+    for (uint32_t slice = blockIdx.x; slice < total_slices; slice += slice_step) {
+        const uint32_t token = slice >> 1;
+        const uint32_t col4 = (slice & 1u) * (H / 8) + threadIdx.x;
         const uint32_t col = col4 * 4u;
         if constexpr (experts) {
             if (threadIdx.x < K) {
@@ -117,11 +195,9 @@ __global__ void __launch_bounds__(multi ? M::hidden / 8 : M::hidden / 4) qwen_pa
                 const float4 v = *reinterpret_cast<const float4*>(moe.outputs + (token * (K + 1) + K) * H + col);
                 own.x += p * v.x; own.y += p * v.y; own.z += p * v.z; own.w += p * v.w;
             }
-            if (single_slice) own_reg = own;
-            else *reinterpret_cast<float4*>(branch_cache + idx) = own;
+            *reinterpret_cast<float4*>(branch_cache + idx) = own;
         } else {
             own = *reinterpret_cast<const float4*>(part + idx);
-            if (single_slice) own_reg = own;
         }
         uint64_t lo, hi;
         memcpy(&lo, &own.x, 8);
@@ -129,20 +205,14 @@ __global__ void __launch_bounds__(multi ? M::hidden / 8 : M::hidden / 4) qwen_pa
         link_send64(peer_inbox + slot + at, lo);
         link_send64(peer_inbox + slot + at + 2, hi);
         if constexpr (experts) {
-            if (!single_slice) __syncthreads();
+            __syncthreads();
         }
     }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (!threadIdx.x) {
-        if constexpr (multi) {
-            if (atomicAdd(state + 3, 1u) == sum_blocks - 1) {
-                state[3] = 0;
-                state[0] = next;
-                __threadfence_system();
-                peer_store(peer_flag, next);
-            }
-        } else {
+        if (atomicAdd(state + 3, 1u) == sum_blocks - 1) {
+            state[3] = 0;
             state[0] = next;
             __threadfence_system();
             peer_store(peer_flag, next);
@@ -157,13 +227,12 @@ __global__ void __launch_bounds__(multi ? M::hidden / 8 : M::hidden / 4) qwen_pa
     __syncthreads();
 
     // Phase 2: receive peer slices and apply HyperConnection residual updates.
-    for (uint32_t slice = multi ? blockIdx.x : 0u; slice < total_slices; slice += slice_step) {
-        const uint32_t token = multi ? (slice >> 1) : 0u;
-        const uint32_t col4 = multi ? ((slice & 1u) * (H / 8) + threadIdx.x) : threadIdx.x;
+    for (uint32_t slice = blockIdx.x; slice < total_slices; slice += slice_step) {
+        const uint32_t token = slice >> 1;
+        const uint32_t col4 = (slice & 1u) * (H / 8) + threadIdx.x;
         const uint32_t col = col4 * 4u;
         const uint32_t idx = token * H + col, at = token * uint32_t(qwen_inbox_row) + col;
-        const float4 own = single_slice ? own_reg
-                                        : *reinterpret_cast<const float4*>((experts ? branch_cache : part) + idx);
+        const float4 own = *reinterpret_cast<const float4*>((experts ? branch_cache : part) + idx);
         const uint64_t rlo = link_load64(inbox + slot + at);
         const uint64_t rhi = link_load64(inbox + slot + at + 2);
         float4 theirs;
@@ -373,10 +442,11 @@ void qwen_sum_rows(Device& d, const float* part, size_t steps, float* hidden, co
         }
     const unsigned sum_blocks = steps == 1 ? 1 : std::min<unsigned>(unsigned(steps * 2), 64u), threads = steps == 1 ? one : half;
     const unsigned grid = sum_blocks + (next ? qwen_ahead_threads / threads : 0);
-    #define SD_PART_SUM(HOLDS, MULTI) qwen_part_sum<M, HOLDS, MULTI><<<grid, threads, 0, d.stream>>>(part, branch_cache, experts, uint32_t(steps), hidden, mixed, mixed_stride, link.state, \
+    #define SD_PART_SUM(HOLDS, MULTI, SINGLE) qwen_part_sum<M, HOLDS, MULTI, SINGLE><<<grid, threads, 0, d.stream>>>(part, branch_cache, experts, uint32_t(steps), hidden, mixed, mixed_stride, link.state, \
         link.peer_flag, link.peer_inbox, link.inbox, link.capacity, d.await_timeout, ahead, sum_blocks)
-    if (steps == 1) { if (part) SD_PART_SUM(false, false); else SD_PART_SUM(true, false); }
-    else { if (part) SD_PART_SUM(false, true); else SD_PART_SUM(true, true); }
+    if (steps == 1) { if (part) SD_PART_SUM(false, false, true); else SD_PART_SUM(true, false, true); }
+    else if (steps <= 32) { if (part) SD_PART_SUM(false, true, true); else SD_PART_SUM(true, true, true); }
+    else { if (part) SD_PART_SUM(false, true, false); else SD_PART_SUM(true, true, false); }
     #undef SD_PART_SUM
     check(hipGetLastError());
 #else

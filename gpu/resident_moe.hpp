@@ -695,7 +695,7 @@ __device__ __forceinline__ void moe_kq8_block_multi_dot(
 // RDNA4 INT8-activation gate+up+SiLU of K-quant routed experts (Q4_K 12, Q5_K 13: Qwen4-35B-A3B's UD-Q4_K_XL):
 // 8 waves, 4 lanes/row (4 gate + 4 up rows/wave = 32 rows/block -> 16 blocks/route on Qwen4, saturating all 64 CUs),
 // reading whole 256-value K-quant blocks with low VGPR pressure (`<= 76` VGPRs, 0 B spill) and skipping E2 padding rows.
-template<class M, int routed>
+template<class M, int routed, bool HAS_META = false>
 __global__ void __launch_bounds__(256) resident_expert_pairs_kq8(const MoeGroup* groups, const int32_t* selected,
                                                                  const uint32_t* q8_rows, const float* gate_up,
                                                                  float* product, size_t shared_cols,
@@ -706,9 +706,11 @@ __global__ void __launch_bounds__(256) resident_expert_pairs_kq8(const MoeGroup*
     constexpr uint32_t lanes = 4, half = 4, blk_bytes = routed == 12 ? 144u : 176u, n_blocks = uint32_t(H / 256);
     static_assert(F % 32 == 0 && H % 256 == 0, "whole blocks of a route's rows; whole K-quant blocks of a row");
     constexpr uint32_t blocks_per_route = uint32_t(F / 32), routed_blocks = uint32_t(K) * blocks_per_route;
-    const uint32_t valid_tokens = e2_meta ? min(num_tokens, e2_meta->total_steps) : num_tokens;
     const size_t token = blockIdx.y;
-    if (token >= valid_tokens) return;
+    if constexpr (HAS_META) {
+        const uint32_t valid_tokens = min(num_tokens, e2_meta->total_steps);
+        if (token >= valid_tokens) return;
+    }
     const float* own = gate_up + token * (K + 1) * 2 * F;
     float* products = product + token * (K + 1) * F;
     if (shared_cols && blockIdx.x >= routed_blocks) {
@@ -743,9 +745,9 @@ __global__ void __launch_bounds__(256) resident_expert_pairs_kq8(const MoeGroup*
 // RDNA4 INT8-activation MoE down of K-quant routed experts (Q5_K 13, Q6_K 14) and the Q8_0 or Q5_K shared expert:
 // 8 waves, 2 lanes/row (16 rows/wave = 128 rows/block -> hidden / 128 = 16 blocks/route on Qwen4).
 // - Routed Q6_K uses our low-VGPR 2-half `#pragma unroll 1` 128-bit reader (`<= 96` VGPRs, 0 B spill, full 64 waves/WGP).
-// - Shared expert `down` (`route == K`): `token > 0` returns immediately; `token == 0` evaluates up to 4 tokens per weight
-//   load in 2.5 KiB LDS (cutting Shared Expert `down` traffic by up to 4x with 0 extra launches and 0-ULP V=1 parity).
-template<class M, int routed>
+// - Shared expert `down` (`route == K`, `token == 0` only): `token > 0` returns immediately; Q8_0 shared `down` evaluates
+//   up to 8 tokens per weight load in 5 KiB LDS (1-read for V=1..8 with 0 extra launches and 0-ULP V=1 parity).
+template<class M, int routed, bool HAS_META = false>
 __global__ void __launch_bounds__(256) resident_expert_down_kq8(const MoeGroup* groups, const int32_t* selected,
                                                                 size_t experts, const float* product, float* outputs,
                                                                 uint32_t num_tokens = 1u,
@@ -754,9 +756,11 @@ __global__ void __launch_bounds__(256) resident_expert_down_kq8(const MoeGroup* 
     constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
     constexpr uint32_t lanes = 2u, blocks_per_route = uint32_t(H / 128), units = uint32_t(F / GemvQ8<routed>::elements);
     static_assert(H % 128 == 0 && F % 256 == 0, "whole blocks of a route's output rows; whole K-quant blocks of a row");
-    const uint32_t valid_tokens = e2_meta ? min(num_tokens, e2_meta->total_steps) : num_tokens;
+    const uint32_t valid_tokens = HAS_META ? min(num_tokens, e2_meta->total_steps) : num_tokens;
     const size_t token = blockIdx.y, route = blockIdx.x / blocks_per_route, block_in_route = blockIdx.x % blocks_per_route;
-    if (token >= valid_tokens) return;
+    if constexpr (HAS_META) {
+        if (token >= valid_tokens) return;
+    }
     if (route == K && token > 0) return;
 
     const size_t expert = route < K ? size_t(selected[token * K + route]) : experts;
@@ -767,8 +771,8 @@ __global__ void __launch_bounds__(256) resident_expert_down_kq8(const MoeGroup* 
     const size_t row = (block_in_route * 8u + wave) * 16u + (lane >> 1);
     const uint8_t* row_ptr = m.data + row * m.row_bytes;
 
-    // 4 x (F/4 + 2*(F/32)) words = 2,560 B static LDS (zero occupancy impact on RDNA4 or CUDA).
-    constexpr int SH_TILE = 4;
+    // 8 x (F/4 + 2*(F/32)) words = 5,120 B static LDS (zero occupancy impact on RDNA4 or CUDA; 1 weight read for V <= 8).
+    constexpr int SH_TILE = 8;
     __shared__ __align__(16) uint32_t xq_lds[SH_TILE][F / 4];
     __shared__ __align__(16) float xd_lds[SH_TILE][F / 32];
     __shared__ __align__(16) float xs_lds[SH_TILE][F / 32];
@@ -817,7 +821,7 @@ __global__ void __launch_bounds__(256) resident_expert_down_kq8(const MoeGroup* 
         return;
     }
 
-    // Shared expert `down` (`route == K`, `token == 0` only): 1-read per 4-token tile with 0-ULP V=1 parity.
+    // Shared expert `down` (`route == K`, `token == 0` only): Q8_0 1-read per 8-token tile with 0-ULP V=1 parity.
     const bool need_xs = (m.kind == 13);
     for (uint32_t v_base = 0u; v_base < valid_tokens; v_base += uint32_t(SH_TILE)) {
         const uint32_t nt = min(uint32_t(SH_TILE), valid_tokens - v_base);
@@ -2850,8 +2854,14 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
                 case 18: resident_expert_pairs_q8<M,18><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
                 case 21: resident_expert_pairs_q8<M,21><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
                 case 22: resident_expert_pairs_q8<M,22><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
-                case 12: resident_expert_pairs_kq8<M,12><<<kq_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),e2_meta); break;
-                case 13: resident_expert_pairs_kq8<M,13><<<kq_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),e2_meta); break;
+                case 12:
+                    if (e2_meta) resident_expert_pairs_kq8<M,12,true><<<kq_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),e2_meta);
+                    else resident_expert_pairs_kq8<M,12,false><<<kq_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),nullptr);
+                    break;
+                case 13:
+                    if (e2_meta) resident_expert_pairs_kq8<M,13,true><<<kq_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),e2_meta);
+                    else resident_expert_pairs_kq8<M,13,false><<<kq_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),nullptr);
+                    break;
             }
             check(hipGetLastError());
         } else
@@ -2889,8 +2899,13 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
             default:
                 // (a K-quant's rows are whole blocks of 256: not Qwen3.8's experts, whose 640 columns no K-quant down has)
                 if constexpr (F % 256 == 0) {
-                    if (down_kind == 13) resident_expert_down_kq8<M,13><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs,uint32_t(tokens),e2_meta);
-                    else resident_expert_down_kq8<M,14><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs,uint32_t(tokens),e2_meta);
+                    if (down_kind == 13) {
+                        if (e2_meta) resident_expert_down_kq8<M,13,true><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs,uint32_t(tokens),e2_meta);
+                        else resident_expert_down_kq8<M,13,false><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs,uint32_t(tokens),nullptr);
+                    } else {
+                        if (e2_meta) resident_expert_down_kq8<M,14,true><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs,uint32_t(tokens),e2_meta);
+                        else resident_expert_down_kq8<M,14,false><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs,uint32_t(tokens),nullptr);
+                    }
                 }
                 break;
         }
