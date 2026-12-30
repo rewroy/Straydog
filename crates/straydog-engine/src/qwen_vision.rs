@@ -597,7 +597,8 @@ fn resident_weights_bytes(row: usize) -> u64 {
     (DEPTH as u64) * (block_w + block_v) + merger_w + merger_v
 }
 
-/// Conservative VRAM bytes reserved under `ParallelMode::Auto` so allocating extra E2 VRAM slots
+/// Conservative VRAM bytes reserved on GPU 0 whenever GPU Vision is enabled (both `Auto` and
+/// `Fixed(n)` in `SharedPaged`, and `Auto` in `IndependentFull`) so allocating extra E2 VRAM slots
 /// never starves Qwen Vision resident weights + maximum single-image encoding workspace + margin.
 pub(crate) fn auto_vram_reserve_bytes(row: usize) -> u64 {
     let max_patches = MAX_PIXELS / (PATCH * PATCH);

@@ -1,6 +1,6 @@
 use super::*;
 use crate::dflash2::{
-    self, CandidateSelector, TensorRole, MASK_TOKEN_ID, SELECTOR_TOP_K, SLIDING_WINDOW,
+    self, CandidateSelector, StepStopper, TensorRole, MASK_TOKEN_ID, SLIDING_WINDOW,
 };
 use crate::gpu::DFLASH2_GPU_OPERANDS;
 
@@ -161,7 +161,18 @@ impl Model {
         position: u64,
         suppression: Option<Suppression>,
     ) -> Result<(Vec<u32>, Vec<Vec<(f32, u32)>>)> {
-        self.draft_dflash2_inner(anchor, limit, sampling, rng, generated, position, suppression, false)
+        let (drafts, proposed, _) = self.draft_dflash2_inner(
+            anchor,
+            limit,
+            sampling,
+            rng,
+            generated,
+            position,
+            suppression,
+            false,
+            None,
+        )?;
+        Ok((drafts, proposed))
     }
 
     /// Read-only policy variant of [`Model::draft_dflash2`] for E2 batched rounds so
@@ -176,8 +187,19 @@ impl Model {
         generated: &Generated,
         position: u64,
         suppression: Option<Suppression>,
-    ) -> Result<(Vec<u32>, Vec<Vec<(f32, u32)>>)> {
-        self.draft_dflash2_inner(anchor, limit, sampling, rng, generated, position, suppression, true)
+        e2_stopper: Option<StepStopper>,
+    ) -> Result<(Vec<u32>, Vec<Vec<(f32, u32)>>, Vec<f32>)> {
+        self.draft_dflash2_inner(
+            anchor,
+            limit,
+            sampling,
+            rng,
+            generated,
+            position,
+            suppression,
+            true,
+            e2_stopper,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -191,9 +213,10 @@ impl Model {
         position: u64,
         suppression: Option<Suppression>,
         readonly_policy: bool,
-    ) -> Result<(Vec<u32>, Vec<Vec<(f32, u32)>>)> {
+        custom_stopper: Option<StepStopper>,
+    ) -> Result<(Vec<u32>, Vec<Vec<(f32, u32)>>, Vec<f32>)> {
         if limit == 0 {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
         let mut clock = Instant::now();
         self.draft_vocabulary_update()?;
@@ -207,7 +230,8 @@ impl Model {
         // Run the 5-layer denoiser + shared target lm_head back-to-back with a single GPU-to-host sync.
         // SAFETY: `head` borrows `self.weights` which is untouched by `self.group.dflash2_draft_and_head`.
         let head: Operand<'static> = unsafe { std::mem::transmute(self.projection("output.weight")?) };
-        let (h_proj, top_k) = self.group.dflash2_draft_and_head(position, block_size, &noise, &head, SELECTOR_TOP_K)?;
+        let top_count = dflash2::selector_top_k();
+        let (h_proj, top_k) = self.group.dflash2_draft_and_head(position, block_size, &noise, &head, top_count)?;
         self.phase("draft: dflash2", &mut clock);
 
         let result = self.select_dflash2_drafts(
@@ -220,13 +244,14 @@ impl Model {
             position,
             suppression,
             readonly_policy,
+            custom_stopper,
         )?;
         self.phase("draft: selector", &mut clock);
         Ok(result)
     }
 
-    /// Run one multi-slot E2 batched DFlash2 GPU denoiser + shared target `lm_head` pass
-    /// (`2..=4` slots, `total_rows <= 8`), returning packed `(h_proj, top_k)` across all slots.
+    /// Run one multi-slot E2 batched DFlash2 GPU denoiser + shared target `lm_head` pass,
+    /// returning packed `(h_proj, top_k)` across all slots.
     pub(super) fn draft_dflash2_batch_gpu(
         &mut self,
         slots: &[crate::gpu::DFlash2BatchSlot],
@@ -235,8 +260,9 @@ impl Model {
         self.draft_vocabulary_update()?;
         // SAFETY: `head` borrows `self.weights` which is untouched by `self.group.dflash2_draft_and_head_batch`.
         let head: Operand<'static> = unsafe { std::mem::transmute(self.projection("output.weight")?) };
+        let top_count = dflash2::selector_top_k();
         self.group
-            .dflash2_draft_and_head_batch(slots, noise_embeddings, &head, SELECTOR_TOP_K)
+            .dflash2_draft_and_head_batch(slots, noise_embeddings, &head, top_count)
     }
 
     /// Host-side DFlash2 `CandidateSelector` + sampling/suppression/policy path selection for one slot.
@@ -252,7 +278,8 @@ impl Model {
         position: u64,
         suppression: Option<Suppression>,
         readonly_policy: bool,
-    ) -> Result<(Vec<u32>, Vec<Vec<(f32, u32)>>)> {
+        custom_stopper: Option<StepStopper>,
+    ) -> Result<(Vec<u32>, Vec<Vec<(f32, u32)>>, Vec<f32>)> {
         let gamma = top_k.len();
         let (pred_bytes, _) = self.weights.raw("dflash.selector.predecessor_codebook", 0, None)?;
         let (succ_bytes, _) = self.weights.raw("dflash.selector.successor_codebook", 0, None)?;
@@ -268,10 +295,21 @@ impl Model {
         let mut proposed = if drawn { Vec::with_capacity(gamma) } else { Vec::new() };
         let mut chain = 1.0f32;
 
-        let mut stopper = (!self.partial).then(|| self.dflash2_policy.step_stopper());
+        let mut stopper = if self.partial {
+            None
+        } else if let Some(st) = custom_stopper {
+            Some(st)
+        } else {
+            Some(self.dflash2_policy.step_stopper_for_drafted_pass())
+        };
         for (pos, candidates) in top_k.iter().enumerate() {
             let h_row = &h_proj[pos * dflash2::SELECTOR_RANK..(pos + 1) * dflash2::SELECTOR_RANK];
             let mut scored = selector.score_candidates(pred, h_row, candidates);
+            let raw_floor = if candidates.len() >= dflash2::selector_top_k() {
+                scored.last().map(|&(s, _)| s)
+            } else {
+                None
+            };
             if let Some(sup) = &suppression {
                 scored.retain(|&(_, token)| sup.allows(token));
             }
@@ -280,18 +318,15 @@ impl Model {
             }
             // Lossless pre-draw sequential stopping: compute pre-draw confidence strictly BEFORE
             // drawing token `pos` so keeping drafts `0..pos` never depends on the drawn token.
-            let pre_prob = if !drawn {
-                dflash2::top1_prob(&scored)
-            } else {
-                sampling::top_prob(&scored, sampling)
-            };
+            let pre_prob = dflash2::pre_draw_confidence(&scored, raw_floor, drawn, sampling);
             if let Some(st) = stopper.as_mut() {
                 if !st.should_continue(pre_prob) {
                     break;
                 }
             }
-            let (chosen, prob) = if !sampling.needs_logits() {
-                (scored[0].1, pre_prob)
+            let (chosen, draw_prob) = if !sampling.needs_logits() {
+                let p = if self.partial { dflash2::top1_prob(&scored) } else { pre_prob };
+                (scored[0].1, p)
             } else if drawn {
                 let (token, p) = sampling::draw_top(&scored, sampling, rng);
                 proposed.push(scored);
@@ -312,7 +347,7 @@ impl Model {
                 sup.advance(chosen);
             }
             if self.partial {
-                chain *= prob;
+                chain *= draw_prob;
                 let cut = self.draft_cut(drawn, pos + 1);
                 if chain < cut
                     || (pos == 0 && self.passes_with_draft >= PASSES_BETWEEN_LONE_ROWS && !self.pipeline.no_copy())
@@ -322,19 +357,28 @@ impl Model {
             }
             pred = chosen;
             drafts.push(chosen);
-            step_probs.push(prob);
+            // Record strictly the pre-draw confidence `pre_prob` so Wald calibration matches StepStopper.
+            step_probs.push(pre_prob);
         }
         if !self.partial && !readonly_policy {
             self.dflash2_policy.record_kept_probs(&step_probs);
         }
         proposed.truncate(drafts.len());
-        Ok((drafts, proposed))
+        Ok((drafts, proposed, step_probs))
     }
 
     /// Record a completed DFlash2 verify pass for the online full-residency width policy.
-    pub(super) fn dflash2_record(&mut self, drafts: usize, accepted: usize, pass_seconds: f64, draft_seconds: f64) {
+    pub(super) fn dflash2_record(
+        &mut self,
+        drafts: usize,
+        accepted: usize,
+        pass_seconds: f64,
+        draft_seconds: f64,
+        ple_wait_seconds: f64,
+    ) {
         if self.dflash2_active() && !self.partial {
-            self.dflash2_policy.record_pass(drafts, accepted, pass_seconds, draft_seconds);
+            self.dflash2_policy
+                .record_pass_ex(drafts, accepted, pass_seconds, draft_seconds, ple_wait_seconds);
         }
     }
 

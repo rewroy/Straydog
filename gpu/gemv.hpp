@@ -113,7 +113,7 @@ size_t gemv_q8_global_bytes(const Device& d, const FixedGemv& list, const float*
         (vectors > 1 && list.input_stride % 4))
         return 0;
     const size_t stride = first.cols / 4 + first.cols / 32 * (gemv_q8_needs_sum(first.kind) ? 2 : 1);
-    const size_t stage_vecs = vectors > 8 ? 16 : vectors;
+    const size_t stage_vecs = vectors > 8 ? ((vectors + 15) / 16) * 16 : vectors;
     const size_t bytes = stage_vecs * stride * 4;
     if (bytes > d.q8_stage_bytes) return 0;
     for (unsigned i = 0; i < list.count; ++i) {
@@ -122,10 +122,10 @@ size_t gemv_q8_global_bytes(const Device& d, const FixedGemv& list, const float*
     }
     return bytes;
 }
-// Bitwise-exact lanes-wave INT8 WMMA path for 5..16 vectors over Q8 formats (gemv_q8_wmma.hpp).
+// Bitwise-exact lanes-wave INT8 WMMA path for 5..=64 vectors over Q8 formats (gemv_q8_wmma.hpp).
 bool gemv_q8_wmma_try(Device& d, const FixedGemv& list, const float* input, size_t vectors,
                       float* output, const LinkTail* tail) {
-    if (!d.q8_wmma || vectors < 5 || vectors > 16 || !d.q8_stage || !list.count ||
+    if (!d.q8_wmma || vectors < 5 || vectors > 64 || !d.q8_stage || !list.count ||
         d.stream == d.side_stream || d.stream == d.helper_stream || (tail && list.count != 1))
         return false;
     const Matrix& first = list.items[0].matrix;
@@ -134,7 +134,8 @@ bool gemv_q8_wmma_try(Device& d, const FixedGemv& list, const float* input, size
         (vectors > 1 && list.input_stride % 4))
         return false;
     const size_t stride = first.cols / 4 + first.cols / 32 * (gemv_q8_needs_sum(first.kind) ? 2 : 1);
-    if (size_t(16) * stride * 4 > d.q8_stage_bytes) return false;
+    const size_t m_tiles = (vectors + 15) / 16;
+    if (m_tiles * size_t(16) * stride * 4 > d.q8_stage_bytes) return false;
     for (unsigned i = 0; i < list.count; ++i) {
         const Matrix& m = list.items[i].matrix;
         const unsigned l = list.items[i].lanes;
@@ -410,49 +411,81 @@ bool gemv_linked_launch(Device& d, const Matrix& matrix, const float* input, flo
     #undef SD_LINKED
     return false;
 }
-// Launch up to 24 independent row ranges in one dispatch, for up to eight vectors (past four, gemv_launch_wide). min_lanes (a
-// power of two) widens a row that gemv_lanes splits over only two lanes, when it has at least 32
-// units: two lanes read short runs of many rows at once.
+// Whether a single matrix qualifies for 1-read wide Q8 dispatch (SoA, WMMA <= 64, or scalar global_wide <= 16).
+bool gemv_q8_wide_item_ok(const Device& d, const Matrix& m, const float* input, size_t vectors,
+                          size_t input_stride, size_t output_stride, unsigned min_lanes) {
+    if (!d.q8_stage || vectors <= size_t(gemv_wide_vectors) || vectors > 64 ||
+        !input_stride || (input_stride % 4) != 0 || d.stream == d.side_stream || d.stream == d.helper_stream)
+        return false;
+    unsigned lanes = gemv_lanes(m, input);
+    size_t alignment = 0;
+    if (lanes == 2 && min_lanes > 2 && m.cols / gemv_unit(m.kind, alignment) >= 32)
+        lanes = std::min(32u, min_lanes);
+    lanes = gemv_q8_lanes(d, m, lanes);
+    if (!lanes) return false;
+#if defined(__HIPCC__)
+    if (m.kind == 8 && !d.q8_soa.empty() && q8_ptr_in_soa(d, m.data)) {
+        if (!(d.rdna4 && (d.q8_decode || d.q8_wide) && m.rows && (m.rows % Q8_SOA_TILE_ROWS) == 0 &&
+              m.cols && (m.cols % 256) == 0 && (reinterpret_cast<uintptr_t>(input + m.input_offset) % 16) == 0)) {
+            return false;
+        }
+        const size_t groups = m.cols / 32;
+        const size_t stride_words = (groups * 9 + 3) & ~size_t(3);
+        const size_t padded_vectors = ((vectors + 15) / 16) * size_t(16);
+        return padded_vectors * stride_words * sizeof(uint32_t) <= d.q8_stage_bytes &&
+               q8_is_soa_range(d, m.data, m.rows, m.cols);
+    }
+#endif
+    FixedGemv one{};
+    one.items[0] = {m, 0, lanes};
+    one.count = 1;
+    one.input_stride = uint32_t(input_stride);
+    one.output_stride = uint32_t(output_stride);
+    const size_t bytes = gemv_q8_global_bytes(d, one, input, vectors);
+    if (bytes == 0) return false;
+    if (d.q8_wmma && (lanes == 2u || lanes == 4u || lanes == 8u || lanes == 16u || lanes == 32u)) return true;
+    return vectors <= 16;
+}
+
+// Launch up to 24 independent row ranges in one dispatch, for up to 64 vectors (past 8, 1-read wide SoA/WMMA).
 bool gemv_q8_wide_try(Device& d, const Matrix* matrices, size_t count, const float* input, float* output,
                       size_t vectors, size_t input_stride, size_t output_stride, const LinkTail* tail,
-                      unsigned min_lanes) {
-    if (!count || count > gemv_fixed_items || vectors <= size_t(gemv_wide_vectors) || vectors > 16 ||
+                      unsigned min_lanes, const GemvResidual& residual) {
+    if (!count || count > gemv_fixed_items || vectors <= size_t(gemv_wide_vectors) || vectors > 64 ||
         !input_stride || (input_stride % 4) != 0 || input_stride > UINT32_MAX || output_stride > UINT32_MAX) {
         return false;
     }
+    auto item_tag = [&](const Matrix& m) -> int {
+#if defined(__HIPCC__)
+        if (m.kind == 8 && !d.q8_soa.empty() && q8_ptr_in_soa(d, m.data)) return m.kind + 1024;
+#endif
+        return m.kind;
+    };
+    const int tag0 = item_tag(matrices[0]);
     bool uniform = true;
     for (size_t i = 1; i < count; ++i) {
-        uniform &= matrices[i].kind == matrices[0].kind;
+        uniform &= item_tag(matrices[i]) == tag0;
     }
     if (!uniform) {
-        if (tail) return false;
+        if (tail || residual.hidden) return false;
         // Pre-check that every matrix qualifies before launching any subgroup.
         for (size_t i = 0; i < count; ++i) {
-            unsigned lanes = gemv_lanes(matrices[i], input);
-            size_t alignment = 0;
-            if (lanes == 2 && min_lanes > 2 && matrices[i].cols / gemv_unit(matrices[i].kind, alignment) >= 32)
-                lanes = std::min(32u, min_lanes);
-            lanes = gemv_q8_lanes(d, matrices[i], lanes);
-            if (!lanes) return false;
-            FixedGemv one{};
-            one.items[0] = {matrices[i], 0, lanes};
-            one.count = 1;
-            one.input_stride = uint32_t(input_stride);
-            one.output_stride = uint32_t(output_stride);
-            if (gemv_q8_global_bytes(d, one, input, vectors) == 0) return false;
+            if (!gemv_q8_wide_item_ok(d, matrices[i], input, vectors, input_stride, output_stride, min_lanes))
+                return false;
         }
         bool done[gemv_fixed_items]{};
         for (size_t i = 0; i < count; ++i) {
             if (done[i]) continue;
+            const int ti = item_tag(matrices[i]);
             Matrix group[gemv_fixed_items];
             size_t size = 0;
             for (size_t j = i; j < count; ++j) {
-                if (!done[j] && matrices[j].kind == matrices[i].kind) {
+                if (!done[j] && item_tag(matrices[j]) == ti) {
                     group[size++] = matrices[j];
                     done[j] = true;
                 }
             }
-            if (!gemv_q8_wide_try(d, group, size, input, output, vectors, input_stride, output_stride, nullptr, min_lanes)) {
+            if (!gemv_q8_wide_try(d, group, size, input, output, vectors, input_stride, output_stride, nullptr, min_lanes, residual)) {
                 return false;
             }
         }
@@ -479,6 +512,7 @@ bool gemv_q8_wide_try(Device& d, const Matrix* matrices, size_t count, const flo
     list.count = uint32_t(count);
     list.input_stride = uint32_t(input_stride);
     list.output_stride = uint32_t(output_stride);
+    list.residual = residual;
 #if defined(__HIPCC__)
     bool any_q8_soa = false;
     if (!d.q8_soa.empty()) {
@@ -498,7 +532,7 @@ bool gemv_q8_wide_try(Device& d, const Matrix* matrices, size_t count, const flo
     }
 #endif
     if (gemv_q8_wmma_try(d, list, input, vectors, output, tail)) return true;
-    if (gemv_q8_global_bytes(d, list, input, vectors) == 0) return false;
+    if (vectors > 16 || gemv_q8_global_bytes(d, list, input, vectors) == 0) return false;
     const unsigned blocks = unsigned((waves + 7) / 8);
     #define SD_Q8_WIDE(format) launch_gemv_q8_global_wide<format>(blocks, d.stream, list, input, vectors, d.q8_stage, output, tail);
     switch (list.items[0].matrix.kind) {
@@ -515,7 +549,7 @@ bool gemv_q8_wide_try(Device& d, const Matrix* matrices, size_t count, const flo
 
 bool gemv_linked_launch_multi(Device& d, const Matrix& matrix, const float* input, size_t steps, float* output,
                               const LinkTail& tail, unsigned min_lanes) {
-    if (!steps || steps > 16) return false;
+    if (!steps || steps > 64) return false;
     if (steps == 1) return gemv_linked_launch(d, matrix, input, output, tail, min_lanes);
     if (steps > size_t(gemv_wide_vectors)) {
         return gemv_q8_wide_try(d, &matrix, 1, input, output, steps, matrix.cols, matrix.rows, &tail, min_lanes);
@@ -658,9 +692,11 @@ void gemv(Device& d, const Matrix* matrices, size_t count, const float* input, f
     check(hipGetLastError());
 }
 
-// Qwen4 multi-row GEMV supporting up to 16 vectors (`qwen_verify_max`): vectors <= 8 dispatches
-// directly to `gemv()`, while 9..=16 splits cleanly into 8 + (vectors - 8) with shifted row bases
-// (shifting `Matrix::output_offset` by `8 * rows` when `output_stride == 0`, or `output` by `8 * output_stride`).
+// Qwen4 multi-row GEMV supporting up to 64 vectors (`qwen_verify_max`):
+// - `vectors <= 8`: dispatches directly to `gemv()`.
+// - `9..=64`: attempts 1-read wide Q8 SoA/WMMA (including `GemvResidual`); for mixed-kind lists
+//   without residual (e.g. DeltaNet QKV/Gate Q8 + tiny BF16 beta/alpha), splits the Q8 subset
+//   into 1-read wide dispatch and runs only the non-Q8 subset through the 8-row chunk loop.
 void gemv_qwen(Device& d, const Matrix* matrices, size_t count, const float* input, float* output,
                size_t vectors, size_t input_stride, size_t output_stride,
                const GemvResidual& residual, unsigned min_lanes) {
@@ -668,22 +704,44 @@ void gemv_qwen(Device& d, const Matrix* matrices, size_t count, const float* inp
         gemv(d, matrices, count, input, output, vectors, input_stride, output_stride, residual, min_lanes);
         return;
     }
-    if (vectors > 16 || !input_stride)
+    if (vectors > 64 || !input_stride || !count || count > gemv_fixed_items)
         throw std::runtime_error("invalid Straydog Qwen GEMV launch");
-    constexpr size_t first = size_t(gemv_wide_vectors);
-    gemv(d, matrices, count, input, output, first, input_stride, output_stride, residual, min_lanes);
-    GemvResidual res2 = residual;
-    if (res2.hidden) {
-        res2.hidden += first * res2.hidden_stride;
-        res2.mix += first * res2.mix_stride;
+    auto run_chunks = [&](const Matrix* mats, size_t n) {
+        for (size_t off = 0; off < vectors; off += size_t(gemv_wide_vectors)) {
+            const size_t chunk = std::min<size_t>(size_t(gemv_wide_vectors), vectors - off);
+            GemvResidual res_off = residual;
+            if (res_off.hidden) {
+                res_off.hidden += off * res_off.hidden_stride;
+                res_off.mix += off * res_off.mix_stride;
+            }
+            if (res_off.gate) res_off.gate += off;
+            Matrix next_mats[gemv_fixed_items];
+            for (size_t i = 0; i < n; ++i) {
+                next_mats[i] = mats[i];
+                if (!output_stride) next_mats[i].output_offset += off * mats[i].rows;
+            }
+            gemv(d, next_mats, n, input + off * input_stride,
+                 (output && output_stride) ? output + off * output_stride : output,
+                 chunk, input_stride, output_stride, res_off, min_lanes);
+        }
+    };
+    if (gemv_q8_wide_try(d, matrices, count, input, output, vectors, input_stride, output_stride, nullptr, min_lanes, residual)) {
+        return;
     }
-    if (res2.gate) res2.gate += first;
-    Matrix next_mats[gemv_fixed_items];
-    for (size_t i = 0; i < count; ++i) {
-        next_mats[i] = matrices[i];
-        if (!output_stride) next_mats[i].output_offset += first * matrices[i].rows;
+    if (!residual.hidden && count > 1) {
+        Matrix q8_mats[gemv_fixed_items], other_mats[gemv_fixed_items];
+        size_t q8_n = 0, other_n = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (gemv_q8_wide_item_ok(d, matrices[i], input, vectors, input_stride, output_stride, min_lanes))
+                q8_mats[q8_n++] = matrices[i];
+            else
+                other_mats[other_n++] = matrices[i];
+        }
+        if (q8_n > 0 && other_n > 0 &&
+            gemv_q8_wide_try(d, q8_mats, q8_n, input, output, vectors, input_stride, output_stride, nullptr, min_lanes)) {
+            run_chunks(other_mats, other_n);
+            return;
+        }
     }
-    gemv(d, next_mats, count, input + first * input_stride,
-         (output && output_stride) ? output + first * output_stride : output,
-         vectors - first, input_stride, output_stride, res2, min_lanes);
+    run_chunks(matrices, count);
 }

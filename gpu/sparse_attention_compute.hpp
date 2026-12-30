@@ -109,7 +109,7 @@ __global__ void qsa_decode_parts(unsigned kv_row,const kv_t* state,size_t contex
                 const uint32_t lp=uint32_t(size_t(token)>>paged_kv_page_shift);
                 int32_t phys=lp<paged.max_pages ? paged.page_table[lp] : -1;
                 if (phys<0) {
-                    if (paged.oob_flag) *paged.oob_flag=1u;
+                    if (paged.oob_flag) atomicOr(paged.oob_flag, 1u << 6);
                     phys=0;
                 }
                 const size_t pbase=(size_t(paged.layer_idx)*size_t(paged.total_pages)+size_t(phys))*size_t(paged.kv_planes);
@@ -233,7 +233,7 @@ __global__ void __launch_bounds__(256) qsa_decode_parts_staged(
                 const uint32_t lp=uint32_t(size_t(token)>>paged_kv_page_shift);
                 int32_t phys=lp<paged.max_pages ? paged.page_table[lp] : -1;
                 if (phys<0) {
-                    if (paged.oob_flag) *paged.oob_flag=1u;
+                    if (paged.oob_flag) atomicOr(paged.oob_flag, 1u << 7);
                     phys=0;
                 }
                 const size_t pbase=(size_t(paged.layer_idx)*size_t(paged.total_pages)+size_t(phys))*size_t(paged.kv_planes);
@@ -334,7 +334,11 @@ __global__ void qsa_decode_merge(const float* partial,size_t chunks,size_t selec
                                  size_t steps=1,const float* gates=nullptr,size_t gate_stride=0) { SD_KERNEL_ACQUIRE;
     const size_t head=blockIdx.x,row=blockIdx.y,column=threadIdx.x;
     const size_t count=size_t(input[steps*H::packed+steps*selected+row]);
-    const size_t used=(count+qsa_decode_chunk-1)/qsa_decode_chunk;
+    const size_t used=std::min<size_t>((count+qsa_decode_chunk-1)/qsa_decode_chunk,chunks);
+    if (used==0) {
+        output[(row*H::query+head)*256+column]=0.0f;
+        return;
+    }
     const float* source=partial+(row*H::query+head)*chunks*258;
     __shared__ float scale[256],reduce[8];
     const float own=column<used ? source[column*258+256] : -INFINITY;
@@ -356,7 +360,7 @@ __global__ void qsa_decode_merge(const float* partial,size_t chunks,size_t selec
     float numerator=0;
     #pragma unroll 8
     for (size_t chunk=0;chunk<used;++chunk) numerator+=scale[chunk]*source[chunk*258+column];
-    float value=numerator/denominator;
+    float value=denominator==0.0f ? 0.0f : (numerator/denominator);
     if (gates) value*=hc_sigmoid(gates[row*gate_stride+head*512+256+column]);
     output[(row*H::query+head)*256+column]=value;
 }
@@ -868,6 +872,7 @@ __global__ void qsa_decode_parts_batch(unsigned kv_row,const kv_t* state,size_t 
     constexpr size_t G=qsa_group_heads<H>;
     static_assert(G<=16,"eight waves take the heads' statistics in at most two rounds");
     const size_t chunk=blockIdx.x,kv=blockIdx.y,row=blockIdx.z,t=threadIdx.x,lane=t%32,wave=t/32;
+    if (row>=size_t(meta->total_steps)) return;
     const size_t index_start=steps*H::packed;
     const size_t count=size_t(input[index_start+steps*selected+row]);
     const size_t first=chunk*qsa_decode_chunk;
@@ -894,7 +899,7 @@ __global__ void qsa_decode_parts_batch(unsigned kv_row,const kv_t* state,size_t 
             const uint32_t lp=uint32_t(size_t(token)>>paged_kv_page_shift);
             int32_t phys=lp<paged_base.max_pages ? pt[lp] : -1;
             if (phys<0) {
-                if (paged_base.oob_flag) *paged_base.oob_flag=1u;
+                if (paged_base.oob_flag) atomicOr(paged_base.oob_flag, 1u << 8);
                 phys=0;
             }
             const size_t pbase=(size_t(paged_base.layer_idx)*size_t(paged_base.total_pages)+size_t(phys))*size_t(paged_base.kv_planes);
@@ -970,6 +975,7 @@ __global__ void __launch_bounds__(256) qsa_decode_parts_staged_batch(
     constexpr unsigned per_thread=(total_pieces+255)/256;
     static_assert(G<=16,"eight waves take the heads' statistics in at most two rounds");
     const size_t row=blockIdx.x,kv=blockIdx.y,chunk=blockIdx.z,t=threadIdx.x,lane=t%32,wave=t/32;
+    if (row>=size_t(meta->total_steps)) return;
     const size_t index_start=steps*H::packed;
     const size_t count=size_t(input[index_start+steps*selected+row]);
     const size_t first=chunk*qsa_decode_chunk;
@@ -999,7 +1005,7 @@ __global__ void __launch_bounds__(256) qsa_decode_parts_staged_batch(
             const uint32_t lp=uint32_t(size_t(token)>>paged_kv_page_shift);
             int32_t phys=lp<paged_base.max_pages ? pt[lp] : -1;
             if (phys<0) {
-                if (paged_base.oob_flag) *paged_base.oob_flag=1u;
+                if (paged_base.oob_flag) atomicOr(paged_base.oob_flag, 1u << 9);
                 phys=0;
             }
             const size_t pbase=(size_t(paged_base.layer_idx)*size_t(paged_base.total_pages)+size_t(phys))*size_t(paged_base.kv_planes);

@@ -1065,13 +1065,14 @@ pub(crate) mod tests {
         assert!((4.0..4.5).contains(&least("IQ2_XS", DEFAULT_CONTEXT)), "{}", least("IQ2_XS", DEFAULT_CONTEXT));
         // Its state, 13 GiB at the whole context, is in host memory: only the indexers are in VRAM
         assert!(least("IQ2_XS", DEFAULT_CONTEXT) - least("IQ2_XS", 16_384) < 0.5);
-        // IQ3_XXS as measured on an RTX 5070 Ti: --vram 4.15 started and 4.1 was refused; the gate is the placement's at the K/V it starts with
+        // IQ3_XXS as measured on an RTX 5070 Ti (+23.4 MiB for 64-row E2 `attention_scores`/`qsa_two` workspaces):
+        // --vram 4.20 starts and 4.15 is refused; the gate is the placement's at the K/V it starts with.
         let starts = |gib: f64| {
             let budget = (gib * GIB_F) as u64;
             let ours = entry("IQ3_XXS");
             partial_slot_bytes(pinned_dense(&ours), 2_329_600, 32_768, PARTIAL_BATCH, budget, straydog_engine::shape::QWEN38).is_some()
         };
-        assert!(starts(4.15) && !starts(4.1));
+        assert!(starts(4.2) && !starts(4.15));
         assert_eq!(pinned_dense(&entry("IQ3_XXS")), 3_216_268_800);
         // Unsloth's, as Weights counted them
         for (quant, pinned) in [("UD-IQ1_S", 3_802_437_120u64), ("UD-IQ1_M", 4_014_773_760), ("UD-IQ2_XS", 4_368_668_160)] {

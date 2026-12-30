@@ -1007,6 +1007,52 @@ impl Group {
         Ok(flag)
     }
 
+    /// Park an active `SharedPaged` VRAM slot across all GPUs into a caller-owned Host Park slab.
+    pub fn paged_kv_park_slot(
+        &mut self,
+        slot: usize,
+        phys_pages: &[i32],
+        slab_words: &mut [u32],
+    ) -> Result<Vec<crate::gpu::BackendParkedSlotMeta>> {
+        let mut metas = Vec::with_capacity(self.backends.len());
+        let mut offset = 0usize;
+        for backend in &mut self.backends {
+            let meta = backend.paged_kv_park_slot(slot, phys_pages, &mut slab_words[offset..])?;
+            offset = offset.saturating_add(meta.used_words);
+            metas.push(meta);
+        }
+        Ok(metas)
+    }
+
+    /// Restore a Host-Parked `SharedPaged` VRAM slot across all GPUs onto `slot` with `phys_pages`.
+    pub fn paged_kv_unpark_slot(
+        &mut self,
+        slot: usize,
+        phys_pages: &[i32],
+        metas: &[crate::gpu::BackendParkedSlotMeta],
+        slab_words: &mut [u32],
+    ) -> Result<()> {
+        if metas.len() != self.backends.len() {
+            return Err(format!(
+                "Straydog Host Park GPU count mismatch (metas {}, backends {})",
+                metas.len(),
+                self.backends.len()
+            ));
+        }
+        let mut offset = 0usize;
+        for (backend, meta) in self.backends.iter_mut().zip(metas.iter()) {
+            let end = offset
+                .checked_add(meta.used_words)
+                .ok_or("Straydog Host Park slab offset overflow")?;
+            if end > slab_words.len() {
+                return Err("Straydog Host Park slab truncated on restore".into());
+            }
+            backend.paged_kv_unpark_slot(slot, phys_pages, meta, &mut slab_words[offset..end])?;
+            offset = end;
+        }
+        Ok(())
+    }
+
     /// Whether all GPUs have an active shared Paged KV pool.
     pub fn paged_kv_active(&self) -> bool {
         !self.backends.is_empty() && self.backends.iter().all(|b| b.paged_kv.is_some())
@@ -1099,6 +1145,26 @@ impl Group {
         }
         let owner = self.owner(begin);
         self.backends[owner].verify_batch_commit(begin, end, slot, row_off, rows_fed, kept)
+    }
+
+    /// Commit multiple slots across `(0..L)` in one batched DeltaNet replay kernel on all GPUs.
+    pub fn verify_batch_commit_many(
+        &mut self,
+        begin: usize,
+        end: usize,
+        slots: &[crate::gpu::VerifyCommitSlot],
+    ) -> Result<()> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        if self.in_parts(begin, end) {
+            return self
+                .backends
+                .iter_mut()
+                .try_for_each(|b| b.verify_batch_commit_many(begin, end, slots));
+        }
+        let owner = self.owner(begin);
+        self.backends[owner].verify_batch_commit_many(begin, end, slots)
     }
 
     /// Abort one slot from the pending E2 batch mask across all GPUs.
@@ -2068,6 +2134,21 @@ impl Group {
         self.backends[last].dflash2_ingest_verify_slot(slot, row_off, base_pos, rows)
     }
 
+    /// Single batched verify-tap ingest across `1..=8` committed E2 slots.
+    pub fn dflash2_ingest_verify_batch(&self, slots: &[crate::gpu::DFlash2IngestSlot]) -> Result<()> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        if self.dflash2_parts() {
+            for backend in &self.backends {
+                backend.dflash2_ingest_verify_batch(slots)?;
+            }
+            return Ok(());
+        }
+        let last = self.backends.len() - 1;
+        self.backends[last].dflash2_ingest_verify_batch(slots)
+    }
+
     /// For 2-GPU RDNA4 layer-parts prefill: gather each device's half of rows that overlapped
     /// `[tap_begin, tap_begin + tap_count)` so the head device (and device 0 in TP=2 mode) has all rows.
     pub fn dflash2_gather_prefill_parts(
@@ -2937,9 +3018,9 @@ mod wide_batch_link_tests {
     fn the_peer_link_of_the_parts_keeps_the_rows_a_decode_pass_needs_and_the_layer_splits_the_batch() {
         assert_eq!((peer_rows(262144, 4096, false), peer_rows(262144, 4096, true)), (4096, 1024));
         assert_eq!((peer_rows(262144, 8192, false), peer_rows(262144, 8192, true)), (MOE_CHUNK_ROWS, 1024));
-        // (a context or a batch shorter than the rows bounds both; what a split output head's half of the vocabulary takes of 8 rows, a pass's most (`verify_max`), fits)
+        // (a context or a batch shorter than the rows bounds both; what a split output head's half of the vocabulary takes of a 16-row chunk plus 256-float metadata fits)
         assert_eq!((peer_rows(1000, 4096, true), peer_rows(262144, 256, true)), (1000, 256));
-        assert!(8 * 124_160 + 64 <= PARTS_PEER_ROWS * 2560);
+        assert!(16 * 124_160 + 256 <= PARTS_PEER_ROWS * 2560);
     }
 
     #[test]

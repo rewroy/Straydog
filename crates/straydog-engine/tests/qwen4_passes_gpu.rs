@@ -78,8 +78,11 @@ fn run(root: &PathBuf, drafts: usize) -> Run {
     Run { tokens, passes, hidden, state, next: model.logits_digests.take().unwrap() }
 }
 
+static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn qwen4_passes_leave_the_target_as_decoding() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(root) = common::model_env("STRAYDOG_MODEL", "Qwen4-35B-A3B's UD-Q4_K_XL bundle directory") else { return };
     let root = PathBuf::from(root);
     let drafted = run(&root, 3);
@@ -96,4 +99,20 @@ fn qwen4_passes_leave_the_target_as_decoding() {
     assert!(drafted.hidden == decoded.hidden, "final hidden");
     assert!(differing == 0 && drafted.state.len() == decoded.state.len(), "target state ({differing} parts differ)");
     assert_eq!(drafted.next, decoded.next, "the next turn's logits");
+}
+
+#[test]
+fn qwen4_grouped_moe_matches_v1_bit_for_bit() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(_) = common::model_env("STRAYDOG_MODEL", "Qwen4-35B-A3B's UD-Q4_K_XL bundle directory") else { return };
+    if std::env::var_os("STRAYDOG_MOE_GROUPED_DECODE").is_some() {
+        return;
+    }
+    let exe = std::env::current_exe().expect("current test binary");
+    let status = std::process::Command::new(exe)
+        .env("STRAYDOG_MOE_GROUPED_DECODE", "1")
+        .args(["--exact", "qwen4_passes_leave_the_target_as_decoding", "--nocapture"])
+        .status()
+        .expect("spawn grouped MoE 0-ULP child test");
+    assert!(status.success(), "STRAYDOG_MOE_GROUPED_DECODE=1 0-ULP parity failed: {status}");
 }

@@ -1,5 +1,12 @@
 use super::*;
 
+/// Outcome of [`Model::generate_speculative_with_state`].
+pub(super) enum SpeculativeStep {
+    Yield(pipeline::Hand),
+    NeedPagedPreempt(pipeline::Hand),
+    Done,
+}
+
 impl Model {
     /// The rows through every layer and the head: with `sampling`, each row's logits for the draw, or its `top` greatest
     /// when the draw can use those (Sampling::target_read_top / target_read_top_p: penalty or top_p candidates still need a
@@ -156,9 +163,12 @@ impl Model {
     pub(super) fn verify_chained(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         let mut clock = Instant::now();
         crate::progress::touch();
+        self.ensure_kv((self.history.len() + tokens.len()).min(self.context))?;
         self.protect(self.history.len(), self.history.len() + tokens.len())?;
         let position = self.history.len() as u64;
+        let ple_pre = Instant::now();
         self.prefetch_ple(&self.history, tokens)?;
+        self.ple_wait += ple_pre.elapsed().as_secs_f64();
         let hidden = tile(&self.token_embeddings(tokens)?, self.weights.shape);
         self.phase("verify: protect, PLE prefetch, embeddings", &mut clock);
         self.group.verify_queue(0, 1, &hidden, position)?;
@@ -187,10 +197,12 @@ impl Model {
         // (every row verified is written, kept or not)
         let mut clock = Instant::now();
         crate::progress::touch();
-        self.ensure_kv(self.history.len() + tokens.len())?;
+        self.ensure_kv((self.history.len() + tokens.len()).min(self.context))?;
         self.protect(self.history.len(), self.history.len() + tokens.len())?;
         let position = self.history.len() as u64;
+        let ple_pre = Instant::now();
         self.prefetch_ple(&self.history, tokens)?;
+        self.ple_wait += ple_pre.elapsed().as_secs_f64();
         let hidden = tile(&self.token_embeddings(tokens)?, self.weights.shape);
         self.phase("verify: protect, PLE prefetch, embeddings", &mut clock);
         let chained = self.front_chained();
@@ -503,17 +515,22 @@ impl Model {
                             resume: Option<pipeline::Hand>, stretch: Option<usize>) -> Result<Option<pipeline::Hand>> {
         let mut local_ngrams: Option<Ngrams> = None;
         let mut local_policy: Option<Policy> = None;
-        self.generate_speculative_with_state(
+        match self.generate_speculative_with_state(
             logits, max_new, sampling, rng, cancelled, started, emit, held.as_deref_mut(),
-            resume, stretch, &mut local_ngrams, &mut local_policy,
-        )
+            resume, stretch, &mut local_ngrams, &mut local_policy, &|| false,
+        )? {
+            SpeculativeStep::Yield(hand) => Ok(Some(hand)),
+            SpeculativeStep::Done => Ok(None),
+            SpeculativeStep::NeedPagedPreempt(_) => Err(crate::paged_kv::PagedWriteError::Exhausted.to_string()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn generate_speculative_with_state(&mut self, logits: &[f32], max_new: usize, sampling: &Sampling, rng: &mut Rng,
                             cancelled: &dyn Fn() -> bool, started: Instant, emit: &mut dyn FnMut(u32), mut held: Option<&mut Constraint>,
                             resume: Option<pipeline::Hand>, stretch: Option<usize>,
-                            task_ngrams: &mut Option<Ngrams>, task_policy: &mut Option<Policy>) -> Result<Option<pipeline::Hand>> {
+                            task_ngrams: &mut Option<Ngrams>, task_policy: &mut Option<Policy>,
+                            should_yield_pass: &dyn Fn() -> bool) -> Result<SpeculativeStep> {
         let resumed = resume.is_some();
         let (mut generated, mut token, mut produced, mut mtp_hidden, mut mtp_tokens, mut mtp_position);
         if let Some(hand) = resume {
@@ -527,7 +544,7 @@ impl Model {
             }
             generated.insert(token);
             if END_TOKENS.contains(&token) {
-                return Ok(None);
+                return Ok(SpeculativeStep::Done);
             }
             self.last_metrics.insert("ttft_seconds".into(), json!(started.elapsed().as_secs_f64()));
             for (key, value) in [("generated_tokens", 1), ("speculative_passes", 0), ("drafted_tokens", 0), ("accepted_tokens", 0)] {
@@ -556,15 +573,42 @@ impl Model {
         if !resumed {
             self.dflash2_policy.begin_request();
         }
+        let start_produced = if resumed { produced } else { 0 };
         while produced < max_new {
             if cancelled() {
                 break;
             }
-            if stretch.is_some_and(|stop| produced >= stop) {
+            if stretch.is_some_and(|stop| produced >= stop) || (produced > start_produced && should_yield_pass()) {
                 // (handed back at a pass's end: the pairs the drafter has not caught up on go with it)
-                return Ok(Some(pipeline::Hand { generated, token, produced, mtp_hidden, mtp_tokens, mtp_position }));
+                return Ok(SpeculativeStep::Yield(pipeline::Hand { generated, token, produced, mtp_hidden, mtp_tokens, mtp_position }));
+            }
+            // Phase D: Pre-allocate / CoW all physical pages needed for this speculative pass
+            // BEFORE mutating `ngrams` or launching any GPU kernel. On `PagedWriteError::Exhausted`,
+            // pause cleanly with an untouched `Hand` so the worker preempts the youngest victim.
+            if self.paged_kv.is_some() {
+                let max_span = self
+                    .drafts
+                    .max(self.copy_drafts)
+                    .max(self.speculative)
+                    .min(max_new.saturating_sub(produced + 1));
+                let needed_end = (self.history.len() + 1 + max_span).min(self.context);
+                match self.ensure_paged_slot_writable(self.active_slot, self.history.len(), needed_end) {
+                    Ok(()) => {}
+                    Err(crate::paged_kv::PagedWriteError::Exhausted) => {
+                        return Ok(SpeculativeStep::NeedPagedPreempt(pipeline::Hand {
+                            generated,
+                            token,
+                            produced,
+                            mtp_hidden,
+                            mtp_tokens,
+                            mtp_position,
+                        }));
+                    }
+                    Err(crate::paged_kv::PagedWriteError::Invalid(msg)) => return Err(msg),
+                }
             }
             let pass_started = Instant::now();
+            let ple_wait_before = self.ple_wait;
             // The assist round holds the width chooser, while CUDA keeps the width already in force.
             let measuring = self.assist_probing();
             let force_single_row = self.assist_force_single_row();
@@ -584,6 +628,7 @@ impl Model {
             // The token's PLE rows read while the drafter runs; the drafts' while layer 0 does.
             let mut clock = Instant::now();
             self.prefetch_ple(&self.history, &[token])?;
+            self.ple_wait += clock.elapsed().as_secs_f64();
             self.phase("PLE prefetch", &mut clock);
             ngrams.push(token);
             // (a partially resident model's copies take one draft or the most a pass takes by what they cost a token, unless the drafts
@@ -594,9 +639,23 @@ impl Model {
             };
             let copy_limit = if force_single_row || !open || plan.probe || self.pipeline.no_copy() { 0 } else { copy_most.min(max_new - produced - 1).min(self.context.saturating_sub(self.history.len() + 1)) };
             let (copy, matched) = ngrams.propose(copy_limit);
+            let mut medium_copied = false;
+            let qwen4_full = self.dflash2_active()
+                && self.weights.shape.model == crate::bundle::QWEN4
+                && !self.partial;
             let width = if self.dflash2_active() {
                 if matched >= crate::drafts::QWEN_LONG_MATCH {
-                    policy.width_qwen(matched, copy_limit).min(copy.len())
+                    policy.width_qwen_dflash(matched, copy_limit, qwen4_full).min(copy.len())
+                } else if qwen4_full
+                    && matched >= crate::drafts::QWEN_MEDIUM_MATCH
+                    && !policy.is_resting()
+                    && self
+                        .medium_copy_policy
+                        .should_copy_qwen_medium(matched, self.dflash2_policy.dflash_ms_per_tok())
+                {
+                    let w = policy.width_qwen(matched, copy_limit).min(copy.len());
+                    medium_copied = w > 0;
+                    w
                 } else {
                     0
                 }
@@ -608,6 +667,9 @@ impl Model {
             // (a copied token the request refuses could only be rejected: no row is spent on it)
             let width = held.as_deref().map_or(width, |held| held.allowed_prefix(&copy[..width]));
             let copied = width > 0 && self.forced_rows.is_none();
+            if !copied {
+                medium_copied = false;
+            }
             let suppression = held.as_deref().and_then(Constraint::suppression).cloned();
             let mut dflash2_draft_seconds = 0.0f64;
             let (drafts, proposed) = if let Some(forced) = self.forced_rows.as_ref() {
@@ -618,13 +680,13 @@ impl Model {
                     let at = (pass / forced.reject) % drafts.len();
                     drafts[at] = (drafts[at] + 1) % VOCABULARY as u32;
                 }
-                self.ensure_kv(self.history.len() + most + 1)?;
+                self.ensure_kv((self.history.len() + most + 1).min(self.context))?;
                 (drafts, Vec::new())
             } else if copied {
                 if !self.dflash2_active() {
                     self.draft(&mtp_hidden, &mtp_tokens, mtp_position, 0, sampling, rng, suppression)?;
                 }
-                self.ensure_kv(self.history.len() + 1 + width)?;
+                self.ensure_kv((self.history.len() + 1 + width).min(self.context))?;
                 self.protect(self.history.len(), self.history.len() + 1 + width)?;
                 (copy[..width].to_vec(), Vec::new())
             } else if self.dflash2_active() {
@@ -640,6 +702,7 @@ impl Model {
             } else {
                 self.draft(&mtp_hidden, &mtp_tokens, mtp_position, limit, sampling, rng, suppression)?
             };
+            let pre_constraint_drafts = drafts.len();
             // (nor past where it stops taking them, nor a point draft it refuses; a drawn one it refuses is left to its masked row)
             let (drafts, proposed) = match held.as_deref().filter(|_| !copied && self.forced_rows.is_none()) {
                 Some(held) => {
@@ -648,9 +711,11 @@ impl Model {
                 }
                 None => (drafts, proposed),
             };
+            let constraint_truncated = drafts.len() < pre_constraint_drafts;
             let rows: Vec<u32> = std::iter::once(token).chain(drafts.iter().copied()).collect();
             let mut clock = Instant::now();
             self.prefetch_ple(&self.history, &rows)?;
+            self.ple_wait += clock.elapsed().as_secs_f64();
             self.phase("PLE prefetch", &mut clock);
             if self.history.len() + rows.len() > self.context {
                 return Err("Straydog prompt plus output exceeds the allocated context".into());
@@ -734,7 +799,7 @@ impl Model {
                 eprintln!("Straydog pass: position {position} rows {rows:?} accepted {accepted} following {following}");
             }
             generated.insert(following);
-            if copied {
+            if copied && !medium_copied {
                 policy.record(drafts.len(), accepted);
             }
             ngrams.extend(&drafts[..accepted]);
@@ -771,6 +836,11 @@ impl Model {
             self.metric_count("accepted_tokens", accepted as u64);
             self.metric_add("decode_seconds", pass_started.elapsed().as_secs_f64());
             let seconds = pass_started.elapsed().as_secs_f64();
+            let pass_ple_wait = (self.ple_wait - ple_wait_before).max(0.0);
+            if medium_copied && self.forced_rows.is_none() {
+                self.medium_copy_policy
+                    .record_medium_copy_pass(accepted, (seconds - pass_ple_wait).max(0.0) * 1e3);
+            }
             let seconds = self.pass_clock.as_ref().map_or(seconds, |clock| clock(rows.len()));
             if let Some(mean) = self.pass_seconds.get_mut(rows.len().wrapping_sub(1)) {
                 // (a pass that waited for the drive says nothing of a row's cost)
@@ -779,7 +849,9 @@ impl Model {
             self.passes_with_draft = if rows.len() == 1 { 0 } else { self.passes_with_draft + 1 };
             // What the pass cost and kept goes to the windows the drafts are chosen by; the end of a probe may change them.
             if !measuring && !copied && open && self.forced_rows.is_none() {
-                self.dflash2_record(drafts.len(), accepted, seconds, dflash2_draft_seconds);
+                if !constraint_truncated {
+                    self.dflash2_record(drafts.len(), accepted, seconds, dflash2_draft_seconds, pass_ple_wait);
+                }
                 let outcome = self.width.as_mut().and_then(|chooser| chooser.record(plan, limit, rows.len(), accepted, seconds));
                 if let Some(outcome) = outcome {
                     if outcome.worth_saying() {
@@ -792,7 +864,7 @@ impl Model {
                 }
             }
             // (and what a whole copy cost a token goes to the copies' own windows)
-            if copied && !self.drafts_held && self.forced_rows.is_none() {
+            if copied && !medium_copied && !self.drafts_held && self.forced_rows.is_none() {
                 if let Some(line) = self.copy_width.as_mut().and_then(|copies| copies.record(copy_most, drafts.len(), accepted, seconds)) {
                     eprintln!("{line}");
                 }
@@ -843,7 +915,7 @@ impl Model {
         if !self.dflash2_active() && !mtp_tokens.is_empty() && self.forced_rows.is_none() {
             self.draft(&mtp_hidden, &mtp_tokens, mtp_position, 0, sampling, rng, None)?;
         }
-        Ok(None)
+        Ok(SpeculativeStep::Done)
     }
 
     /// Generate without truncation or hidden retry, resuming from the longest prefix already
@@ -1278,7 +1350,7 @@ impl Model {
             return Err("Straydog token or context is out of range".into());
         }
         self.set_rope(start, 1)?;
-        self.ensure_kv(start + 1)?;
+        self.ensure_kv((start + 1).min(self.context))?;
         self.protect(start, start + 1)?;
         let position = start as u64;
         let record_logits = self.logits_digests.is_some() || self.logits_capture.is_some();
@@ -1637,6 +1709,11 @@ impl QwenTask {
         self.slot
     }
 
+    /// Rebind this task to `slot` after a Host Park restore onto a different physical VRAM slot.
+    pub fn set_slot(&mut self, slot: usize) {
+        self.slot = slot;
+    }
+
     /// Number of cached/reused prompt tokens already held before prefill begins on this task.
     pub fn prefill_cached(&self) -> usize {
         match &self.stage {
@@ -1723,6 +1800,26 @@ impl QwenTask {
         has_waiters: &dyn Fn() -> bool,
         progress: &mut dyn FnMut(usize, usize),
         emit: &mut dyn FnMut(u32),
+        constraint: Option<&mut Constraint>,
+    ) -> Result<StepOutcome> {
+        self.step_with_prefill_cap_and_decode_yield(
+            model, budget, prefill_cap, cancelled, has_waiters, &|| false, progress, emit, constraint,
+        )
+    }
+
+    /// Advance this task with both prefill-boundary waiter checks (`has_waiters`) and E2-only
+    /// decode pass-boundary yielding (`should_yield_pass`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_prefill_cap_and_decode_yield(
+        &mut self,
+        model: &mut Model,
+        budget: StepBudget,
+        prefill_cap: Option<usize>,
+        cancelled: &dyn Fn() -> bool,
+        has_waiters: &dyn Fn() -> bool,
+        should_yield_pass: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(usize, usize),
+        emit: &mut dyn FnMut(u32),
         mut constraint: Option<&mut Constraint>,
     ) -> Result<StepOutcome> {
         if let Some(failure) = &model.recovery_failure {
@@ -1777,6 +1874,7 @@ impl QwenTask {
             yield_before_decode,
             cancelled,
             has_waiters,
+            should_yield_pass,
             progress,
             emit,
             constraint.as_deref_mut(),
@@ -1832,6 +1930,7 @@ impl QwenTask {
         yield_before_decode: bool,
         cancelled: &dyn Fn() -> bool,
         has_waiters: &dyn Fn() -> bool,
+        should_yield_pass: &dyn Fn() -> bool,
         progress: &mut dyn FnMut(usize, usize),
         emit: &mut dyn FnMut(u32),
         mut constraint: Option<&mut Constraint>,
@@ -1842,6 +1941,38 @@ impl QwenTask {
                     if cancelled() {
                         self.stage = QwenTaskStage::Done;
                         return Ok(StepOutcome::Done);
+                    }
+                    if model.paged_kv.is_some() && prefill.fed < prefill.tokens.len() {
+                        let next_stop = prefill
+                            .plan
+                            .iter()
+                            .map(|(at, _)| *at)
+                            .find(|&at| at > prefill.fed)
+                            .unwrap_or(prefill.tokens.len())
+                            .min(prefill.tokens.len());
+                        // Match `prefill_read` wide-batch sizing (MEDIUM-3) so pre-allocation covers
+                        // the full batch that `prefill_preemptible` is about to execute.
+                        let mut batch_cap = model.prefill_batch_size.max(1);
+                        if !model.images.is_empty() {
+                            batch_cap = batch_cap.max(2);
+                        }
+                        if model.wide_batch_size > batch_cap
+                            && prefill.tokens.len().saturating_sub(prefill.fed) >= wide_read_tokens()
+                            && model.images.is_empty()
+                            && model.warm_stop.is_none()
+                        {
+                            batch_cap = model.wide_batch_size;
+                        }
+                        let batch_take = (next_stop - prefill.fed).min(batch_cap);
+                        let needed_end = (prefill.fed + batch_take).min(model.context);
+                        match model.ensure_paged_slot_writable(self.slot, prefill.fed, needed_end) {
+                            Ok(()) => {}
+                            Err(crate::paged_kv::PagedWriteError::Exhausted) => {
+                                self.stage = QwenTaskStage::Prefill(prefill);
+                                return Ok(StepOutcome::NeedPagedPreempt);
+                            }
+                            Err(crate::paged_kv::PagedWriteError::Invalid(msg)) => return Err(msg),
+                        }
                     }
                     let remaining = prefill.tokens.len().saturating_sub(prefill.fed);
                     let began = Instant::now();
@@ -1981,9 +2112,10 @@ impl QwenTask {
                                 stretch,
                                 &mut ngrams,
                                 &mut copy_policy,
+                                should_yield_pass,
                             )?;
                             match next_hand {
-                                Some(hand) => {
+                                SpeculativeStep::Yield(hand) => {
                                     self.stage = QwenTaskStage::Decode(QwenDecodeInner::Speculative {
                                         logits: None,
                                         hand: Some(hand),
@@ -1995,7 +2127,16 @@ impl QwenTask {
                                         phase: StepPhase::Decode,
                                     });
                                 }
-                                None => {
+                                SpeculativeStep::NeedPagedPreempt(hand) => {
+                                    self.stage = QwenTaskStage::Decode(QwenDecodeInner::Speculative {
+                                        logits: None,
+                                        hand: Some(hand),
+                                        ngrams,
+                                        copy_policy,
+                                    });
+                                    return Ok(StepOutcome::NeedPagedPreempt);
+                                }
+                                SpeculativeStep::Done => {
                                     self.stage = QwenTaskStage::Done;
                                     return Ok(StepOutcome::Done);
                                 }
@@ -2051,6 +2192,19 @@ impl QwenTask {
                                     }
                                 }
                                 if st.produced < self.max_new {
+                                    if model.paged_kv.is_some() {
+                                        let needed_end = (model.history.len() + 1).min(model.context);
+                                        match model.ensure_paged_slot_writable(self.slot, model.history.len(), needed_end) {
+                                            Ok(()) => {}
+                                            Err(crate::paged_kv::PagedWriteError::Exhausted) => {
+                                                st.next_token = Some(token);
+                                                st.pending_emitted = true;
+                                                self.stage = QwenTaskStage::Decode(QwenDecodeInner::Plain(st));
+                                                return Ok(StepOutcome::NeedPagedPreempt);
+                                            }
+                                            Err(crate::paged_kv::PagedWriteError::Invalid(msg)) => return Err(msg),
+                                        }
+                                    }
                                     let decode_started = Instant::now();
                                     let assist_layers = if can_chain {
                                         let (picked, assist_layers) = model.decode_step_chained(token, &self.sampling, &mut st.generated, &mut self.rng)?;
@@ -2079,7 +2233,7 @@ impl QwenTask {
                                     }
                                     model.update_rate();
                                     model.mark_reply()?;
-                                    if token_limit.is_some_and(|lim| emitted_now >= lim) {
+                                    if token_limit.is_some_and(|lim| emitted_now >= lim) || (emitted_now > 0 && should_yield_pass()) {
                                         self.stage = QwenTaskStage::Decode(QwenDecodeInner::Plain(st));
                                         return Ok(StepOutcome::Yield {
                                             emitted_tokens: emitted_now,
@@ -2136,15 +2290,16 @@ pub struct QwenBatchResult {
     pub ran_batch: bool,
     /// Outcomes aligned 1:1 with the input `entries` slice.
     pub outcomes: Vec<QwenBatchTaskOutcome>,
+    /// True when `SharedPaged` physical pages were exhausted (`PagedWriteError::Exhausted`) and a
+    /// ticket-holding victim exists to preempt before retrying.
+    pub need_paged_preempt: bool,
 }
 
 /// Pure fair round-robin participant selector and row-cap allocator for E2.
 /// Rotates `eligible` starting at the first index `>= rr_cursor` (wrapping around) and caps to
 /// `VERIFY_ROWS` (8) participants.
-/// - For `max_rows == 16` (Qwen4 full-resident 16-row E2):
-///   - `A = 2` -> `8 + 8` (`total = 16`)
-///   - `A = 3..=4` -> `4` each (`total = 12` or `16`)
-///   - `A = 5..=8` -> `2` each (`1-draft 16-row`, empirically proven +6.3% agg / +13.7% per-req at @8)
+/// - For `max_rows >= QWEN_VERIFY_MAX` (Qwen4 full-resident 64-row E2):
+///   - `A = 2..=8` -> `8` rows per seat (`total = 16..=64` rows, full DFlash2 7-draft burst on every seat).
 /// - For `max_rows == 8` (default): distributes `8` fairly (`base + 1` to the first `rem` participants).
 pub(crate) fn select_e2_participants(
     eligible: &[usize],
@@ -2162,12 +2317,7 @@ pub(crate) fn select_e2_participants(
     }
     let k = ordered.len();
     if max_rows >= QWEN_VERIFY_MAX {
-        let cap = match k {
-            2 => 8,
-            3 | 4 => 4,
-            _ => 2,
-        };
-        return ordered.into_iter().map(|idx| (idx, cap)).collect();
+        return ordered.into_iter().map(|idx| (idx, 8)).collect();
     }
     let base = max_rows / k;
     let rem = max_rows % k;
@@ -2273,6 +2423,7 @@ impl QwenTask {
 pub struct QwenPrefillBatchOutcome {
     pub ran_batch: bool,
     pub failed_entries: Vec<(usize, String)>,
+    pub need_paged_preempt: bool,
 }
 
 /// One active prefill task entry passed to [`Model::step_prefill_batch_tasks`] (Phase 4C).
@@ -2386,7 +2537,10 @@ struct PreparedE2Slot {
     rows: Vec<u32>,
     drafts: Vec<u32>,
     proposed: Vec<Vec<(f32, u32)>>,
+    kept_pre_probs: Vec<f32>,
     copied: bool,
+    medium_copied: bool,
+    dflash_ran: bool,
     is_plain: bool,
     ple_embeddings: Vec<f32>,
 }
@@ -2425,7 +2579,7 @@ impl Model {
         active_decode_count: usize,
     ) -> Result<QwenPrefillBatchOutcome> {
         if !self.supports_prefill_batch() || entries.len() < 2 {
-            return Ok(QwenPrefillBatchOutcome { ran_batch: false, failed_entries: Vec::new() });
+            return Ok(QwenPrefillBatchOutcome { ran_batch: false, failed_entries: Vec::new(), need_paged_preempt: false });
         }
         if let Some(failure) = &self.recovery_failure {
             return Err(failure.clone());
@@ -2467,13 +2621,18 @@ impl Model {
             }
         }
         if raw_cands.len() < 2 {
-            return Ok(QwenPrefillBatchOutcome { ran_batch: false, failed_entries: Vec::new() });
+            return Ok(QwenPrefillBatchOutcome { ran_batch: false, failed_entries: Vec::new(), need_paged_preempt: false });
         }
 
+        let mut pre_failed_entries: Vec<(usize, String)> = Vec::new();
         let choices = loop {
             let planned = plan_prefill_batch_slices(&raw_cands, prefill_cap, dflash2, tap_cap);
             if planned.len() < 2 {
-                return Ok(QwenPrefillBatchOutcome { ran_batch: false, failed_entries: Vec::new() });
+                return Ok(QwenPrefillBatchOutcome {
+                    ran_batch: false,
+                    failed_entries: pre_failed_entries,
+                    need_paged_preempt: false,
+                });
             }
             if self.paged_kv.is_none() {
                 break planned;
@@ -2483,15 +2642,34 @@ impl Model {
                 let slot = entries[ch.entry_idx].task.slot;
                 let QwenTaskStage::Prefill(p) = &entries[ch.entry_idx].task.stage else { continue };
                 let needed_end = (p.fed + ch.take).min(self.context);
-                if self.ensure_paged_slot_writable(slot, p.fed, needed_end).is_err() {
-                    failed_entry = Some(ch.entry_idx);
-                    break;
+                match self.ensure_paged_slot_writable(slot, p.fed, needed_end) {
+                    Ok(()) => {}
+                    Err(crate::paged_kv::PagedWriteError::Exhausted) => {
+                        if self.choose_paged_preempt_victim().is_some() {
+                            return Ok(QwenPrefillBatchOutcome {
+                                ran_batch: false,
+                                failed_entries: pre_failed_entries,
+                                need_paged_preempt: true,
+                            });
+                        }
+                        failed_entry = Some(ch.entry_idx);
+                        break;
+                    }
+                    Err(crate::paged_kv::PagedWriteError::Invalid(msg)) => {
+                        pre_failed_entries.push((ch.entry_idx, msg));
+                        failed_entry = Some(ch.entry_idx);
+                        break;
+                    }
                 }
             }
             if let Some(drop_idx) = failed_entry {
                 raw_cands.retain(|&(eidx, _, _, _)| eidx != drop_idx);
                 if raw_cands.len() < 2 {
-                    return Ok(QwenPrefillBatchOutcome { ran_batch: false, failed_entries: Vec::new() });
+                    return Ok(QwenPrefillBatchOutcome {
+                        ran_batch: false,
+                        failed_entries: pre_failed_entries,
+                        need_paged_preempt: false,
+                    });
                 }
                 continue;
             }
@@ -2586,7 +2764,7 @@ impl Model {
         let elapsed_secs = began.elapsed().as_secs_f64();
 
         let mut out_idx = 0usize;
-        let mut failed_entries: Vec<(usize, String)> = Vec::new();
+        let mut failed_entries = pre_failed_entries;
         for ch in &choices {
             let entry = &mut entries[ch.entry_idx];
             let slot = entry.task.slot;
@@ -2704,7 +2882,7 @@ impl Model {
             }
         }
 
-        Ok(QwenPrefillBatchOutcome { ran_batch: true, failed_entries })
+        Ok(QwenPrefillBatchOutcome { ran_batch: true, failed_entries, need_paged_preempt: false })
     }
 
     /// Execute one E2 Continuous Slot Batching decode round across up to `VERIFY_ROWS` (= 8)
@@ -2802,7 +2980,7 @@ impl Model {
             .map(|_| QwenBatchTaskOutcome::Skipped)
             .collect();
         if !self.supports_e2_batch() || entries.len() < 2 {
-            return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
+            return Ok((QwenBatchResult { ran_batch: false, outcomes, need_paged_preempt: false }, Vec::new()));
         }
         if let Some(failure) = &self.recovery_failure {
             return Err(failure.clone());
@@ -2854,7 +3032,7 @@ impl Model {
             }
         }
         if eligible.len() < 2 {
-            return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
+            return Ok((QwenBatchResult { ran_batch: false, outcomes, need_paged_preempt: false }, Vec::new()));
         }
 
         let e2_max_rows = self.e2_verify_rows();
@@ -2900,15 +3078,15 @@ impl Model {
         }
         if surviving_indices.len() < 2 {
             // Any surviving Plain task keeps `pending_emitted = true` so E1 runs forward without re-emitting.
-            return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
+            return Ok((QwenBatchResult { ran_batch: false, outcomes, need_paged_preempt: false }, Vec::new()));
         }
         // Convergent per-slot Paged KV pre-check: dropping a slot can increase surviving slots'
         // `slot_cap` on re-selection, so loop until every selected participant's CoW & page
-        // allocation succeeds (never failing the whole E2 batch for one pressured slot).
+        // allocation succeeds. On `PagedWriteError::Exhausted`, request Host Park preemption.
         let selected = loop {
             let candidate = select_e2_participants(&surviving_indices, rr_cursor, e2_max_rows);
             if candidate.len() < 2 {
-                return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
+                return Ok((QwenBatchResult { ran_batch: false, outcomes, need_paged_preempt: false }, Vec::new()));
             }
             if self.paged_kv.is_none() {
                 break candidate;
@@ -2918,15 +3096,30 @@ impl Model {
                 let slot = entries[idx].task.slot;
                 let held_len = self.held_slot(slot).len();
                 let needed_end = held_len.saturating_add(slot_cap).min(self.context);
-                if self.ensure_paged_slot_writable(slot, held_len, needed_end).is_err() {
-                    failed_idx = Some(idx);
-                    break;
+                match self.ensure_paged_slot_writable(slot, held_len, needed_end) {
+                    Ok(()) => {}
+                    Err(crate::paged_kv::PagedWriteError::Exhausted) => {
+                        if self.choose_paged_preempt_victim().is_some() {
+                            return Ok((
+                                QwenBatchResult { ran_batch: false, outcomes, need_paged_preempt: true },
+                                Vec::new(),
+                            ));
+                        }
+                        failed_idx = Some(idx);
+                        break;
+                    }
+                    Err(crate::paged_kv::PagedWriteError::Invalid(msg)) => {
+                        entries[idx].task.stage = QwenTaskStage::Done;
+                        outcomes[idx] = QwenBatchTaskOutcome::Failed(msg);
+                        failed_idx = Some(idx);
+                        break;
+                    }
                 }
             }
             if let Some(drop_idx) = failed_idx {
                 surviving_indices.retain(|&i| i != drop_idx);
                 if surviving_indices.len() < 2 {
-                    return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
+                    return Ok((QwenBatchResult { ran_batch: false, outcomes, need_paged_preempt: false }, Vec::new()));
                 }
                 continue;
             }
@@ -2985,7 +3178,10 @@ impl Model {
                             rows: vec![token],
                             drafts: Vec::new(),
                             proposed: Vec::new(),
+                            kept_pre_probs: Vec::new(),
                             copied: false,
+                            medium_copied: false,
+                            dflash_ran: false,
                             is_plain: true,
                             ple_embeddings: Vec::new(),
                         }))
@@ -3022,9 +3218,25 @@ impl Model {
                             self.copy_drafts.min(rem_gen).min(rem_ctx).min(cap_drafts)
                         };
                         let (copy, matched) = ng.propose(copy_limit);
+                        let mut medium_copied = false;
+                        let qwen4_full = self.dflash2_active()
+                            && self.weights.shape.model == crate::bundle::QWEN4
+                            && !self.partial;
                         let width = if self.dflash2_active() {
                             if matched >= crate::drafts::QWEN_LONG_MATCH {
-                                pol.width_qwen(matched, copy_limit).min(copy.len())
+                                pol.width_qwen_dflash(matched, copy_limit, qwen4_full).min(copy.len())
+                            } else if qwen4_full
+                                && matched >= crate::drafts::QWEN_MEDIUM_MATCH
+                                && !pol.is_resting()
+                                && self.medium_copy_policy.should_copy_qwen_medium_for(
+                                    matched,
+                                    self.e2_dflash2_policy.dflash_ms_per_tok_per_seat(),
+                                    true,
+                                )
+                            {
+                                let w = pol.width_qwen(matched, copy_limit).min(copy.len());
+                                medium_copied = w > 0;
+                                w
                             } else {
                                 0
                             }
@@ -3035,6 +3247,9 @@ impl Model {
                         };
                         let width = entry.constraint.as_deref().map_or(width, |h| h.allowed_prefix(&copy[..width]));
                         let copied = width > 0;
+                        if !copied {
+                            medium_copied = false;
+                        }
                         let suppression = entry.constraint.as_deref().and_then(Constraint::suppression).cloned();
 
                         if !copied && self.dflash2_active() {
@@ -3044,7 +3259,7 @@ impl Model {
                                 block_ids.push(token);
                                 block_ids.resize(block_size, crate::dflash2::MASK_TOKEN_ID);
                                 let noise = self.token_embeddings(&block_ids)?;
-                                self.ensure_kv(self.history.len() + block_size)?;
+                                self.ensure_kv((self.history.len() + block_size).min(self.context))?;
                                 self.protect(self.history.len(), self.history.len() + block_size)?;
                                 return Ok(Stage1Outcome::DFlash2(DFlash2BatchReq {
                                     entry_idx: idx,
@@ -3069,7 +3284,10 @@ impl Model {
                                 rows,
                                 drafts: Vec::new(),
                                 proposed: Vec::new(),
+                                kept_pre_probs: Vec::new(),
                                 copied: false,
+                                medium_copied: false,
+                                dflash_ran: false,
                                 is_plain: false,
                                 ple_embeddings: Vec::new(),
                             }));
@@ -3123,7 +3341,10 @@ impl Model {
                             rows,
                             drafts,
                             proposed,
+                            kept_pre_probs: Vec::new(),
                             copied,
+                            medium_copied,
+                            dflash_ran: false,
                             is_plain: false,
                             ple_embeddings: Vec::new(),
                         }))
@@ -3141,8 +3362,12 @@ impl Model {
             }
         }
 
-        // Stage 2: Execute collected DFlash2 requests (batched when 2..=4 slots fit in VERIFY_ROWS, else serial).
+        // Stage 2: Execute collected DFlash2 requests (batched when 2..=8 slots fit in VERIFY_ROWS, else serial).
+        let active_seats_total = selected.len();
+        let dflash_slots_executed = dflash_reqs.len();
+        let mut e2_dflash_seconds = 0.0f64;
         if !dflash_reqs.is_empty() {
+            let dflash_started = Instant::now();
             let dflash_total_rows: usize = dflash_reqs.iter().map(|r| r.block_size).sum();
             let dflash_total_pairs: usize = dflash_reqs.iter().map(|r| r.block_size.div_ceil(2)).sum();
             if dflash_reqs.len() >= 2
@@ -3178,6 +3403,7 @@ impl Model {
                     std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
                     std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
 
+                    let seat_stopper = (!self.partial).then(|| self.e2_dflash2_policy.step_stopper(active_seats_total));
                     let select_res: Result<PreparedE2Slot> = (|| {
                         let mut sel_clock = Instant::now();
                         let entry = &mut entries[idx];
@@ -3188,7 +3414,7 @@ impl Model {
                         else {
                             return Err("Straydog E2 DFlash2 participant left Decode stage unexpectedly".into());
                         };
-                        let (drafts, proposed) = self.select_dflash2_drafts(
+                        let (drafts, proposed, mut kept_pre_probs) = self.select_dflash2_drafts(
                             req.token,
                             h_slice,
                             top_slice,
@@ -3198,8 +3424,10 @@ impl Model {
                             req.position as u64,
                             req.suppression,
                             true,
+                            seat_stopper,
                         )?;
                         self.phase("draft: selector", &mut sel_clock);
+                        let pre_constraint_len = drafts.len();
                         let (drafts, proposed) = match entry.constraint.as_deref() {
                             Some(held) => {
                                 let taken = if proposed.is_empty() {
@@ -3211,6 +3439,11 @@ impl Model {
                             }
                             None => (drafts, proposed),
                         };
+                        if drafts.len() < pre_constraint_len {
+                            kept_pre_probs.clear();
+                        } else {
+                            kept_pre_probs.truncate(drafts.len());
+                        }
                         let rows: Vec<u32> = std::iter::once(req.token).chain(drafts.iter().copied()).collect();
                         self.prefetch_ple(self.held_slot(req.slot), &rows)?;
                         Ok(PreparedE2Slot {
@@ -3222,7 +3455,10 @@ impl Model {
                             rows,
                             drafts,
                             proposed,
+                            kept_pre_probs,
                             copied: false,
+                            medium_copied: false,
+                            dflash_ran: true,
                             is_plain: false,
                             ple_embeddings: Vec::new(),
                         })
@@ -3244,6 +3480,7 @@ impl Model {
                     std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
                     std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
 
+                    let seat_stopper = (!self.partial).then(|| self.e2_dflash2_policy.step_stopper(active_seats_total));
                     let serial_res: Result<PreparedE2Slot> = (|| {
                         let entry = &mut entries[idx];
                         let QwenTaskStage::Decode(QwenDecodeInner::Speculative {
@@ -3253,7 +3490,7 @@ impl Model {
                         else {
                             return Err("Straydog E2 DFlash2 participant left Decode stage unexpectedly".into());
                         };
-                        let (drafts, proposed) = self.draft_dflash2_readonly(
+                        let (drafts, proposed, mut kept_pre_probs) = self.draft_dflash2_readonly(
                             req.token,
                             req.limit,
                             &entry.task.sampling,
@@ -3261,7 +3498,9 @@ impl Model {
                             &hand.generated,
                             req.position as u64,
                             req.suppression,
+                            seat_stopper,
                         )?;
+                        let pre_constraint_len = drafts.len();
                         let (drafts, proposed) = match entry.constraint.as_deref() {
                             Some(held) => {
                                 let taken = if proposed.is_empty() {
@@ -3273,6 +3512,11 @@ impl Model {
                             }
                             None => (drafts, proposed),
                         };
+                        if drafts.len() < pre_constraint_len {
+                            kept_pre_probs.clear();
+                        } else {
+                            kept_pre_probs.truncate(drafts.len());
+                        }
                         let rows: Vec<u32> = std::iter::once(req.token).chain(drafts.iter().copied()).collect();
                         self.prefetch_ple(&self.history, &rows)?;
                         Ok(PreparedE2Slot {
@@ -3284,7 +3528,10 @@ impl Model {
                             rows,
                             drafts,
                             proposed,
+                            kept_pre_probs,
                             copied: false,
+                            medium_copied: false,
+                            dflash_ran: true,
                             is_plain: false,
                             ple_embeddings: Vec::new(),
                         })
@@ -3296,6 +3543,7 @@ impl Model {
                     participants.push(serial_res?);
                 }
             }
+            e2_dflash_seconds = dflash_started.elapsed().as_secs_f64();
         }
 
         // Phase 3: Canonical ascending `slot` sort + shared E2 GPU forward pass (Design §3.2).
@@ -3326,11 +3574,14 @@ impl Model {
         let layers = self.weights.shape.layers;
         let last = layers - 1;
 
+        let e2_ple_before = self.ple_wait;
         // Any failure from `verify_batch_queue(0, 1)` through `output_head_chained` MUST abort every
         // participating slot so `d.batch_pending_mask` returns to 0 cleanly even on partial TP=2 failure (Design §3.2 #4).
         let forward_res: Result<(Vec<i32>, Option<Scores>, Vec<f32>)> = (|| {
+            let mut ph_clock = Instant::now();
             // Layer 0 (`begin == 0` arms `d.batch_pending_mask` on GPUs).
             self.group.verify_batch_queue(0, 1, &batch_slots, Some(&hidden_in))?;
+            self.phase("verify: first layer", &mut ph_clock);
             if FAIL_NEXT_E2_PLE.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 return Err(format!("injected E2 PLE failure {}", crate::rows::ROW_READ_REFUSED));
             }
@@ -3342,13 +3593,17 @@ impl Model {
                 all_ple.extend_from_slice(&ple_rows);
                 p.ple_embeddings = ple_rows;
             }
+            self.phase("verify: PLE rows wait", &mut ph_clock);
             self.with_operands(Model::ple_operands, |group, operands| {
                 group.ple_front_batch("blk.1.", &batch_slots, &all_ple, operands)
             })?;
+            self.phase("verify: PLE layer", &mut ph_clock);
             self.group.verify_batch_queue(1, layers, &batch_slots, None)?;
+            self.phase("verify: layers (queued)", &mut ph_clock);
             let ((targets, scores, _), hidden) = self.with_operands(Model::head_operands, |group, operands| {
                 group.output_head_chained(operands, last, total_rows, head_sampling, head_top, false, head_inv_temp)
             })?;
+            self.phase("verify: head", &mut ph_clock);
             Ok((targets, scores, hidden))
         })();
 
@@ -3367,22 +3622,36 @@ impl Model {
                     outcomes[p.entry_idx] = QwenBatchTaskOutcome::Failed(err.clone());
                 }
                 let participant_rows: Vec<(usize, usize)> = participants.iter().map(|p| (p.entry_idx, p.rows.len())).collect();
-                return Ok((QwenBatchResult { ran_batch: true, outcomes }, participant_rows));
+                return Ok((QwenBatchResult { ran_batch: true, outcomes, need_paged_preempt: false }, participant_rows));
             }
         };
         let batch_seconds = batch_started.elapsed().as_secs_f64();
+        let e2_ple_wait = (self.ple_wait - e2_ple_before).max(0.0);
         let participant_rows: Vec<(usize, usize)> = participants.iter().map(|p| (p.entry_idx, p.rows.len())).collect();
+        let mut e2_seat_obs: Vec<(usize, usize)> = Vec::with_capacity(participants.len());
+        let mut e2_dflash_emitted = 0usize;
 
-        // Phase 4: Per-slot sampling, commit (or isolated single-slot abort), and state sync.
+        // Phase 4: Step 4a per-slot sampling (isolated abort on error), Step 4b single batched GPU
+        // commit (`verify_batch_commit_many` + 0-recompute `ple_replay_batch` + `dflash2_ingest_verify_batch`),
+        // Step 4c per-slot authoritative host metadata & token emission.
+        struct SampledE2Slot {
+            p_idx: usize,
+            accepted: usize,
+            following: u32,
+            kept: usize,
+            emitted: Vec<u32>,
+            ended: bool,
+        }
         let hc_w = self.weights.shape.hc_width();
-        for p in &participants {
+        let mut p4_clock = Instant::now();
+        let mut sampled: Vec<SampledE2Slot> = Vec::with_capacity(participants.len());
+        for (p_idx, p) in participants.iter().enumerate() {
             let idx = p.entry_idx;
             let row_off = p.row_off;
             let rows_fed = p.rows.len();
             let slot_targets = &targets[row_off..row_off + rows_fed];
             let slot_hidden = &hidden[row_off * hc_w..(row_off + rows_fed) * hc_w];
 
-            self.switch_slot(p.slot)?;
             let saved_seed = self.sample_seed;
             self.sample_seed = entries[idx].task.seed;
             std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
@@ -3554,15 +3823,27 @@ impl Model {
                 ))
             })();
 
+            std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
+            std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
+            self.sample_seed = saved_seed;
+
             let (accepted, following) = match sample_res {
                 Ok(pair) => pair,
                 Err(err) => {
                     // Isolated single-slot abort + reset (sibling slots continue unaffected!).
-                    std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
-                    std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
-                    self.sample_seed = saved_seed;
-                    self.group.verify_batch_abort(0, layers, p.slot)?;
-                    self.reset_vram_slot(p.slot)?;
+                    // If abort/reset itself fails (device error), best-effort abort+reset ALL
+                    // remaining participants before returning Err so `batch_pending_mask` never leaks.
+                    let cleanup_res = self
+                        .group
+                        .verify_batch_abort(0, layers, p.slot)
+                        .and_then(|()| self.reset_vram_slot(p.slot));
+                    if let Err(cleanup_err) = cleanup_res {
+                        for other in &participants {
+                            let _ = self.group.verify_batch_abort(0, layers, other.slot);
+                            let _ = self.reset_vram_slot(other.slot);
+                        }
+                        return Err(cleanup_err);
+                    }
                     entries[idx].task.stage = QwenTaskStage::Done;
                     outcomes[idx] = QwenBatchTaskOutcome::Failed(err);
                     continue;
@@ -3581,41 +3862,104 @@ impl Model {
                 let did_end = em.len() < accepted + 1;
                 (k, em, did_end)
             };
+            sampled.push(SampledE2Slot {
+                p_idx,
+                accepted,
+                following,
+                kept,
+                emitted,
+                ended,
+            });
+        }
+        self.phase("accept", &mut p4_clock);
 
-            // Step 4a: GPU commit (`verify_batch_commit` + PLE replay + DFlash2 ingest).
-            // Failure here means this slot (and any later slots) did not clear `batch_pending_mask`:
-            // abort & reset `rem.slot >= p.slot` before propagating the error.
-            let gpu_commit_res: Result<()> = (|| {
-                self.group.verify_batch_commit(0, layers, p.slot, row_off, rows_fed, kept)?;
-                if kept < rows_fed {
-                    let ple_kept = &p.ple_embeddings[..kept * self.weights.shape.hidden];
-                    self.with_operands(Model::ple_operands, |group, operands| {
-                        group.ple_replay_batch("blk.1.", p.slot, row_off, kept, ple_kept, operands)
-                    })?;
-                }
-                if self.dflash2_active() {
-                    self.group
-                        .dflash2_ingest_verify_slot(p.slot, row_off, self.history.len() as u64, kept)?;
-                }
-                Ok(())
-            })();
-            if let Err(err) = gpu_commit_res {
-                std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
-                std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
-                self.sample_seed = saved_seed;
-                for rem in &participants {
-                    if rem.slot >= p.slot {
-                        let _ = self.group.verify_batch_abort(0, layers, rem.slot);
-                        let _ = self.reset_vram_slot(rem.slot);
+        // Step 4b: Batched GPU commit across all surviving participants (`verify_batch_commit_many` +
+        // 0-recompute `ple_replay_batch` + single batched `dflash2_ingest_verify_batch`).
+        if !sampled.is_empty() {
+            let commit_slots: Vec<crate::gpu::VerifyCommitSlot> = sampled
+                .iter()
+                .map(|s| {
+                    let p = &participants[s.p_idx];
+                    crate::gpu::VerifyCommitSlot {
+                        slot: p.slot as u64,
+                        row_off: p.row_off as u64,
+                        rows_fed: p.rows.len() as u64,
+                        kept: s.kept as u64,
+                    }
+                })
+                .collect();
+            let gdn_res = self.group.verify_batch_commit_many(0, layers, &commit_slots);
+            self.phase("commit: DeltaNet replay", &mut p4_clock);
+            let ple_res = gdn_res.and_then(|()| {
+                for s in &sampled {
+                    let p = &participants[s.p_idx];
+                    if s.kept < p.rows.len() {
+                        let ple_kept = &p.ple_embeddings[..s.kept * self.weights.shape.hidden];
+                        self.with_operands(Model::ple_operands, |group, operands| {
+                            group.ple_replay_batch("blk.1.", p.slot, p.row_off, s.kept, ple_kept, operands)
+                        })?;
                     }
                 }
-                return Err(err);
+                Ok(())
+            });
+            self.phase("commit: PLE replay", &mut p4_clock);
+            let gpu_commit_res = ple_res.and_then(|()| {
+                if self.dflash2_active() {
+                    let ingest_slots: Vec<crate::gpu::DFlash2IngestSlot> = sampled
+                        .iter()
+                        .map(|s| {
+                            let p = &participants[s.p_idx];
+                            crate::gpu::DFlash2IngestSlot {
+                                slot: p.slot as u64,
+                                row_off: p.row_off as u64,
+                                base_pos: p.position as u64,
+                                rows: s.kept as u64,
+                            }
+                        })
+                        .collect();
+                    self.group.dflash2_ingest_verify_batch(&ingest_slots)?;
+                }
+                Ok(())
+            });
+            self.phase("commit: dflash2 ingest", &mut p4_clock);
+            if let Err(err) = gpu_commit_res {
+                for s in &sampled {
+                    let p = &participants[s.p_idx];
+                    let _ = self.group.verify_batch_abort(0, layers, p.slot);
+                    let _ = self.reset_vram_slot(p.slot);
+                    entries[p.entry_idx].task.stage = QwenTaskStage::Done;
+                    outcomes[p.entry_idx] = QwenBatchTaskOutcome::Failed(err.clone());
+                }
+                return Ok((QwenBatchResult { ran_batch: true, outcomes, need_paged_preempt: false }, Vec::new()));
             }
+        }
 
-            // Step 4b: Authoritative host metadata + post-commit work (`mark_reply`, final MTP catch-up).
-            // GPU commit for `p.slot` already succeeded (`batch_pending_mask` bit cleared), so any non-fatal
-            // post-commit error (e.g. `HOST_NO_MEMORY` in `mark_reply` -> `save_history`) isolates strictly to
-            // `p.slot` without harming sibling or unrelated tasks (Claude P1-2).
+        // Step 4c: Authoritative host metadata + post-commit work (`mark_reply`, token emit, final MTP catch-up).
+        // GPU commit already succeeded (`batch_pending_mask` cleared), so any non-fatal post-commit error
+        // (e.g. `HOST_NO_MEMORY` in `mark_reply` -> `save_history`) isolates strictly to `p.slot` (Claude P1-2).
+        for s in sampled {
+            let p = &participants[s.p_idx];
+            let idx = p.entry_idx;
+            let row_off = p.row_off;
+            let rows_fed = p.rows.len();
+            let slot_hidden = &hidden[row_off * hc_w..(row_off + rows_fed) * hc_w];
+            let accepted = s.accepted;
+            let following = s.following;
+            let kept = s.kept;
+            let emitted = s.emitted;
+            let ended = s.ended;
+
+            if let Err(err) = self.switch_slot(p.slot) {
+                let _ = self.reset_vram_slot(p.slot);
+                entries[idx].task.stage = QwenTaskStage::Done;
+                outcomes[idx] = QwenBatchTaskOutcome::Failed(err);
+                continue;
+            }
+            let saved_seed = self.sample_seed;
+            self.sample_seed = entries[idx].task.seed;
+            std::mem::swap(&mut self.last_metrics, &mut entries[idx].task.metrics);
+            std::mem::swap(&mut self.mark_at, &mut entries[idx].task.mark_at);
+
             let post_commit_res: Result<QwenBatchTaskOutcome> = (|| {
                 // Claude Note #4: update authoritative `self.history`, `draft_note`, `self.final_hidden`, `mark_reply`.
                 self.history.extend_from_slice(&p.rows[..kept]);
@@ -3644,7 +3988,14 @@ impl Model {
                     }) => {
                         hand.generated.insert(following);
                         if p.copied {
-                            if let Some(pol) = copy_policy.as_mut() {
+                            if p.medium_copied {
+                                if !participants.is_empty() {
+                                    let pure_seat_ms = ((batch_seconds - e2_dflash_seconds - e2_ple_wait).max(0.0) * 1e3)
+                                        / participants.len() as f64;
+                                    self.medium_copy_policy
+                                        .record_medium_copy_pass_for(accepted, pure_seat_ms, true);
+                                }
+                            } else if let Some(pol) = copy_policy.as_mut() {
                                 pol.record(p.drafts.len(), accepted);
                             }
                         }
@@ -3661,6 +4012,12 @@ impl Model {
                             self.metric_count("decode_forward_tokens", 1);
                             self.update_rate();
                             (entry.on_token)(tok);
+                        }
+                        if p.dflash_ran {
+                            e2_dflash_emitted += emitted.len();
+                        }
+                        if !p.copied && !p.kept_pre_probs.is_empty() {
+                            e2_seat_obs.push((p.entry_idx, accepted));
                         }
                         // Claude Note #2: `emitted.len().min(kept)` rows for MTP `Hand` hidden.
                         let mtp_rows = emitted.len().min(kept);
@@ -3705,14 +4062,41 @@ impl Model {
                 Ok(out) => outcomes[idx] = out,
                 Err(err) => {
                     // Isolate post-commit error to this slot only: reset this slot cleanly and let siblings finish.
-                    self.reset_vram_slot(p.slot)?;
+                    let final_err = match self.reset_vram_slot(p.slot) {
+                        Ok(()) => err,
+                        Err(reset_err) => format!("{err}; slot reset failed: {reset_err}"),
+                    };
                     entries[idx].task.stage = QwenTaskStage::Done;
-                    outcomes[idx] = QwenBatchTaskOutcome::Failed(err);
+                    outcomes[idx] = QwenBatchTaskOutcome::Failed(final_err);
                 }
             }
         }
+        self.phase("commit: post", &mut p4_clock);
 
-        Ok((QwenBatchResult { ran_batch: true, outcomes }, participant_rows))
+        if self.dflash2_active() && !self.partial {
+            let obs_refs: Vec<(&[f32], usize)> = participants
+                .iter()
+                .filter(|p| !p.copied && !p.is_plain && !p.kept_pre_probs.is_empty())
+                .filter_map(|p| {
+                    e2_seat_obs
+                        .iter()
+                        .find(|&&(eidx, _)| eidx == p.entry_idx)
+                        .map(|&(_, acc)| (p.kept_pre_probs.as_slice(), acc))
+                })
+                .collect();
+            self.e2_dflash2_policy.record_batch(
+                total_rows,
+                participants.len(),
+                dflash_slots_executed,
+                batch_seconds,
+                e2_dflash_seconds,
+                e2_ple_wait,
+                &obs_refs,
+                e2_dflash_emitted,
+            );
+        }
+
+        Ok((QwenBatchResult { ran_batch: true, outcomes, need_paged_preempt: false }, participant_rows))
     }
 }
 
@@ -3775,13 +4159,13 @@ mod e2_unit_tests {
         assert_eq!(chosen.len(), VERIFY_ROWS);
         assert_eq!(chosen, vec![(7, 1), (8, 1), (9, 1), (0, 1), (1, 1), (2, 1), (3, 1), (4, 1)]);
 
-        // 16-row Qwen4 E2 caps: A=2 -> 8+8, A=3..4 -> 4 each, A=5..8 -> 2 each (1-draft 16-row).
+        // 64-row Qwen4 E2 caps: A=2..=8 -> 8 rows per seat (16..=64 total rows).
         assert_eq!(select_e2_participants(&[0, 1], 0, QWEN_VERIFY_MAX), vec![(0, 8), (1, 8)]);
-        assert_eq!(select_e2_participants(&[0, 1, 2], 1, QWEN_VERIFY_MAX), vec![(1, 4), (2, 4), (0, 4)]);
-        assert_eq!(select_e2_participants(&[0, 1, 2, 3], 0, QWEN_VERIFY_MAX), vec![(0, 4), (1, 4), (2, 4), (3, 4)]);
+        assert_eq!(select_e2_participants(&[0, 1, 2], 1, QWEN_VERIFY_MAX), vec![(1, 8), (2, 8), (0, 8)]);
+        assert_eq!(select_e2_participants(&[0, 1, 2, 3], 0, QWEN_VERIFY_MAX), vec![(0, 8), (1, 8), (2, 8), (3, 8)]);
         assert_eq!(
             select_e2_participants(&ten, 6, QWEN_VERIFY_MAX),
-            vec![(6, 2), (7, 2), (8, 2), (9, 2), (0, 2), (1, 2), (2, 2), (3, 2)]
+            vec![(6, 8), (7, 8), (8, 8), (9, 8), (0, 8), (1, 8), (2, 8), (3, 8)]
         );
     }
 

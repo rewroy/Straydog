@@ -596,11 +596,18 @@ void* sd_create(int ordinal, uint64_t budget) {
             value->route_counter = static_cast<unsigned*>(allocate(*value, 4));
             check(hipMemsetAsync(value->route_counter, 0, 4, value->stream));
         }
-        constexpr size_t q8_stage_cap = size_t(2) << 20; // 2 MiB: holds up to 16 x 32768 Q8 vectors
+        constexpr size_t q8_stage_cap = size_t(4) << 20; // 4 MiB: holds up to 64 x 16384 Q8 vectors or 576 MoE routes
         if (budget_available(*value) >= q8_stage_cap + allocation_tail) {
             value->q8_stage = static_cast<uint32_t*>(allocate(*value, q8_stage_cap));
             value->q8_stage_bytes = q8_stage_cap;
         }
+#if defined(__HIPCC__)
+        constexpr size_t moe_wl_cap = 4096;
+        if (budget_available(*value) >= moe_wl_cap + allocation_tail) {
+            value->moe_decode_worklist = static_cast<MoeDecodeWorklist*>(allocate(*value, moe_wl_cap));
+            check(hipMemsetAsync(value->moe_decode_worklist, 0, moe_wl_cap, value->stream));
+        }
+#endif
         constexpr size_t q4k_tile_done_cap = 8192; // 32 KiB: self-resetting split-K completion counters (up to 131,072 rows)
         if (budget_available(*value) >= q4k_tile_done_cap * sizeof(uint32_t) + allocation_tail) {
             value->q4k_tile_done = static_cast<uint32_t*>(allocate(*value, q4k_tile_done_cap * sizeof(uint32_t)));
@@ -639,6 +646,35 @@ int sd_memory_effective(void* handle,uint64_t* used,uint64_t* budget) {
         *used=checked_sum({uint64_t(d.used),uint64_t(d.retained_reserve)}); *budget=d.budget;
         return 0;
     } catch (const std::exception& error) { last_error=error.what(); return -1; }
+}
+int sd_device_free_bytes(void* handle, uint64_t* free_bytes, uint64_t* total_bytes) {
+    try {
+        const auto& d = device(handle);
+        if (!free_bytes || !total_bytes) throw std::runtime_error("invalid device free memory counters");
+        size_t free_b = 0, total_b = 0;
+#if defined(_WIN32) && !defined(__HIPCC__)
+        hipDeviceProp_t prop{};
+        on_device(d.ordinal, [&]() {
+            check(hipGetDeviceProperties(&prop, d.ordinal));
+            check(hipMemGetInfo(&free_b, &total_b));
+        });
+        uint64_t avail = uint64_t(free_b);
+        uint64_t measured = 0;
+        if (nvml_free_bytes(prop, measured)) avail = std::min<uint64_t>(avail, measured);
+        const DxgiMemoryInfo dxgi = dxgi_memory_info(prop);
+        if (SUCCEEDED(dxgi.status)) {
+            const uint64_t dxgi_free = dxgi.memory.Budget > dxgi.memory.CurrentUsage
+                ? (dxgi.memory.Budget - dxgi.memory.CurrentUsage) : 0;
+            avail = std::min<uint64_t>(avail, dxgi_free);
+        }
+        *free_bytes = avail;
+#else
+        on_device(d.ordinal, [&]() { check(hipMemGetInfo(&free_b, &total_b)); });
+        *free_bytes = uint64_t(free_b);
+#endif
+        *total_bytes = uint64_t(total_b);
+        return 0;
+    } catch (const std::exception& error) { last_error = error.what(); return -1; }
 }
 
 void* sd_upload(void* handle, const void* data, uint64_t bytes) {

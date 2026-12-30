@@ -4,6 +4,14 @@ use std::ffi::c_void;
 use straydog_gpu::ffi;
 use super::*;
 
+/// Per-GPU metadata recorded when parking a `SharedPaged` VRAM slot into a Host Park slab.
+#[derive(Clone, Debug)]
+pub struct BackendParkedSlotMeta {
+    pub used_words: usize,
+    pub num_pages: usize,
+    pub dflash2_ring: Option<(u64, u64, usize)>,
+}
+
 impl Backend {
     /// Copy one state allocation onto another of the same geometry (made on first use).
     pub fn copy_state(&mut self, target: &str, source: &str) -> Result<()> {
@@ -66,14 +74,19 @@ impl Backend {
     }
 
     /// Exact per-GPU VRAM bytes that `sd_verify_reserve` will allocate for slot 0's DeltaNet layers
-    /// (snapshots + verify projection buffers), used when measuring post-slot0-fixed free VRAM
-    /// before creating the `SharedPaged` KV pool.
+    /// (snapshots + 64-row verify projection buffers on Qwen4), used when measuring post-slot0-fixed
+    /// free VRAM before creating the `SharedPaged` KV pool.
     pub fn slot0_verify_reserve_bytes(&self, layers: &[usize]) -> u64 {
         let denom = self.parts.max(1);
         let proj_floats = (self.shape.delta_channels() as u64
             + self.shape.delta_value_heads as u64 * (crate::shape::DELTA_HEAD as u64 + 2))
             / denom;
-        let vmax = if self.shape.model == crate::bundle::QWEN4 { QWEN_VERIFY_MAX } else { VERIFY_MAX };
+        // Reserve full 64-row DeltaNet projection capacity on Qwen4 (TP=2: 45.23 MiB, TP=1: 90.47 MiB).
+        let vmax = if self.shape.model == crate::bundle::QWEN4 {
+            QWEN_VERIFY_MAX.max(64)
+        } else {
+            VERIFY_MAX
+        };
         let proj_bytes = (vmax as u64)
             .saturating_mul(proj_floats)
             .saturating_mul(4);
@@ -314,6 +327,266 @@ impl Backend {
         // SAFETY: live device handle and valid out-pointer.
         check(unsafe { ffi::sd_paged_kv_oob_check(self.handle, &mut flag) })?;
         Ok(flag)
+    }
+
+    /// Copy an entire active `SharedPaged` VRAM slot (all physical KV & Indexer pages, QSA rolling
+    /// history, DeltaNet conv+recurrent, PLE history, and optional DFlash2 sliding KV ring) D2H
+    /// into a caller-owned, 4-byte-aligned Host Park slab (`dst_words`) with zero heap allocation.
+    pub fn paged_kv_park_slot(
+        &mut self,
+        slot: usize,
+        phys_pages: &[i32],
+        dst_words: &mut [u32],
+    ) -> Result<BackendParkedSlotMeta> {
+        let info = self
+            .paged_kv
+            .clone()
+            .ok_or("Straydog Paged KV pool is not active")?;
+        let slot_entries = self
+            .vram_slots
+            .get(slot)
+            .ok_or_else(|| format!("invalid Straydog VRAM slot {slot} for Host Park"))?
+            .states
+            .clone();
+        let mut cursor = 0usize;
+
+        // 1. QSA KV + Indexer physical pages across all QSA layers on this GPU.
+        if !phys_pages.is_empty() {
+            let kv_words = phys_pages.len()
+                * (info.kv_planes as usize)
+                * crate::paged_kv::PAGE_TOKENS
+                * (kv_row_floats() as usize);
+            let idx_words = phys_pages.len() * 128 * crate::paged_kv::INDEX_PER_PAGE;
+            for qsa_layer_idx in 0..info.qsa_layers {
+                let end = cursor
+                    .checked_add(kv_words)
+                    .and_then(|v| v.checked_add(idx_words))
+                    .ok_or("Straydog Host Park slab size overflow")?;
+                if end > dst_words.len() {
+                    return Err(format!(
+                        "Straydog Host Park slab too small for KV/Indexer pages ({end} > {} words)",
+                        dst_words.len()
+                    ));
+                }
+                let (kv_slice, idx_slice) = dst_words[cursor..end].split_at_mut(kv_words);
+                // SAFETY: `kv_slice` is aligned `u32` words; `u8` has alignment 1 and all bit patterns are valid.
+                let kv_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(kv_slice.as_mut_ptr().cast::<u8>(), kv_words * 4)
+                };
+                // SAFETY: `idx_slice` is 4-byte-aligned `u32` words; same size/alignment as `f32`.
+                let idx_floats = unsafe {
+                    std::slice::from_raw_parts_mut(idx_slice.as_mut_ptr().cast::<f32>(), idx_words)
+                };
+                self.paged_kv_copy_pages(qsa_layer_idx, phys_pages, Some(kv_bytes), Some(idx_floats), false)?;
+                cursor = end;
+            }
+        }
+
+        // 2. QSA rolling 16x128 history for `slot`.
+        let hist_words = INDEX_HISTORY as usize;
+        for qsa_layer_idx in 0..info.qsa_layers {
+            let end = cursor
+                .checked_add(hist_words)
+                .ok_or("Straydog Host Park slab size overflow")?;
+            if end > dst_words.len() {
+                return Err("Straydog Host Park slab too small for QSA history".into());
+            }
+            // SAFETY: 4-byte-aligned `u32` slice cast to `f32` of identical length.
+            let hist_floats = unsafe {
+                std::slice::from_raw_parts_mut(dst_words[cursor..end].as_mut_ptr().cast::<f32>(), hist_words)
+            };
+            self.paged_kv_copy_history(slot, qsa_layer_idx, hist_floats, false)?;
+            cursor = end;
+        }
+
+        // 3. Fixed recurrent states (`@conv:*`, `@delta:*`, `@ple:*`) in deterministic sorted key order.
+        let mut recurrent_keys: Vec<&String> = slot_entries
+            .keys()
+            .filter(|k| RECURRENT.iter().any(|p| k.starts_with(p)))
+            .collect();
+        recurrent_keys.sort();
+        for key in recurrent_keys {
+            let entry = slot_entries[key];
+            let words = usize::try_from(entry.rows.saturating_mul(entry.cols))
+                .map_err(|_| "Straydog recurrent state size overflow")?;
+            let bytes = (words as u64).saturating_mul(4);
+            let end = cursor
+                .checked_add(words)
+                .ok_or("Straydog Host Park slab size overflow")?;
+            if end > dst_words.len() {
+                return Err(format!("Straydog Host Park slab too small for recurrent state {key}"));
+            }
+            // SAFETY: live handle, valid allocation of `bytes`, and bounds-checked host destination.
+            check(unsafe {
+                ffi::sd_download(self.handle, entry.pointer, dst_words[cursor..end].as_mut_ptr().cast(), bytes)
+            })?;
+            cursor = end;
+        }
+
+        // 4. Optional DFlash2 sliding KV ring for `slot` (temporarily selects `slot` and restores).
+        let dflash2_ring = if self.dflash2_dims.is_some() {
+            let prev_slot = self.active_vram_slot;
+            self.select_vram_slot(slot)?;
+            let res: Result<(u64, u64, usize)> = (|| {
+                let (mut begin, mut end_pos, mut ring_bytes) = (0u64, 0u64, 0u64);
+                // SAFETY: live handle and out-pointers.
+                check(unsafe {
+                    ffi::sd_dflash2_ring_info(self.handle, &mut begin, &mut end_pos, &mut ring_bytes)
+                })?;
+                let ring_words = usize::try_from(ring_bytes.div_ceil(4))
+                    .map_err(|_| "Straydog DFlash2 ring size overflow")?;
+                let end = cursor
+                    .checked_add(ring_words)
+                    .ok_or("Straydog Host Park slab size overflow")?;
+                if end > dst_words.len() {
+                    return Err("Straydog Host Park slab too small for DFlash2 ring".into());
+                }
+                if ring_bytes > 0 {
+                    // SAFETY: `dst_words[cursor..end]` holds at least `ring_bytes` bytes.
+                    check(unsafe {
+                        ffi::sd_dflash2_save_ring(
+                            self.handle,
+                            dst_words[cursor..end].as_mut_ptr().cast(),
+                            ring_bytes,
+                            &mut begin,
+                            &mut end_pos,
+                        )
+                    })?;
+                }
+                cursor = end;
+                Ok((begin, end_pos, ring_bytes as usize))
+            })();
+            let _ = self.select_vram_slot(prev_slot);
+            Some(res?)
+        } else {
+            None
+        };
+
+        Ok(BackendParkedSlotMeta {
+            used_words: cursor,
+            num_pages: phys_pages.len(),
+            dflash2_ring,
+        })
+    }
+
+    /// Restore a previously Host-Parked slot image from `src_words` H2D onto `slot` using its newly
+    /// allocated `phys_pages` (which may differ from the original slot and physical pages).
+    pub fn paged_kv_unpark_slot(
+        &mut self,
+        slot: usize,
+        phys_pages: &[i32],
+        meta: &BackendParkedSlotMeta,
+        src_words: &mut [u32],
+    ) -> Result<()> {
+        let info = self
+            .paged_kv
+            .clone()
+            .ok_or("Straydog Paged KV pool is not active")?;
+        if phys_pages.len() != meta.num_pages {
+            return Err(format!(
+                "Straydog Host Park restore page count mismatch (got {}, expected {})",
+                phys_pages.len(),
+                meta.num_pages
+            ));
+        }
+        if src_words.len() < meta.used_words {
+            return Err("Straydog Host Park slab shorter than recorded metadata".into());
+        }
+        let slot_entries = self
+            .vram_slots
+            .get(slot)
+            .ok_or_else(|| format!("invalid Straydog VRAM slot {slot} for Host Unpark"))?
+            .states
+            .clone();
+        let mut cursor = 0usize;
+
+        // 1. QSA KV + Indexer pages H2D into newly allocated `phys_pages`.
+        if !phys_pages.is_empty() {
+            let kv_words = phys_pages.len()
+                * (info.kv_planes as usize)
+                * crate::paged_kv::PAGE_TOKENS
+                * (kv_row_floats() as usize);
+            let idx_words = phys_pages.len() * 128 * crate::paged_kv::INDEX_PER_PAGE;
+            for qsa_layer_idx in 0..info.qsa_layers {
+                let end = cursor + kv_words + idx_words;
+                let (kv_slice, idx_slice) = src_words[cursor..end].split_at_mut(kv_words);
+                // SAFETY: `kv_slice` is 4-byte aligned; `paged_kv_copy_pages(..., true)` only reads host buffers.
+                let kv_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(kv_slice.as_mut_ptr().cast::<u8>(), kv_words * 4)
+                };
+                // SAFETY: `idx_slice` is 4-byte aligned `u32` words; same size/alignment as `f32`.
+                let idx_floats = unsafe {
+                    std::slice::from_raw_parts_mut(idx_slice.as_mut_ptr().cast::<f32>(), idx_words)
+                };
+                self.paged_kv_copy_pages(qsa_layer_idx, phys_pages, Some(kv_bytes), Some(idx_floats), true)?;
+                cursor = end;
+            }
+        }
+
+        // 2. QSA rolling 16x128 history H2D into `slot`.
+        let hist_words = INDEX_HISTORY as usize;
+        for qsa_layer_idx in 0..info.qsa_layers {
+            let end = cursor + hist_words;
+            // SAFETY: 4-byte-aligned `u32` slice cast to `f32` of identical length.
+            let hist_floats = unsafe {
+                std::slice::from_raw_parts_mut(src_words[cursor..end].as_mut_ptr().cast::<f32>(), hist_words)
+            };
+            self.paged_kv_copy_history(slot, qsa_layer_idx, hist_floats, true)?;
+            cursor = end;
+        }
+
+        // 3. Fixed recurrent states (`@conv:*`, `@delta:*`, `@ple:*`) H2D in identical sorted key order.
+        let mut recurrent_keys: Vec<&String> = slot_entries
+            .keys()
+            .filter(|k| RECURRENT.iter().any(|p| k.starts_with(p)))
+            .collect();
+        recurrent_keys.sort();
+        for key in recurrent_keys {
+            let entry = slot_entries[key];
+            let words = usize::try_from(entry.rows.saturating_mul(entry.cols))
+                .map_err(|_| "Straydog recurrent state size overflow")?;
+            let bytes = (words as u64).saturating_mul(4);
+            let end = cursor + words;
+            // SAFETY: live handle, valid device allocation of `bytes`, and bounds-checked host source.
+            check(unsafe {
+                ffi::sd_write(self.handle, entry.pointer, src_words[cursor..end].as_ptr().cast(), bytes)
+            })?;
+            cursor = end;
+        }
+
+        // 4. Optional DFlash2 sliding KV ring H2D into `slot`.
+        if self.dflash2_dims.is_some() {
+            let (begin, end_pos, ring_bytes) = meta
+                .dflash2_ring
+                .ok_or("missing DFlash2 ring metadata in Host Park image")?;
+            let ring_words = ring_bytes.div_ceil(4);
+            let end = cursor + ring_words;
+            let prev_slot = self.active_vram_slot;
+            self.select_vram_slot(slot)?;
+            let res: Result<()> = (|| {
+                let ptr = if ring_bytes == 0 {
+                    std::ptr::null()
+                } else {
+                    src_words[cursor..end].as_ptr().cast()
+                };
+                // SAFETY: `src_words[cursor..end]` holds `ring_bytes` bytes matching `(begin, end_pos)`.
+                check(unsafe {
+                    ffi::sd_dflash2_restore_ring(self.handle, ptr, ring_bytes as u64, begin, end_pos)
+                })?;
+                Ok(())
+            })();
+            let _ = self.select_vram_slot(prev_slot);
+            res?;
+            cursor = end;
+        }
+
+        if cursor != meta.used_words {
+            return Err(format!(
+                "Straydog Host Park restore consumed {cursor} words, expected {}",
+                meta.used_words
+            ));
+        }
+        Ok(())
     }
 
     /// Configure `total_slots` (`>= 2`) fixed non-KV VRAM slots (`DeltaNet`, `PLE`, `DFlash2`)

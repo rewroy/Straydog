@@ -1,5 +1,17 @@
 use super::*;
 
+/// Host-side metadata for a `SharedPaged` slot parked out of VRAM into a task-owned `Box<[u32]>` slab.
+#[derive(Clone, Debug)]
+pub struct ParkedSlotRecord {
+    pub ticket: crate::paged_kv::ParkTicket,
+    pub num_pages: usize,
+    pub history: Vec<u32>,
+    pub images: Vec<ImageSpan>,
+    pub final_hidden: Option<Vec<f32>>,
+    pub planned_tokens: usize,
+    pub gpu_metas: Vec<crate::gpu::BackendParkedSlotMeta>,
+}
+
 impl Model {
     /// Let the warm-up behind "ready" be stopped in the middle of a pass: while `stop` is set and true, a prompt batch ends between two layers
     /// with [`WARM_STOPPED`] (and runs in spans of one layer for it to be seen, not four), instead of at its end. A request's own prefill
@@ -227,7 +239,8 @@ impl Model {
     /// left them), then its indexers' history, its recurrent state.
     pub(super) fn restore(&mut self, parked: &mut Parked) -> Result<()> {
         if self.paged_kv.is_some() && !parked.tokens.is_empty() {
-            self.ensure_paged_slot_writable(self.active_slot, 0, parked.tokens.len())?;
+            self.ensure_paged_slot_writable(self.active_slot, 0, parked.tokens.len().min(self.context))
+                .map_err(|e| e.to_string())?;
         }
         parked.saved.sort_by_key(|positions| positions.from);
         for positions in parked.saved.iter_mut().chain(parked.history.as_mut()) {
@@ -982,15 +995,20 @@ impl Model {
     /// Ensure active `SharedPaged` slot `slot` has physical pages allocated for `[0..needed_end)`
     /// and exclusively writable (with stream-ordered CoW prefix copy if shared) for
     /// `[write_from..needed_end)`. Two-phase TP=2 atomic: rolls back allocator and GPU tables on error.
+    ///
+    /// Returns typed [`crate::paged_kv::PagedWriteError`] so callers trigger Host Park preemption
+    /// ONLY on `PagedWriteError::Exhausted` and never mask invariant/context/GPU errors.
     pub(super) fn ensure_paged_slot_writable(
         &mut self,
         slot: usize,
         write_from: usize,
         needed_end: usize,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), crate::paged_kv::PagedWriteError> {
+        use crate::paged_kv::PagedWriteError;
         if self.paged_kv.is_none() {
             return Ok(());
         }
+        let needed_end = needed_end.min(self.context);
         let max_drafts = self.drafts.max(self.copy_drafts);
         // Auto-admit solo/CLI/test calls where `acquire_slot` was not invoked by a server scheduler.
         {
@@ -1001,10 +1019,15 @@ impl Model {
                 } else {
                     Vec::new()
                 };
-                match alloc.try_admit(slot, needed_end, 0, max_drafts, &reused)? {
+                match alloc
+                    .try_admit(slot, needed_end, 0, max_drafts, &reused)
+                    .map_err(PagedWriteError::Invalid)?
+                {
                     crate::paged_kv::AdmitOutcome::Admitted { .. } => {}
                     crate::paged_kv::AdmitOutcome::Deferred { reason } => {
-                        return Err(format!("Straydog SharedPaged KV admission deferred: {reason}"));
+                        return Err(PagedWriteError::Invalid(format!(
+                            "Straydog SharedPaged KV admission deferred: {reason}"
+                        )));
                     }
                 }
             }
@@ -1025,10 +1048,331 @@ impl Model {
         };
         if let Err(err) = self.group.paged_kv_apply_write_plan(&plan, &prev_tables) {
             self.paged_kv.as_mut().unwrap().rollback(snap);
+            return Err(PagedWriteError::Invalid(err));
+        }
+        self.apply_paged_evictions(&plan.evictions)
+            .map_err(PagedWriteError::Invalid)?;
+        Ok(())
+    }
+
+    /// Read-only query returning the Host Park slab size (in bytes) required to admit a new
+    /// request of `(prompt_len, max_new)` (`0` when no overcommit occurs or not `SharedPaged`).
+    pub fn required_park_slab_bytes(&self, prompt_len: usize, max_new: usize) -> u64 {
+        let Some(alloc) = self.paged_kv.as_ref() else {
+            return 0;
+        };
+        let max_drafts = self.drafts.max(self.copy_drafts);
+        alloc.required_park_slab_for_new_admission(prompt_len, max_new, max_drafts)
+    }
+
+    /// Query `(admit_seq, park_ticket)` for an active `SharedPaged` slot.
+    pub fn slot_admit_info(&self, slot: usize) -> (u64, Option<crate::paged_kv::ParkTicket>) {
+        let Some(alloc) = self.paged_kv.as_ref() else {
+            return (0, None);
+        };
+        (alloc.slot_admit_seq(slot), alloc.slot_ticket(slot))
+    }
+
+    /// Choose the youngest non-Pinned active slot holding a `ParkTicket` for Host Park preemption.
+    pub fn choose_paged_preempt_victim(&self) -> Option<usize> {
+        self.paged_kv.as_ref().and_then(|a| a.choose_preempt_victim())
+    }
+
+    /// Release a parked task's persistent `ParkTicket` when cancelled while parked or on shutdown.
+    pub fn release_preempted_ticket(&mut self, ticket_id: u64) {
+        if let Some(alloc) = self.paged_kv.as_mut() {
+            alloc.release_preempted_ticket(ticket_id);
+        }
+    }
+
+    /// Test helper: restrict the host-side `PagedKvAllocator` pool to `total_pages` (`<=` real GPU
+    /// pool capacity) with `host_park_budget_bytes` while all slots are idle, so tiny-pool
+    /// overcommit, Host Park preemption, and restore can be tested end-to-end on real GPUs.
+    #[doc(hidden)]
+    pub fn shrink_paged_kv_pool_for_test(
+        &mut self,
+        total_pages: usize,
+        host_park_budget_bytes: u64,
+    ) -> Result<()> {
+        for s in 0..self.slots.len() {
+            self.release_slot(s)?;
+        }
+        let alloc = self
+            .paged_kv
+            .as_ref()
+            .ok_or("Straydog SharedPaged KV is not active")?;
+        if total_pages == 0 || total_pages > alloc.total_pages() {
+            return Err(format!(
+                "invalid test pool size {total_pages} (allocated {})",
+                alloc.total_pages()
+            ));
+        }
+        let new_alloc = crate::paged_kv::PagedKvAllocator::new(
+            total_pages,
+            alloc.max_slots(),
+            self.context,
+            alloc.page_bytes_all_gpus(),
+            alloc.fixed_slot_bytes_all_gpus(),
+            host_park_budget_bytes,
+        );
+        self.paged_kv = Some(new_alloc);
+        Ok(())
+    }
+
+    /// Read current Host Park bytes reserved across active + preempted slots (for tests/diagnostics).
+    #[doc(hidden)]
+    pub fn paged_kv_host_park_used_bytes(&self) -> u64 {
+        self.paged_kv.as_ref().map_or(0, |a| a.host_park_used_bytes())
+    }
+
+    /// Park an active, ticket-holding `SharedPaged` slot D2H into its task-owned Host Park slab
+    /// (`slab_words`), freeing all of its physical VRAM pages immediately while retaining its
+    /// persistent `ParkTicket` and `admit_seq` for priority restoration.
+    pub fn park_slot_to_host(&mut self, slot: usize, slab_words: &mut [u32]) -> Result<ParkedSlotRecord> {
+        if self.vram_slots < 2 || slot >= self.slots.len() {
+            return Err(format!("invalid SharedPaged slot {slot} for Host Park"));
+        }
+        let history_len = self.held_slot(slot).len();
+        let num_pages = history_len.div_ceil(crate::paged_kv::PAGE_TOKENS);
+        let (phys_pages, prev_table, prev_alloc_len) = {
+            let alloc = self
+                .paged_kv
+                .as_ref()
+                .ok_or("Straydog SharedPaged KV is not active")?;
+            if !alloc.is_slot_active(slot) || !alloc.slot_has_ticket(slot) {
+                return Err(format!(
+                    "Straydog SharedPaged slot {slot} is not an active ticket-holding slot"
+                ));
+            }
+            let table = alloc.slot_table(slot);
+            let mut phys = Vec::with_capacity(num_pages);
+            for (lp, &p) in table[..num_pages].iter().enumerate() {
+                if p < 0 {
+                    return Err(format!(
+                        "Straydog SharedPaged slot {slot} missing logical page {lp} during Host Park"
+                    ));
+                }
+                phys.push(p);
+            }
+            let prev_alloc_len = table.iter().rposition(|&p| p >= 0).map(|i| i + 1).unwrap_or(0);
+            (phys, table.to_vec(), prev_alloc_len)
+        };
+
+        // 1. D2H copy all KV + Indexer pages, QSA rolling history, DeltaNet, PLE, and DFlash2 ring.
+        let gpu_metas = self.group.paged_kv_park_slot(slot, &phys_pages, slab_words)?;
+
+        // 2. Commit preemption in allocator (moves ticket to `preempted_tickets` and releases VRAM pages).
+        let (snap, ticket) = {
+            let alloc = self.paged_kv.as_mut().unwrap();
+            let snap = alloc.snapshot();
+            let (_released, ticket) = alloc.finish_preempt_slot(slot)?;
+            (snap, ticket)
+        };
+
+        // 3. Clear GPU page table entries for `slot` (two-phase atomic with allocator rollback).
+        if prev_alloc_len > 0 {
+            let patch = crate::paged_kv::PageTablePatch {
+                slot,
+                first_page: 0,
+                phys_pages: vec![crate::paged_kv::UNALLOCATED_PAGE; prev_alloc_len],
+            };
+            if let Err(err) = self.group.paged_kv_apply_patch(&patch, &prev_table) {
+                self.paged_kv.as_mut().unwrap().rollback(snap);
+                return Err(err);
+            }
+        }
+        let _ = self.group.reset_vram_slot(slot);
+
+        // 4. Extract host-side slot metadata and mark slot `Free` for reuse.
+        let (history, images, final_hidden) = if slot == self.active_slot {
+            let h = std::mem::take(&mut self.history);
+            let imgs = std::mem::take(&mut self.images);
+            let fh = self.final_hidden.take();
+            let _ = self.sync_rope();
+            (h, imgs, fh)
+        } else {
+            let meta = std::mem::take(&mut self.slot_meta[slot]);
+            (meta.history, meta.images, meta.final_hidden)
+        };
+        let planned_tokens = self.slots[slot].planned_tokens;
+        self.slots[slot].status = SlotStatus::Free;
+        self.slots[slot].planned_tokens = 0;
+        if self.last_kept_slot == Some(slot) {
+            self.last_kept_slot = None;
+        }
+
+        Ok(ParkedSlotRecord {
+            ticket,
+            num_pages,
+            history,
+            images,
+            final_hidden,
+            planned_tokens,
+            gpu_metas,
+        })
+    }
+
+    /// Restore a Host-Parked slot (`record`, `slab_words`) H2D onto any free or LRU `Kept` VRAM
+    /// slot, preserving its persistent `ParkTicket` and `admit_seq` priority.
+    /// Returns `Ok(Some(new_slot))` on success, `Ok(None)` if physical pages or slots are not yet
+    /// available (leaving `record.ticket` intact in `preempted_tickets`), or `Err` on GPU error.
+    pub fn restore_parked_slot(
+        &mut self,
+        record: &ParkedSlotRecord,
+        slab_words: &mut [u32],
+    ) -> Result<Option<usize>> {
+        if self.paged_kv.is_none() || self.vram_slots < 2 {
+            return Err("Straydog SharedPaged KV is not active for Host Park restore".into());
+        }
+        // Pick a Free slot first, else oldest Kept slot (never Active).
+        let new_slot = self
+            .slots
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.status == SlotStatus::Free)
+            .map(|(i, _)| i)
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.status == SlotStatus::Kept)
+                    .min_by_key(|(_, m)| m.last_used)
+                    .map(|(i, _)| i)
+            });
+        let Some(new_slot) = new_slot else {
+            return Ok(None);
+        };
+
+        let (snap, prev_tables, mut write_plan, new_phys) = {
+            let alloc = self.paged_kv.as_mut().unwrap();
+            let snap = alloc.snapshot();
+            let prev_tables: Vec<Vec<i32>> = (0..alloc.max_slots())
+                .map(|s| alloc.slot_table(s).to_vec())
+                .collect();
+            let prev_alloc_len = prev_tables[new_slot]
+                .iter()
+                .rposition(|&p| p >= 0)
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            if alloc.is_slot_active(new_slot) {
+                alloc.cancel_active_slot(new_slot);
+            }
+            match alloc.try_admit_restoring(new_slot, record.ticket.id, record.num_pages)? {
+                crate::paged_kv::AdmitOutcome::Deferred { .. } => {
+                    alloc.rollback(snap);
+                    return Ok(None);
+                }
+                crate::paged_kv::AdmitOutcome::Admitted { .. } => {}
+            }
+            let write_plan = match alloc.ensure_slot_writable(
+                new_slot,
+                0,
+                record.num_pages * crate::paged_kv::PAGE_TOKENS,
+            ) {
+                Ok(plan) => plan,
+                Err(crate::paged_kv::PagedWriteError::Exhausted) => {
+                    alloc.rollback(snap);
+                    return Ok(None);
+                }
+                Err(crate::paged_kv::PagedWriteError::Invalid(msg)) => {
+                    alloc.rollback(snap);
+                    return Err(msg);
+                }
+            };
+            let new_phys: Vec<i32> = alloc.slot_table(new_slot)[..record.num_pages].to_vec();
+            let mut write_plan = write_plan;
+            if prev_alloc_len > record.num_pages {
+                write_plan.table_patches.push(crate::paged_kv::PageTablePatch {
+                    slot: new_slot,
+                    first_page: record.num_pages,
+                    phys_pages: vec![crate::paged_kv::UNALLOCATED_PAGE; prev_alloc_len - record.num_pages],
+                });
+            }
+            (snap, prev_tables, write_plan, new_phys)
+        };
+
+        // Two-phase GPU page table update + H2D data restore with fail-closed cleanup on error:
+        // once `paged_kv_unpark_slot` begins overwriting `new_slot`'s pages/recurrent states,
+        // any failure must release `new_slot` (and any evicted Kept owners) to `Free` rather than
+        // reviving a partially overwritten `Kept` slot (LOW-1).
+        if let Err(err) = self.group.paged_kv_apply_write_plan(&write_plan, &prev_tables) {
+            self.paged_kv.as_mut().unwrap().rollback(snap);
             return Err(err);
         }
-        self.apply_paged_evictions(&plan.evictions)?;
-        Ok(())
+        let fail_close_restore = |this: &mut Self, snap: crate::paged_kv::AllocatorSnapshot, evicted: &crate::paged_kv::EvictionPlan| {
+            // LOW-A: Explicitly wipe `new_slot`'s GPU page table to `UNALLOCATED_PAGE` before
+            // rolling back `alloc` so stale mappings never linger on GPU after a partial restore.
+            let clear_len = prev_tables[new_slot]
+                .iter()
+                .rposition(|&p| p >= 0)
+                .map(|i| i + 1)
+                .unwrap_or(0)
+                .max(record.num_pages);
+            if clear_len > 0 {
+                let clear_patch = crate::paged_kv::PageTablePatch {
+                    slot: new_slot,
+                    first_page: 0,
+                    phys_pages: vec![crate::paged_kv::UNALLOCATED_PAGE; clear_len],
+                };
+                let _ = this.group.paged_kv_apply_patch(&clear_patch, &prev_tables[new_slot]);
+            }
+            this.paged_kv.as_mut().unwrap().rollback(snap);
+            if let Some(alloc) = this.paged_kv.as_mut() {
+                if alloc.is_slot_kept(new_slot) {
+                    alloc.release_kept_slot(new_slot);
+                }
+                for &s in &evicted.evicted_kept_slots {
+                    if alloc.is_slot_kept(s) {
+                        alloc.release_kept_slot(s);
+                    }
+                }
+                for name in &evicted.evicted_checkpoints {
+                    alloc.unregister_checkpoint(name);
+                }
+            }
+            let _ = this.release_slot(new_slot);
+            let _ = this.apply_paged_evictions(evicted);
+        };
+        if let Err(err) = self
+            .group
+            .paged_kv_unpark_slot(new_slot, &new_phys, &record.gpu_metas, slab_words)
+        {
+            fail_close_restore(self, snap, &write_plan.evictions);
+            return Err(err);
+        }
+        // Evict any Kept slot / checkpoint invalidated when allocating restore pages.
+        write_plan.evictions.evicted_kept_slots.retain(|&s| s != new_slot);
+        if let Err(err) = self.apply_paged_evictions(&write_plan.evictions) {
+            fail_close_restore(self, snap, &write_plan.evictions);
+            return Err(err);
+        }
+
+        // Install restored host metadata onto `new_slot`.
+        if new_slot == self.active_slot {
+            let prev_history = std::mem::replace(&mut self.history, record.history.clone());
+            let prev_images = std::mem::replace(&mut self.images, record.images.clone());
+            let prev_hidden = std::mem::replace(&mut self.final_hidden, record.final_hidden.clone());
+            if let Err(err) = self.sync_rope() {
+                self.history = prev_history;
+                self.images = prev_images;
+                self.final_hidden = prev_hidden;
+                fail_close_restore(self, snap, &write_plan.evictions);
+                return Err(err);
+            }
+        } else {
+            self.slot_meta[new_slot] = VramSlotMeta {
+                history: record.history.clone(),
+                images: record.images.clone(),
+                final_hidden: record.final_hidden.clone(),
+            };
+        }
+        self.slots[new_slot].status = SlotStatus::Active;
+        self.slots[new_slot].planned_tokens = record.planned_tokens;
+        self.slots[new_slot].last_used = Instant::now();
+        if self.last_kept_slot == Some(new_slot) {
+            self.last_kept_slot = None;
+        }
+        Ok(Some(new_slot))
     }
 
     /// Synchronize device RoPE delta and table with `self.images` and `self.history.len()`
@@ -1522,7 +1866,9 @@ impl Model {
                 return Err("Straydog prompt plus output exceeds the allocated context".into());
             }
             let write_from = self.history.len();
-            return self.ensure_paged_slot_writable(self.active_slot, write_from, positions);
+            return self
+                .ensure_paged_slot_writable(self.active_slot, write_from, positions.min(self.context))
+                .map_err(|e| e.to_string());
         }
         if positions <= self.kv_capacity {
             return Ok(());

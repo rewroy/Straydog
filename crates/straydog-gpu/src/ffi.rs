@@ -79,6 +79,13 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_device_free_bytes(
+        handle: *mut ::std::os::raw::c_void,
+        free_bytes: *mut u64,
+        total_bytes: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_set_budget(handle: *mut ::std::os::raw::c_void, budget: u64)
         -> ::std::os::raw::c_int;
 }
@@ -2658,6 +2665,31 @@ unsafe extern "C" {
         kept: u64,
     ) -> ::std::os::raw::c_int;
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_verify_commit_slot {
+    pub slot: u64,
+    pub row_off: u64,
+    pub rows_fed: u64,
+    pub kept: u64,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_dflash2_ingest_slot {
+    pub slot: u64,
+    pub row_off: u64,
+    pub base_pos: u64,
+    pub rows: u64,
+}
+unsafe extern "C" {
+    pub fn sd_verify_batch_commit_many(
+        handle: *mut ::std::os::raw::c_void,
+        begin: u64,
+        end: u64,
+        slots: *const sd_verify_commit_slot,
+        num_slots: u64,
+    ) -> ::std::os::raw::c_int;
+}
 unsafe extern "C" {
     pub fn sd_verify_batch_abort(
         handle: *mut ::std::os::raw::c_void,
@@ -2673,6 +2705,13 @@ unsafe extern "C" {
         row_off: u64,
         base_pos: u64,
         rows: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_ingest_verify_batch(
+        handle: *mut ::std::os::raw::c_void,
+        slots: *const sd_dflash2_ingest_slot,
+        num_slots: u64,
     ) -> ::std::os::raw::c_int;
 }
 #[repr(C)]

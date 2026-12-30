@@ -250,7 +250,7 @@ constexpr size_t moe_grouped_front = 3520 + 1280 + 640 + 80, moe_grouped_row = m
 // moe_tokens_experts' scores beyond them; up to sixteen rows keep the size every batch had, whichever the layers).
 constexpr size_t moe_workspace_floats(size_t rows, bool parts) {
     return std::max({std::min(rows, moe_chunk_rows) * moe_row_floats(parts) + 65536, rows * (parts ? part_scratch_row : batch_scratch_row),
-                     std::min<size_t>(rows, 16) * 49302 + 65536});
+                     std::min<size_t>(rows, 64) * 49302 + 65536});
 }
 struct Matrix {
     const uint8_t* data;
@@ -522,16 +522,27 @@ struct DFlash2SlotState {
 // Split Static/Dynamic E2 batch metadata (Phase 4B):
 // - `E2StaticTable` holds per-layer per-slot DeltaNet & QSA rolling-history pointers (uploaded once
 //   when VRAM slots are configured; immutable across passes so graphs stay 100% slot-independent).
-// - `E2BatchMeta` (<= 1 KiB) holds dynamic per-pass slot/row/group descriptors (H2D once before `run_graph_e2_lru`).
+// - `E2BatchMeta` (<= 2 KiB) holds dynamic per-pass slot/row/group descriptors (H2D once before `run_graph_e2_lru`).
+// Expanded Qwen4 verification/E2 row limit (shared across ple.hpp, verify_span.hpp, dflash2.hpp, device_abi.hpp).
+constexpr size_t qwen_verify_max = 64;
 struct E2GdnSlotPtrs {
     float* conv;
     float* recurrent;
     float* snapshot;
 };
+struct E2GdnLayerPtrs {
+    const float* coefficients;
+    const float* bias;
+    const float* decay;
+    const float* norm;
+    const float* projections;
+    size_t proj_stride;
+};
 struct E2StaticTable {
     static constexpr size_t max_layers = 64;
     static constexpr size_t max_slots = 8;
     E2GdnSlotPtrs gdn[max_layers][max_slots];
+    E2GdnLayerPtrs gdn_layer[max_layers];
     float* qsa_history[max_layers][max_slots];
 };
 struct E2SlotMeta {
@@ -549,18 +560,31 @@ struct E2RowGroupMeta {
 };
 struct E2BatchMeta {
     E2SlotMeta slots[8];         // 160 B
-    E2RowGroupMeta groups[12];   // 192 B
-    uint32_t row_to_slot[16];    // 64 B
-    uint32_t row_to_sidx[16];    // 64 B
-    uint32_t row_local_off[16];  // 64 B
-    uint32_t positions[16];      // 64 B
-    uint32_t ropes[16];          // 64 B
+    E2RowGroupMeta groups[24];   // 384 B (math max for <=8 slots, <=64 rows is 22 groups)
+    uint32_t row_to_slot[64];    // 256 B
+    uint32_t row_to_sidx[64];    // 256 B
+    uint32_t row_local_off[64];  // 256 B
+    uint32_t positions[64];      // 256 B
+    uint32_t ropes[64];          // 256 B
     uint32_t num_slots;
     uint32_t total_steps;
     uint32_t total_groups;
     uint32_t page_table_stride;
 };
-static_assert(sizeof(E2BatchMeta) <= 1024, "E2BatchMeta must fit within 1 KiB");
+static_assert(sizeof(E2BatchMeta) <= 2048, "E2BatchMeta must fit within 2 KiB");
+// Device-side routed expert deduplication worklist for multi-row Qwen4 E2/decode verification.
+// Default activation threshold is 17 rows (active for 17..=64-row Qwen4 E2 batches;
+// explicitly activatable for 2..=16 rows via `STRAYDOG_MOE_GROUPED_DECODE=1` for 0-ULP parity testing; 4 KiB cap).
+struct alignas(16) MoeDecodeWorklist {
+    uint32_t unique_count;
+    uint32_t total_held_routes;
+    uint32_t valid_steps;
+    uint32_t pad;
+    uint16_t active_experts[256];
+    uint16_t expert_offsets[257];
+    uint16_t packed_routes[512];
+};
+static_assert(sizeof(MoeDecodeWorklist) <= 4096, "MoeDecodeWorklist must fit within 4 KiB");
 struct DecoderLayer {
     std::vector<void*> pointers,dependencies;
     std::vector<int> kinds;
@@ -629,7 +653,7 @@ constexpr size_t kv_mirror_margin = 8;
 // and is read in one run). kv_t is a byte of it; copies, stage and mirrors count in rows of Device::kv_row bytes.
 typedef uint8_t kv_t;
 constexpr unsigned kv_row_f16 = 512, kv_row_q8 = 272;
-constexpr size_t attention_score_bytes = max_batch * 24 * 2052 * 4;   // decode attention partials (QSA prefill marks)
+constexpr size_t attention_score_bytes = std::max<size_t>(max_batch * 24 * 2052 * 4, size_t(64) * 16 * 65 * 258 * 4);   // decode attention partials (64-row Qwen4 E2 + QSA prefill marks)
 constexpr size_t io_arena_bytes = size_t(32) << 20;   // page-locked transfer staging per device
 
 // What a failed GPU call says, never NULL. The CUDA runtime returns NULL from cudaGetErrorString when the NVIDIA driver cannot be loaded
@@ -1086,6 +1110,7 @@ struct Device {
     // Pre-quantized Q8 GEMV input staging in L2-resident device memory (zero LDS overhead for wide V / large cols).
     uint32_t* q8_stage = nullptr;
     size_t q8_stage_bytes = 0;
+    MoeDecodeWorklist* moe_decode_worklist = nullptr;
     // 16-row SoA Q4_K / Q8_0 weight registries (in-place repacked static uploads on RDNA4) and self-resetting split-K tile counters.
     struct Q4kSoaMeta { size_t rows = 0; size_t cols = 0; };
     std::unordered_map<const uint8_t*, Q4kSoaMeta> q4k_soa;

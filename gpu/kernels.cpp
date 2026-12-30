@@ -1357,6 +1357,15 @@ int sd_verify_batch_commit(void* handle, uint64_t begin, uint64_t end, uint64_t 
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
+int sd_verify_batch_commit_many(void* handle, uint64_t begin, uint64_t end, const sd_verify_commit_slot* slots,
+                                uint64_t num_slots) {
+    try {
+        Device& d = device(handle);
+        verify_batch_commit_many(d, size_t(begin), size_t(end), slots, size_t(num_slots));
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
 int sd_verify_batch_abort(void* handle, uint64_t begin, uint64_t end, uint64_t slot) {
     try {
         Device& d = device(handle);

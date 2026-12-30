@@ -41,7 +41,7 @@ pub use cpu_experts::{
     cpu_error, expert_bytes, load_iq_tables, CpuExperts, SpanAbort, SPAN_ABORTED,
 };
 pub use dflash2::{
-    dflash2_copy_tap, DFlash2BatchSlot, DFlash2RingSnapshot, DFLASH2_BATCH_MAX_PAIRS,
+    dflash2_copy_tap, DFlash2BatchSlot, DFlash2IngestSlot, DFlash2RingSnapshot, DFLASH2_BATCH_MAX_PAIRS,
     DFLASH2_BATCH_MAX_SLOTS, DFLASH2_GPU_OPERANDS,
 };
 #[allow(unused_imports)]
@@ -57,8 +57,10 @@ pub use host_rows::{
 use host_rows::*;
 
 pub use ledger::{Held, Parts};
+pub use state::BackendParkedSlotMeta;
 pub use straydog_gpu::ffi::sd_batch_slot as BatchSlot;
 pub use straydog_gpu::ffi::sd_prefill_slot as PrefillSlot;
+pub use straydog_gpu::ffi::sd_verify_commit_slot as VerifyCommitSlot;
 
 /// Per-VRAM-slot device state buffers owned by [`Backend`] when `vram_slots >= 2` (Design §3.1).
 /// Slot 1+ buffers are NOT inserted into `Backend.states` under `@delta:`/`@conv:`/`@ple:` keys
@@ -697,6 +699,40 @@ impl Backend {
         // SAFETY: a live handle and two out-parameters.
         check(unsafe { ffi::sd_memory(self.handle, &mut used, &mut budget) })?;
         Ok((used, budget))
+    }
+
+    /// Allocated bytes plus retained allocator reserve (`sd_memory_effective`), matching native
+    /// allocation admission (`budget_available`).
+    pub fn memory_effective(&self) -> Result<(u64, u64)> {
+        let (mut used, mut budget) = (0, 0);
+        // SAFETY: a live handle and two out-parameters.
+        check(unsafe { ffi::sd_memory_effective(self.handle, &mut used, &mut budget) })?;
+        Ok((used, budget))
+    }
+
+    /// Physical device VRAM `(free_bytes, total_bytes)` queried directly via `hipMemGetInfo` / `cudaMemGetInfo`.
+    pub fn device_free_bytes(&self) -> Result<(u64, u64)> {
+        let (mut free_bytes, mut total_bytes) = (0, 0);
+        // SAFETY: a live handle and two out-parameters.
+        check(unsafe { ffi::sd_device_free_bytes(self.handle, &mut free_bytes, &mut total_bytes) })?;
+        Ok((free_bytes, total_bytes))
+    }
+
+    /// Effective allocatable VRAM `(min(budget - used_effective, physical_free), budget, physical_measured)`
+    /// so SharedPaged pool sizing accounts for retained allocator reserve as well as untracked
+    /// alignment/runtime/BLAS/WDDM overhead and never triggers `hipMalloc` / `cudaMalloc` OOM.
+    pub fn effective_free_vram(&self) -> Result<(u64, u64, bool)> {
+        let (used, budget) = self.memory_effective()?;
+        let logical_free = budget.saturating_sub(used);
+        match self.device_free_bytes() {
+            Ok((raw_free, _)) => Ok((logical_free.min(raw_free), budget, true)),
+            Err(err) => {
+                eprintln!(
+                    "WARN Straydog effective_free_vram: device_free_bytes failed ({err}); falling back to conservative logical headroom"
+                );
+                Ok((logical_free, budget, false))
+            }
+        }
     }
 
     /// Under STRAYDOG_VRAM_DIAGNOSTIC=1: the device's allocations summed by what holds them, `(what, bytes, count)`, largest first, then the

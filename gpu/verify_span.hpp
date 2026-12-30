@@ -7,8 +7,16 @@
 // accepted tokens. QSA K/V needs no rollback: rejected positions are rewritten
 // before any later token can select them.
 constexpr size_t verify_max = 8;
-constexpr size_t qwen_verify_max = 16;
 constexpr size_t qwen_per_slot_max = 14;
+// Fixed 6-bucket padding for E2 meta-driven verification and DFlash2 batch graphs.
+inline size_t e2_pad_bucket(size_t rows) {
+    if (rows <= 8) return 8;
+    if (rows <= 16) return 16;
+    if (rows <= 24) return 24;
+    if (rows <= 32) return 32;
+    if (rows <= 48) return 48;
+    return 64;
+}
 // A token's DeltaNet projections (qkv | gate | beta | alpha) and attention projections (QwenHeads' qsa_projection), and a DeltaNet layer's
 // snapshot: its convolution history and recurrent state (Qwen3.8: 16480, 13952 and 4 x 10240 + 48 x 128 x 128 floats).
 template<class M> constexpr size_t verify_projection = QwenLayer<M>::projection;
@@ -29,9 +37,9 @@ struct VerifyLayout {
     float* post; float* qsa; float* attended;
 };
 constexpr size_t verify_front = 131072;
-constexpr size_t qwen_verify_front = 262144;
+constexpr size_t qwen_verify_front = 1048576;
 static_assert(verify_max * (10240 + 2564 + 2560) + verify_max * 2 <= verify_front, "a verification's rows overlap what follows them");
-static_assert(qwen_verify_max * (10240 + 2564 + 2560) + qwen_verify_max * 2 <= qwen_verify_front, "Qwen4 16-row front overlaps");
+static_assert(qwen_verify_max * (10240 + 2564 + 2560) + qwen_verify_max * 2 <= qwen_verify_front, "Qwen4 64-row front overlaps");
 // (Qwen3.8's, the widest model's: the decoder workspace a verification needs for every model)
 constexpr size_t verify_extent = verify_front + verify_max * (6144 + verify_qsa<Qwen38> + 6144);
 constexpr size_t qwen_verify_extent = qwen_verify_front + qwen_verify_max * (6144 + verify_qsa<Qwen38> + 6144);
@@ -220,7 +228,7 @@ void verify_layer_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slot
         gemv_qwen(d, m, 4, v.mixed, plan.projections, total_steps, H + 4, verify_projection<M>);
         void* const* p = pointers + 4;
         if (use_e2_meta) {
-            gdn_tokens_batch<M, L>(d, uint32_t(plan.index), 1, num_slots, p, plan.projections, verify_projection<M>, v.post);
+            gdn_tokens_batch<M, L>(d, uint32_t(plan.index), 1, num_slots, p, plan.projections, verify_projection<M>, v.post, total_steps);
         } else {
             for (size_t s = 0; s < num_slots; ++s) {
                 const DecoderSlotState& st = plan.slot_states[slots[s].slot];
@@ -265,7 +273,7 @@ void verify_layer_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slot
     }
     hc_operands<M>(pointers + 4 + attention, kinds + 4 + attention, hc);
     hc_decode_qwen<M>(d, hc, true, v.hidden, d.output, v.mixed, total_steps, H + 4);
-    moe_tokens<M>(d, plan.moe, total_steps, v.mixed, M::hidden + 4, v.hidden);
+    moe_tokens<M>(d, plan.moe, total_steps, v.mixed, M::hidden + 4, v.hidden, use_e2_meta ? d.e2_meta_dev : nullptr);
     dflash2_tap_verify<M>(d, plan.index, v.hidden, 0, total_steps);
 }
 
@@ -596,7 +604,7 @@ float* verify_span_queue(Device& d, size_t begin, size_t end, size_t position, s
     parts = span_has_parts(d, begin, end);
     if (parts) {
         run_with_helper(d, begin, end, steps, [&]() {
-            run_graph(d, "verify-span", dependencies.data(), dependencies.size(), (begin * 64 + end) * 32 + steps, submit);
+            run_graph(d, "verify-span", dependencies.data(), dependencies.size(), (begin * 64 + end) * 128 + steps, submit);
         });
     } else if (d.decoder.find(begin)->second.parts == 2) {
         // Layers in parts run as graphs of a few layers: the first graph is two layers (the device's start), and the rest
@@ -608,7 +616,7 @@ float* verify_span_queue(Device& d, size_t begin, size_t end, size_t position, s
                 const auto& plan = d.decoder.find(layer)->second;
                 chunk.insert(chunk.end(), plan.dependencies.begin(), plan.dependencies.end());
             }
-            run_graph(d, "verify-span", chunk.data(), chunk.size(), (first * 64 + last) * 32 + steps, [&]() {
+            run_graph(d, "verify-span", chunk.data(), chunk.size(), (first * 64 + last) * 128 + steps, [&]() {
                 for (size_t layer = first; layer < last; ++layer) {
                     const DecoderLayer* next = layer + 1 < last ? &d.decoder.find(layer + 1)->second : nullptr;
                     verify_layer_part<M>(d, d.decoder.find(layer)->second, steps, v, next && next->parts == 2 ? next : nullptr);
@@ -617,7 +625,7 @@ float* verify_span_queue(Device& d, size_t begin, size_t end, size_t position, s
             });
             first = last;
         }
-    } else run_graph(d, "verify-span", dependencies.data(), dependencies.size(), (begin * 64 + end) * 32 + steps, submit);
+    } else run_graph(d, "verify-span", dependencies.data(), dependencies.size(), (begin * 64 + end) * 128 + steps, submit);
     for (size_t layer = begin; layer < end; ++layer) d.decoder.find(layer)->second.verified = steps;
     return v.hidden;
 }
@@ -750,6 +758,17 @@ inline void e2_ensure_static_table(Device& d) {
         const DecoderLayer& plan = entry.second;
         if (layer >= E2StaticTable::max_layers) continue;
         const bool linear = decoder_linear(d, layer);
+        if (linear) {
+            void* const* p = plan.pointers.data() + 4;
+            const size_t proj_stride = with_qwen_model(d.qwen_model, [&](auto m) {
+                return verify_projection_floats<decltype(m)>(plan);
+            });
+            host.gdn_layer[layer] = {
+                static_cast<const float*>(p[5]), static_cast<const float*>(p[6]),
+                static_cast<const float*>(p[7]), static_cast<const float*>(p[8]),
+                plan.projections, proj_stride,
+            };
+        }
         const size_t nslots = std::min(plan.slot_states.size(), E2StaticTable::max_slots);
         for (size_t s = 0; s < nslots; ++s) {
             const DecoderSlotState& st = plan.slot_states[s];
@@ -853,13 +872,17 @@ void verify_batch_queue(Device& d, size_t begin, size_t end, const sd_batch_slot
             uint32_t rem = slots[s].rows, off = slots[s].row_off;
             while (rem > 0) {
                 const uint32_t take = std::min<uint32_t>(rem, 4u);
-                if (total_groups >= 12u) throw std::runtime_error("E2 batch exceeds 12 QSA row groups");
+                if (total_groups >= 24u) throw std::runtime_error("E2 batch exceeds 24 QSA row groups");
                 host_meta.groups[total_groups++] = {slots[s].slot, off, take, uint32_t(s)};
                 off += take;
                 rem -= take;
             }
         }
         host_meta.total_groups = total_groups;
+        const size_t b_pad = e2_pad_bucket(total_steps);
+        if (b_pad > total_steps) {
+            check(hipMemsetAsync(v.hidden + total_steps * S, 0, (b_pad - total_steps) * S * 4, d.stream));
+        }
         upload(d, d.e2_meta_dev, &host_meta, sizeof(host_meta));
 
         // Slot-independent static dependencies so graphs hit across arbitrary active slot subsets.
@@ -885,8 +908,9 @@ void verify_batch_queue(Device& d, size_t begin, size_t end, const sd_batch_slot
             return deps;
         };
 
+        // Fixed-grid 6-bucket variant (independent of num_slots and total_groups; max 4 chunks x 6 = 24 graphs <= 64).
         auto variant_for = [&](size_t first, size_t last) -> size_t {
-            return ((((first * 64 + last) * 32 + total_steps) * 16 + num_slots) * 16) + size_t(total_groups);
+            return (first * 64 + last) * 128 + b_pad;
         };
 
         if (layer_parts == 2) {
@@ -896,8 +920,8 @@ void verify_batch_queue(Device& d, size_t begin, size_t end, const sd_batch_slot
                 run_graph_e2_lru(d, "verify-e2-meta", deps.data(), deps.size(), variant_for(first, last), [&]() {
                     for (size_t layer = first; layer < last; ++layer) {
                         const DecoderLayer* next = layer + 1 < last ? &d.decoder.find(layer + 1)->second : nullptr;
-                        verify_layer_part_batch<M>(d, d.decoder.find(layer)->second, slots, num_slots, total_steps, v,
-                                                   next && next->parts == 2 ? next : nullptr, true, size_t(total_groups));
+                        verify_layer_part_batch<M>(d, d.decoder.find(layer)->second, slots, num_slots, b_pad, v,
+                                                   next && next->parts == 2 ? next : nullptr, true, 24u);
                     }
                     check(hipGetLastError());
                 });
@@ -907,8 +931,7 @@ void verify_batch_queue(Device& d, size_t begin, size_t end, const sd_batch_slot
             std::vector<void*> deps = build_e2_static_deps(begin, end);
             run_graph_e2_lru(d, "verify-e2-meta", deps.data(), deps.size(), variant_for(begin, end), [&]() {
                 for (size_t layer = begin; layer < end; ++layer) {
-                    verify_layer_batch<M>(d, d.decoder.find(layer)->second, slots, num_slots, total_steps, v, true,
-                                          size_t(total_groups));
+                    verify_layer_batch<M>(d, d.decoder.find(layer)->second, slots, num_slots, b_pad, v, true, 24u);
                 }
                 check(hipGetLastError());
             });
@@ -1063,6 +1086,117 @@ void verify_batch_commit(Device& d, size_t begin, size_t end, size_t slot, size_
         check(hipGetLastError());
     }
     d.batch_pending_mask &= ~(uint64_t(1) << slot);
+    if (d.batch_pending_mask == 0) {
+        for (size_t layer = begin; layer < end; ++layer) {
+            auto found = d.decoder.find(layer);
+            if (found != d.decoder.end()) found->second.verified = 0;
+        }
+        d.batch_pending_slots.clear();
+    }
+}
+
+struct GdnReplayBatchArgs {
+    uint8_t layer_idx[E2StaticTable::max_layers];
+    uint8_t slot[E2StaticTable::max_slots];
+    uint16_t row_off[E2StaticTable::max_slots];
+    uint16_t kept[E2StaticTable::max_slots];
+};
+
+template<class H>
+__global__ void __launch_bounds__(gdn_threads) gdn_replay_batch_many_kernel(
+    const E2StaticTable* __restrict__ st, GdnReplayBatchArgs args) { SD_KERNEL_ACQUIRE;
+    const size_t layer = size_t(args.layer_idx[blockIdx.y]);
+    const size_t slot = size_t(args.slot[blockIdx.z]);
+    const size_t row_off = size_t(args.row_off[blockIdx.z]);
+    const size_t kept = size_t(args.kept[blockIdx.z]);
+    const E2GdnLayerPtrs& lp = st->gdn_layer[layer];
+    const E2GdnSlotPtrs& sp = st->gdn[layer][slot];
+    gdn_tokens_head<H>(blockIdx.x, sp.snapshot + 4 * H::channels, sp.snapshot, sp.recurrent, sp.conv,
+                       lp.coefficients, lp.bias, lp.decay, lp.norm,
+                       lp.projections + row_off * lp.proj_stride, H::projection, kept, nullptr, nullptr);
+}
+
+void verify_batch_commit_many(Device& d, size_t begin, size_t end, const sd_verify_commit_slot* slots, size_t num_slots) {
+    if (!num_slots) return;
+    if (begin >= end || !slots) throw std::runtime_error("invalid E2 batch commit");
+    uint64_t commit_mask = 0;
+    size_t replay_count = 0;
+    size_t replay_indices[E2StaticTable::max_slots]{};
+    bool all_static = num_slots <= E2StaticTable::max_slots && end <= E2StaticTable::max_layers;
+    for (size_t i = 0; i < num_slots; ++i) {
+        const size_t slot = size_t(slots[i].slot);
+        const size_t row_off = size_t(slots[i].row_off);
+        const size_t rows_fed = size_t(slots[i].rows_fed);
+        const size_t kept = size_t(slots[i].kept);
+        if (slot >= 64 || !kept || kept > rows_fed)
+            throw std::runtime_error("invalid E2 batch commit");
+        const uint64_t bit = uint64_t(1) << slot;
+        if ((commit_mask & bit) != 0)
+            throw std::runtime_error("duplicate slot in E2 batch commit");
+        if ((d.batch_pending_mask & bit) == 0)
+            throw std::runtime_error("E2 batch commit for non-pending slot");
+        bool matched = false;
+        for (const auto& s : d.batch_pending_slots) {
+            if (s.slot == slot && s.row_off == row_off && s.rows == rows_fed) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) throw std::runtime_error("E2 batch commit slot metadata mismatch");
+        commit_mask |= bit;
+        if (kept < rows_fed) {
+            if (slot >= E2StaticTable::max_slots || replay_count >= E2StaticTable::max_slots) {
+                all_static = false;
+            } else {
+                replay_indices[replay_count++] = i;
+            }
+        }
+    }
+    if (replay_count > 0 || !all_static) {
+        if (all_static && replay_count > 0) {
+            with_qwen_model(d.qwen_model, [&](auto m) {
+                using M = decltype(m);
+                GdnReplayBatchArgs args{};
+                size_t num_linear = 0;
+                size_t parts = 0;
+                for (size_t layer = begin; layer < end; ++layer) {
+                    if (!decoder_linear<M>(layer)) continue;
+                    const DecoderLayer& plan = d.decoder.find(layer)->second;
+                    if (parts && plan.parts != parts)
+                        throw std::runtime_error("a batch replay span mixes whole and partial layers");
+                    parts = plan.parts;
+                    args.layer_idx[num_linear++] = uint8_t(layer);
+                }
+                if (num_linear > 0) {
+                    e2_ensure_static_table(d);
+                    for (size_t r = 0; r < replay_count; ++r) {
+                        const auto& cs = slots[replay_indices[r]];
+                        args.slot[r] = uint8_t(cs.slot);
+                        args.row_off[r] = uint16_t(cs.row_off);
+                        args.kept[r] = uint16_t(cs.kept);
+                    }
+                    if (parts == 2) {
+                        gdn_replay_batch_many_kernel<QwenHeads<M, 2>><<<dim3(unsigned(QwenHeads<M, 2>::value), unsigned(num_linear), unsigned(replay_count)), gdn_threads, 0, d.stream>>>(
+                            d.e2_static_dev, args);
+                    } else {
+                        gdn_replay_batch_many_kernel<QwenLayer<M>><<<dim3(unsigned(QwenLayer<M>::value), unsigned(num_linear), unsigned(replay_count)), gdn_threads, 0, d.stream>>>(
+                            d.e2_static_dev, args);
+                    }
+                    check(hipGetLastError());
+                }
+            });
+        } else {
+            for (size_t i = 0; i < num_slots; ++i) {
+                if (slots[i].kept < slots[i].rows_fed) {
+                    with_qwen_model(d.qwen_model, [&](auto m) {
+                        gdn_replay_batch_span<decltype(m)>(d, begin, end, size_t(slots[i].slot), size_t(slots[i].row_off), size_t(slots[i].kept));
+                    });
+                    check(hipGetLastError());
+                }
+            }
+        }
+    }
+    d.batch_pending_mask &= ~commit_mask;
     if (d.batch_pending_mask == 0) {
         for (size_t layer = begin; layer < end; ++layer) {
             auto found = d.decoder.find(layer);
@@ -1841,7 +1975,7 @@ void run_small_graph(Device& d, const char* tag, void* const* dependencies, size
     check(cudaStreamIsCapturing(d.stream, &capture));
     if (capture == cudaStreamCaptureStatusNone && !d.phase_on) { run_graph(d, tag, dependencies, count, variant, submit); return; }
 #else
-    (void)tag; (void)dependencies; (void)count; (void)variant;
+    (void)d; (void)tag; (void)dependencies; (void)count; (void)variant;
 #endif
     submit();
 }
@@ -1849,10 +1983,11 @@ void run_small_graph(Device& d, const char* tag, void* const* dependencies, size
 // A head's graph holds the count of a draft vocabulary's extra rows: when that count has changed, the graphs of the same head at the counts
 // before are dropped, so that a long conversation's heads (a token past the vocabulary's first rows noted now and then) do not fill the
 // device's graph cache, which the layers' graphs share.
-constexpr size_t output_head_extras_at = 8192, output_head_extras_bits = size_t(0x7fff) * output_head_extras_at;
-inline void output_head_forget(Device& d, size_t variant) {
+constexpr size_t output_head_extras_at = size_t(1) << 15, output_head_extras_bits = size_t(0x7fff) * output_head_extras_at;
+constexpr size_t head_peer_payload_off = 256;
+inline void output_head_forget(Device& d, size_t variant, const char* prefix = "output-head") {
 #if !defined(__HIPCC__)
-    const std::string tag = "output-head";
+    const std::string tag(prefix);
     for (auto graph = d.graphs.begin(); graph != d.graphs.end();) {
         size_t held = 0;
         if (graph->first.size() >= tag.size() + sizeof(held) && graph->first.compare(0, tag.size(), tag) == 0) {
@@ -1868,7 +2003,7 @@ inline void output_head_forget(Device& d, size_t variant) {
         ++graph;
     }
 #else
-    (void)d; (void)variant;
+    (void)d; (void)variant; (void)prefix;
 #endif
 }
 
@@ -1972,11 +2107,9 @@ void apply_head_lora(Device& d, const float* mixed, size_t mixed_stride, float* 
         if (l.b_f16) launch_head_lora_b<true>(d, t_ptr, chunk, row_offset, main_rows, extra_rows, extra_tokens, out_ptr, out_stride);
         else launch_head_lora_b<false>(d, t_ptr, chunk, row_offset, main_rows, extra_rows, extra_tokens, out_ptr, out_stride);
     };
-    if (steps <= 8) {
-        dispatch_b(l.t, steps, logits);
-    } else {
-        dispatch_b(l.t, 8, logits);
-        dispatch_b(l.t + 8 * l.rank, steps - 8, logits + 8 * out_stride);
+    for (size_t off = 0; off < steps; off += 8) {
+        const size_t chunk = std::min<size_t>(8, steps - off);
+        dispatch_b(l.t + off * l.rank, chunk, logits + off * out_stride);
     }
 }
 
@@ -2028,7 +2161,28 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
 #endif
     const size_t read = vocabulary + extra_read;
     const bool want_z = z_out != nullptr;
-    if (!steps || steps > VMAX || (!input && !source) || !tokens || !vocabulary || steps * read > d.output_capacity ||
+    if (!steps || steps > VMAX || (!input && !source) || !tokens || !vocabulary)
+        throw std::runtime_error("invalid Straydog output head");
+    // Chunk full-logits calls (> 16 rows) or calls exceeding d.output_capacity into <= 16-row slices.
+    if ((logits && steps > 16) || (steps > 16 && steps * read > d.output_capacity)) {
+        for (size_t off = 0; off < steps; off += 16) {
+            const size_t chunk = std::min<size_t>(16, steps - off);
+            output_head<M>(
+                d, pointers, kinds, chunk, vocabulary,
+                input ? input + off * S : nullptr,
+                tokens + off,
+                logits ? logits + off * vocabulary : nullptr,
+                confidence ? confidence + off : nullptr,
+                source ? source + off * S : nullptr,
+                top_count,
+                best ? best + off * 2 * top_count : nullptr,
+                rows_out ? rows_out + off * S : nullptr,
+                allocated, draft_timing, extras, extra_count, extra_tokens,
+                inv_temp, z_out ? z_out + off : nullptr);
+        }
+        return;
+    }
+    if (steps * read > d.output_capacity ||
         steps * (S + H + 4) + 2 * VMAX * argmax_chunks + 4 * VMAX + TOP_FLOATS > d.input_capacity ||
         top_count > head_top_max || (top_count && !best) || (extra_count && (!extras || !extra_tokens || logits)) ||
         extra_read > 0x7fffu ||
@@ -2070,13 +2224,13 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
             row_top(d, d.output, steps, read, read, top_count, ranked + VMAX * 2 * head_top_max, ranked, chosen);
             if (want_z) {
                 row_exp_sum_temp(d, d.output, steps, read, read, chosen, 0.0f, inv_temp_dev, partial, top);
-                head_z_merge<<<1, 32, 0, d.stream>>>(top, nullptr, steps, 0.0f, inv_temp_dev, top + 2 * VMAX);
+                head_z_merge<<<1, 64, 0, d.stream>>>(top, nullptr, steps, 0.0f, inv_temp_dev, top + 2 * VMAX);
             }
         } else {
             row_argmax(d, d.output, steps, read, read, partial, chosen);
             if (confidence) {
                 row_exp_sum(d, d.output, steps, read, read, chosen, partial, top);
-                head_confidence<<<1, 32, 0, d.stream>>>(top, nullptr, steps, top + 2 * VMAX);
+                head_confidence<<<1, 64, 0, d.stream>>>(top, nullptr, steps, top + 2 * VMAX);
             }
             if (top_count) row_top(d, d.output, steps, read, read, top_count, ranked + VMAX * 2 * head_top_max, ranked);
         }
@@ -2090,9 +2244,11 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
         // (what the launches hold beside the operands: the rows read, the extra rows, the rows of the pass, the pairs asked for, and head LoRA)
         void* dependencies[12] = {pointers[0], pointers[1], pointers[2], pointers[3], const_cast<uint8_t*>(extras), const_cast<int32_t*>(extra_tokens),
                                   d.input, d.output, const_cast<float*>(hc_in), d.head_lora.a, d.head_lora.b, d.head_lora.t};
-        static_assert(((size_t(1) << 28) & output_head_extras_bits) == 0 && (size_t(1) << 28) < (size_t(1) << 32),
+        static_assert(((size_t(1) << 30) & output_head_extras_bits) == 0 && (size_t(1) << 30) < (size_t(1) << 32),
                       "want_z variant bit must not collide with output_head_extras_bits or vocabulary");
-        const size_t variant = steps + 32 * top_count + 32 * 128 * size_t(confidence != nullptr) + (size_t(want_z) << 28) + output_head_extras_at * extra_read +
+        static_assert((size_t(64) + (size_t(64) << 7) + (size_t(1) << 14)) < output_head_extras_at,
+                      "steps/top_count/confidence must not collide with output_head_extras_at");
+        const size_t variant = steps + (size_t(top_count) << 7) + (size_t(confidence != nullptr) << 14) + (size_t(want_z) << 30) + output_head_extras_at * extra_read +
                                (vocabulary << 32);
         if (extra_read && extra_read != d.head_graph_extras) {
             output_head_forget(d, variant);
@@ -2227,11 +2383,32 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     constexpr size_t VMAX = verify_max_for<M>();
     constexpr size_t TOP_FLOATS = M::id == Qwen4::id ? qwen_head_top_floats : head_top_floats;
     const size_t low_rows = rows_of.low, high_rows = rows_of.end - rows_of.first, own_rows = high_rows + rows_of.extra_count;
+    if (!peer || !steps || steps > VMAX || (!input && !source) || !tokens || !split || split >= vocabulary)
+        throw std::runtime_error("invalid Straydog split output head");
+    // Chunk full-logits calls (> 16 rows) or calls exceeding per-GPU output_capacity into <= 16-row slices.
+    if ((logits && steps > 16) || (steps > 16 && (steps * own_rows > d.output_capacity || steps * low_rows > peer->output_capacity))) {
+        for (size_t off = 0; off < steps; off += 16) {
+            const size_t chunk = std::min<size_t>(16, steps - off);
+            output_head_split<M>(
+                d, pointers, kinds, chunk, vocabulary, split, peer_head,
+                input ? input + off * S : nullptr,
+                tokens + off,
+                logits ? logits + off * vocabulary : nullptr,
+                confidence ? confidence + off : nullptr,
+                source ? source + off * S : nullptr,
+                top_count,
+                best_out ? best_out + off * 2 * top_count : nullptr,
+                rows_out ? rows_out + off * S : nullptr,
+                rows_of, draft_timing, peer_hc,
+                peer_source ? peer_source + off * S : nullptr,
+                inv_temp, z_out ? z_out + off : nullptr);
+        }
+        return;
+    }
     if (steps * own_rows > d.output_capacity) throw std::runtime_error("invalid Straydog split output head rows");
     const size_t peer_payload = logits ? steps * split : (top_count ? steps * 2 * top_count : 0);
-    if (!peer || !steps || steps > VMAX || (!input && !source) || !tokens || !split || split >= vocabulary ||
-        steps * vocabulary > d.output_capacity || steps * split > peer->output_capacity ||
-        64 + peer_payload > d.link.rows * 2560 || H * steps > peer->link.rows * 2560 ||
+    if (steps * low_rows > peer->output_capacity ||
+        head_peer_payload_off + peer_payload > d.link.rows * 2560 || H * steps > peer->link.rows * 2560 ||
         steps * (S + H + 4) + 2 * VMAX * argmax_chunks + 5 * VMAX + 2 * TOP_FLOATS > d.input_capacity ||
         2 * VMAX * argmax_chunks + VMAX + TOP_FLOATS + (peer->link.direct ? 0 : steps * H) > peer->input_capacity ||
         (peer_hc && (!peer_source || 2 * VMAX * argmax_chunks + VMAX + TOP_FLOATS + steps * (H + 4) > peer->input_capacity)) ||
@@ -2278,76 +2455,128 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     int32_t* final_tokens = chosen + VMAX;
     const float* hc_in = input ? rows : source;
     if (input) upload(d, rows, input, steps * S * 4);
-    hc_decode_qwen<M>(d, hc, false, hc_in, d.output, mixed, steps, H + 4);
-    total_time.begin();
-    if (!peer_hc) peer_send(d, mixed, steps, H, H + 4, 0);
-    // (WDDM holds what is queued until the stream is asked about: the peer's half waits for these rows, and this device's
-    // kernels below wait for the peer's half, so each stream is asked as soon as its part is queued)
+    float* top = reinterpret_cast<float*>(final_tokens + VMAX);
+    float* ranked = top + 4 * VMAX;
+    float* merged = ranked + TOP_FLOATS;
+    const bool fast_draft = (steps == 1 && confidence != nullptr && top_count == 0 && !logits);
+    const bool pack_verify = !fast_draft && !logits && !top_count && !confidence && !rows_out;
+    uint32_t* packed_dev = reinterpret_cast<uint32_t*>(top + 2 * VMAX);
+    const Matrix own[2] = {{static_cast<const uint8_t*>(pointers[3]) + rows_of.first * row_bytes, row_bytes, high_rows, H, 0, 0, 0, kinds[3]},
+                           {rows_of.extras, row_bytes, rows_of.extra_count, H, 0, high_rows, 0, kinds[3]}};
+
+    // Queue ALL local pre-sync work on `d` (HC + own 270 MB head GEMV + LoRA + local argmax/top-k) and flush
+    // BEFORE switching host context to `peer`, eliminating the ~150-200 us GPU 1 idle bubble on 2xR9700.
+    const bool graph_split = !timed && !want_z && rows_of.extra_count == 0;
+    auto own_local_work = [&]() {
+        hc_decode_qwen<M>(d, hc, false, hc_in, d.output, mixed, steps, H + 4);
+        total_time.begin();
+        if (!peer_hc) {
+            peer_send(d, mixed, steps, H, H + 4, 0);
+            flush_launches(d);
+        }
+        local_time.begin();
+        gemv_qwen(d, own, rows_of.extra_count ? 2 : 1, mixed, d.output, steps, H + 4, own_rows);
+        apply_head_lora(d, mixed, H + 4, d.output, own_rows, steps, H, rows_of.first, high_rows, rows_of.extra_count, rows_of.extra_tokens);
+        local_time.end();
+        if (fast_draft) {
+            if (own_rows <= 65536) {
+                draft_argmax_exp_single<<<1, 1024, 0, d.stream>>>(d.output, own_rows, top, false);
+            } else {
+                draft_argmax_exp_chunks<<<argmax_chunks, 256, 0, d.stream>>>(d.output, own_rows, partial, reinterpret_cast<uint32_t*>(partial + argmax_chunks), partial + 2 * argmax_chunks);
+                draft_argmax_exp_finish<<<1, argmax_chunks, 0, d.stream>>>(partial, reinterpret_cast<uint32_t*>(partial + argmax_chunks), partial + 2 * argmax_chunks, top, false);
+            }
+        } else if (top_count && !confidence && !logits) {
+            row_top(d, d.output, steps, own_rows, own_rows, top_count, ranked + VMAX * 2 * head_top_max, ranked, chosen);
+            if (want_z) row_exp_sum_temp(d, d.output, steps, own_rows, own_rows, chosen, inv_temp, nullptr, partial, top);
+        } else {
+            row_argmax(d, d.output, steps, own_rows, own_rows, partial, chosen);
+            if (confidence) row_exp_sum(d, d.output, steps, own_rows, own_rows, chosen, partial, top);
+            if (top_count) row_top(d, d.output, steps, own_rows, own_rows, top_count, ranked + VMAX * 2 * head_top_max, ranked);
+        }
+        check(hipGetLastError());
+    };
+    if (graph_split && peer_hc) {
+        void* own_deps[10] = {pointers[0], pointers[1], pointers[2], pointers[3], d.input, d.output,
+                              const_cast<float*>(hc_in), d.head_lora.a, d.head_lora.b, d.head_lora.t};
+        const size_t own_var = ((steps & 127u) | (size_t(top_count & 127u) << 7) |
+                               (size_t(confidence != nullptr) << 14) | (size_t(logits != nullptr) << 15) |
+                               (size_t(fast_draft) << 16) | (high_rows << 20))
+                               ^ (rows_of.first * size_t(0x9e3779b97f4a7c15ULL));
+        run_small_graph(d, "split-head-own", own_deps, 10, own_var, own_local_work);
+    } else {
+        own_local_work();
+    }
     flush_launches(d);
+
     float* received = peer_partials(d.link);
     // The logits of the lower half reach the host through this device's inbox only over a direct link (the inbox in its VRAM).
     const bool host_logits = logits && !d.link.direct;
     uint8_t* helper_slots[VMAX] = {};
-    const bool fast_draft = (steps == 1 && confidence != nullptr && top_count == 0 && !logits);
     head_on_device(peer->ordinal, [&]() {
         Device& h = *peer;
         const Matrix low{static_cast<const uint8_t*>(peer_head), row_bytes, low_rows, H, 0, 0, 0, kinds[3]};
         float* scratch = h.input;
         auto* best = reinterpret_cast<int32_t*>(scratch + 2 * VMAX * argmax_chunks);
-        const float* mixed_rows = nullptr;
-        size_t mixed_stride = H;
-        if (peer_hc) {
-            float* local = scratch + 2 * VMAX * argmax_chunks + VMAX + TOP_FLOATS;
-            hc_decode_qwen<M>(h, peer_matrices, false, peer_source, h.output, local, steps, H + 4);
-            mixed_rows = local; mixed_stride = H + 4;
-        } else {
-            peer_receive_rows(h);
-            // (linked through page-locked host memory, as two GPUs without peer access are: every block of the product stages the rows
-            // into its shared memory, and 3,900 blocks reading them over the bus took 2.5 ms of the half's 0.3. They are copied into this
-            // device's memory first, behind the head's other scratch, and the product reads them there: the same values, the same sums.)
-            mixed_rows = peer_inputs(h.link);
-            if (!h.link.direct) {
+        auto peer_local_work = [&]() {
+            const float* mixed_rows = nullptr;
+            size_t mixed_stride = H;
+            if (peer_hc) {
                 float* local = scratch + 2 * VMAX * argmax_chunks + VMAX + TOP_FLOATS;
-                peer_copy<<<unsigned((steps * H + 255) / 256), 256, 0, h.stream>>>(local, mixed_rows, steps, H, H);
-                mixed_rows = local;
-            }
-        }
-        peer_time.begin();
-        gemv_qwen(h, &low, 1, mixed_rows, h.output, steps, mixed_stride, low_rows);
-        apply_head_lora(h, mixed_rows, mixed_stride, h.output, low_rows, steps, H, 0, low_rows);
-        peer_time.end();
-        if (fast_draft) {
-            if (low_rows <= 65536) {
-                draft_argmax_exp_single<<<1, 1024, 0, h.stream>>>(h.output, low_rows, peer_remote_partials(h.link), true);
+                hc_decode_qwen<M>(h, peer_matrices, false, peer_source, h.output, local, steps, H + 4);
+                mixed_rows = local; mixed_stride = H + 4;
             } else {
-                draft_argmax_exp_chunks<<<argmax_chunks, 256, 0, h.stream>>>(h.output, low_rows, scratch, reinterpret_cast<uint32_t*>(scratch + argmax_chunks), scratch + 2 * argmax_chunks);
-                draft_argmax_exp_finish<<<1, argmax_chunks, 0, h.stream>>>(scratch, reinterpret_cast<uint32_t*>(scratch + argmax_chunks), scratch + 2 * argmax_chunks, peer_remote_partials(h.link), true);
+                peer_receive_rows(h);
+                mixed_rows = peer_inputs(h.link);
+                if (!h.link.direct) {
+                    float* local = scratch + 2 * VMAX * argmax_chunks + VMAX + TOP_FLOATS;
+                    peer_copy<<<unsigned((steps * H + 255) / 256), 256, 0, h.stream>>>(local, mixed_rows, steps, H, H);
+                    mixed_rows = local;
+                }
             }
-        } else if (top_count && !confidence && !logits) {
-            static_assert(4 * verify_max_for<M>() <= 64, "peer_remote_partials layout: head_part [0,2*V) + Z [2*V,4*V) <= 64");
-            float* ranked = scratch + 2 * VMAX * argmax_chunks + VMAX;
-            row_top(h, h.output, steps, low_rows, low_rows, top_count, ranked + VMAX * 2 * head_top_max, ranked, best);
-            head_part<<<1, 32, 0, h.stream>>>(h.output, low_rows, best, steps, peer_remote_partials(h.link));
-            if (want_z) row_exp_sum_temp(h, h.output, steps, low_rows, low_rows, best, inv_temp, nullptr, scratch, peer_remote_partials(h.link) + 2 * VMAX);
-            peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, ranked, 1, steps * 2 * top_count, 0);
+            peer_time.begin();
+            gemv_qwen(h, &low, 1, mixed_rows, h.output, steps, mixed_stride, low_rows);
+            apply_head_lora(h, mixed_rows, mixed_stride, h.output, low_rows, steps, H, 0, low_rows);
+            peer_time.end();
+            if (fast_draft) {
+                if (low_rows <= 65536) {
+                    draft_argmax_exp_single<<<1, 1024, 0, h.stream>>>(h.output, low_rows, peer_remote_partials(h.link), true);
+                } else {
+                    draft_argmax_exp_chunks<<<argmax_chunks, 256, 0, h.stream>>>(h.output, low_rows, scratch, reinterpret_cast<uint32_t*>(scratch + argmax_chunks), scratch + 2 * argmax_chunks);
+                    draft_argmax_exp_finish<<<1, argmax_chunks, 0, h.stream>>>(scratch, reinterpret_cast<uint32_t*>(scratch + argmax_chunks), scratch + 2 * argmax_chunks, peer_remote_partials(h.link), true);
+                }
+            } else if (top_count && !confidence && !logits) {
+                static_assert(4 * verify_max_for<M>() <= head_peer_payload_off, "peer_remote_partials layout: head_part [0,2*V) + Z [2*V,4*V) <= head_peer_payload_off");
+                float* ranked_p = scratch + 2 * VMAX * argmax_chunks + VMAX;
+                row_top(h, h.output, steps, low_rows, low_rows, top_count, ranked_p + VMAX * 2 * head_top_max, ranked_p, best);
+                head_part<<<1, 64, 0, h.stream>>>(h.output, low_rows, best, steps, peer_remote_partials(h.link));
+                if (want_z) row_exp_sum_temp(h, h.output, steps, low_rows, low_rows, best, inv_temp, nullptr, scratch, peer_remote_partials(h.link) + 2 * VMAX);
+                peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + head_peer_payload_off, ranked_p, 1, steps * 2 * top_count, 0);
+            } else {
+                static_assert(4 * verify_max_for<M>() <= head_peer_payload_off, "peer_remote_partials layout: head_part [0,2*V) + exp_sum [2*V,4*V) <= head_peer_payload_off");
+                row_argmax(h, h.output, steps, low_rows, low_rows, scratch, best);
+                head_part<<<1, 64, 0, h.stream>>>(h.output, low_rows, best, steps, peer_remote_partials(h.link));
+                if (confidence) row_exp_sum(h, h.output, steps, low_rows, low_rows, best, scratch, peer_remote_partials(h.link) + 2 * VMAX);
+                if (logits && !host_logits) peer_copy<<<1024, 256, 0, h.stream>>>(peer_remote_partials(h.link) + head_peer_payload_off, h.output, steps, split, split);
+                if (top_count) {
+                    float* ranked_p = scratch + 2 * VMAX * argmax_chunks + VMAX;
+                    row_top(h, h.output, steps, low_rows, low_rows, top_count, ranked_p + VMAX * 2 * head_top_max, ranked_p);
+                    peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + head_peer_payload_off, ranked_p, 1, steps * 2 * top_count, 0);
+                }
+            }
+            check(hipGetLastError());
+        };
+        if (graph_split && peer_hc) {
+            void* peer_deps[11] = {peer_hc[0], peer_hc[1], peer_hc[2], peer_head, h.input, h.output,
+                                   const_cast<float*>(peer_source), peer_remote_partials(h.link),
+                                   h.head_lora.a, h.head_lora.b, h.head_lora.t};
+            const size_t peer_var = (steps & 127u) | (size_t(top_count & 127u) << 7) |
+                                    (size_t(confidence != nullptr) << 14) | (size_t(logits != nullptr && !host_logits) << 15) |
+                                    (size_t(fast_draft) << 16) | (low_rows << 20);
+            run_small_graph(h, "split-head-peer", peer_deps, 11, peer_var, peer_local_work);
         } else {
-            static_assert(4 * verify_max_for<M>() <= 64, "peer_remote_partials layout: head_part [0,2*V) + exp_sum [2*V,4*V) <= 64");
-            row_argmax(h, h.output, steps, low_rows, low_rows, scratch, best);
-            head_part<<<1, 32, 0, h.stream>>>(h.output, low_rows, best, steps, peer_remote_partials(h.link));
-            // The lower half's (logit, sum) pairs follow its choices, before the logits at 64.
-            if (confidence) row_exp_sum(h, h.output, steps, low_rows, low_rows, best, scratch, peer_remote_partials(h.link) + 2 * VMAX);
-            if (logits && !host_logits) peer_copy<<<1024, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, h.output, steps, split, split);
-            // (its rows' tops at 64 instead of its logits: a few pairs a row over the link)
-            if (top_count) {
-                float* ranked = scratch + 2 * VMAX * argmax_chunks + VMAX;
-                row_top(h, h.output, steps, low_rows, low_rows, top_count, ranked + VMAX * 2 * head_top_max, ranked);
-                peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, ranked, 1, steps * 2 * top_count, 0);
-            }
+            peer_local_work();
         }
         peer_signal_peer(h, sums);
-        // (the lower half's logits, over a link through host memory: this device reads them back itself, into its own page-locked staging, beside
-        // the owner's read-back of its half. Through the owner's inbox they took a kernel of 409 us writing over the bus and then, on the owner's
-        // stream, a host-to-host copy of 392 us a row, where a read-back of a row's half is 30 us)
         if (host_logits)
             for (size_t row = 0; row < steps; ++row) {
                 helper_slots[row] = io_slot(h, split * 4);
@@ -2356,47 +2585,24 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
         check(hipGetLastError());
         flush_launches(h);
     });
-    const Matrix own[2] = {{static_cast<const uint8_t*>(pointers[3]) + rows_of.first * row_bytes, row_bytes, high_rows, H, 0, 0, 0, kinds[3]},
-                           {rows_of.extras, row_bytes, rows_of.extra_count, H, 0, high_rows, 0, kinds[3]}};
-    local_time.begin();
-    gemv_qwen(d, own, rows_of.extra_count ? 2 : 1, mixed, d.output, steps, H + 4, own_rows);
-    apply_head_lora(d, mixed, H + 4, d.output, own_rows, steps, H, rows_of.first, high_rows, rows_of.extra_count, rows_of.extra_tokens);
-    local_time.end();
-    float* top = reinterpret_cast<float*>(final_tokens + VMAX);
-    float* ranked = top + 4 * VMAX;
-    float* merged = ranked + TOP_FLOATS;
-    const bool pack_verify = !fast_draft && !logits && !top_count && !confidence && !rows_out;
-    uint32_t* packed_dev = reinterpret_cast<uint32_t*>(top + 2 * VMAX);
+
+    peer_receive(d, sums);
     if (fast_draft) {
-        if (own_rows <= 65536) {
-            draft_argmax_exp_single<<<1, 1024, 0, d.stream>>>(d.output, own_rows, top, false);
-        } else {
-            draft_argmax_exp_chunks<<<argmax_chunks, 256, 0, d.stream>>>(d.output, own_rows, partial, reinterpret_cast<uint32_t*>(partial + argmax_chunks), partial + 2 * argmax_chunks);
-            draft_argmax_exp_finish<<<1, argmax_chunks, 0, d.stream>>>(partial, reinterpret_cast<uint32_t*>(partial + argmax_chunks), partial + 2 * argmax_chunks, top, false);
-        }
-        peer_receive(d, sums);
         draft_head_merge<<<1, 32, 0, d.stream>>>(top, received, rows_of.first, high_rows, rows_of.extra_tokens, d.link.counters, packed_dev);
     } else if (top_count && !confidence && !logits) {
-        row_top(d, d.output, steps, own_rows, own_rows, top_count, ranked + VMAX * 2 * head_top_max, ranked, chosen);
-        if (want_z) row_exp_sum_temp(d, d.output, steps, own_rows, own_rows, chosen, inv_temp, nullptr, partial, top);
-        peer_receive(d, sums);
-        head_choose<<<1, 32, 0, d.stream>>>(d.output, own_rows, rows_of.first, chosen, received, steps, final_tokens, high_rows,
+        head_choose<<<1, 64, 0, d.stream>>>(d.output, own_rows, rows_of.first, chosen, received, steps, final_tokens, high_rows,
                                             rows_of.extra_tokens, nullptr, nullptr);
-        if (want_z) head_z_merge<<<1, 32, 0, d.stream>>>(top, received + 2 * VMAX, steps, inv_temp, nullptr, top + 2 * VMAX);
-        head_top_merge<<<unsigned(steps), 32, 0, d.stream>>>(ranked, received + 64, uint32_t(rows_of.first), uint32_t(high_rows), rows_of.extra_tokens,
+        if (want_z) head_z_merge<<<1, 64, 0, d.stream>>>(top, received + 2 * VMAX, steps, inv_temp, nullptr, top + 2 * VMAX);
+        head_top_merge<<<unsigned(steps), 32, 0, d.stream>>>(ranked, received + head_peer_payload_off, uint32_t(rows_of.first), uint32_t(high_rows), rows_of.extra_tokens,
                                                              top_count, merged);
     } else {
-        row_argmax(d, d.output, steps, own_rows, own_rows, partial, chosen);
-        peer_receive(d, sums);
-        head_choose<<<1, 32, 0, d.stream>>>(d.output, own_rows, rows_of.first, chosen, received, steps, final_tokens, high_rows,
+        head_choose<<<1, 64, 0, d.stream>>>(d.output, own_rows, rows_of.first, chosen, received, steps, final_tokens, high_rows,
                                             rows_of.extra_tokens, pack_verify ? d.link.counters : nullptr, pack_verify ? packed_dev : nullptr);
         if (confidence) {
-            row_exp_sum(d, d.output, steps, own_rows, own_rows, chosen, partial, top);
-            head_confidence<<<1, 32, 0, d.stream>>>(top, received + 2 * VMAX, steps, top + 2 * VMAX);
+            head_confidence<<<1, 64, 0, d.stream>>>(top, received + 2 * VMAX, steps, top + 2 * VMAX);
         }
         if (top_count) {
-            row_top(d, d.output, steps, own_rows, own_rows, top_count, ranked + VMAX * 2 * head_top_max, ranked);
-            head_top_merge<<<unsigned(steps), 32, 0, d.stream>>>(ranked, received + 64, uint32_t(rows_of.first), uint32_t(high_rows), rows_of.extra_tokens,
+            head_top_merge<<<unsigned(steps), 32, 0, d.stream>>>(ranked, received + head_peer_payload_off, uint32_t(rows_of.first), uint32_t(high_rows), rows_of.extra_tokens,
                                                                  top_count, merged);
         }
     }
@@ -2427,7 +2633,7 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
         if (top_count) pieces[count++] = {best_out, merged, steps * 2 * top_count * 4};
         if (logits)
             for (size_t row = 0; row < steps; ++row) {
-                if (!host_logits) pieces[count++] = {logits + row * vocabulary, received + 64 + row * split, split * 4};
+                if (!host_logits) pieces[count++] = {logits + row * vocabulary, received + head_peer_payload_off + row * split, split * 4};
                 pieces[count++] = {logits + row * vocabulary + split, d.output + row * (vocabulary - split), (vocabulary - split) * 4};
             }
     }
@@ -2873,8 +3079,6 @@ void ple_front_batch(Device& d, void* const* pointers, const int* kinds, const s
             const PleSlotState& ps = d.ple_slots[slots[s].slot];
             ple_state_check<M>(d, ps.history, ps.snapshot, kept);
         }
-        // Save layer-0 output BEFORE in-place PLE mutation so partial-accept replay has exact inputs!
-        check(hipMemcpyAsync(kept, rows, total_steps * S * 4, hipMemcpyDeviceToDevice, d.stream));
         upload(d, d.input, embeddings, total_steps * H * 4);
         float* key = d.output;
         float* value = key + total_steps * S;
@@ -2885,6 +3089,9 @@ void ple_front_batch(Device& d, void* const* pointers, const int* kinds, const s
             rows, key, value, static_cast<float*>(pointers[2]), static_cast<float*>(pointers[3]), gated);
         hc_normalize<M><<<unsigned(total_steps * 4), 256, 0, d.stream>>>(
             gated, static_cast<float*>(pointers[4]), d.input);
+        // Save post-normalize PLE rows (`d.input`, exact `total_steps * S * 4` bytes) into `kept` so
+        // partial-accept `ple_replay_batch` updates `ps.history` directly in 1 kernel with zero recomputation!
+        check(hipMemcpyAsync(kept, d.input, total_steps * S * 4, hipMemcpyDeviceToDevice, d.stream));
         for (size_t s = 0; s < num_slots; ++s) {
             const PleSlotState& ps = d.ple_slots[slots[s].slot];
             const size_t off = slots[s].row_off;
@@ -2900,7 +3107,8 @@ void ple_front_batch(Device& d, void* const* pointers, const int* kinds, const s
     });
 }
 
-// Offset-aware E2 partial-accept PLE replay for one slot from `kept + row_off * S`.
+// Offset-aware E2 partial-accept PLE replay for one slot: 0-ULP history-only commit from `ps.snapshot`
+// and cached post-normalize rows `kept + row_off * S` (zero GEMV/gate/normalize recomputation).
 void ple_replay_batch(Device& d, void* const* pointers, const int* kinds, size_t slot, size_t row_off,
                       size_t kept_rows, void* kept, const float* embeddings) {
     with_qwen_model(d.qwen_model, [&](auto m) {
@@ -2910,8 +3118,9 @@ void ple_replay_batch(Device& d, void* const* pointers, const int* kinds, size_t
             throw std::runtime_error("invalid E2 batch PLE replay");
         const PleSlotState& ps = d.ple_slots[slot];
         ple_state_check<M>(d, ps.history, ps.snapshot, kept);
-        check(hipMemcpyAsync(ps.history, ps.snapshot, 10 * S * 4, hipMemcpyDeviceToDevice, d.stream));
-        ple<M>(d, pointers, kinds, ps.history, kept_rows, embeddings, nullptr, nullptr,
-               static_cast<float*>(kept) + row_off * S, true, false);
+        ple_history_commit_kernel<M><<<unsigned((S + 255) / 256), 256, 0, d.stream>>>(
+            static_cast<float*>(ps.history), static_cast<const float*>(ps.snapshot),
+            static_cast<const float*>(kept) + row_off * S, kept_rows);
+        check(hipGetLastError());
     });
 }

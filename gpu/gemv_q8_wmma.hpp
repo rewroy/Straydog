@@ -27,23 +27,29 @@ struct WmmaGemvList {
     GemvResidual residual;
 };
 
-// Group-major Q8 staging in d.q8_stage (cols % 256 == 0, groups = cols / 32):
-//   xq: uint32_t[groups][16][8]   at stage + 0
-//   xd: float[groups][16]         at stage + groups * 128
-//   xs: float[groups][16]         at stage + groups * 144 (when gemv_q8_needs_sum(kind))
-// Total words: groups * (needs_sum ? 160 : 144) == 16 * (cols/4 + groups * (needs_sum ? 2 : 1)).
+// Group-major Q8 staging in d.q8_stage (cols % 256 == 0, groups = cols / 32), tiled by 16-vector M-tiles:
+//   Each M-tile mt in [0, ceil(vectors/16)) lives at stage + mt * 16 * stride_per_vec:
+//     xq: uint32_t[groups][16][8]   at stage_mt + 0
+//     xd: float[groups][16]         at stage_mt + groups * 128
+//     xs: float[groups][16]         at stage_mt + groups * 144 (when gemv_q8_needs_sum(kind))
 template<int kind>
 __global__ void __launch_bounds__(256) gemv_q8_quantize_wmma(
-    const float* input, size_t input_offset, size_t input_stride, size_t cols, size_t vectors, uint32_t* stage) {
+    const float* input, size_t input_offset, size_t input_stride, size_t cols, size_t vectors, size_t m_tiles, uint32_t* stage) {
     SD_KERNEL_ACQUIRE;
     const size_t groups = cols / 32;
+    const size_t tile_items = size_t(16) * groups;
     const size_t at = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (at >= size_t(16) * groups) return;
-    const size_t g = at / 16;
-    const size_t v = at % 16;
-    uint32_t* xq = stage + (g * 16 + v) * 8;
-    float* xd = reinterpret_cast<float*>(stage + groups * 128) + g * 16 + v;
-    float* xs = gemv_q8_needs_sum(kind) ? (reinterpret_cast<float*>(stage + groups * 144) + g * 16 + v) : nullptr;
+    if (at >= m_tiles * tile_items) return;
+    const size_t mt = at / tile_items;
+    const size_t rem = at - mt * tile_items;
+    const size_t g = rem / 16;
+    const size_t vl = rem % 16;
+    const size_t v = mt * 16 + vl;
+    const size_t tile_words = groups * (gemv_q8_needs_sum(kind) ? 160u : 144u);
+    uint32_t* stage_mt = stage + mt * tile_words;
+    uint32_t* xq = stage_mt + (g * 16 + vl) * 8;
+    float* xd = reinterpret_cast<float*>(stage_mt + groups * 128) + g * 16 + vl;
+    float* xs = gemv_q8_needs_sum(kind) ? (reinterpret_cast<float*>(stage_mt + groups * 144) + g * 16 + vl) : nullptr;
     if (v < vectors) {
         gemv_q8_group(input + input_offset + v * input_stride + g * 32, xq, xd, xs);
     } else {
@@ -522,10 +528,11 @@ constexpr size_t wmma_stage_stride() {
     return (raw % 32 == 0) ? (raw + 16) : raw;
 }
 
-template<int kind, unsigned LANES, bool TWO_HALVES>
+template<int kind, unsigned LANES, bool TWO_HALVES, int M_TILES = 1>
 __global__ void __launch_bounds__((LANES == 32 ? 16 : LANES) * 32) gemv_q8_wmma_kernel(
     WmmaGemvList list, const uint32_t* stage, size_t vectors, float* output, LinkTail tail) {
     SD_KERNEL_ACQUIRE;
+    static_assert(M_TILES >= 1 && M_TILES <= 4 && (M_TILES == 1 || TWO_HALVES), "WMMA M_TILES in 1..4");
     constexpr unsigned W = LANES == 32 ? 16u : LANES;
     constexpr unsigned V_SLOTS = TWO_HALVES ? 16u : 8u;
     constexpr bool USE_STAGE = W >= 4u;
@@ -547,8 +554,7 @@ __global__ void __launch_bounds__((LANES == 32 ? 16 : LANES) * 32) gemv_q8_wmma_
     const size_t cols = m.cols;
     const size_t units = cols / GemvQ8<kind>::elements;
     const size_t groups = cols / 32;
-    const float* xd = reinterpret_cast<const float*>(stage + groups * 128);
-    const float* xs = gemv_q8_needs_sum(kind) ? reinterpret_cast<const float*>(stage + groups * 144) : nullptr;
+    const size_t tile_words = groups * (gemv_q8_needs_sum(kind) ? 160u : 144u);
 
     const unsigned wave = threadIdx.x / 32;
     const unsigned lane = threadIdx.x % 32;
@@ -598,131 +604,146 @@ __global__ void __launch_bounds__((LANES == 32 ? 16 : LANES) * 32) gemv_q8_wmma_
 #if defined(__HIPCC__)
     const unsigned g = lane / 16;
     const unsigned r = lane % 16;
-    float sum_lo[8] = {};
-    float sum_hi[8] = {};
+    float sum_lo[M_TILES][8] = {};
+    float sum_hi[(LANES == 32) ? M_TILES : 1][8] = {};
+    auto eval_unit_rdna4 = [&](const uint8_t* wptr, size_t w_u, size_t u, auto hi_tag) {
+        constexpr bool USE_HI = decltype(hi_tag)::value;
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            const uint32_t* st_mt = stage + size_t(mt) * tile_words;
+            const float* xd_mt = reinterpret_cast<const float*>(st_mt + groups * 128);
+            const float* xs_mt = gemv_q8_needs_sum(kind) ? reinterpret_cast<const float*>(st_mt + groups * 144) : nullptr;
+            if constexpr (LANES == 32 && USE_HI) {
+                wmma_q8_unit_rdna4<kind, TWO_HALVES>(wptr, w_u, u, st_mt, xd_mt, xs_mt, g, r, sum_hi[mt]);
+            } else {
+                wmma_q8_unit_rdna4<kind, TWO_HALVES>(wptr, w_u, u, st_mt, xd_mt, xs_mt, g, r, sum_lo[mt]);
+            }
+            if constexpr (M_TILES > 1) __builtin_amdgcn_sched_barrier(0);
+        }
+    };
     if constexpr (DOUBLE_BUF) {
         if (units > 0) {
             stage_weights(0, 0u);
             __syncthreads();
-            size_t iter = 0;
-            for (size_t u_base = 0; u_base < units; u_base += W, ++iter) {
-                const unsigned cur = unsigned(iter & 1u);
-                if (u_base + W < units) stage_weights(u_base + W, cur ^ 1u);
-                const size_t u = u_base + wave;
-                if (u < units) {
-                    if constexpr (LANES == 32) {
-                        if ((iter & 1u) == 0)
-                            wmma_q8_unit_rdna4<kind, TWO_HALVES>(sh.w_stage[cur][r], wave, u, stage, xd, xs, g, r, sum_lo);
-                        else
-                            wmma_q8_unit_rdna4<kind, TWO_HALVES>(sh.w_stage[cur][r], wave, u, stage, xd, xs, g, r, sum_hi);
-                    } else {
-                        wmma_q8_unit_rdna4<kind, TWO_HALVES>(sh.w_stage[cur][r], wave, u, stage, xd, xs, g, r, sum_lo);
-                    }
+            for (size_t u_base = 0; u_base < units; u_base += 2 * W) {
+                if (u_base + W < units) stage_weights(u_base + W, 1u);
+                const size_t u0 = u_base + wave;
+                if (u0 < units) eval_unit_rdna4(sh.w_stage[0][r], wave, u0, std::false_type{});
+                __syncthreads();
+                if (u_base + W < units) {
+                    if (u_base + 2 * W < units) stage_weights(u_base + 2 * W, 0u);
+                    const size_t u1 = u_base + W + wave;
+                    if (u1 < units) eval_unit_rdna4(sh.w_stage[1][r], wave, u1, std::true_type{});
+                    __syncthreads();
                 }
+            }
+        }
+        if constexpr (LANES == 32) {
+            if (TWO_HALVES || g == 0) {
+                #pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt)
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) sum_lo[mt][i] = sum_lo[mt][i] + sum_hi[mt][i];
+            }
+        }
+    } else if constexpr (USE_STAGE) {
+        for (size_t u_base = 0; u_base < units; u_base += 2 * W) {
+            stage_weights(u_base, 0u);
+            __syncthreads();
+            const size_t u0 = u_base + wave;
+            if (u0 < units) eval_unit_rdna4(sh.w_stage[0][r], wave, u0, std::false_type{});
+            __syncthreads();
+            if (u_base + W < units) {
+                stage_weights(u_base + W, 0u);
+                __syncthreads();
+                const size_t u1 = u_base + W + wave;
+                if (u1 < units) eval_unit_rdna4(sh.w_stage[0][r], wave, u1, std::true_type{});
                 __syncthreads();
             }
         }
         if constexpr (LANES == 32) {
             if (TWO_HALVES || g == 0) {
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) sum_lo[i] = sum_lo[i] + sum_hi[i];
-            }
-        }
-    } else if constexpr (USE_STAGE) {
-        size_t iter = 0;
-        for (size_t u_base = 0; u_base < units; u_base += W, ++iter) {
-            stage_weights(u_base, 0u);
-            __syncthreads();
-            const size_t u = u_base + wave;
-            if (u < units) {
-                if constexpr (LANES == 32) {
-                    if ((iter & 1u) == 0)
-                        wmma_q8_unit_rdna4<kind, TWO_HALVES>(sh.w_stage[0][r], wave, u, stage, xd, xs, g, r, sum_lo);
-                    else
-                        wmma_q8_unit_rdna4<kind, TWO_HALVES>(sh.w_stage[0][r], wave, u, stage, xd, xs, g, r, sum_hi);
-                } else {
-                    wmma_q8_unit_rdna4<kind, TWO_HALVES>(sh.w_stage[0][r], wave, u, stage, xd, xs, g, r, sum_lo);
-                }
-            }
-            __syncthreads();
-        }
-        if constexpr (LANES == 32) {
-            if (TWO_HALVES || g == 0) {
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) sum_lo[i] = sum_lo[i] + sum_hi[i];
+                for (int mt = 0; mt < M_TILES; ++mt)
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) sum_lo[mt][i] = sum_lo[mt][i] + sum_hi[mt][i];
             }
         }
     } else {
         const size_t my_row = row0 + r < m.rows ? row0 + r : row0;
         const uint8_t* wrow = m.data + my_row * m.row_bytes;
         for (size_t u = wave; u < units; u += LANES) {
-            wmma_q8_unit_rdna4<kind, TWO_HALVES>(wrow, u, u, stage, xd, xs, g, r, sum_lo);
+            eval_unit_rdna4(wrow, u, u, std::false_type{});
         }
-    }
-    if constexpr (TWO_HALVES) {
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) sh.red[wave][r][g * 8 + i] = sum_lo[i];
-    } else if (g == 0) {
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) sh.red[wave][r][i] = sum_lo[i];
     }
 #else
     const unsigned g = lane / 4;
     const unsigned t4 = lane % 4;
     constexpr int NV = TWO_HALVES ? 4 : 2;
-    float sum_lo[2][NV] = {};
-    float sum_hi[2][NV] = {};
+    float sum_lo[M_TILES][2][NV] = {};
+    float sum_hi[(LANES == 32) ? M_TILES : 1][2][NV] = {};
+    auto eval_unit_cuda = [&](const uint8_t* w0, const uint8_t* w1, size_t w_u, size_t u, auto hi_tag, auto shared_tag) {
+        constexpr bool USE_HI = decltype(hi_tag)::value;
+        constexpr bool SW = decltype(shared_tag)::value;
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            const uint32_t* st_mt = stage + size_t(mt) * tile_words;
+            const float* xd_mt = reinterpret_cast<const float*>(st_mt + groups * 128);
+            const float* xs_mt = gemv_q8_needs_sum(kind) ? reinterpret_cast<const float*>(st_mt + groups * 144) : nullptr;
+            if constexpr (LANES == 32 && USE_HI) {
+                wmma_q8_unit_cuda<kind, TWO_HALVES, SW>(w0, w1, w_u, u, st_mt, xd_mt, xs_mt, g, t4, sum_hi[mt]);
+            } else {
+                wmma_q8_unit_cuda<kind, TWO_HALVES, SW>(w0, w1, w_u, u, st_mt, xd_mt, xs_mt, g, t4, sum_lo[mt]);
+            }
+        }
+    };
     if constexpr (DOUBLE_BUF) {
         if (units > 0) {
             stage_weights(0, 0u);
             __syncthreads();
-            size_t iter = 0;
-            for (size_t u_base = 0; u_base < units; u_base += W, ++iter) {
-                const unsigned cur = unsigned(iter & 1u);
-                if (u_base + W < units) stage_weights(u_base + W, cur ^ 1u);
-                const size_t u = u_base + wave;
-                if (u < units) {
-                    if constexpr (LANES == 32) {
-                        if ((iter & 1u) == 0)
-                            wmma_q8_unit_cuda<kind, TWO_HALVES, true>(sh.w_stage[cur][g], sh.w_stage[cur][g + 8], wave, u, stage, xd, xs, g, t4, sum_lo);
-                        else
-                            wmma_q8_unit_cuda<kind, TWO_HALVES, true>(sh.w_stage[cur][g], sh.w_stage[cur][g + 8], wave, u, stage, xd, xs, g, t4, sum_hi);
-                    } else {
-                        wmma_q8_unit_cuda<kind, TWO_HALVES, true>(sh.w_stage[cur][g], sh.w_stage[cur][g + 8], wave, u, stage, xd, xs, g, t4, sum_lo);
-                    }
+            for (size_t u_base = 0; u_base < units; u_base += 2 * W) {
+                if (u_base + W < units) stage_weights(u_base + W, 1u);
+                const size_t u0 = u_base + wave;
+                if (u0 < units) eval_unit_cuda(sh.w_stage[0][g], sh.w_stage[0][g + 8], wave, u0, std::false_type{}, std::true_type{});
+                __syncthreads();
+                if (u_base + W < units) {
+                    if (u_base + 2 * W < units) stage_weights(u_base + 2 * W, 0u);
+                    const size_t u1 = u_base + W + wave;
+                    if (u1 < units) eval_unit_cuda(sh.w_stage[1][g], sh.w_stage[1][g + 8], wave, u1, std::true_type{}, std::true_type{});
+                    __syncthreads();
                 }
+            }
+        }
+        if constexpr (LANES == 32) {
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt)
+                #pragma unroll
+                for (int rr = 0; rr < 2; ++rr)
+                    #pragma unroll
+                    for (int v = 0; v < NV; ++v) sum_lo[mt][rr][v] = sum_lo[mt][rr][v] + sum_hi[mt][rr][v];
+        }
+    } else if constexpr (USE_STAGE) {
+        for (size_t u_base = 0; u_base < units; u_base += 2 * W) {
+            stage_weights(u_base, 0u);
+            __syncthreads();
+            const size_t u0 = u_base + wave;
+            if (u0 < units) eval_unit_cuda(sh.w_stage[0][g], sh.w_stage[0][g + 8], wave, u0, std::false_type{}, std::true_type{});
+            __syncthreads();
+            if (u_base + W < units) {
+                stage_weights(u_base + W, 0u);
+                __syncthreads();
+                const size_t u1 = u_base + W + wave;
+                if (u1 < units) eval_unit_cuda(sh.w_stage[0][g], sh.w_stage[0][g + 8], wave, u1, std::true_type{}, std::true_type{});
                 __syncthreads();
             }
         }
         if constexpr (LANES == 32) {
             #pragma unroll
-            for (int rr = 0; rr < 2; ++rr)
+            for (int mt = 0; mt < M_TILES; ++mt)
                 #pragma unroll
-                for (int v = 0; v < NV; ++v) sum_lo[rr][v] = sum_lo[rr][v] + sum_hi[rr][v];
-        }
-    } else if constexpr (USE_STAGE) {
-        size_t iter = 0;
-        for (size_t u_base = 0; u_base < units; u_base += W, ++iter) {
-            stage_weights(u_base, 0u);
-            __syncthreads();
-            const size_t u = u_base + wave;
-            if (u < units) {
-                if constexpr (LANES == 32) {
-                    if ((iter & 1u) == 0)
-                        wmma_q8_unit_cuda<kind, TWO_HALVES, true>(sh.w_stage[0][g], sh.w_stage[0][g + 8], wave, u, stage, xd, xs, g, t4, sum_lo);
-                    else
-                        wmma_q8_unit_cuda<kind, TWO_HALVES, true>(sh.w_stage[0][g], sh.w_stage[0][g + 8], wave, u, stage, xd, xs, g, t4, sum_hi);
-                } else {
-                    wmma_q8_unit_cuda<kind, TWO_HALVES, true>(sh.w_stage[0][g], sh.w_stage[0][g + 8], wave, u, stage, xd, xs, g, t4, sum_lo);
-                }
-            }
-            __syncthreads();
-        }
-        if constexpr (LANES == 32) {
-            #pragma unroll
-            for (int rr = 0; rr < 2; ++rr)
-                #pragma unroll
-                for (int v = 0; v < NV; ++v) sum_lo[rr][v] = sum_lo[rr][v] + sum_hi[rr][v];
+                for (int rr = 0; rr < 2; ++rr)
+                    #pragma unroll
+                    for (int v = 0; v < NV; ++v) sum_lo[mt][rr][v] = sum_lo[mt][rr][v] + sum_hi[mt][rr][v];
         }
     } else {
         const size_t r_lo = row0 + g < m.rows ? row0 + g : row0;
@@ -730,40 +751,56 @@ __global__ void __launch_bounds__((LANES == 32 ? 16 : LANES) * 32) gemv_q8_wmma_
         const uint8_t* wrow0 = m.data + r_lo * m.row_bytes;
         const uint8_t* wrow1 = m.data + r_hi * m.row_bytes;
         for (size_t u = wave; u < units; u += LANES) {
-            wmma_q8_unit_cuda<kind, TWO_HALVES, false>(wrow0, wrow1, u, u, stage, xd, xs, g, t4, sum_lo);
+            eval_unit_cuda(wrow0, wrow1, u, u, std::false_type{}, std::false_type{});
         }
     }
-    sh.red[wave][g][2 * t4] = sum_lo[0][0];
-    sh.red[wave][g][2 * t4 + 1] = sum_lo[0][1];
-    sh.red[wave][g + 8][2 * t4] = sum_lo[1][0];
-    sh.red[wave][g + 8][2 * t4 + 1] = sum_lo[1][1];
-    if constexpr (TWO_HALVES) {
-        sh.red[wave][g][8 + 2 * t4] = sum_lo[0][2];
-        sh.red[wave][g][8 + 2 * t4 + 1] = sum_lo[0][3];
-        sh.red[wave][g + 8][8 + 2 * t4] = sum_lo[1][2];
-        sh.red[wave][g + 8][8 + 2 * t4 + 1] = sum_lo[1][3];
-    }
 #endif
-
-    __syncthreads();
 
     GemvResidual res = list.residual;
     if (tail.state) res.peer = link_tail_slot(tail);
     constexpr unsigned total_out = 16u * V_SLOTS;
-    for (unsigned idx = threadIdx.x; idx < total_out; idx += blockDim.x) {
-        const unsigned r_out = idx / V_SLOTS;
-        const unsigned v_out = idx % V_SLOTS;
-        const size_t row = row0 + r_out;
-        if (row < m.rows && size_t(v_out) < vectors) {
-            float p[W];
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        if constexpr (M_TILES > 1) {
+            if (mt > 0) __syncthreads();
+        }
+#if defined(__HIPCC__)
+        if constexpr (TWO_HALVES) {
             #pragma unroll
-            for (unsigned s = 0; s < W; ++s) p[s] = sh.red[s][r_out][v_out];
+            for (int i = 0; i < 8; ++i) sh.red[wave][r][g * 8 + i] = sum_lo[mt][i];
+        } else if (g == 0) {
             #pragma unroll
-            for (unsigned step = W / 2; step >= 1; step >>= 1) {
+            for (int i = 0; i < 8; ++i) sh.red[wave][r][i] = sum_lo[mt][i];
+        }
+#else
+        sh.red[wave][g][2 * t4] = sum_lo[mt][0][0];
+        sh.red[wave][g][2 * t4 + 1] = sum_lo[mt][0][1];
+        sh.red[wave][g + 8][2 * t4] = sum_lo[mt][1][0];
+        sh.red[wave][g + 8][2 * t4 + 1] = sum_lo[mt][1][1];
+        if constexpr (TWO_HALVES) {
+            sh.red[wave][g][8 + 2 * t4] = sum_lo[mt][0][2];
+            sh.red[wave][g][8 + 2 * t4 + 1] = sum_lo[mt][0][3];
+            sh.red[wave][g + 8][8 + 2 * t4] = sum_lo[mt][1][2];
+            sh.red[wave][g + 8][8 + 2 * t4 + 1] = sum_lo[mt][1][3];
+        }
+#endif
+        __syncthreads();
+        for (unsigned idx = threadIdx.x; idx < total_out; idx += blockDim.x) {
+            const unsigned r_out = idx / V_SLOTS;
+            const unsigned v_out = idx % V_SLOTS;
+            const size_t v_global = size_t(mt) * 16 + size_t(v_out);
+            const size_t row = row0 + r_out;
+            if (row < m.rows && v_global < vectors) {
+                float p[W];
                 #pragma unroll
-                for (unsigned s = 0; s < step; ++s) p[s] = p[s] + p[s + step];
+                for (unsigned s = 0; s < W; ++s) p[s] = sh.red[s][r_out][v_out];
+                #pragma unroll
+                for (unsigned step = W / 2; step >= 1; step >>= 1) {
+                    #pragma unroll
+                    for (unsigned s = 0; s < step; ++s) p[s] = p[s] + p[s + step];
+                }
+                gemv_store(m, row, int(v_global), p[0], output, list.output_stride, res);
             }
-            gemv_store(m, row, int(v_out), p[0], output, list.output_stride, res);
         }
     }
     if (tail.state) link_tail(tail);
@@ -773,10 +810,11 @@ template<int kind>
 void launch_gemv_q8_wmma(hipStream_t stream, const FixedGemv& list, const float* input, size_t vectors,
                          uint32_t* stage, float* output, const LinkTail* tail) {
     const Matrix& first = list.items[0].matrix;
-    const size_t total = size_t(16) * (first.cols / 32);
+    const size_t m_tiles = (vectors + 15) / 16;
+    const size_t total = m_tiles * size_t(16) * (first.cols / 32);
     const unsigned qblocks = unsigned((total + 255) / 256);
     gemv_q8_quantize_wmma<kind><<<qblocks, 256, 0, stream>>>(
-        input, first.input_offset, list.input_stride, first.cols, vectors, stage);
+        input, first.input_offset, list.input_stride, first.cols, vectors, m_tiles, stage);
     const LinkTail lt = tail ? *tail : LinkTail{};
     const bool two_halves = vectors > 8;
     constexpr unsigned lane_set[5] = {2u, 4u, 8u, 16u, 32u};
@@ -793,8 +831,16 @@ void launch_gemv_q8_wmma(hipStream_t stream, const FixedGemv& list, const float*
         }
         if (!sub.count) continue;
         #define SD_Q8_WMMA_DISPATCH(L) \
-            if (two_halves) gemv_q8_wmma_kernel<kind, L, true><<<tiles, (L == 32 ? 16u : L) * 32u, 0, stream>>>(sub, stage, vectors, output, lt); \
-            else gemv_q8_wmma_kernel<kind, L, false><<<tiles, (L == 32 ? 16u : L) * 32u, 0, stream>>>(sub, stage, vectors, output, lt);
+            if (m_tiles == 1) { \
+                if (two_halves) gemv_q8_wmma_kernel<kind, L, true, 1><<<tiles, (L == 32 ? 16u : L) * 32u, 0, stream>>>(sub, stage, vectors, output, lt); \
+                else gemv_q8_wmma_kernel<kind, L, false, 1><<<tiles, (L == 32 ? 16u : L) * 32u, 0, stream>>>(sub, stage, vectors, output, lt); \
+            } else if (m_tiles == 2) { \
+                gemv_q8_wmma_kernel<kind, L, true, 2><<<tiles, (L == 32 ? 16u : L) * 32u, 0, stream>>>(sub, stage, vectors, output, lt); \
+            } else if (m_tiles == 3) { \
+                gemv_q8_wmma_kernel<kind, L, true, 3><<<tiles, (L == 32 ? 16u : L) * 32u, 0, stream>>>(sub, stage, vectors, output, lt); \
+            } else { \
+                gemv_q8_wmma_kernel<kind, L, true, 4><<<tiles, (L == 32 ? 16u : L) * 32u, 0, stream>>>(sub, stage, vectors, output, lt); \
+            }
         switch (target_lanes) {
             case 2u: SD_Q8_WMMA_DISPATCH(2u) break;
             case 4u: SD_Q8_WMMA_DISPATCH(4u) break;

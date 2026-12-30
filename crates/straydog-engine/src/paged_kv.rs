@@ -76,6 +76,27 @@ pub fn paged_fixed_slot_bytes_per_gpu(
     delta_bytes + ple_bytes + dflash2_bytes + qsa_history_bytes + (4 << 20)
 }
 
+/// Minimum free host RAM headroom required AFTER allocating a Host Park slab (`TEND_FLOOR_BYTES + 2 GiB`).
+pub const HOST_PARK_FREE_FLOOR_BYTES: u64 = crate::host::TEND_FLOOR_BYTES + (2 << 30);
+
+/// Default Host Park RAM budget for `SharedPaged` overcommit preemption:
+/// `(state_ram_bytes / 2).min(4 GiB)` (3.0 GiB default on >= 48 GiB hosts), further bounded by
+/// `available_bytes - HOST_PARK_FREE_FLOOR_BYTES` so host RAM never dips into swap/reclaim.
+pub fn default_host_park_budget_bytes(host_memory_bytes: u64, available_bytes: u64) -> u64 {
+    const GIB: u64 = 1 << 30;
+    let state_ram_bytes = if host_memory_bytes > 0 {
+        (host_memory_bytes / 8).min(6 * GIB)
+    } else {
+        6 * GIB
+    };
+    let base = (state_ram_bytes / 2).min(4 * GIB);
+    if available_bytes > 0 {
+        base.min(available_bytes.saturating_sub(HOST_PARK_FREE_FLOOR_BYTES))
+    } else {
+        base
+    }
+}
+
 /// Placement result for `SlotLayout::SharedPaged`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PagedKvPlan {
@@ -86,8 +107,9 @@ pub struct PagedKvPlan {
     pub warning: Option<String>,
 }
 
-/// Pure planner for `SlotLayout::SharedPaged` measured AFTER slot 0's non-KV fixed states are
-/// allocated (`min_free_after_slot0_fixed`), using the exact same `headroom` as `vram_slot_headroom`.
+/// Pure planner for `SlotLayout::SharedPaged` measured AFTER slot 0's non-KV fixed states and
+/// per-GPU Vision reserve are accounted for (`min_free_after_slot0_fixed`), using `headroom`
+/// from `model::paged_vram_slot_headroom`.
 ///
 /// Priority rule (zero single-stream context regression):
 /// 1. Guarantee `context_pages = ceil(context / 256)` pages first (`1 × context` single-stream).
@@ -219,13 +241,51 @@ pub struct WritePlan {
     pub evictions: EvictionPlan,
 }
 
-/// Result of attempting to admit a new active request into a slot.
+/// Typed error returned by [`PagedKvAllocator::ensure_slot_writable`] and
+/// `Model::ensure_paged_slot_writable` so callers trigger Host Park preemption ONLY on physical
+/// page pool exhaustion (`Exhausted`) and never mask invariant/context/device errors (`Invalid`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PagedWriteError {
+    /// Physical page pool is exhausted even after evicting all non-protected `Cached` pages.
+    Exhausted,
+    /// Invalid slot, out-of-context length, unallocated prefix invariant violation, or GPU failure.
+    Invalid(String),
+}
+
+impl std::fmt::Display for PagedWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exhausted => write!(f, "Paged KV physical page pool exhausted"),
+            Self::Invalid(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PagedWriteError {}
+
+/// Task-owned persistent Host Park reservation ticket.
+///
+/// Minted when an overcommitted request is admitted, kept monotonically across preempt/restore
+/// cycles (never shrunk or dropped on restore), and released ONLY when the task completes or is
+/// cancelled. Preserves `admit_seq` so restored tasks regain priority and Pinned Survivor status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParkTicket {
+    pub id: u64,
+    pub admit_seq: u64,
+    pub slab_bytes: u64,
+    pub worst_pages: usize,
+    pub initial_committed_pages: usize,
+}
+
+/// Result of attempting to admit a new active request (or restore a parked request) into a slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdmitOutcome {
-    /// Admitted; `host_park_slab_bytes` (`0` if covered purely by VRAM) was reserved from host budget.
+    /// Admitted; `host_park_slab_bytes` (`0` if covered purely by VRAM) is backed by `ticket`.
     Admitted {
         pinned_survivor: bool,
+        admit_seq: u64,
         host_park_slab_bytes: u64,
+        ticket: Option<ParkTicket>,
     },
     /// Deferred (queue waiter): insufficient physical pages or host park backing for safe overcommit.
     Deferred {
@@ -234,6 +294,7 @@ pub enum AdmitOutcome {
 }
 
 /// Saved snapshot of [`PagedKvAllocator`] state for two-phase TP=2 rollback on H2D failure.
+/// Intentionally lightweight: never contains Host Park `Box<[u32]>` slab buffers.
 #[derive(Clone, Debug)]
 pub struct AllocatorSnapshot {
     pages: Vec<PageMeta>,
@@ -244,12 +305,17 @@ pub struct AllocatorSnapshot {
     slot_kept: Vec<bool>,
     slot_reserved_pages: Vec<usize>,
     slot_initial_committed: Vec<usize>,
-    slot_park_slab_bytes: Vec<u64>,
+    slot_admit_seq: Vec<u64>,
+    slot_ticket: Vec<Option<ParkTicket>>,
     active_order: VecDeque<usize>,
     checkpoints: HashMap<String, Vec<u32>>,
+    preempted_tickets: HashMap<u64, ParkTicket>,
+    preempted_reserved_pages: usize,
     reserved_pages_total: usize,
     initial_committed_total: usize,
     host_park_used_bytes: u64,
+    next_ticket_id: u64,
+    next_admit_seq: u64,
 }
 
 /// Host-side allocator coordinating physical 256-token pages across all GPU copies (TP=1 or TP=2).
@@ -270,13 +336,20 @@ pub struct PagedKvAllocator {
     slot_kept: Vec<bool>,
     slot_reserved_pages: Vec<usize>,
     slot_initial_committed: Vec<usize>,
-    slot_park_slab_bytes: Vec<u64>,
-    /// FIFO order of currently active slots; front is always the Pinned Survivor.
+    slot_admit_seq: Vec<u64>,
+    slot_ticket: Vec<Option<ParkTicket>>,
+    /// Active slots ordered by `admit_seq` ascending; front is always the Pinned Survivor.
     active_order: VecDeque<usize>,
     /// Named checkpoints -> logical page sequence of physical page IDs.
     checkpoints: HashMap<String, Vec<u32>>,
+    /// Tickets of tasks currently parked in Host RAM (waiting for restore or cancel).
+    preempted_tickets: HashMap<u64, ParkTicket>,
+    /// Sum of `worst_pages` across all `preempted_tickets`.
+    preempted_reserved_pages: usize,
     reserved_pages_total: usize,
     initial_committed_total: usize,
+    next_ticket_id: u64,
+    next_admit_seq: u64,
 }
 
 impl PagedKvAllocator {
@@ -307,11 +380,16 @@ impl PagedKvAllocator {
             slot_kept: vec![false; max_slots],
             slot_reserved_pages: vec![0; max_slots],
             slot_initial_committed: vec![0; max_slots],
-            slot_park_slab_bytes: vec![0; max_slots],
+            slot_admit_seq: vec![0; max_slots],
+            slot_ticket: vec![None; max_slots],
             active_order: VecDeque::new(),
             checkpoints: HashMap::new(),
+            preempted_tickets: HashMap::new(),
+            preempted_reserved_pages: 0,
             reserved_pages_total: 0,
             initial_committed_total: 0,
+            next_ticket_id: 1,
+            next_admit_seq: 1,
         }
     }
 
@@ -363,6 +441,38 @@ impl PagedKvAllocator {
         self.host_park_used_bytes
     }
 
+    pub fn host_park_budget_bytes(&self) -> u64 {
+        self.host_park_budget_bytes
+    }
+
+    pub fn page_bytes_all_gpus(&self) -> u64 {
+        self.page_bytes_all_gpus
+    }
+
+    pub fn fixed_slot_bytes_all_gpus(&self) -> u64 {
+        self.fixed_slot_bytes_all_gpus
+    }
+
+    pub fn preempted_reserved_pages(&self) -> usize {
+        self.preempted_reserved_pages
+    }
+
+    pub fn preempted_count(&self) -> usize {
+        self.preempted_tickets.len()
+    }
+
+    pub fn slot_has_ticket(&self, slot: usize) -> bool {
+        self.slot_ticket.get(slot).is_some_and(Option::is_some)
+    }
+
+    pub fn slot_ticket(&self, slot: usize) -> Option<ParkTicket> {
+        self.slot_ticket.get(slot).copied().flatten()
+    }
+
+    pub fn slot_admit_seq(&self, slot: usize) -> u64 {
+        self.slot_admit_seq.get(slot).copied().unwrap_or(0)
+    }
+
     pub fn is_slot_active(&self, slot: usize) -> bool {
         slot < self.max_slots && self.slot_active[slot]
     }
@@ -411,6 +521,7 @@ impl PagedKvAllocator {
         if self.active_order.len() >= self.max_slots {
             return false;
         }
+        let is_sole = self.active_order.is_empty() && self.preempted_tickets.is_empty();
         let worst_pages = expected_tokens
             .saturating_add(max_drafts)
             .div_ceil(PAGE_TOKENS)
@@ -418,7 +529,7 @@ impl PagedKvAllocator {
             + 1;
         let pending_initial = self.pending_initial_pages();
         let available_now = (self.free_list.len() + self.lru_cached.len()).saturating_sub(pending_initial);
-        let min_need = if self.active_order.is_empty() {
+        let min_need = if is_sole {
             expected_tokens
                 .div_ceil(PAGE_TOKENS)
                 .min(self.max_pages_per_slot)
@@ -426,15 +537,18 @@ impl PagedKvAllocator {
             expected_tokens
                 .div_ceil(PAGE_TOKENS)
                 .min(self.max_pages_per_slot)
-                .max(2)
+                .saturating_add(2)
         };
         if available_now < min_need {
             return false;
         }
-        if self.active_order.is_empty() {
+        if is_sole {
             return true;
         }
-        let projected_reserved = self.reserved_pages_total.saturating_add(worst_pages);
+        let projected_reserved = self
+            .reserved_pages_total
+            .saturating_add(self.preempted_reserved_pages)
+            .saturating_add(worst_pages);
         if projected_reserved <= self.total_pages {
             return true;
         }
@@ -443,8 +557,46 @@ impl PagedKvAllocator {
             && self.host_park_used_bytes.saturating_add(slab) <= self.host_park_budget_bytes
     }
 
-    /// Update an already-active slot's worst-case page reservation and Host Park slab once
-    /// `max_new` is known (e.g., inside `start_task_on_slot`).
+    /// Read-only query returning the Host Park slab size (in bytes) required to admit a new
+    /// request of `(prompt_len, max_new, max_drafts)` (`0` when no overcommit occurs).
+    /// Allows the worker scheduler to allocate and page-touch `Box<[u32]>` outside `engine.lock()`.
+    pub fn required_park_slab_for_new_admission(
+        &self,
+        prompt_len: usize,
+        max_new: usize,
+        max_drafts: usize,
+    ) -> u64 {
+        let is_sole = self.active_order.is_empty() && self.preempted_tickets.is_empty();
+        if is_sole {
+            return 0;
+        }
+        let worst_pages = prompt_len
+            .saturating_add(max_new)
+            .saturating_add(max_drafts)
+            .div_ceil(PAGE_TOKENS)
+            .min(self.max_pages_per_slot)
+            + 1;
+        let projected_reserved = self
+            .reserved_pages_total
+            .saturating_add(self.preempted_reserved_pages)
+            .saturating_add(worst_pages);
+        if projected_reserved <= self.total_pages {
+            0
+        } else {
+            self.worst_case_park_slab_bytes(prompt_len, max_new, max_drafts)
+        }
+    }
+
+    /// Update an already-active slot's worst-case page reservation and Host Park ticket once
+    /// exact `(prompt_len, max_new)` are known (e.g., `start_task_on_slot` or loop-guard restart).
+    ///
+    /// Incremental-only invariant (`HIGH-1`):
+    /// - Ticket-holding slots keep `new_ticket_bytes = old_ticket_bytes.max(required_slab)` and
+    ///   NEVER shrink or drop their `ParkTicket`.
+    /// - Non-ticket slots may freely maintain or shrink their reservation (`new_worst <= old_worst`)
+    ///   even when younger ticket-holding slots later overcommitted the pool, returning `Ok(0)`.
+    /// - Only a non-Pinned, non-ticket slot attempting to EXPAND (`new_worst > old_worst`) into
+    ///   new overcommit (`new_active_total + preempted_reserved_pages > total_pages`) returns `Err`.
     pub fn update_slot_reservation(
         &mut self,
         slot: usize,
@@ -462,25 +614,36 @@ impl PagedKvAllocator {
             .min(self.max_pages_per_slot)
             + 1;
         let old_worst = self.slot_reserved_pages[slot];
-        let new_total = self
+        let new_active_total = self
             .reserved_pages_total
             .saturating_sub(old_worst)
             .saturating_add(new_worst);
         let is_pinned = self.pinned_survivor() == Some(slot);
-        let new_slab = if new_total > self.total_pages && !is_pinned {
-            self.worst_case_park_slab_bytes(prompt_len, max_new, max_drafts)
+
+        let result_slab = if let Some(mut ticket) = self.slot_ticket[slot] {
+            let required_slab = self.worst_case_park_slab_bytes(prompt_len, max_new, max_drafts);
+            let new_ticket_bytes = ticket.slab_bytes.max(required_slab);
+            let delta = new_ticket_bytes.saturating_sub(ticket.slab_bytes);
+            if delta > 0 && self.host_park_used_bytes.saturating_add(delta) > self.host_park_budget_bytes {
+                return Err("insufficient host park RAM budget for updated slot reservation".into());
+            }
+            ticket.slab_bytes = new_ticket_bytes;
+            ticket.worst_pages = new_worst;
+            ticket.initial_committed_pages = prompt_len.div_ceil(PAGE_TOKENS).min(self.max_pages_per_slot) + 1;
+            self.slot_ticket[slot] = Some(ticket);
+            self.host_park_used_bytes = self.host_park_used_bytes.saturating_add(delta);
+            new_ticket_bytes
         } else {
+            if !is_pinned
+                && new_worst > old_worst
+                && new_active_total.saturating_add(self.preempted_reserved_pages) > self.total_pages
+            {
+                return Err("non-ticket slot cannot expand reservation into new overcommit".into());
+            }
             0
         };
-        let old_slab = self.slot_park_slab_bytes[slot];
-        let new_park_used = self
-            .host_park_used_bytes
-            .saturating_sub(old_slab)
-            .saturating_add(new_slab);
-        if new_park_used > self.host_park_budget_bytes {
-            return Err("insufficient host park RAM budget for updated slot reservation".into());
-        }
-        self.reserved_pages_total = new_total;
+
+        self.reserved_pages_total = new_active_total;
         self.slot_reserved_pages[slot] = new_worst;
         let new_init = prompt_len.div_ceil(PAGE_TOKENS).min(self.max_pages_per_slot) + 1;
         self.initial_committed_total = self
@@ -488,9 +651,7 @@ impl PagedKvAllocator {
             .saturating_sub(self.slot_initial_committed[slot])
             .saturating_add(new_init);
         self.slot_initial_committed[slot] = new_init;
-        self.host_park_used_bytes = new_park_used;
-        self.slot_park_slab_bytes[slot] = new_slab;
-        Ok(new_slab)
+        Ok(result_slab)
     }
 
     /// Clear all mapped pages of `slot` (keeping `slot_active` / reservation intact if active)
@@ -570,12 +731,17 @@ impl PagedKvAllocator {
             slot_kept: self.slot_kept.clone(),
             slot_reserved_pages: self.slot_reserved_pages.clone(),
             slot_initial_committed: self.slot_initial_committed.clone(),
-            slot_park_slab_bytes: self.slot_park_slab_bytes.clone(),
+            slot_admit_seq: self.slot_admit_seq.clone(),
+            slot_ticket: self.slot_ticket.clone(),
             active_order: self.active_order.clone(),
             checkpoints: self.checkpoints.clone(),
+            preempted_tickets: self.preempted_tickets.clone(),
+            preempted_reserved_pages: self.preempted_reserved_pages,
             reserved_pages_total: self.reserved_pages_total,
             initial_committed_total: self.initial_committed_total,
             host_park_used_bytes: self.host_park_used_bytes,
+            next_ticket_id: self.next_ticket_id,
+            next_admit_seq: self.next_admit_seq,
         }
     }
 
@@ -589,12 +755,26 @@ impl PagedKvAllocator {
         self.slot_kept = snap.slot_kept;
         self.slot_reserved_pages = snap.slot_reserved_pages;
         self.slot_initial_committed = snap.slot_initial_committed;
-        self.slot_park_slab_bytes = snap.slot_park_slab_bytes;
+        self.slot_admit_seq = snap.slot_admit_seq;
+        self.slot_ticket = snap.slot_ticket;
         self.active_order = snap.active_order;
         self.checkpoints = snap.checkpoints;
+        self.preempted_tickets = snap.preempted_tickets;
+        self.preempted_reserved_pages = snap.preempted_reserved_pages;
         self.reserved_pages_total = snap.reserved_pages_total;
         self.initial_committed_total = snap.initial_committed_total;
         self.host_park_used_bytes = snap.host_park_used_bytes;
+        self.next_ticket_id = snap.next_ticket_id;
+        self.next_admit_seq = snap.next_admit_seq;
+    }
+
+    fn insert_active_by_admit_seq(&mut self, slot: usize, seq: u64) {
+        let pos = self
+            .active_order
+            .iter()
+            .position(|&s| self.slot_admit_seq[s] > seq)
+            .unwrap_or(self.active_order.len());
+        self.active_order.insert(pos, slot);
     }
 
     /// Exact number of logical pages needed for a sequence at `len` tokens plus `1 + max_drafts`
@@ -635,11 +815,11 @@ impl PagedKvAllocator {
 
         let protected: HashSet<u32> = reused_phys.iter().copied().collect();
         let prompt_pages = prompt_len.div_ceil(PAGE_TOKENS).min(self.max_pages_per_slot);
-        let is_first_active = self.active_order.is_empty();
+        let is_sole = self.active_order.is_empty() && self.preempted_tickets.is_empty();
         // L1: Solo admission on a minimum-size pool only needs the un-reused prompt delta pages
         // (0 when the solo prompt reuses all pages on a minimum-size pool); concurrent admissions
         // keep a +2-page CoW/decode margin.
-        let initial_need = if is_first_active {
+        let initial_need = if is_sole {
             prompt_pages.saturating_sub(reused_phys.len())
         } else {
             prompt_pages.saturating_sub(reused_phys.len()) + 2
@@ -667,12 +847,15 @@ impl PagedKvAllocator {
             });
         }
 
-        let projected_reserved = self.reserved_pages_total.saturating_add(worst_pages);
+        let projected_reserved = self
+            .reserved_pages_total
+            .saturating_add(self.preempted_reserved_pages)
+            .saturating_add(worst_pages);
         let overcommits = projected_reserved > self.total_pages;
 
         let mut park_slab = 0u64;
         if overcommits {
-            if is_first_active {
+            if is_sole {
                 // Single sequence exceeding pool should never happen when pool >= context_pages.
                 if prompt_pages > self.total_pages {
                     return Ok(AdmitOutcome::Deferred {
@@ -680,9 +863,11 @@ impl PagedKvAllocator {
                     });
                 }
             } else {
-                // Overcommitted non-Pinned slot MUST pre-reserve worst-case Host Park backing.
+                // Overcommitted non-sole slot MUST acquire a persistent Host Park ticket.
                 let needed_slab = self.worst_case_park_slab_bytes(prompt_len, max_new, max_drafts);
-                if self.host_park_used_bytes.saturating_add(needed_slab) > self.host_park_budget_bytes {
+                if self.host_park_budget_bytes == 0
+                    || self.host_park_used_bytes.saturating_add(needed_slab) > self.host_park_budget_bytes
+                {
                     return Ok(AdmitOutcome::Deferred {
                         reason: "insufficient host park RAM budget to back overcommitted slot",
                     });
@@ -693,7 +878,7 @@ impl PagedKvAllocator {
 
         // Commit admission atomically: promote reused pages BEFORE releasing any prior Kept
         // ownership on `slot` so pages reused from this slot never transiently fall to `Free`
-        // (and onto `free_list`), then populate the slot table and record reservation + slab.
+        // (and onto `free_list`), then populate the slot table and record reservation + ticket.
         let reuse_len = reused_phys.len().min(self.max_pages_per_slot);
         for &phys in &reused_phys[..reuse_len] {
             self.promote_page_to_active(phys);
@@ -704,41 +889,126 @@ impl PagedKvAllocator {
         for (lp, &phys) in reused_phys[..reuse_len].iter().enumerate() {
             self.slot_tables[slot][lp] = phys as i32;
         }
+        let admit_seq = self.next_admit_seq;
+        self.next_admit_seq = self.next_admit_seq.saturating_add(1);
+        let init_commit = prompt_pages + 1;
+        let ticket = if park_slab > 0 {
+            let id = self.next_ticket_id;
+            self.next_ticket_id = self.next_ticket_id.saturating_add(1);
+            self.host_park_used_bytes = self.host_park_used_bytes.saturating_add(park_slab);
+            Some(ParkTicket {
+                id,
+                admit_seq,
+                slab_bytes: park_slab,
+                worst_pages,
+                initial_committed_pages: init_commit,
+            })
+        } else {
+            None
+        };
         self.slot_active[slot] = true;
+        self.slot_admit_seq[slot] = admit_seq;
         self.slot_reserved_pages[slot] = worst_pages;
         self.reserved_pages_total = self.reserved_pages_total.saturating_add(worst_pages);
-        let init_commit = prompt_pages + 1;
         self.slot_initial_committed[slot] = init_commit;
         self.initial_committed_total = self.initial_committed_total.saturating_add(init_commit);
-        self.slot_park_slab_bytes[slot] = park_slab;
-        self.host_park_used_bytes = self.host_park_used_bytes.saturating_add(park_slab);
-        self.active_order.push_back(slot);
+        self.slot_ticket[slot] = ticket;
+        self.insert_active_by_admit_seq(slot, admit_seq);
 
         Ok(AdmitOutcome::Admitted {
-            pinned_survivor: is_first_active,
+            pinned_survivor: self.pinned_survivor() == Some(slot),
+            admit_seq,
             host_park_slab_bytes: park_slab,
+            ticket,
+        })
+    }
+
+    /// Re-admit a previously Host-Parked task (`ticket_id`) onto `slot` (which may differ from its
+    /// original slot), temporarily excluding its own `worst_pages` and ticket from
+    /// `preempted_reserved_pages` / `preempted_tickets` during admission checks (restoring them on
+    /// `Deferred`). Keeps its persistent `ParkTicket` and original `admit_seq` intact, promoting it
+    /// to Pinned Survivor if it is now the oldest active task.
+    pub fn try_admit_restoring(
+        &mut self,
+        slot: usize,
+        ticket_id: u64,
+        pages_needed_now: usize,
+    ) -> Result<AdmitOutcome, String> {
+        if slot >= self.max_slots {
+            return Err(format!("invalid Paged KV slot {slot} (max {})", self.max_slots));
+        }
+        if self.slot_active[slot] {
+            return Err(format!("Paged KV slot {slot} is already active"));
+        }
+        let Some(ticket) = self.preempted_tickets.remove(&ticket_id) else {
+            return Err(format!("unknown preempted ParkTicket {ticket_id}"));
+        };
+        self.preempted_reserved_pages = self.preempted_reserved_pages.saturating_sub(ticket.worst_pages);
+
+        let pages_now = pages_needed_now.min(self.max_pages_per_slot);
+        let restore_commit = ticket.initial_committed_pages.max(pages_now + 1);
+        // HIGH-1 & LOW-4:
+        // - When `active_order` is empty, allow the oldest parked task to restore even on an
+        //   exact-context minimum pool (`initial_need = pages_now`, zero `+2` deadlock!).
+        // - When other slots are active, require full remaining prompt commitment PLUS `+2`
+        //   headroom (`restore_commit + 2`) so a partially prefilled or active task never
+        //   bounces in a park -> immediate-restore thrash loop.
+        let initial_need = if self.active_order.is_empty() {
+            pages_now
+        } else {
+            restore_commit.saturating_add(2)
+        };
+        let pending_initial = self.pending_initial_pages();
+        let available_now = (self.free_list.len() + self.lru_cached.len()).saturating_sub(pending_initial);
+        if available_now < initial_need {
+            // Restore ticket & reservation cleanly on defer (no double counting, no leak).
+            self.preempted_reserved_pages = self.preempted_reserved_pages.saturating_add(ticket.worst_pages);
+            self.preempted_tickets.insert(ticket.id, ticket);
+            return Ok(AdmitOutcome::Deferred {
+                reason: "insufficient physical pages for parked task restore",
+            });
+        }
+
+        if self.slot_kept[slot] {
+            self.release_kept_slot(slot);
+        }
+        self.slot_active[slot] = true;
+        self.slot_admit_seq[slot] = ticket.admit_seq;
+        self.slot_reserved_pages[slot] = ticket.worst_pages;
+        self.reserved_pages_total = self.reserved_pages_total.saturating_add(ticket.worst_pages);
+        self.slot_initial_committed[slot] = restore_commit;
+        self.initial_committed_total = self.initial_committed_total.saturating_add(restore_commit);
+        // Keep the persistent `ParkTicket` monotonically intact across restore!
+        self.slot_ticket[slot] = Some(ticket);
+        self.insert_active_by_admit_seq(slot, ticket.admit_seq);
+
+        Ok(AdmitOutcome::Admitted {
+            pinned_survivor: self.pinned_survivor() == Some(slot),
+            admit_seq: ticket.admit_seq,
+            host_park_slab_bytes: ticket.slab_bytes,
+            ticket: Some(ticket),
         })
     }
 
     /// Ensure logical pages covering `[write_from_pos .. needed_end_pos)` are allocated and
     /// exclusively writable (performing CoW on shared pages) for active `slot`.
-    /// Returns `Err` if physical pages are exhausted even after evicting all non-protected `Cached`
-    /// pages (caller should preempt the youngest non-Pinned slot using [`Self::preempt_victim`]).
+    /// Returns `Err(PagedWriteError::Exhausted)` ONLY when physical pages are exhausted even after
+    /// evicting all non-protected `Cached` pages (caller preempts [`Self::choose_preempt_victim`]).
     pub fn ensure_slot_writable(
         &mut self,
         slot: usize,
         write_from_pos: usize,
         needed_end_pos: usize,
-    ) -> Result<WritePlan, String> {
+    ) -> Result<WritePlan, PagedWriteError> {
         if slot >= self.max_slots || !self.slot_active[slot] {
-            return Err(format!("Paged KV slot {slot} is not active"));
+            return Err(PagedWriteError::Invalid(format!("Paged KV slot {slot} is not active")));
         }
         let end_pages = needed_end_pos.div_ceil(PAGE_TOKENS);
         if end_pages > self.max_pages_per_slot {
-            return Err(format!(
+            return Err(PagedWriteError::Invalid(format!(
                 "Paged KV request length {needed_end_pos} exceeds allocated context ({})",
                 self.max_pages_per_slot * PAGE_TOKENS
-            ));
+            )));
         }
         let mut plan = WritePlan::default();
         if needed_end_pos == 0 {
@@ -753,9 +1023,9 @@ impl PagedKvAllocator {
             let cur = self.slot_tables[slot][lp];
             if cur == UNALLOCATED_PAGE {
                 if lp < write_first_page {
-                    return Err(format!(
+                    return Err(PagedWriteError::Invalid(format!(
                         "Paged KV invariant violation: logical page {lp} before write_from_pos {write_from_pos} is unallocated on slot {slot}"
-                    ));
+                    )));
                 }
                 let phys = self.alloc_one_page(&mut plan.evictions)?;
                 self.slot_tables[slot][lp] = phys as i32;
@@ -810,22 +1080,31 @@ impl PagedKvAllocator {
         Ok(plan)
     }
 
-    /// Select the youngest non-Pinned active slot to preempt to its pre-reserved Host Park slab.
+    /// Select the youngest non-Pinned active slot that holds a `ParkTicket` (`slot_has_ticket`).
     pub fn choose_preempt_victim(&self) -> Option<usize> {
         if self.active_order.len() <= 1 {
             return None;
         }
-        self.active_order.back().copied()
+        let pinned = self.active_order.front().copied();
+        self.active_order
+            .iter()
+            .rev()
+            .copied()
+            .find(|&s| Some(s) != pinned && self.slot_ticket[s].is_some())
     }
 
     /// Preempt active `slot` after caller has copied its KV pages + fixed states into its
-    /// pre-reserved Host Park slab. Frees its physical pages back to `Free`/`Cached` and removes
-    /// its VRAM reservation while keeping its Host Park slab intact until re-admission.
-    pub fn finish_preempt_slot(&mut self, slot: usize) -> Vec<u32> {
-        let mut released = Vec::new();
-        if !self.slot_active[slot] {
-            return released;
+    /// pre-reserved Host Park slab. Frees its physical pages back to `Free`/`Cached`, moves its
+    /// persistent `ParkTicket` into `preempted_tickets` (keeping `host_park_used_bytes` intact and
+    /// adding `ticket.worst_pages` to `preempted_reserved_pages`), and clears the active slot.
+    pub fn finish_preempt_slot(&mut self, slot: usize) -> Result<(Vec<u32>, ParkTicket), String> {
+        if slot >= self.max_slots || !self.slot_active[slot] {
+            return Err(format!("Paged KV slot {slot} is not active"));
         }
+        let Some(ticket) = self.slot_ticket[slot].take() else {
+            return Err(format!("Paged KV slot {slot} holds no ParkTicket and cannot be preempted"));
+        };
+        let mut released = Vec::new();
         for entry in &mut self.slot_tables[slot] {
             if *entry >= 0 {
                 released.push(*entry as u32);
@@ -836,20 +1115,30 @@ impl PagedKvAllocator {
             self.decrement_active_ref(phys);
         }
         self.slot_active[slot] = false;
+        self.slot_admit_seq[slot] = 0;
         self.reserved_pages_total = self.reserved_pages_total.saturating_sub(self.slot_reserved_pages[slot]);
         self.slot_reserved_pages[slot] = 0;
         self.initial_committed_total = self.initial_committed_total.saturating_sub(self.slot_initial_committed[slot]);
         self.slot_initial_committed[slot] = 0;
         self.active_order.retain(|&s| s != slot);
-        released
+        self.preempted_reserved_pages = self.preempted_reserved_pages.saturating_add(ticket.worst_pages);
+        self.preempted_tickets.insert(ticket.id, ticket);
+        Ok((released, ticket))
     }
 
-    /// Release a preempted slot's Host Park slab once it has been re-admitted or cancelled.
-    pub fn release_host_park_slab(&mut self, slot: usize) {
-        self.host_park_used_bytes = self
-            .host_park_used_bytes
-            .saturating_sub(self.slot_park_slab_bytes[slot]);
-        self.slot_park_slab_bytes[slot] = 0;
+    /// Release a parked task's persistent `ParkTicket` when cancelled while parked or on shutdown.
+    pub fn release_preempted_ticket(&mut self, ticket_id: u64) {
+        if let Some(ticket) = self.preempted_tickets.remove(&ticket_id) {
+            self.preempted_reserved_pages = self.preempted_reserved_pages.saturating_sub(ticket.worst_pages);
+            self.host_park_used_bytes = self.host_park_used_bytes.saturating_sub(ticket.slab_bytes);
+        }
+    }
+
+    /// Release an active slot's Host Park ticket on task completion or cancellation.
+    fn release_active_slot_ticket(&mut self, slot: usize) {
+        if let Some(ticket) = self.slot_ticket[slot].take() {
+            self.host_park_used_bytes = self.host_park_used_bytes.saturating_sub(ticket.slab_bytes);
+        }
     }
 
     /// Transition a normally completed active `slot` into `Kept` (moving its pages from `Active`
@@ -860,11 +1149,12 @@ impl PagedKvAllocator {
         }
         self.slot_active[slot] = false;
         self.slot_kept[slot] = true;
+        self.slot_admit_seq[slot] = 0;
         self.reserved_pages_total = self.reserved_pages_total.saturating_sub(self.slot_reserved_pages[slot]);
         self.slot_reserved_pages[slot] = 0;
         self.initial_committed_total = self.initial_committed_total.saturating_sub(self.slot_initial_committed[slot]);
         self.slot_initial_committed[slot] = 0;
-        self.release_host_park_slab(slot);
+        self.release_active_slot_ticket(slot);
         self.active_order.retain(|&s| s != slot);
 
         let pages: Vec<u32> = self.slot_tables[slot]
@@ -890,11 +1180,12 @@ impl PagedKvAllocator {
             return;
         }
         self.slot_active[slot] = false;
+        self.slot_admit_seq[slot] = 0;
         self.reserved_pages_total = self.reserved_pages_total.saturating_sub(self.slot_reserved_pages[slot]);
         self.slot_reserved_pages[slot] = 0;
         self.initial_committed_total = self.initial_committed_total.saturating_sub(self.slot_initial_committed[slot]);
         self.slot_initial_committed[slot] = 0;
-        self.release_host_park_slab(slot);
+        self.release_active_slot_ticket(slot);
         self.active_order.retain(|&s| s != slot);
 
         let mut released = Vec::new();
@@ -1092,7 +1383,7 @@ impl PagedKvAllocator {
         }
     }
 
-    fn alloc_one_page(&mut self, evictions: &mut EvictionPlan) -> Result<u32, String> {
+    fn alloc_one_page(&mut self, evictions: &mut EvictionPlan) -> Result<u32, PagedWriteError> {
         while let Some(phys) = self.free_list.pop() {
             if self.pages[phys as usize].state() != PageState::Free {
                 continue;
@@ -1114,7 +1405,7 @@ impl PagedKvAllocator {
                 return Ok(phys);
             }
         }
-        Err("Paged KV physical page pool exhausted".into())
+        Err(PagedWriteError::Exhausted)
     }
 }
 
@@ -1280,15 +1571,15 @@ mod tests {
         // Admit 3 active slots (slot 0 is Pinned Survivor; slots 1 & 2 overcommit with Host Park).
         assert!(matches!(
             alloc.try_admit(0, 512, 1024, 7, &[]).unwrap(),
-            AdmitOutcome::Admitted { pinned_survivor: true, host_park_slab_bytes: 0 }
+            AdmitOutcome::Admitted { pinned_survivor: true, host_park_slab_bytes: 0, ticket: None, .. }
         ));
         assert!(matches!(
             alloc.try_admit(1, 512, 1024, 7, &[]).unwrap(),
-            AdmitOutcome::Admitted { pinned_survivor: false, host_park_slab_bytes: b } if b > 0
+            AdmitOutcome::Admitted { pinned_survivor: false, host_park_slab_bytes: b, ticket: Some(_), .. } if b > 0
         ));
         assert!(matches!(
             alloc.try_admit(2, 512, 1024, 7, &[]).unwrap(),
-            AdmitOutcome::Admitted { pinned_survivor: false, host_park_slab_bytes: b } if b > 0
+            AdmitOutcome::Admitted { pinned_survivor: false, host_park_slab_bytes: b, ticket: Some(_), .. } if b > 0
         ));
 
         // Grow all 3 slots until pool hits pressure (each takes 3 pages = 9/10 used).
@@ -1297,23 +1588,27 @@ mod tests {
         alloc.ensure_slot_writable(2, 0, 768).unwrap();
         assert_eq!(alloc.free_pages(), 1);
 
-        // Now Pinned Survivor (slot 0) needs 2 more pages -> OOM -> preempt youngest victim (slot 2)!
-        assert!(alloc.ensure_slot_writable(0, 768, 1280).is_err());
+        // Now Pinned Survivor (slot 0) needs 2 more pages -> Exhausted -> preempt youngest victim (slot 2)!
+        assert_eq!(alloc.ensure_slot_writable(0, 768, 1280).unwrap_err(), PagedWriteError::Exhausted);
         let victim = alloc.choose_preempt_victim().unwrap();
         assert_eq!(victim, 2);
-        let released = alloc.finish_preempt_slot(victim);
+        let (released, ticket2) = alloc.finish_preempt_slot(victim).unwrap();
         assert_eq!(released.len(), 3);
+        assert_eq!(alloc.preempted_count(), 1);
+        assert_eq!(alloc.preempted_reserved_pages(), ticket2.worst_pages);
         // Pinned Survivor now succeeds and completes!
         alloc.ensure_slot_writable(0, 768, 1280).unwrap();
         alloc.complete_slot_to_kept(0);
-        // Next survivor (slot 1) finishes, then victim (slot 2) releases its park slab and re-admits cleanly.
+        // Next survivor (slot 1) finishes, then victim (slot 2) restores onto slot 0 with its
+        // persistent ParkTicket intact and becomes Pinned Survivor!
         alloc.complete_slot_to_kept(1);
-        alloc.release_host_park_slab(2);
         assert!(matches!(
-            alloc.try_admit(2, 768, 512, 7, &[]).unwrap(),
-            AdmitOutcome::Admitted { pinned_survivor: true, .. }
+            alloc.try_admit_restoring(0, ticket2.id, 3).unwrap(),
+            AdmitOutcome::Admitted { pinned_survivor: true, ticket: Some(t), .. } if t.id == ticket2.id
         ));
-        alloc.cancel_active_slot(2);
+        assert_eq!(alloc.preempted_count(), 0);
+        assert_eq!(alloc.preempted_reserved_pages(), 0);
+        alloc.cancel_active_slot(0);
         alloc.release_kept_slot(0);
         alloc.release_kept_slot(1);
         assert_eq!(alloc.free_pages(), 10);
@@ -1451,7 +1746,159 @@ mod tests {
         alloc.ensure_slot_writable(0, 0, 256).unwrap();
         // Attempting to write starting at token 1024 (page 4) while pages 1..3 are missing must fail.
         let err = alloc.ensure_slot_writable(0, 1024, 1280).unwrap_err();
-        assert!(err.contains("unallocated"), "unexpected error: {err}");
+        assert!(matches!(err, PagedWriteError::Invalid(ref s) if s.contains("unallocated")), "unexpected error: {err:?}");
+    }
+
+    #[test]
+    fn high1_non_ticket_earlier_slot_update_reservation_allows_same_or_smaller_worst() {
+        // Round-5 HIGH-1 regression:
+        // Pool = 1,250 pages; 8 seats each reserving 158 pages (total 1,264 > 1,250).
+        // Seats 0..6 fit without overcommit (no ticket); seat 7 triggers overcommit and holds a ParkTicket.
+        let page_b = 1_722_880u64;
+        let fixed_b = 70 << 20;
+        let mut alloc = PagedKvAllocator::new(1250, 8, 262_144, page_b, fixed_b, 3 << 30);
+        // 157 * 256 - 7 = 40_185 tokens -> worst_pages = ceil((40185 + 7)/256) + 1 = 158.
+        let prompt = 20_000usize;
+        let max_new = 20_185usize;
+        for s in 0..7 {
+            assert!(matches!(
+                alloc.try_admit(s, prompt, max_new, 7, &[]).unwrap(),
+                AdmitOutcome::Admitted { ticket: None, .. }
+            ));
+        }
+        assert!(matches!(
+            alloc.try_admit(7, prompt, max_new, 7, &[]).unwrap(),
+            AdmitOutcome::Admitted { ticket: Some(_), .. }
+        ));
+        assert_eq!(alloc.reserved_pages(), 8 * 158);
+        assert!(!alloc.slot_has_ticket(1));
+        assert!(alloc.slot_has_ticket(7));
+
+        // Seat 1 (non-Pinned, non-ticket) calls update_slot_reservation with new_worst == old_worst (loop guard restart).
+        assert_eq!(alloc.update_slot_reservation(1, prompt, max_new, 7).unwrap(), 0);
+        // Shrinking is also cleanly allowed.
+        assert_eq!(alloc.update_slot_reservation(1, prompt, max_new - 512, 7).unwrap(), 0);
+        // Expanding a non-ticket, non-Pinned slot into new overcommit MUST fail.
+        assert!(alloc.update_slot_reservation(1, prompt, max_new + 1024, 7).is_err());
+        // Ticket-holding seat 7 keeps its ticket monotonically (never drops or shrinks it).
+        let ticket7_before = alloc.slot_ticket(7).unwrap().slab_bytes;
+        let after = alloc.update_slot_reservation(7, prompt, max_new - 2048, 7).unwrap();
+        assert_eq!(after, ticket7_before);
+        assert_eq!(alloc.slot_ticket(7).unwrap().slab_bytes, ticket7_before);
+    }
+
+    #[test]
+    fn park_new_admission_restore_reexhaustion_and_cancel_while_parked() {
+        // 32-page pool, 4 seats, ample Host Park budget: exercise full preempt -> slot reuse ->
+        // new admission while parked -> restore with self-exclusion & admit_seq Pinned promotion ->
+        // re-exhaustion -> cancel while parked!
+        let mut alloc = PagedKvAllocator::new(32, 4, 8192, 1_722_880, 70 << 20, 3 << 30);
+        // Admit 4 tasks (each worst_pages = 12 -> total 48 > 32): slots 0, 1 no ticket; slots 2, 3 get tickets.
+        let AdmitOutcome::Admitted { admit_seq: seq0, ticket: None, .. } =
+            alloc.try_admit(0, 1024, 1792, 7, &[]).unwrap() else { panic!("slot 0") };
+        let AdmitOutcome::Admitted { admit_seq: seq1, ticket: None, .. } =
+            alloc.try_admit(1, 1024, 1792, 7, &[]).unwrap() else { panic!("slot 1") };
+        let AdmitOutcome::Admitted { admit_seq: seq2, ticket: Some(t2), .. } =
+            alloc.try_admit(2, 1024, 1792, 7, &[]).unwrap() else { panic!("slot 2") };
+        let AdmitOutcome::Admitted { admit_seq: seq3, ticket: Some(t3), .. } =
+            alloc.try_admit(3, 1024, 1792, 7, &[]).unwrap() else { panic!("slot 3") };
+        assert!(seq0 < seq1 && seq1 < seq2 && seq2 < seq3);
+
+        // Allocate 8 pages each (32/32 full).
+        for s in 0..4 {
+            alloc.ensure_slot_writable(s, 0, 2048).unwrap();
+        }
+        assert_eq!(alloc.free_pages(), 0);
+
+        // Slot 0 needs 1 more page -> Exhausted -> victim MUST be youngest ticket-holder (slot 3).
+        assert_eq!(alloc.ensure_slot_writable(0, 2048, 2304).unwrap_err(), PagedWriteError::Exhausted);
+        assert_eq!(alloc.choose_preempt_victim(), Some(3));
+        let (rel3, parked3) = alloc.finish_preempt_slot(3).unwrap();
+        assert_eq!(rel3.len(), 8);
+        assert_eq!(parked3.id, t3.id);
+
+        // While task 3 is parked, admit a brand new task 4 onto freed slot 3!
+        // Because `preempted_reserved_pages` is accounted for, task 4 MUST ALSO acquire a ParkTicket!
+        let AdmitOutcome::Admitted { admit_seq: seq4, ticket: Some(t4), .. } =
+            alloc.try_admit(3, 512, 1536, 7, &[]).unwrap() else { panic!("slot 3 reuse must get ticket") };
+        assert!(seq4 > seq3);
+        alloc.ensure_slot_writable(3, 0, 512).unwrap();
+
+        // Slot 0 & 1 complete -> 16+ pages freed.
+        alloc.complete_slot_to_kept(0);
+        alloc.complete_slot_to_kept(1);
+        // Active now: [slot 2 (seq2), slot 3 (seq4)]. Parked: [task 3 (seq3)].
+        // Restore task 3 onto slot 0: its admit_seq (seq3) sits between seq2 and seq4!
+        let AdmitOutcome::Admitted { pinned_survivor: false, admit_seq: rseq3, ticket: Some(rt3), .. } =
+            alloc.try_admit_restoring(0, t3.id, 8).unwrap() else { panic!("restore task 3") };
+        assert_eq!(rseq3, seq3);
+        assert_eq!(rt3.id, t3.id);
+        assert_eq!(alloc.pinned_survivor(), Some(2));
+        // Now slot 2 completes -> restored task 3 (on slot 0) is promoted to Pinned Survivor ahead of task 4 (slot 3)!
+        alloc.complete_slot_to_kept(2);
+        assert_eq!(alloc.pinned_survivor(), Some(0));
+        // And if re-exhaustion happens, victim is task 4 (slot 3, seq4 > seq3, holds t4)!
+        assert_eq!(alloc.choose_preempt_victim(), Some(3));
+        let (_, parked4) = alloc.finish_preempt_slot(3).unwrap();
+        assert_eq!(parked4.id, t4.id);
+
+        // Cancel task 4 while parked -> releases ticket & preempted_reserved_pages cleanly!
+        let used_before = alloc.host_park_used_bytes();
+        alloc.release_preempted_ticket(t4.id);
+        assert_eq!(alloc.preempted_count(), 0);
+        assert_eq!(alloc.preempted_reserved_pages(), 0);
+        assert_eq!(alloc.host_park_used_bytes(), used_before - t4.slab_bytes);
+
+        // Finish task 3 on slot 0 -> all host park bytes return to 0!
+        alloc.complete_slot_to_kept(0);
+        assert_eq!(alloc.host_park_used_bytes(), 0);
+        assert_eq!(alloc.slot_ticket(0), None);
+        let _ = t2;
+    }
+
+    #[test]
+    fn restore_preserves_prompt_commitment_and_unblocks_empty_active_minimum_pool() {
+        // HIGH-1 & LOW-4 regression:
+        // 1. Partially prefilled parked task preserves `initial_committed_pages` on restore (never
+        //    shrinking its prompt commitment to `pages_now + 1` and causing park->restore livelock).
+        // 2. When `active_order` is empty even with 2+ parked tasks on an exact-context minimum pool,
+        //    the oldest parked task can still restore (`initial_need == pages_now`, zero `+2` deadlock).
+        let mut alloc = PagedKvAllocator::new(11, 4, 2816, 1_722_880, 70 << 20, 3 << 30);
+        // Admit slot 0 (prompt 1024 = 4 pages, max_new 1024 -> worst = 9) and slot 1 (prompt 1024 = 4 pages -> overcommit ticket!).
+        assert!(matches!(
+            alloc.try_admit(0, 1024, 1024, 7, &[]).unwrap(),
+            AdmitOutcome::Admitted { ticket: None, .. }
+        ));
+        let AdmitOutcome::Admitted { ticket: Some(t1), .. } =
+            alloc.try_admit(1, 1024, 1024, 7, &[]).unwrap() else { panic!("slot 1 ticket") };
+        assert_eq!(t1.initial_committed_pages, 5); // 4 prompt pages + 1
+        // Slot 1 only prefilled 2 pages (512 tokens) before being preempted.
+        alloc.ensure_slot_writable(1, 0, 512).unwrap();
+        let (_, parked1) = alloc.finish_preempt_slot(1).unwrap();
+        assert_eq!(parked1.initial_committed_pages, 5);
+        // Slot 0 allocates 7 pages -> only 4 free pages left.
+        alloc.ensure_slot_writable(0, 0, 1792).unwrap();
+        assert_eq!(alloc.free_pages(), 4);
+        // While slot 0 is active, restoring parked1 needs `restore_commit + 2 = 7 > 4` -> MUST defer (no thrash!).
+        assert!(matches!(
+            alloc.try_admit_restoring(1, parked1.id, 2).unwrap(),
+            AdmitOutcome::Deferred { .. }
+        ));
+        // Once slot 0 completes, `active_order` is empty -> even if a 2nd ticket were parked, restoring
+        // onto empty `active_order` succeeds and restores `slot_initial_committed == 5`!
+        alloc.complete_slot_to_kept(0);
+        assert!(matches!(
+            alloc.try_admit_restoring(1, parked1.id, 2).unwrap(),
+            AdmitOutcome::Admitted { pinned_survivor: true, .. }
+        ));
+        assert_eq!(alloc.slot_initial_committed[1], 5);
+        alloc.cancel_active_slot(1);
+        alloc.release_kept_slot(0);
+        assert_eq!(alloc.host_park_used_bytes(), 0);
+        assert_eq!(alloc.free_pages(), 11);
+        // LOW-D: Once active + parked drain (`is_sole == true`), `required_park_slab_for_new_admission`
+        // returns 0 so any previously slab-deferred candidate can immediately admit solo.
+        assert_eq!(alloc.required_park_slab_for_new_admission(1024, 1024, 7), 0);
     }
 
     #[test]
