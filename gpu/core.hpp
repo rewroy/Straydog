@@ -292,6 +292,7 @@ struct ResidentMoe {
     // Original routed bank geometry, before the verified load fills its allocation.
     Matrix routed_banks[2]{};
     size_t routed_count=0;
+    size_t held_count=0;
     bool pack_routed=false;
     // Partial residency: routed experts live in device slots (null data when absent)
     // and are otherwise read from the authenticated host mapping.
