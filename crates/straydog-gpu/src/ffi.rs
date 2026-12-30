@@ -79,6 +79,13 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_device_free_bytes(
+        handle: *mut ::std::os::raw::c_void,
+        free_bytes: *mut u64,
+        total_bytes: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_set_budget(handle: *mut ::std::os::raw::c_void, budget: u64)
         -> ::std::os::raw::c_int;
 }

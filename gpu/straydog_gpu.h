@@ -35,6 +35,8 @@ void sd_destroy(void* handle);
 int sd_memory(void* handle, uint64_t* used, uint64_t* budget);
 // Budget admission includes the live allocator reserve; sd_memory remains requested bytes.
 int sd_memory_effective(void* handle, uint64_t* used, uint64_t* budget);
+/* Real physical device VRAM free/total bytes via hipMemGetInfo / cudaMemGetInfo. */
+int sd_device_free_bytes(void* handle, uint64_t* free_bytes, uint64_t* total_bytes);
 /* Raise the budget while serving (GPU memory freed by other programs since the start, under `auto`); never below what is allocated. */
 int sd_set_budget(void* handle, uint64_t budget);
 

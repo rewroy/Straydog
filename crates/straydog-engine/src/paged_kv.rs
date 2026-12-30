@@ -86,8 +86,9 @@ pub struct PagedKvPlan {
     pub warning: Option<String>,
 }
 
-/// Pure planner for `SlotLayout::SharedPaged` measured AFTER slot 0's non-KV fixed states are
-/// allocated (`min_free_after_slot0_fixed`), using the exact same `headroom` as `vram_slot_headroom`.
+/// Pure planner for `SlotLayout::SharedPaged` measured AFTER slot 0's non-KV fixed states and
+/// per-GPU Vision reserve are accounted for (`min_free_after_slot0_fixed`), using `headroom`
+/// from `model::paged_vram_slot_headroom`.
 ///
 /// Priority rule (zero single-stream context regression):
 /// 1. Guarantee `context_pages = ceil(context / 256)` pages first (`1 × context` single-stream).

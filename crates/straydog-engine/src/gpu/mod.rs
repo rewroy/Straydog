@@ -699,6 +699,40 @@ impl Backend {
         Ok((used, budget))
     }
 
+    /// Allocated bytes plus retained allocator reserve (`sd_memory_effective`), matching native
+    /// allocation admission (`budget_available`).
+    pub fn memory_effective(&self) -> Result<(u64, u64)> {
+        let (mut used, mut budget) = (0, 0);
+        // SAFETY: a live handle and two out-parameters.
+        check(unsafe { ffi::sd_memory_effective(self.handle, &mut used, &mut budget) })?;
+        Ok((used, budget))
+    }
+
+    /// Physical device VRAM `(free_bytes, total_bytes)` queried directly via `hipMemGetInfo` / `cudaMemGetInfo`.
+    pub fn device_free_bytes(&self) -> Result<(u64, u64)> {
+        let (mut free_bytes, mut total_bytes) = (0, 0);
+        // SAFETY: a live handle and two out-parameters.
+        check(unsafe { ffi::sd_device_free_bytes(self.handle, &mut free_bytes, &mut total_bytes) })?;
+        Ok((free_bytes, total_bytes))
+    }
+
+    /// Effective allocatable VRAM `(min(budget - used_effective, physical_free), budget, physical_measured)`
+    /// so SharedPaged pool sizing accounts for retained allocator reserve as well as untracked
+    /// alignment/runtime/BLAS/WDDM overhead and never triggers `hipMalloc` / `cudaMalloc` OOM.
+    pub fn effective_free_vram(&self) -> Result<(u64, u64, bool)> {
+        let (used, budget) = self.memory_effective()?;
+        let logical_free = budget.saturating_sub(used);
+        match self.device_free_bytes() {
+            Ok((raw_free, _)) => Ok((logical_free.min(raw_free), budget, true)),
+            Err(err) => {
+                eprintln!(
+                    "WARN Straydog effective_free_vram: device_free_bytes failed ({err}); falling back to conservative logical headroom"
+                );
+                Ok((logical_free, budget, false))
+            }
+        }
+    }
+
     /// Under STRAYDOG_VRAM_DIAGNOSTIC=1: the device's allocations summed by what holds them, `(what, bytes, count)`, largest first, then the
     /// totals the library keeps as `(#name, bytes, 0)` (`#used`, `#budget`, `#retained_reserve`, `#allocate_tracked`, `#traced`,
     /// `#device_free`, `#device_total`). The weights are named by their keys with the layer numbers taken out (`weight blk.*.attn_qkv`),

@@ -647,6 +647,35 @@ int sd_memory_effective(void* handle,uint64_t* used,uint64_t* budget) {
         return 0;
     } catch (const std::exception& error) { last_error=error.what(); return -1; }
 }
+int sd_device_free_bytes(void* handle, uint64_t* free_bytes, uint64_t* total_bytes) {
+    try {
+        const auto& d = device(handle);
+        if (!free_bytes || !total_bytes) throw std::runtime_error("invalid device free memory counters");
+        size_t free_b = 0, total_b = 0;
+#if defined(_WIN32) && !defined(__HIPCC__)
+        hipDeviceProp_t prop{};
+        on_device(d.ordinal, [&]() {
+            check(hipGetDeviceProperties(&prop, d.ordinal));
+            check(hipMemGetInfo(&free_b, &total_b));
+        });
+        uint64_t avail = uint64_t(free_b);
+        uint64_t measured = 0;
+        if (nvml_free_bytes(prop, measured)) avail = std::min<uint64_t>(avail, measured);
+        const DxgiMemoryInfo dxgi = dxgi_memory_info(prop);
+        if (SUCCEEDED(dxgi.status)) {
+            const uint64_t dxgi_free = dxgi.memory.Budget > dxgi.memory.CurrentUsage
+                ? (dxgi.memory.Budget - dxgi.memory.CurrentUsage) : 0;
+            avail = std::min<uint64_t>(avail, dxgi_free);
+        }
+        *free_bytes = avail;
+#else
+        on_device(d.ordinal, [&]() { check(hipMemGetInfo(&free_b, &total_b)); });
+        *free_bytes = uint64_t(free_b);
+#endif
+        *total_bytes = uint64_t(total_b);
+        return 0;
+    } catch (const std::exception& error) { last_error = error.what(); return -1; }
+}
 
 void* sd_upload(void* handle, const void* data, uint64_t bytes) {
     try {

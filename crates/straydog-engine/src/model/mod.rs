@@ -254,6 +254,77 @@ pub(crate) fn plan_qwen_vram_slots(total_slots: usize, min_free_vram: u64, one_s
     plan_qwen_vram_slots_with_headroom(total_slots, min_free_vram, one_slot_bytes, VRAM_SLOT_HEADROOM)
 }
 
+/// Graph and small-allocation headroom (`512 MiB`) reserved inside `budget` for `SharedPaged`
+/// once real physical free VRAM is measured and `slot0_verify_reserve_bytes + PAGED_PHYSICAL_FRAG_MARGIN`
+/// (`256 MiB`) have been subtracted separately (avoids double-counting `VERIFY_BYTES` in `VRAM_SLOT_HEADROOM`).
+pub(crate) const PAGED_GRAPH_HEADROOM: u64 = 512 << 20;
+
+/// Compute per-GPU headroom reserved before sizing `SlotLayout::SharedPaged`:
+/// - When `physical_measured` is `true` (real physical free VRAM queried via `hipMemGetInfo` /
+///   NVML + DXGI, and `slot0_verify_reserve_bytes + PAGED_PHYSICAL_FRAG_MARGIN` subtracted separately):
+///   reserves `max(512 MiB, 4% of gpu_budget)` for runtime/BLAS/KFD/graph overhead (e.g. `1.22 GiB`
+///   on a 30.5 GiB R9700, preventing `hipMalloc` OOM during concurrent GEMM priming).
+/// - When `vision_enabled_on_gpu` is `true` (`mmproj` loaded on GPU 0): protects at least
+///   `PAGED_GRAPH_HEADROOM + auto_vram_reserve_bytes(shape.hidden)` on BOTH `Auto` and `Fixed(n)`
+///   so Vision resident weights and image encoding never OOM.
+/// - When `physical_measured` is `false` (probe fallback): conservatively restores
+///   `max(VRAM_SLOT_HEADROOM, Backend::slack(budget)) + 512 MiB` (+ Vision reserve if enabled).
+pub(crate) fn paged_vram_slot_headroom(
+    _mode: ParallelMode,
+    shape: Shape,
+    gpu_budget: u64,
+    vision_enabled_on_gpu: bool,
+    physical_measured: bool,
+) -> u64 {
+    let base = if physical_measured {
+        PAGED_GRAPH_HEADROOM.max(gpu_budget * 4 / 100)
+    } else {
+        const FALLBACK_PARK_HEADROOM: u64 = 512 << 20;
+        VRAM_SLOT_HEADROOM
+            .max(crate::gpu::Backend::slack(gpu_budget))
+            .saturating_add(FALLBACK_PARK_HEADROOM)
+    };
+    if vision_enabled_on_gpu {
+        let vision_res = crate::qwen_vision::auto_vram_reserve_bytes(shape.hidden);
+        if physical_measured {
+            base.max(PAGED_GRAPH_HEADROOM.saturating_add(vision_res))
+        } else {
+            base.saturating_add(vision_res)
+        }
+    } else {
+        base
+    }
+}
+
+/// Fold per-GPU `(effective_free, budget, physical_measured)` readings into the minimum usable
+/// VRAM across all GPUs after subtracting `verify_reserve_est` and each GPU's exact
+/// [`paged_vram_slot_headroom`] (with GPU Vision reserve applied strictly on GPU 0).
+pub(crate) fn paged_per_gpu_min_usable(
+    mode: ParallelMode,
+    shape: Shape,
+    per_gpu: &[(u64, u64, bool)],
+    verify_reserve_est: u64,
+    vision_enabled_gpu0: bool,
+) -> u64 {
+    if per_gpu.is_empty() {
+        return 0;
+    }
+    per_gpu
+        .iter()
+        .enumerate()
+        .map(|(gpu_idx, &(free, bud, phys))| {
+            let headroom =
+                paged_vram_slot_headroom(mode, shape, bud, vision_enabled_gpu0 && gpu_idx == 0, phys);
+            free.saturating_sub(verify_reserve_est).saturating_sub(headroom)
+        })
+        .min()
+        .unwrap_or(0)
+}
+
+/// Physical alignment/runtime fragmentation margin subtracted beside `verify_reserve_est`
+/// before sizing the `SharedPaged` KV pool (protects subsequent `prepare_decoder` + HIP/CUDA graphs).
+pub(crate) const PAGED_PHYSICAL_FRAG_MARGIN: u64 = 256 << 20;
+
 /// Compute per-GPU headroom reserved before allocating additional E2 VRAM slots.
 /// - `ParallelMode::Auto`: protects Vision resident weights + max-image workspace + margin +
 ///   `PARK_MARGIN` (512 MiB) + `Backend::slack` so `N == 1` Vision & parking never degrade (P1-1).
@@ -2153,11 +2224,25 @@ impl Model {
 
     /// [`Model::new_with_parallel`] with an optional merged output-head (`output.weight`) LoRA.
     pub fn new_with_parallel_and_lora(
+        weights: Weights,
+        group: Group,
+        settings: &Settings,
+        parallel: ParallelMode,
+        head_lora: Option<crate::head_lora::HeadLora>,
+        progress: Progress,
+    ) -> Result<Model> {
+        Self::new_with_parallel_lora_and_vision(weights, group, settings, parallel, head_lora, false, progress)
+    }
+
+    /// [`Model::new_with_parallel_and_lora`] with explicit `vision_enabled` (`mmproj` active) so
+    /// `SharedPaged` sizing reserves Vision VRAM iff a vision projector is actually loaded.
+    pub fn new_with_parallel_lora_and_vision(
         mut weights: Weights,
         mut group: Group,
         settings: &Settings,
         parallel: ParallelMode,
         head_lora: Option<crate::head_lora::HeadLora>,
+        vision_enabled: bool,
         progress: Progress,
     ) -> Result<Model> {
         let mut clock = Instant::now();
@@ -2710,17 +2795,30 @@ impl Model {
                 && model.kv_capacity == model.context
             {
                 let _ = model.group.ensure_ple_slot0_buffers();
-                let (min_free_raw, min_budget) = model
+                let verify_reserve_est = model
+                    .group
+                    .slot0_verify_reserve_bytes(drafting)
+                    .saturating_add(PAGED_PHYSICAL_FRAG_MARGIN);
+                // Vision runs only on GPU 0 (`worker::vision_on_device`), so only GPU 0 reserves
+                // `auto_vram_reserve_bytes` when `vision_enabled` (avoids shrinking TP=2 GPU 1's pool).
+                let per_gpu_free: Vec<(u64, u64, bool)> = model
                     .group
                     .backends
                     .iter()
-                    .filter_map(|b| b.memory().ok().map(|(used, budget)| (budget.saturating_sub(used), budget)))
-                    .fold((u64::MAX, u64::MAX), |(mf, mb), (f, b)| (mf.min(f), mb.min(b)));
-                let min_free_raw = if min_free_raw == u64::MAX { 0 } else { min_free_raw };
-                let min_budget = if min_budget == u64::MAX { 0 } else { min_budget };
-                let verify_reserve_est = model.group.slot0_verify_reserve_bytes(drafting);
-                let min_free_after_slot0_fixed = min_free_raw.saturating_sub(verify_reserve_est);
-                let headroom = vram_slot_headroom(parallel, model.weights.shape, min_budget);
+                    .map(|b| b.effective_free_vram().unwrap_or((0, 0, false)))
+                    .collect();
+                let min_usable = paged_per_gpu_min_usable(
+                    parallel,
+                    model.weights.shape,
+                    &per_gpu_free,
+                    verify_reserve_est,
+                    vision_enabled,
+                );
+                let min_free_after_slot0_fixed = per_gpu_free
+                    .iter()
+                    .map(|&(f, _, _)| f.saturating_sub(verify_reserve_est))
+                    .min()
+                    .unwrap_or(0);
                 let qsa_layers = model.weights.shape.attention_layers();
                 let kv_planes_per_gpu = if model.group.parts() { 2 } else { 4 };
                 let kv_row_bytes = crate::gpu::KvFormat::selected().row_bytes();
@@ -2737,8 +2835,8 @@ impl Model {
                 if let Some(plan) = crate::paged_kv::plan_qwen_paged_kv(
                     parallel,
                     model.context,
-                    min_free_after_slot0_fixed,
-                    headroom,
+                    min_usable,
+                    0,
                     page_bytes_per_gpu,
                     fixed_slot_bytes_per_gpu,
                 ) {

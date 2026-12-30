@@ -505,7 +505,7 @@ impl Model {
         let mut local_policy: Option<Policy> = None;
         self.generate_speculative_with_state(
             logits, max_new, sampling, rng, cancelled, started, emit, held.as_deref_mut(),
-            resume, stretch, &mut local_ngrams, &mut local_policy,
+            resume, stretch, &mut local_ngrams, &mut local_policy, &|| false,
         )
     }
 
@@ -513,7 +513,8 @@ impl Model {
     pub(super) fn generate_speculative_with_state(&mut self, logits: &[f32], max_new: usize, sampling: &Sampling, rng: &mut Rng,
                             cancelled: &dyn Fn() -> bool, started: Instant, emit: &mut dyn FnMut(u32), mut held: Option<&mut Constraint>,
                             resume: Option<pipeline::Hand>, stretch: Option<usize>,
-                            task_ngrams: &mut Option<Ngrams>, task_policy: &mut Option<Policy>) -> Result<Option<pipeline::Hand>> {
+                            task_ngrams: &mut Option<Ngrams>, task_policy: &mut Option<Policy>,
+                            should_yield_pass: &dyn Fn() -> bool) -> Result<Option<pipeline::Hand>> {
         let resumed = resume.is_some();
         let (mut generated, mut token, mut produced, mut mtp_hidden, mut mtp_tokens, mut mtp_position);
         if let Some(hand) = resume {
@@ -556,11 +557,12 @@ impl Model {
         if !resumed {
             self.dflash2_policy.begin_request();
         }
+        let start_produced = if resumed { produced } else { 0 };
         while produced < max_new {
             if cancelled() {
                 break;
             }
-            if stretch.is_some_and(|stop| produced >= stop) {
+            if stretch.is_some_and(|stop| produced >= stop) || (produced > start_produced && should_yield_pass()) {
                 // (handed back at a pass's end: the pairs the drafter has not caught up on go with it)
                 return Ok(Some(pipeline::Hand { generated, token, produced, mtp_hidden, mtp_tokens, mtp_position }));
             }
@@ -1750,6 +1752,26 @@ impl QwenTask {
         has_waiters: &dyn Fn() -> bool,
         progress: &mut dyn FnMut(usize, usize),
         emit: &mut dyn FnMut(u32),
+        constraint: Option<&mut Constraint>,
+    ) -> Result<StepOutcome> {
+        self.step_with_prefill_cap_and_decode_yield(
+            model, budget, prefill_cap, cancelled, has_waiters, &|| false, progress, emit, constraint,
+        )
+    }
+
+    /// Advance this task with both prefill-boundary waiter checks (`has_waiters`) and E2-only
+    /// decode pass-boundary yielding (`should_yield_pass`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_prefill_cap_and_decode_yield(
+        &mut self,
+        model: &mut Model,
+        budget: StepBudget,
+        prefill_cap: Option<usize>,
+        cancelled: &dyn Fn() -> bool,
+        has_waiters: &dyn Fn() -> bool,
+        should_yield_pass: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(usize, usize),
+        emit: &mut dyn FnMut(u32),
         mut constraint: Option<&mut Constraint>,
     ) -> Result<StepOutcome> {
         if let Some(failure) = &model.recovery_failure {
@@ -1804,6 +1826,7 @@ impl QwenTask {
             yield_before_decode,
             cancelled,
             has_waiters,
+            should_yield_pass,
             progress,
             emit,
             constraint.as_deref_mut(),
@@ -1859,6 +1882,7 @@ impl QwenTask {
         yield_before_decode: bool,
         cancelled: &dyn Fn() -> bool,
         has_waiters: &dyn Fn() -> bool,
+        should_yield_pass: &dyn Fn() -> bool,
         progress: &mut dyn FnMut(usize, usize),
         emit: &mut dyn FnMut(u32),
         mut constraint: Option<&mut Constraint>,
@@ -2008,6 +2032,7 @@ impl QwenTask {
                                 stretch,
                                 &mut ngrams,
                                 &mut copy_policy,
+                                should_yield_pass,
                             )?;
                             match next_hand {
                                 Some(hand) => {
@@ -2106,7 +2131,7 @@ impl QwenTask {
                                     }
                                     model.update_rate();
                                     model.mark_reply()?;
-                                    if token_limit.is_some_and(|lim| emitted_now >= lim) {
+                                    if token_limit.is_some_and(|lim| emitted_now >= lim) || (emitted_now > 0 && should_yield_pass()) {
                                         self.stage = QwenTaskStage::Decode(QwenDecodeInner::Plain(st));
                                         return Ok(StepOutcome::Yield {
                                             emitted_tokens: emitted_now,

@@ -66,14 +66,19 @@ impl Backend {
     }
 
     /// Exact per-GPU VRAM bytes that `sd_verify_reserve` will allocate for slot 0's DeltaNet layers
-    /// (snapshots + verify projection buffers), used when measuring post-slot0-fixed free VRAM
-    /// before creating the `SharedPaged` KV pool.
+    /// (snapshots + 64-row verify projection buffers on Qwen4), used when measuring post-slot0-fixed
+    /// free VRAM before creating the `SharedPaged` KV pool.
     pub fn slot0_verify_reserve_bytes(&self, layers: &[usize]) -> u64 {
         let denom = self.parts.max(1);
         let proj_floats = (self.shape.delta_channels() as u64
             + self.shape.delta_value_heads as u64 * (crate::shape::DELTA_HEAD as u64 + 2))
             / denom;
-        let vmax = if self.shape.model == crate::bundle::QWEN4 { QWEN_VERIFY_MAX } else { VERIFY_MAX };
+        // Reserve full 64-row DeltaNet projection capacity on Qwen4 (TP=2: 45.23 MiB, TP=1: 90.47 MiB).
+        let vmax = if self.shape.model == crate::bundle::QWEN4 {
+            QWEN_VERIFY_MAX.max(64)
+        } else {
+            VERIFY_MAX
+        };
         let proj_bytes = (vmax as u64)
             .saturating_mul(proj_floats)
             .saturating_mul(4);

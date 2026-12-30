@@ -1812,10 +1812,13 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
         row_cache_bytes: args.row_cache_bytes,
     };
     let parallel_mode = ParallelMode::parse(&args.parallel)?;
+    let vision_enabled = vision.is_ok() && vision_on_device();
     // The tokenizer builds while the model loads.
     let (text, model) = std::thread::scope(|scope| {
         let text = scope.spawn(move || Text::new(&tokenizer).map_err(|exc| exc.to_string()));
-        let model = Model::new_with_parallel_and_lora(weights, group, &settings, parallel_mode, head_lora, &report);
+        let model = Model::new_with_parallel_lora_and_vision(
+            weights, group, &settings, parallel_mode, head_lora, vision_enabled, &report,
+        );
         (text.join().unwrap(), model)
     });
     #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -3167,6 +3170,7 @@ fn step_qwen_active_task(
     budget: StepBudget,
     prefill_cap: Option<usize>,
     has_waiters: &dyn Fn() -> bool,
+    should_yield_decode: &dyn Fn() -> bool,
 ) -> Result<bool, Failure> {
     if active.cancel.load(Ordering::SeqCst) {
         return Ok(false);
@@ -3246,12 +3250,13 @@ fn step_qwen_active_task(
                 }
             }
         };
-        task.step_with_prefill_cap(
+        task.step_with_prefill_cap_and_decode_yield(
             &mut engine.model,
             budget,
             prefill_cap,
             &stop,
             has_waiters,
+            should_yield_decode,
             &mut on_progress,
             &mut on_token,
             constraint.as_mut(),
@@ -4264,6 +4269,7 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                                         StepBudget::Tokens(1),
                                         None,
                                         &has_waiters,
+                                        &|| false,
                                     )
                                 };
                                 match outcome {
@@ -4432,7 +4438,48 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                         StepBudget::Tokens(adaptive_quantum)
                     };
                     let active_now = active_tasks.len();
+                    let deferred_now = queued_runs.len();
+                    let waiting_kept_now = waiting_kept.len();
+                    let vram_slots_cap = engine.lock().unwrap().model.vram_slots();
                     let has_waiters = || tracker.active_count() > active_now;
+                    // Phase B.2: E2-only (`supports_e2`, i.e. `vram_slots >= 2`) decode pass-boundary yield.
+                    // Yields after 1 decode pass (~8 ms) only when yielding can genuinely form/advance
+                    // concurrent work:
+                    //  (a) a sibling active task is in Prefill,
+                    //  (b) siblings can form an E2 batch (`>= 1` E2 sibling if self is E2-eligible,
+                    //      or `>= 2` E2 siblings if self is non-E2 so non-E2 tasks are never starved
+                    //      by a single E2 sibling), OR
+                    //  (c) a free VRAM seat exists and a newly arrived waiter (excluding deferred
+                    //      `queued_runs` and in-flight `waiting_kept` transfers) can join immediately.
+                    // `!supports_e2` keeps `adaptive_quantum` 100% unchanged.
+                    let self_e2_eligible = active_tasks[idx]
+                        .task
+                        .e2_eligible(!active_tasks[idx].image_spans.is_empty(), active_tasks[idx].constraint.is_some());
+                    let (mut sibling_prefill_count, mut sibling_e2_count) = (0usize, 0usize);
+                    for (pos, t) in active_tasks.iter().enumerate() {
+                        if pos == idx || t.cancel.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        if t.task.phase() == Some(StepPhase::Prefill) {
+                            sibling_prefill_count += 1;
+                        } else if t.task.e2_eligible(!t.image_spans.is_empty(), t.constraint.is_some()) {
+                            sibling_e2_count += 1;
+                        }
+                    }
+                    let has_free_seat = active_now < vram_slots_cap;
+                    let should_yield_decode = || {
+                        should_yield_decode_pass(
+                            supports_e2,
+                            self_e2_eligible,
+                            sibling_prefill_count,
+                            sibling_e2_count,
+                            has_free_seat,
+                            tracker.active_count(),
+                            active_now,
+                            deferred_now,
+                            waiting_kept_now,
+                        )
+                    };
                     let prefill_cap = if active_tasks[idx].task.phase() == Some(StepPhase::Prefill) && active_decode_count > 0 {
                         Some(1024)
                     } else {
@@ -4441,7 +4488,16 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                     let outcome = {
                         let mut eng = engine.lock().unwrap();
                         let _running = straydog_engine::banks::RequestRunning::begin();
-                        step_qwen_active_task(&mut eng, &text, &output, &mut active_tasks[idx], budget, prefill_cap, &has_waiters)
+                        step_qwen_active_task(
+                            &mut eng,
+                            &text,
+                            &output,
+                            &mut active_tasks[idx],
+                            budget,
+                            prefill_cap,
+                            &has_waiters,
+                            &should_yield_decode,
+                        )
                     };
                     match outcome {
                         Ok(true) => {
@@ -5121,6 +5177,34 @@ fn reasoning_closed(prompt: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Pure decision helper for Phase B.2 E2-only decode pass-boundary yield.
+#[allow(clippy::too_many_arguments)]
+fn should_yield_decode_pass(
+    supports_e2: bool,
+    self_e2_eligible: bool,
+    sibling_prefill_count: usize,
+    sibling_e2_count: usize,
+    has_free_seat: bool,
+    tracker_active_count: usize,
+    active_now: usize,
+    deferred_now: usize,
+    waiting_kept_now: usize,
+) -> bool {
+    if !supports_e2 {
+        return false;
+    }
+    let sibling_can_form_e2 = if self_e2_eligible {
+        sibling_e2_count >= 1
+    } else {
+        sibling_e2_count >= 2
+    };
+    let known_inflight = active_now
+        .saturating_add(deferred_now)
+        .saturating_add(waiting_kept_now);
+    let has_new_arrived_waiter = has_free_seat && tracker_active_count > known_inflight;
+    sibling_prefill_count > 0 || sibling_can_form_e2 || has_new_arrived_waiter
 }
 
 #[cfg(test)]
@@ -5806,5 +5890,28 @@ mod tests {
         // Double finish must not underflow.
         tracker.finish("req-cancel");
         assert_eq!(tracker.active_count(), 0);
+    }
+
+    #[test]
+    fn should_yield_decode_pass_guards_non_e2_fairness_and_waiting_kept() {
+        // !supports_e2 never yields regardless of siblings or waiters.
+        assert!(!super::should_yield_decode_pass(false, true, 1, 2, true, 5, 1, 0, 0));
+
+        // H1 regression: non-E2 task (e.g. image decode) alongside only ONE E2-eligible sibling
+        // cannot form an E2 batch by yielding, so it must keep its full adaptive quantum.
+        assert!(!super::should_yield_decode_pass(true, false, 0, 1, true, 2, 2, 0, 0));
+        // Non-E2 task alongside TWO E2-eligible siblings yields so the pair can batch in E2.
+        assert!(super::should_yield_decode_pass(true, false, 0, 2, true, 3, 3, 0, 0));
+        // E2-eligible task alongside ONE E2-eligible sibling yields so they batch together.
+        assert!(super::should_yield_decode_pass(true, true, 0, 1, true, 2, 2, 0, 0));
+        // Any task yields when a sibling is in Prefill so prefill completes and joins E2 promptly.
+        assert!(super::should_yield_decode_pass(true, true, 1, 0, false, 2, 2, 0, 0));
+
+        // M1 regression: in-flight `waiting_kept` transfers must not trigger continuous 1-pass yield.
+        assert!(!super::should_yield_decode_pass(true, true, 0, 0, true, 2, 1, 0, 1));
+        assert!(!super::should_yield_decode_pass(true, true, 0, 0, true, 3, 1, 1, 1));
+        // A newly arrived waiter beyond `active + deferred + waiting_kept` triggers yield iff a seat is free.
+        assert!(super::should_yield_decode_pass(true, true, 0, 0, true, 4, 1, 1, 1));
+        assert!(!super::should_yield_decode_pass(true, true, 0, 0, false, 4, 1, 1, 1));
     }
 }
