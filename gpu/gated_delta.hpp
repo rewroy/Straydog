@@ -424,18 +424,30 @@ __global__ void __launch_bounds__(gdn_threads) gdn_tokens_batch_kernel(
                        projections + size_t(sm.row_off) * stride, stride,
                        size_t(sm.rows), ptrs.snapshot, output + size_t(sm.row_off) * H::gate);
 }
+// Build a validated E2 batched DeltaNet history copy descriptor for fusion into `hc_decode_qwen`.
+// Validates `d.input_capacity` upfront BEFORE HC launches so the fused writer is always in bounds.
+template<class M>
+HcCopyBatch gdn_history_copy_batch(Device& d, uint32_t layer_idx, size_t parts) {
+    constexpr size_t e2_slots = E2StaticTable::max_slots;
+    const size_t snap_stride = 4 * QwenLayer<M>::channels / parts;
+    if (gdn_history_offset + e2_slots * snap_stride > d.input_capacity)
+        throw std::runtime_error("DeltaNet E2 batch history scratch exceeds capacity");
+    return {d.e2_static_dev, d.e2_meta_dev, d.input + gdn_history_offset, snap_stride, layer_idx, 0u};
+}
 template<class M, class H>
 void gdn_tokens_batch(Device& d, uint32_t layer_idx, size_t parts, size_t num_slots,
                       void* const* p, const float* projections, size_t stride, float* output,
-                      size_t b_pad = 0) {
+                      size_t b_pad = 0, bool conv_already_copied = false) {
     (void)num_slots;
     constexpr size_t e2_slots = E2StaticTable::max_slots;
     const size_t snap_stride = 4 * QwenLayer<M>::channels / parts;
     if (gdn_history_offset + e2_slots * snap_stride > d.input_capacity)
         throw std::runtime_error("DeltaNet E2 batch history scratch exceeds capacity");
     float* snap_base = d.input + gdn_history_offset;
-    gdn_copy_history_batch_kernel<<<unsigned(e2_slots), 256, 0, d.stream>>>(
-        d.e2_static_dev, d.e2_meta_dev, layer_idx, snap_base, snap_stride);
+    if (!conv_already_copied) {
+        gdn_copy_history_batch_kernel<<<unsigned(e2_slots), 256, 0, d.stream>>>(
+            d.e2_static_dev, d.e2_meta_dev, layer_idx, snap_base, snap_stride);
+    }
     gdn_tokens_batch_kernel<H><<<dim3(unsigned(H::value), unsigned(e2_slots)), gdn_threads, 0, d.stream>>>(
         d.e2_static_dev, d.e2_meta_dev, layer_idx, snap_base, snap_stride,
         static_cast<const float*>(p[5]), static_cast<const float*>(p[6]),

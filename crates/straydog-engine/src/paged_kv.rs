@@ -76,6 +76,36 @@ pub fn paged_fixed_slot_bytes_per_gpu(
     delta_bytes + ple_bytes + dflash2_bytes + qsa_history_bytes + (4 << 20)
 }
 
+/// Pure shape-based computation of the per-GPU VRAM bytes `sd_verify_reserve` will allocate for
+/// slot 0's DeltaNet layers (snapshots + 64-row verify projection buffers on Qwen4), matching
+/// `Backend::slot0_verify_reserve_bytes` before state tensors have been allocated.
+pub fn shape_slot0_verify_reserve_bytes(shape: crate::shape::Shape, parts: bool) -> u64 {
+    let denom: u64 = if parts { 2 } else { 1 };
+    let head = crate::shape::DELTA_HEAD as u64;
+    let conv_b = 4u64
+        .saturating_mul(shape.delta_channels() as u64 / denom)
+        .saturating_mul(4);
+    let delta_b = (shape.delta_value_heads as u64)
+        .saturating_mul(head)
+        .saturating_div(denom)
+        .saturating_mul(head)
+        .saturating_mul(4);
+    let proj_floats =
+        (shape.delta_channels() as u64 + shape.delta_value_heads as u64 * (head + 2)) / denom;
+    let vmax = if shape.model == crate::bundle::QWEN4 {
+        crate::gpu::QWEN_VERIFY_MAX.max(64) as u64
+    } else {
+        crate::gpu::VERIFY_MAX as u64
+    };
+    let proj_bytes = vmax.saturating_mul(proj_floats).saturating_mul(4);
+    let per_layer = conv_b
+        .saturating_add(delta_b)
+        .saturating_add(crate::gpu::ALLOCATION_TAIL)
+        .saturating_add(proj_bytes)
+        .saturating_add(crate::gpu::ALLOCATION_TAIL);
+    (shape.delta_layers() as u64).saturating_mul(per_layer)
+}
+
 /// Minimum free host RAM headroom required AFTER allocating a Host Park slab (`TEND_FLOOR_BYTES + 2 GiB`).
 pub const HOST_PARK_FREE_FLOOR_BYTES: u64 = crate::host::TEND_FLOOR_BYTES + (2 << 30);
 

@@ -350,7 +350,7 @@ __device__ __forceinline__ q8_soa_i32x8 q8_soa_wmma_iu8(uint2 a, uint2 b, q8_soa
 // Runtime-V (9 <= vectors <= 64, M_TILES in {1, 2, 3, 4}) W = 8 wave K-split INT8 WMMA kernel.
 // Reads each 16-row Q8_0 SoA unit once coalesced, runs gfx12 16x16x16 iu8 WMMA across M_TILES 16-vector tiles,
 // and keeps even/odd group sums separate before final addition for 0-ULP bitwise parity with V = 1..8 sdot4.
-// Only 1 KiB LDS (`s_red[8][32]`) -> full occupancy and 0 B spill.
+// Only 8 KiB LDS (`s_red[8][8][32]`) -> 8-wave parallel reduction (1 barrier per M-tile), high occupancy, 0 B spill.
 template <bool LINKED, int M_TILES>
 __global__ void __launch_bounds__(256) q8_soa_wmma_kwave8_kernel(
     Q8SoaGemvList list,
@@ -433,28 +433,46 @@ __global__ void __launch_bounds__(256) q8_soa_wmma_kwave8_kernel(
             odd[mt][5] = fmaf(dw1 * d1b.y, float(dot1[5]), odd[mt][5]);
             odd[mt][6] = fmaf(dw1 * d1b.z, float(dot1[6]), odd[mt][6]);
             odd[mt][7] = fmaf(dw1 * d1b.w, float(dot1[7]), odd[mt][7]);
-            if constexpr (M_TILES >= 3) __builtin_amdgcn_sched_barrier(0);
+            if constexpr (M_TILES >= 2) __builtin_amdgcn_sched_barrier(0);
         }
     }
 
-    __shared__ float s_red[8][32];
+    float* peer_slot = LINKED ? res.peer : nullptr;
+    const size_t stride = list.output_stride ? size_t(list.output_stride) : size_t(it.rows);
+    const bool use_send64 = LINKED && !res.hidden && !res.gate && !(list.relu_clamp > 0.0f) &&
+        ((stride & 1u) == 0u) && ((it.output_offset & 1u) == 0u) && ((uintptr_t(peer_slot) & 7u) == 0u);
+
+    __shared__ float s_red[8][8][32];
     #pragma unroll
     for (int mt = 0; mt < M_TILES; ++mt) {
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            s_red[wave][lane] = even[mt][i] + odd[mt][i];
-            __syncthreads();
-            if (wave == 0u) {
-                const int v = mt * 16 + int(g) * 8 + i;
-                if (v < vectors) {
-                    float total = s_red[0][lane];
-                    #pragma unroll
-                    for (int k = 1; k < 8; ++k) total += s_red[k][lane];
-                    q8_soa_store_vec(it, row, v, total, output, list.output_stride, res, list.relu_clamp);
-                }
-            }
-            if (mt + 1 < M_TILES || i + 1 < 8) __syncthreads();
+            s_red[i][wave][lane] = even[mt][i] + odd[mt][i];
         }
+        __syncthreads();
+        const int v = mt * 16 + int(g) * 8 + int(wave);
+        float total = s_red[wave][0][lane];
+        #pragma unroll
+        for (int k = 1; k < 8; ++k) total += s_red[wave][k][lane];
+        if constexpr (LINKED) {
+            if (use_send64) {
+                const float odd_val = __shfl_xor(total, 1, 32);
+                if (v < vectors) {
+                    const size_t idx = size_t(it.output_offset) + row + size_t(v) * stride;
+                    output[idx] = total;
+                    if ((r & 1u) == 0u) {
+                        const uint64_t packed =
+                            uint64_t(__float_as_uint(total)) | (uint64_t(__float_as_uint(odd_val)) << 32);
+                        link_send64(peer_slot + idx, packed);
+                    }
+                }
+            } else if (v < vectors) {
+                q8_soa_store_vec(it, row, v, total, output, list.output_stride, res, list.relu_clamp);
+            }
+        } else if (v < vectors) {
+            q8_soa_store_vec(it, row, v, total, output, list.output_stride, res, list.relu_clamp);
+        }
+        if (mt + 1 < M_TILES) __syncthreads();
     }
     if constexpr (LINKED) link_tail(tail);
 #else
@@ -644,17 +662,38 @@ __global__ void __launch_bounds__(128) q8_soa_wmma_mtile_kernel(
                 odd[mt][5] = fmaf(dw1 * d1b.y, float(dot1[5]), odd[mt][5]);
                 odd[mt][6] = fmaf(dw1 * d1b.z, float(dot1[6]), odd[mt][6]);
                 odd[mt][7] = fmaf(dw1 * d1b.w, float(dot1[7]), odd[mt][7]);
-                if constexpr (M_TILES >= 3) __builtin_amdgcn_sched_barrier(0);
+                if constexpr (M_TILES >= 2) __builtin_amdgcn_sched_barrier(0);
             }
         }
+
+        float* peer_slot = LINKED ? res.peer : nullptr;
+        const size_t stride = list.output_stride ? size_t(list.output_stride) : size_t(it.rows);
+        const bool use_send64 = LINKED && !res.hidden && !res.gate && !(list.relu_clamp > 0.0f) &&
+            ((stride & 1u) == 0u) && ((it.output_offset & 1u) == 0u) && ((uintptr_t(peer_slot) & 7u) == 0u);
 
         #pragma unroll
         for (int mt = 0; mt < M_TILES; ++mt) {
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int v = mt * 16 + int(g) * 8 + i;
-                if (v < vectors) {
-                    q8_soa_store_vec(it, row, v, even[mt][i] + odd[mt][i], output, list.output_stride, res, list.relu_clamp);
+                const float total = even[mt][i] + odd[mt][i];
+                if constexpr (LINKED) {
+                    if (use_send64) {
+                        const float odd_val = __shfl_xor(total, 1, 32);
+                        if (v < vectors) {
+                            const size_t idx = size_t(it.output_offset) + row + size_t(v) * stride;
+                            output[idx] = total;
+                            if ((r & 1u) == 0u) {
+                                const uint64_t packed =
+                                    uint64_t(__float_as_uint(total)) | (uint64_t(__float_as_uint(odd_val)) << 32);
+                                link_send64(peer_slot + idx, packed);
+                            }
+                        }
+                    } else if (v < vectors) {
+                        q8_soa_store_vec(it, row, v, total, output, list.output_stride, res, list.relu_clamp);
+                    }
+                } else if (v < vectors) {
+                    q8_soa_store_vec(it, row, v, total, output, list.output_stride, res, list.relu_clamp);
                 }
             }
         }
@@ -917,6 +956,111 @@ bool q8_gemv_soa_try(Device& d, const FixedGemv& list, const float* input, size_
         }
     }
     return true;
+}
+
+bool q8_repack_soa_16row(Device& d, uint8_t* data, size_t rows, size_t cols, void* tmp_scratch, size_t tmp_bytes) {
+    if (!d.rdna4 || !data || !tmp_scratch || !rows || (rows % Q8_SOA_TILE_ROWS) != 0 || !cols || (cols % 256) != 0) {
+        return false;
+    }
+    const size_t units = cols / 64;
+    const size_t num_tiles = rows / Q8_SOA_TILE_ROWS;
+    const size_t tile_bytes = units * Q8_SOA_UNIT_BYTES;
+    if (tmp_bytes < tile_bytes) {
+        return false;
+    }
+    uint8_t* tmp = static_cast<uint8_t*>(tmp_scratch);
+    const size_t batch_tiles = std::min(num_tiles, tmp_bytes / tile_bytes);
+    for (size_t t0 = 0; t0 < num_tiles; t0 += batch_tiles) {
+        const size_t cnt = std::min(batch_tiles, num_tiles - t0);
+        const size_t off = t0 * tile_bytes;
+        q8_repack_soa_strip_kernel<<<unsigned(cnt * units), 32, 0, d.stream>>>(data + off, tmp, units);
+        check(hipGetLastError());
+        check(hipMemcpyAsync(data + off, tmp, cnt * tile_bytes, hipMemcpyDeviceToDevice, d.stream));
+    }
+    return true;
+}
+
+void q8_soa_gemv_prestaged(Device& d, const FixedGemv& list, size_t vectors, const uint32_t* stage,
+                           float* output, const LinkTail* tail, float relu_clamp) {
+    if (!d.rdna4 || !list.count || !vectors || vectors > 64 || !stage) {
+        throw std::runtime_error("invalid prestaged Q8_0 SoA GEMV arguments");
+    }
+    const size_t cols = list.items[0].matrix.cols;
+    const size_t groups = cols / 32;
+    const size_t units = cols / 64;
+    const size_t stride_words = (groups * 9 + 3) & ~size_t(3);
+    Q8SoaGemvList glist{};
+    glist.output_stride = list.output_stride;
+    glist.residual = list.residual;
+    glist.relu_clamp = relu_clamp;
+    unsigned total_tiles = 0;
+    for (unsigned i = 0; i < list.count; ++i) {
+        const Matrix& m = list.items[i].matrix;
+        if (m.kind != 8 || m.cols != cols || !m.rows || (m.rows % Q8_SOA_TILE_ROWS) != 0 || (cols % 256) != 0) {
+            throw std::runtime_error("invalid prestaged Q8_0 SoA matrix geometry");
+        }
+        const unsigned t_cnt = unsigned(m.rows / Q8_SOA_TILE_ROWS);
+        glist.items[glist.count++] = {
+            m.data, uint32_t(m.rows), uint32_t(m.output_offset), total_tiles, total_tiles + t_cnt
+        };
+        total_tiles += t_cnt;
+    }
+    const bool use_kwave8 = (total_tiles <= 256u && units >= 16);
+    const LinkTail lt = tail ? *tail : LinkTail{};
+    auto dispatch = [&](auto linked_tag) {
+        constexpr bool LINKED = decltype(linked_tag)::value;
+        if (use_kwave8) {
+            if (vectors <= 8) {
+                #define SD_Q8P_KW(NV) q8_soa_sdot4_kwave8_kernel<NV, LINKED, false><<<total_tiles, 256, 0, d.stream>>>(glist, units, nullptr, 0, 0, stage, stride_words, output, lt)
+                switch (vectors) {
+                    case 1: SD_Q8P_KW(1); break;
+                    case 2: SD_Q8P_KW(2); break;
+                    case 3: SD_Q8P_KW(3); break;
+                    case 4: SD_Q8P_KW(4); break;
+                    case 5: SD_Q8P_KW(5); break;
+                    case 6: SD_Q8P_KW(6); break;
+                    case 7: SD_Q8P_KW(7); break;
+                    default: SD_Q8P_KW(8); break;
+                }
+                #undef SD_Q8P_KW
+            } else if (vectors <= 16) {
+                q8_soa_wmma_kwave8_kernel<LINKED, 1><<<total_tiles, 256, 0, d.stream>>>(glist, units, int(vectors), stage, output, lt);
+            } else if (vectors <= 32) {
+                q8_soa_wmma_kwave8_kernel<LINKED, 2><<<total_tiles, 256, 0, d.stream>>>(glist, units, int(vectors), stage, output, lt);
+            } else if (vectors <= 48) {
+                q8_soa_wmma_kwave8_kernel<LINKED, 3><<<total_tiles, 256, 0, d.stream>>>(glist, units, int(vectors), stage, output, lt);
+            } else {
+                q8_soa_wmma_kwave8_kernel<LINKED, 4><<<total_tiles, 256, 0, d.stream>>>(glist, units, int(vectors), stage, output, lt);
+            }
+        } else {
+            const unsigned blocks = (total_tiles + 3u) / 4u;
+            if (vectors <= 8) {
+                #define SD_Q8P_MT(NV) q8_soa_sdot4_mtile_kernel<NV, LINKED, false><<<blocks, 128, 0, d.stream>>>(glist, total_tiles, units, nullptr, 0, 0, stage, stride_words, output, lt)
+                switch (vectors) {
+                    case 1: SD_Q8P_MT(1); break;
+                    case 2: SD_Q8P_MT(2); break;
+                    case 3: SD_Q8P_MT(3); break;
+                    case 4: SD_Q8P_MT(4); break;
+                    case 5: SD_Q8P_MT(5); break;
+                    case 6: SD_Q8P_MT(6); break;
+                    case 7: SD_Q8P_MT(7); break;
+                    default: SD_Q8P_MT(8); break;
+                }
+                #undef SD_Q8P_MT
+            } else if (vectors <= 16) {
+                q8_soa_wmma_mtile_kernel<LINKED, 1><<<blocks, 128, 0, d.stream>>>(glist, total_tiles, units, int(vectors), stage, output, lt);
+            } else if (vectors <= 32) {
+                q8_soa_wmma_mtile_kernel<LINKED, 2><<<blocks, 128, 0, d.stream>>>(glist, total_tiles, units, int(vectors), stage, output, lt);
+            } else if (vectors <= 48) {
+                q8_soa_wmma_mtile_kernel<LINKED, 3><<<blocks, 128, 0, d.stream>>>(glist, total_tiles, units, int(vectors), stage, output, lt);
+            } else {
+                q8_soa_wmma_mtile_kernel<LINKED, 4><<<blocks, 128, 0, d.stream>>>(glist, total_tiles, units, int(vectors), stage, output, lt);
+            }
+        }
+    };
+    if (tail) dispatch(std::true_type{});
+    else dispatch(std::false_type{});
+    check(hipGetLastError());
 }
 
 #else

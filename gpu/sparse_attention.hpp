@@ -140,7 +140,7 @@ __global__ void qsa_pool_axes(const float* incoming, const float* history, const
 
 __global__ void qsa_save_history(const float* incoming, size_t base, size_t steps, float* history) {
     const size_t i=threadIdx.x+size_t(blockIdx.x)*256;
-    const size_t kept=steps<4 ? steps : 4;
+    const size_t kept=steps<qsa_history ? steps : qsa_history;
     if (i>=kept*128) return;
     const size_t token=steps-kept+i/128;
     history[((base+token)%qsa_history)*128+i%128]=incoming[token*128+i%128];

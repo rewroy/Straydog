@@ -419,7 +419,7 @@ void qsa_prefill(Device& d, void* const* pointers, const int* kinds, void* kv_st
                     d.rope_rows, d.rope_first, blocks, paged);
             else if (completed)
                 qsa_pool<<<unsigned(completed), 128, 0, d.stream>>>(chunk_ik, history, static_cast<const float*>(pointers[9]), pool, position, blocks, paged);
-            qsa_save_history<<<unsigned((std::min(count, size_t(4)) * 128 + 255) / 256), 256, 0, d.stream>>>(chunk_ik, position, count, history);
+            qsa_save_history<<<unsigned((std::min(count, qsa_history) * 128 + 255) / 256), 256, 0, d.stream>>>(chunk_ik, position, count, history);
             phase(d, "qsa_prep");
             if (own) qsa_index_chunk<H>(d, chunk_iq, blocks, pool, position, count, selected, static_cast<float*>(scores), d.input, per_token, &iv_valid, paged);
             phase(d, "qsa_index");
@@ -689,7 +689,7 @@ void qsa_prefill_multi(Device& d, const DecoderLayer& plan, const sd_prefill_slo
                 if (completed)
                     qsa_pool<<<unsigned(completed), 128, 0, d.stream>>>(
                         chunk_ik, history, static_cast<const float*>(pointers[9]), pool, position, blocks, paged);
-                qsa_save_history<<<unsigned((std::min(count, size_t(4)) * 128 + 255) / 256), 256, 0, d.stream>>>(
+                qsa_save_history<<<unsigned((std::min(count, qsa_history) * 128 + 255) / 256), 256, 0, d.stream>>>(
                     chunk_ik, position, count, history);
                 if (own) qsa_index_chunk<H>(d, chunk_iq, blocks, pool, position, count, selected,
                                             static_cast<float*>(scores), d.input, per_token, &iv_valid, paged);

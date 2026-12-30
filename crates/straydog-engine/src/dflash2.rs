@@ -657,11 +657,13 @@ impl Policy {
     }
 
     /// Pre-draw sequential stopper for a pass where the 5-layer GPU denoiser has ALREADY run:
-    /// evaluates `(curve[k] + draft_sunk) / (1 + E[acc])` strictly from pre-draw confidences without
-    /// forcing unprofitable `k == 0` drafts; wires `probe_due()` every 32 rounds while fewer than 3
-    /// distinct multi-row widths are warmed so wider widths refresh cleanly.
+    /// keeps the `k == 0` draft when `pre_draw_prob >= 0.12` (preventing 0-draft `gamma` lock-in
+    /// on prose while remaining strictly pre-draw lossless) and otherwise evaluates
+    /// `(curve[k] + draft_sunk) / (1 + E[acc])`; wires `probe_due()` every 32 rounds while fewer
+    /// than 3 distinct multi-row widths are warmed.
     pub fn step_stopper_for_drafted_pass(&self) -> StepStopper {
         let mut st = self.step_stopper();
+        st.force_first = true;
         if self.probe_due() && self.counts[1..].iter().filter(|&&c| c >= 2).count() < 3 {
             st.force_all = true;
         }
@@ -1931,6 +1933,22 @@ mod tests {
             }
         }
         assert!(kept >= 4, "expected >= 4 drafts kept on multimodal T=0.7, got {kept}");
+    }
+
+    #[test]
+    fn step_stopper_for_drafted_pass_keeps_first_above_threshold_on_steep_step() {
+        let mut policy = Policy::new();
+        // Warm V=1 (5.77 ms) and V=2 (7.48 ms) with draft = 1.5 ms, gamma = 1.0 -> break-even q ~ 0.235.
+        for _ in 0..4 {
+            policy.record_pass_ex(0, 0, 5.77e-3, 0.0, 0.0);
+            policy.record_pass_ex(1, 0, (7.48 + 1.5) * 1e-3, 1.5e-3, 0.0);
+        }
+        // Without force_first, p=0.15 < break-even (~0.235) is rejected by the cost model.
+        assert!(!policy.step_stopper().should_continue(0.15));
+        // With force_first on a drafted pass, p=0.15 >= 0.12 keeps k == 0 pre-draw, while p=0.05 < 0.12
+        // delegates to the cost model and is rejected.
+        assert!(policy.step_stopper_for_drafted_pass().should_continue(0.15));
+        assert!(!policy.step_stopper_for_drafted_pass().should_continue(0.05));
     }
 
     #[test]
