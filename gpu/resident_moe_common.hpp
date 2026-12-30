@@ -148,8 +148,8 @@ void resident_expert_launch(Device& d,const ResidentMoe& plan,const MoeGroup* gr
                             size_t tokens=1,size_t input_stride=0,size_t output_stride=0,bool shared_done=false,
                             const uint8_t* assist_stage=nullptr,uint64_t assist_slot_bytes=0,const int32_t* assist_assign=nullptr,unsigned only=0);
 TokenMoe token_moe(Device& d,void* handle,size_t tokens);
-void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float* input,size_t input_stride);
-void moe_tokens(Device& d,void* handle,size_t tokens,const float* input,size_t input_stride,float* hidden);
+void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float* input,size_t input_stride,const E2BatchMeta* e2_meta=nullptr);
+void moe_tokens(Device& d,void* handle,size_t tokens,const float* input,size_t input_stride,float* hidden,const E2BatchMeta* e2_meta=nullptr);
 void helper_span(Device& h,size_t begin,size_t end,size_t tokens);
 bool span_has_parts(Device& d,size_t begin,size_t end);
 void finish_with_helper(Device& d);
@@ -185,8 +185,8 @@ bool resident_expert_down_kq8_launch(Device& d, const ResidentMoe& plan, const M
                                      const int32_t* assist_assign, unsigned only);
 #endif
 template<class M> TokenMoe token_moe(Device& d,void* handle,size_t tokens);
-template<class M> void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float* input,size_t input_stride);
-template<class M> void moe_tokens(Device& d,void* handle,size_t tokens,const float* input,size_t input_stride,float* hidden);
+template<class M> void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float* input,size_t input_stride,const E2BatchMeta* e2_meta=nullptr);
+template<class M> void moe_tokens(Device& d,void* handle,size_t tokens,const float* input,size_t input_stride,float* hidden,const E2BatchMeta* e2_meta=nullptr);
 template<class M> StepMoe step_moe(Device& d,void* handle,size_t steps);
 template<class M> void moe_steps_route(Device& d,const StepMoe& moe,size_t steps,const float* source);
 template<class M> void moe_steps_compute(Device& d,const StepMoe& moe,size_t steps,const float* source);

@@ -29,7 +29,7 @@ mod tests;
 pub use budget::{
     kv_cache_retention_requested, kv_q8_row, kv_q8_values, kv_row_floats, partial_state_bytes,
     decoder_workspace_bytes, KvFormat, MemoryAccounting, ALLOCATION_TAIL, KV_CACHE_RETAIN_COUNTERS,
-    KV_ROW_FLOATS_F16, MOE_CHUNK_ROWS, PREFILL_ROWS_MAX, VERIFY_MAX, VOCABULARY,
+    KV_ROW_FLOATS_F16, MOE_CHUNK_ROWS, PREFILL_ROWS_MAX, QWEN_VERIFY_MAX, VERIFY_MAX, VOCABULARY,
 };
 pub(crate) use budget::{
     layer_rows_refusal, next_slot_attempt, rows_lock_refusal, rows_ring_shape, LONG_PREFILL_ROWS,
@@ -41,7 +41,7 @@ pub use cpu_experts::{
     cpu_error, expert_bytes, load_iq_tables, CpuExperts, SpanAbort, SPAN_ABORTED,
 };
 pub use dflash2::{
-    dflash2_copy_tap, DFlash2BatchSlot, DFlash2RingSnapshot, DFLASH2_BATCH_MAX_PAIRS,
+    dflash2_copy_tap, DFlash2BatchSlot, DFlash2IngestSlot, DFlash2RingSnapshot, DFLASH2_BATCH_MAX_PAIRS,
     DFLASH2_BATCH_MAX_SLOTS, DFLASH2_GPU_OPERANDS,
 };
 #[allow(unused_imports)]
@@ -57,7 +57,10 @@ pub use host_rows::{
 use host_rows::*;
 
 pub use ledger::{Held, Parts};
+pub use state::BackendParkedSlotMeta;
 pub use straydog_gpu::ffi::sd_batch_slot as BatchSlot;
+pub use straydog_gpu::ffi::sd_prefill_slot as PrefillSlot;
+pub use straydog_gpu::ffi::sd_verify_commit_slot as VerifyCommitSlot;
 
 /// Per-VRAM-slot device state buffers owned by [`Backend`] when `vram_slots >= 2` (Design §3.1).
 /// Slot 1+ buffers are NOT inserted into `Backend.states` under `@delta:`/`@conv:`/`@ple:` keys
@@ -342,6 +345,19 @@ pub(crate) struct VisionResident {
     pub merger_offsets: ([u64; 2], [u64; 4]),
 }
 
+/// Resident shared 256-token Paged KV pool metadata on one [`Backend`] (`SlotLayout::SharedPaged`).
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct PagedKvInfo {
+    pub qsa_layers: u32,
+    pub total_pages: u32,
+    pub max_slots: u32,
+    pub max_pages_per_slot: u32,
+    pub kv_planes: u32,
+    pub kv_pool: *mut c_void,
+    pub index_pool: *mut c_void,
+}
+
 /// One device, its stream and an explicit VRAM budget.
 pub struct Backend {
     handle: *mut c_void,
@@ -373,11 +389,17 @@ pub struct Backend {
     dflash2_dims: Option<(usize, usize)>,
     /// Bytes of ONE DFlash2 KV ring buffer (`k_ring` or `v_ring`) on this GPU.
     dflash2_ring_bytes: u64,
-    /// Per-slot VRAM states for E2 continuous slot batching (`IndependentFull`, slots `0..N`).
+    /// Per-slot VRAM states for E2 continuous slot batching (`IndependentFull` / `SharedPaged`, slots `0..N`).
     vram_slots: Vec<BackendSlotState>,
     /// Device pointers allocated specifically for slots `1..N` (for atomic rollback via `sd_release`).
     vram_slot_allocs: Vec<*mut c_void>,
     pub(crate) active_vram_slot: usize,
+    /// Active shared 256-token Paged KV pool (`SlotLayout::SharedPaged`), if created on this GPU.
+    pub(crate) paged_kv: Option<PagedKvInfo>,
+    /// Host mirror of `page_table_dev[slot][lp]` (updated on every `paged_kv_set_table`) so
+    /// `state_copy`/`state_digest`/`export_prefix`/`restore_positions` translate logical ranges
+    /// transparently to physical pages with zero binary-format change.
+    pub(crate) paged_slot_tables: Vec<Vec<i32>>,
     /// A prompt batch's experts are CUDA's grouped FP16 and INT8 ones (configure_gemm): its workspace rows are MOE_GROUPED_ROW.
     grouped_prompt: std::sync::atomic::AtomicBool,
     slot_size: u64,
@@ -458,6 +480,39 @@ pub fn prefill_parts(first: &Backend, second: &Backend, begin: usize, end: usize
     Ok(output)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_parts_multi(
+    first: &Backend,
+    second: &Backend,
+    begin: usize,
+    end: usize,
+    slots: &[PrefillSlot],
+    input: Option<&[f32]>,
+    output_rows: u64,
+) -> Result<Vec<f32>> {
+    let total_steps: u64 = slots.iter().map(|s| u64::from(s.rows)).sum();
+    if input.is_some_and(|rows| rows.len() as u64 != total_steps * first.width() as u64) {
+        return Err("invalid Straydog multi-slot prefill span of parts".into());
+    }
+    let mut output = vec![0f32; output_rows as usize * first.width()];
+    let target = if output_rows > 0 { output.as_mut_ptr() } else { std::ptr::null_mut() };
+    // SAFETY: validated device handles, slots array, and output capacity.
+    check(unsafe {
+        ffi::sd_prefill_parts_multi(
+            first.handle,
+            second.handle,
+            begin as u64,
+            end as u64,
+            slots.as_ptr(),
+            slots.len() as u64,
+            input.map_or(std::ptr::null(), <[f32]>::as_ptr),
+            target,
+            output_rows,
+        )
+    })?;
+    Ok(output)
+}
+
 /// Wait for a pass queued on both devices' parts; an error if a part's wait for the other gave up.
 pub fn parts_settle(first: &Backend, second: &Backend) -> Result<()> {
     // SAFETY: two live devices.
@@ -511,6 +566,8 @@ impl Backend {
             vram_slots: Vec::new(),
             vram_slot_allocs: Vec::new(),
             active_vram_slot: 0,
+            paged_kv: None,
+            paged_slot_tables: Vec::new(),
             grouped_prompt: std::sync::atomic::AtomicBool::new(false),
             long_prefill: None,
             slots_lent: false,
@@ -570,6 +627,8 @@ impl Backend {
             vram_slots: Vec::new(),
             vram_slot_allocs: Vec::new(),
             active_vram_slot: 0,
+            paged_kv: None,
+            paged_slot_tables: Vec::new(),
             grouped_prompt: std::sync::atomic::AtomicBool::new(false),
             long_prefill: None,
             slots_lent: false,
@@ -640,6 +699,40 @@ impl Backend {
         // SAFETY: a live handle and two out-parameters.
         check(unsafe { ffi::sd_memory(self.handle, &mut used, &mut budget) })?;
         Ok((used, budget))
+    }
+
+    /// Allocated bytes plus retained allocator reserve (`sd_memory_effective`), matching native
+    /// allocation admission (`budget_available`).
+    pub fn memory_effective(&self) -> Result<(u64, u64)> {
+        let (mut used, mut budget) = (0, 0);
+        // SAFETY: a live handle and two out-parameters.
+        check(unsafe { ffi::sd_memory_effective(self.handle, &mut used, &mut budget) })?;
+        Ok((used, budget))
+    }
+
+    /// Physical device VRAM `(free_bytes, total_bytes)` queried directly via `hipMemGetInfo` / `cudaMemGetInfo`.
+    pub fn device_free_bytes(&self) -> Result<(u64, u64)> {
+        let (mut free_bytes, mut total_bytes) = (0, 0);
+        // SAFETY: a live handle and two out-parameters.
+        check(unsafe { ffi::sd_device_free_bytes(self.handle, &mut free_bytes, &mut total_bytes) })?;
+        Ok((free_bytes, total_bytes))
+    }
+
+    /// Effective allocatable VRAM `(min(budget - used_effective, physical_free), budget, physical_measured)`
+    /// so SharedPaged pool sizing accounts for retained allocator reserve as well as untracked
+    /// alignment/runtime/BLAS/WDDM overhead and never triggers `hipMalloc` / `cudaMalloc` OOM.
+    pub fn effective_free_vram(&self) -> Result<(u64, u64, bool)> {
+        let (used, budget) = self.memory_effective()?;
+        let logical_free = budget.saturating_sub(used);
+        match self.device_free_bytes() {
+            Ok((raw_free, _)) => Ok((logical_free.min(raw_free), budget, true)),
+            Err(err) => {
+                eprintln!(
+                    "WARN Straydog effective_free_vram: device_free_bytes failed ({err}); falling back to conservative logical headroom"
+                );
+                Ok((logical_free, budget, false))
+            }
+        }
     }
 
     /// Under STRAYDOG_VRAM_DIAGNOSTIC=1: the device's allocations summed by what holds them, `(what, bytes, count)`, largest first, then the
@@ -1091,6 +1184,28 @@ impl Backend {
         check(unsafe { ffi::sd_write(self.handle, upload.pointer, data.as_ptr().cast(), data.len() as u64) }).map(drop)
     }
 
+    /// Mark a completed deferred weight allocation as immutable uploaded weight data using its exact
+    /// GPU allocation size so in-place RDNA4 SoA repacking can safely transform it.
+    pub fn mark_uploaded(&mut self, pointer: *mut c_void) -> Result<()> {
+        // SAFETY: the library verifies `pointer` is a live allocation on this device.
+        check(unsafe { ffi::sd_mark_uploaded(self.handle, pointer.cast_const()) }).map(drop)
+    }
+
+    /// In-place 16-row SoA repack of a cached `Q8_0` weight tensor on RDNA4 (no-op on CUDA / non-RDNA4 / non-Q8_0).
+    /// Returns `Ok(Some(true))` when repacked, `Ok(Some(false))` when eligible Q8_0 was skipped, or `Ok(None)` when not eligible.
+    pub fn repack_q8_soa_key(&mut self, key: &str) -> Result<Option<bool>> {
+        let Some(&entry) = self.cache.get(key) else {
+            return Ok(None);
+        };
+        if entry.kind != 8 || entry.rows < 16 || entry.rows % 16 != 0 || entry.cols == 0 || entry.cols % 256 != 0 {
+            return Ok(None);
+        }
+        // SAFETY: `entry.pointer` is a live pinned weight allocation of `(entry.rows, entry.cols)` Q8_0.
+        let rc = unsafe { ffi::sd_repack_q8_soa(self.handle, entry.pointer.cast_const(), entry.rows, entry.cols) };
+        check(rc.min(0))?;
+        Ok(Some(rc == 1))
+    }
+
     /// Prepare operands and pin them for the life of the placement.
     pub(super) fn operands(&mut self, operands: &[Operand]) -> Result<(Vec<*mut c_void>, Vec<c_int>)> {
         let mut pointers = Vec::with_capacity(operands.len());
@@ -1157,6 +1272,11 @@ impl Backend {
     /// (key, rows, cols, in host memory) for every sequence state of a placement.
     pub(super) fn state_plan(&self, context: u64, layers: &[usize], prefill: u64, host_attention: bool)
                   -> Result<Vec<(String, u64, u64, bool)>> {
+        self.state_plan_ex(context, layers, prefill, host_attention, false)
+    }
+
+    pub(super) fn state_plan_ex(&self, context: u64, layers: &[usize], prefill: u64, host_attention: bool, skip_qsa_kv: bool)
+                  -> Result<Vec<(String, u64, u64, bool)>> {
         let mut plan = Vec::new();
         if self.batch_capacity == 256 {
             plan.push(("@moe:workspace".into(), moe_workspace_floats(context.min(prefill), self.parts == 2 && !self.experts_both), 1, false));
@@ -1178,7 +1298,7 @@ impl Backend {
                 if self.batch_capacity == 256 {
                     plan.push((format!("@conv:blk.{layer}."), 4, self.shape.delta_channels() as u64 / parts, false));
                 }
-            } else {
+            } else if !skip_qsa_kv {
                 plan.push((format!("@qsa:blk.{layer}."), context * 4 / parts, kv_row_floats(), host_attention));
                 plan.push((format!("@indexer:blk.{layer}."), (context / 4 + 1) * 128 + INDEX_HISTORY, 1, false));
             }
@@ -1208,8 +1328,13 @@ impl Backend {
     /// page-locking them overlaps reading the weights.
     pub fn reserve_model_state(&mut self, context: u64, layers: &[usize], prefill: u64, host_attention: bool)
                                -> Result<()> {
+        self.reserve_model_state_ex(context, layers, prefill, host_attention, false)
+    }
+
+    pub fn reserve_model_state_ex(&mut self, context: u64, layers: &[usize], prefill: u64, host_attention: bool, skip_qsa_kv: bool)
+                               -> Result<()> {
         self.prefill_capacity = context.min(prefill);
-        for (key, rows, cols, host) in self.state_plan(context, layers, prefill, host_attention)? {
+        for (key, rows, cols, host) in self.state_plan_ex(context, layers, prefill, host_attention, skip_qsa_kv)? {
             if host && !self.states.contains_key(&key) {
                 self.pending_host.push((key, rows, cols));
             } else {
@@ -1219,6 +1344,20 @@ impl Backend {
         if self.pending_host.is_empty() {
             self.register_kv_stage()?;
         }
+        Ok(())
+    }
+
+    /// Allocate continuous `@qsa:` and `@indexer:` states for attention layers (fallback when
+    /// `SharedPaged` planning declines after deferred QSA KV reservation).
+    pub fn reserve_continuous_qsa_kv(&mut self, context: u64, layers: &[usize]) -> Result<()> {
+        for &layer in layers {
+            if self.shape.is_attention(layer) {
+                let parts = if layer < self.shape.mtp_layer() || self.mtp_parts { self.parts } else { 1 };
+                self.state(&format!("@qsa:blk.{layer}."), context * 4 / parts, kv_row_floats(), false)?;
+                self.state(&format!("@indexer:blk.{layer}."), (context / 4 + 1) * 128 + INDEX_HISTORY, 1, false)?;
+            }
+        }
+        self.charge(ledger::STATE);
         Ok(())
     }
 
@@ -1496,6 +1635,47 @@ impl Backend {
                 (cached.pointer, cached.rows) = (scratch, rows);
             }
         }
+        Ok(())
+    }
+
+    /// Attach merged output-head (`output.weight`) LoRA factors to this device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_head_lora(
+        &mut self,
+        a_f32: &[f32],
+        b_bytes: &[u8],
+        b_f16: bool,
+        rank: usize,
+        hidden: usize,
+        vocab: usize,
+        b_stride: usize,
+    ) -> Result<()> {
+        let elem = if b_f16 { 2 } else { 4 };
+        if rank == 0 || a_f32.len() != rank * hidden || b_bytes.len() != rank * b_stride * elem || b_stride == 0 || b_stride > vocab {
+            return Err("invalid Straydog head LoRA upload dimensions".into());
+        }
+        // SAFETY: live device handle and validated host factor buffers.
+        check(unsafe {
+            ffi::sd_set_head_lora(
+                self.handle,
+                a_f32.as_ptr(),
+                b_bytes.as_ptr().cast(),
+                c_int::from(b_f16),
+                rank as u64,
+                hidden as u64,
+                vocab as u64,
+                b_stride as u64,
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Detach and release any output-head LoRA factors on this device.
+    pub fn clear_head_lora(&mut self) -> Result<()> {
+        // SAFETY: live device handle; rank = 0 releases existing buffers and clears state.
+        check(unsafe {
+            ffi::sd_set_head_lora(self.handle, std::ptr::null(), std::ptr::null(), 0, 0, 0, 0, 0)
+        })?;
         Ok(())
     }
 

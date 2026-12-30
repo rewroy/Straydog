@@ -83,7 +83,7 @@ pub struct WorkerArgs {
     /// Qwen3.8's vision encoder and projector.
     #[arg(long)]
     pub mmproj: Option<PathBuf>,
-    /// LoRA adapters (Muse-Glimmer), each with its strength in `lora_strength` at the same place.
+    /// LoRA adapters (Muse-Glimmer and `qwen4exp`), each with its strength in `lora_strength` at the same place.
     #[arg(long)]
     pub lora: Vec<PathBuf>,
     #[arg(long, allow_hyphen_values = true)]
@@ -1723,9 +1723,26 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
     if id.is_on_demand() {
         return crate::worker_on_demand::main(&args, &plan, output, &|stage, done, total| loading.report(stage, done, total));
     }
-    if !args.lora.is_empty() {
-        return Err(format!("the {id} bundle's engine applies no LoRA adapter"));
+    if args.lora.len() != args.lora_strength.len() {
+        return Err("each --lora must have its --lora-strength".into());
     }
+    let qwen_shape = straydog_engine::shape::of_model(id.model)
+        .ok_or_else(|| format!("{id} is not a qwen4exp model"))?;
+    let head_lora = if args.lora.is_empty() {
+        None
+    } else {
+        let specs: Vec<(PathBuf, f32)> = args.lora.iter().cloned().zip(args.lora_strength.iter().copied()).collect();
+        Some(straydog_engine::head_lora::HeadLora::load(&specs, id.model, qwen_shape.hidden, straydog_engine::model::VOCABULARY)?)
+    };
+    let lora_placement = head_lora.as_ref().map(|lora| {
+        lora.entries.iter().map(|e| json!({
+            "file": e.file,
+            "sha256": e.sha256,
+            "rank": e.rank,
+            "weights": e.weights,
+            "strength": e.strength,
+        })).collect::<Vec<_>>()
+    });
     // The first Qwen prefill GEMM otherwise loads the BLAS code while the ready-time warm-up holds
     // the engine. Prime each device beside the model's reading and placement, when FP16 GEMM is used.
     #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -1795,10 +1812,13 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
         row_cache_bytes: args.row_cache_bytes,
     };
     let parallel_mode = ParallelMode::parse(&args.parallel)?;
+    let vision_enabled = vision.is_ok() && vision_on_device();
     // The tokenizer builds while the model loads.
     let (text, model) = std::thread::scope(|scope| {
         let text = scope.spawn(move || Text::new(&tokenizer).map_err(|exc| exc.to_string()));
-        let model = Model::new_with_parallel(weights, group, &settings, parallel_mode, &report);
+        let model = Model::new_with_parallel_lora_and_vision(
+            weights, group, &settings, parallel_mode, head_lora, vision_enabled, &report,
+        );
         (text.join().unwrap(), model)
     });
     #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -1876,6 +1896,7 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
                       "prefill_wide_rows": model.wide_batch_size, "prefill_wide_from": straydog_engine::model::wide_read_tokens(),
                       "prefill_wide_note": model.wide_note,
                       "split_mode": if split == SplitMode::Layer { "layer" } else { "experts" },
+                      "lora": lora_placement,
                       "expert_keep": model.expert_keep_info().map(|(keep, table, compact)| json!({"keep": keep, "table": table, "compact": compact})),
                       "note": model.placement_note},
         "load_seconds": seconds,
@@ -2676,6 +2697,10 @@ struct QwenQueuedRun {
     max_new: usize,
     skip_kept: bool,
     kept_ready: Option<(usize, Result<(Vec<u8>, f64), String>, Instant)>,
+    bypass_count: usize,
+    /// Last Host Park slab size that could not be allocated due to RAM floor (`0` = not deferred).
+    slab_defer_bytes: u64,
+    park_slab: Option<Box<[u32]>>,
 }
 
 struct QwenWaitingKept {
@@ -2693,12 +2718,112 @@ enum QwenStartOutcome<'t> {
     Started(QwenActiveTask<'t>),
     Cancelled,
     WaitingKept(QwenWaitingKept),
-    Requeue(QwenQueuedRun),
+    /// Overcommitted admission needs a Host Park slab of `slab_bytes`, allocated & page-touched
+    /// outside `engine.lock()` before re-entering `start_qwen_active_task`.
+    NeedParkSlab {
+        q: QwenQueuedRun,
+        slab_bytes: u64,
+    },
+    /// This candidate did not fit in current VRAM / Host Park budget; try subsequent candidates
+    /// within the bounded bypass window.
+    DeferredKvOrSlab(QwenQueuedRun),
+    /// Host RAM pressure (`HOST_NO_MEMORY`) with another active slot; clamp parallel to 1 and break.
+    RequeueRam(QwenQueuedRun),
+}
+
+/// Phase D: Preempted `SharedPaged` task whose VRAM state is parked in its task-owned `park_slab`.
+struct QwenPreemptedTask<'t> {
+    active: QwenActiveTask<'t>,
+    parked: straydog_engine::model::ParkedSlotRecord,
+    /// Number of newer queued requests allowed to bypass this parked task (capped at `MAX_BYPASS_SKIPS`).
+    bypass_count: usize,
+}
+
+/// Maximum number of younger queued candidates allowed to bypass a blocked head request.
+const MAX_BYPASS_SKIPS: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueCandidateAction {
+    TryAdmit,
+    SkipCandidate,
+    StopScan,
+}
+
+/// Candidate-level admission decision preserving the `ram_low` solo-1 guarantee (`HIGH-2`):
+/// - Under `pressure == "ram"`, stops scanning once `active_len >= effective_parallel` (`1`),
+///   while ALWAYS admitting the 1st solo request when `active_len == 0`.
+/// - Under non-RAM pressure (e.g. `"vram"`), skips only the oversized candidate so smaller queued
+///   requests can bypass within `MAX_BYPASS_SKIPS`.
+fn decide_queue_candidate_action(
+    active_len: usize,
+    pressure: &str,
+    effective_parallel: usize,
+) -> QueueCandidateAction {
+    if pressure == "ram" {
+        if active_len >= effective_parallel {
+            QueueCandidateAction::StopScan
+        } else {
+            QueueCandidateAction::TryAdmit
+        }
+    } else if active_len >= effective_parallel {
+        QueueCandidateAction::SkipCandidate
+    } else {
+        QueueCandidateAction::TryAdmit
+    }
+}
+
+/// Candidate scan window enforcing the `MAX_BYPASS_SKIPS = 8` anti-starvation barrier on queue head.
+fn queue_bypass_window(queue_len: usize, head_bypass_count: usize) -> usize {
+    if queue_len == 0 {
+        0
+    } else if head_bypass_count >= MAX_BYPASS_SKIPS {
+        1
+    } else {
+        queue_len.min(MAX_BYPASS_SKIPS + 1)
+    }
+}
+
+/// Re-evaluate whether a previously slab-deferred candidate still needs to be skipped without
+/// re-tokenizing: if `current_needed_slab == 0` (e.g. active tasks finished and candidate is now
+/// solo), NEVER skip even if host RAM has not increased (`HIGH-1`).
+fn should_skip_deferred_slab(defer_slab: u64, current_needed_slab: u64, avail_bytes: u64) -> bool {
+    if defer_slab == 0 || current_needed_slab == 0 {
+        return false;
+    }
+    avail_bytes > 0
+        && avail_bytes.saturating_sub(current_needed_slab)
+            < straydog_engine::paged_kv::HOST_PARK_FREE_FLOOR_BYTES
+}
+
+/// Allocate and page-touch a 4-byte-aligned Host Park slab (`Box<[u32]>`) OUTSIDE `engine.lock()`,
+/// verifying `avail - slab_bytes >= TEND_FLOOR_BYTES + 2 GiB` (`HOST_PARK_FREE_FLOOR_BYTES`).
+fn allocate_host_park_slab(slab_bytes: u64) -> Option<Box<[u32]>> {
+    if slab_bytes == 0 {
+        return None;
+    }
+    let avail = straydog_engine::host::available_bytes();
+    if avail > 0 && avail.saturating_sub(slab_bytes) < straydog_engine::paged_kv::HOST_PARK_FREE_FLOOR_BYTES {
+        return None;
+    }
+    let words = usize::try_from(slab_bytes.div_ceil(4)).ok()?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(words).ok()?;
+    buf.resize(words, 0u32);
+    Some(buf.into_boxed_slice())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QwenStepStatus {
+    Continue,
+    Done,
+    NeedPagedPreempt,
 }
 
 struct QwenActiveTask<'t> {
     id: String,
     slot: usize,
+    admit_seq: u64,
+    park_slab: Option<Box<[u32]>>,
     body: pyjson::Value,
     cancel: Arc<AtomicBool>,
     started: Instant,
@@ -2791,7 +2916,18 @@ fn start_qwen_active_task<'t>(
     has_other_active: bool,
 ) -> Result<QwenStartOutcome<'t>, (String, Failure)> {
     use pyjson::Value as Py;
-    let QwenQueuedRun { id, body, cancel, started, skip_kept, kept_ready, .. } = q;
+    let QwenQueuedRun {
+        id,
+        body,
+        cancel,
+        started,
+        skip_kept,
+        kept_ready,
+        bypass_count,
+        slab_defer_bytes,
+        park_slab,
+        ..
+    } = q;
     if cancel.load(Ordering::SeqCst) {
         let done = json!({
             "id": id, "event": "done", "finish_reason": "cancelled",
@@ -3011,6 +3147,9 @@ fn start_qwen_active_task<'t>(
                         max_new,
                         skip_kept: false,
                         kept_ready: None,
+                        bypass_count,
+                        slab_defer_bytes,
+                        park_slab,
                     },
                     kept_slot,
                     prompt_len: ids.len(),
@@ -3023,8 +3162,63 @@ fn start_qwen_active_task<'t>(
             }
         }
     }
-    let slot = match engine.model.acquire_slot(&ids) {
+    // Align prompt tokens against the peeked slot's held sequence BEFORE `acquire_slot` so
+    // SharedPaged KV preserves every reused prefix page (even when re-tokenization shifts
+    // boundaries) and reserves the exact aligned `agreed.len() + max_new` budget up front.
+    let peeked_slot = engine.model.peek_slot_for_prompt(&ids);
+    let pre_agreed = match align_for_slot(&engine.model, peeked_slot) {
+        Ok(aligned) => aligned,
+        Err(failure) => return Err(fail(failure)),
+    };
+    let (pre_agreed, pre_placed) = match images::spans_in(&spans, &ids, &pre_agreed) {
+        Some(placed) => (pre_agreed, placed),
+        None => (ids.clone(), spans.clone()),
+    };
+    let pre_max_new = max_new.min(context.saturating_sub(pre_agreed.len()));
+
+    // Phase D: If admitting this overcommitted request requires a Host Park slab that we have not
+    // allocated yet, return `NeedParkSlab` so the caller allocates and page-touches `Box<[u32]>`
+    // outside `engine.lock()` without stalling active decoding.
+    let needed_slab_bytes = engine.model.required_park_slab_bytes(pre_agreed.len(), pre_max_new);
+    let held_slab_bytes = park_slab.as_ref().map_or(0u64, |b| (b.len() as u64) * 4);
+    if needed_slab_bytes > 0 && held_slab_bytes < needed_slab_bytes {
+        return Ok(QwenStartOutcome::NeedParkSlab {
+            q: QwenQueuedRun {
+                id,
+                body,
+                cancel,
+                started,
+                prompt_len: pre_agreed.len(),
+                max_new: pre_max_new,
+                skip_kept,
+                kept_ready,
+                bypass_count,
+                slab_defer_bytes: 0,
+                park_slab,
+            },
+            slab_bytes: needed_slab_bytes,
+        });
+    }
+
+    let slot = match engine.model.acquire_slot(&pre_agreed, pre_max_new) {
         Ok(Some(slot)) => slot,
+        Ok(None) if has_other_active => {
+            // H1 / Phase D / LOW-5: Defer this candidate and drop any unattached slab so deferred
+            // queued candidates never hold untracked host RAM while waiting.
+            return Ok(QwenStartOutcome::DeferredKvOrSlab(QwenQueuedRun {
+                id,
+                body,
+                cancel,
+                started,
+                prompt_len: pre_agreed.len(),
+                max_new: pre_max_new,
+                skip_kept,
+                kept_ready,
+                bypass_count,
+                slab_defer_bytes: 0,
+                park_slab: None,
+            }));
+        }
         Ok(None) => return Err(fail(refused("no free S1 slot available"))),
         Err(err) => return Err(fail(engine_failed(err, "acquire_slot"))),
     };
@@ -3033,32 +3227,25 @@ fn start_qwen_active_task<'t>(
         if has_other_active && err.ends_with(straydog_engine::gpu::HOST_NO_MEMORY) {
             // P1-4: Do not fail the incoming request when saving another Active slot hits host RAM
             // limits; requeue it so active task(s) can finish and free memory.
-            return Ok(QwenStartOutcome::Requeue(QwenQueuedRun {
+            return Ok(QwenStartOutcome::RequeueRam(QwenQueuedRun {
                 id,
                 body,
                 cancel,
                 started,
-                prompt_len: ids.len(),
-                max_new,
+                prompt_len: pre_agreed.len(),
+                max_new: pre_max_new,
                 skip_kept,
                 kept_ready,
+                bypass_count,
+                slab_defer_bytes: 0,
+                park_slab: None,
             }));
         }
         return Err(fail(engine_failed(err, "switch_slot")));
     }
-    let _ = take_prefix(&mut engine.model, &ids);
-    let agreed = match align_for_slot(&engine.model, Some(slot)) {
-        Ok(agreed) => agreed,
-        Err(failure) => {
-            let _ = engine.model.finish_slot(slot, false);
-            return Err(fail(failure));
-        }
-    };
-    let (agreed, placed) = match images::spans_in(&spans, &ids, &agreed) {
-        Some(placed) => (agreed, placed),
-        None => (ids.clone(), spans.clone()),
-    };
-    let max_new = max_new.min(context - agreed.len());
+    let _ = take_prefix(&mut engine.model, &pre_agreed);
+    let (agreed, placed) = (pre_agreed, pre_placed);
+    let max_new = pre_max_new;
     let kept_seconds = kept_ready.and_then(|(kept_slot, arrived, requested_at)| {
         apply_kept_result(&mut engine.model, kept_slot, &agreed, arrived, requested_at)
     });
@@ -3078,6 +3265,8 @@ fn start_qwen_active_task<'t>(
             return Err(fail(engine_failed(err, "start_task_on_slot")));
         }
     };
+    let (admit_seq, park_ticket) = engine.model.slot_admit_info(slot);
+    let owned_slab = if park_ticket.is_some() { park_slab } else { None };
     let think_close = if thinking { text.added_token(THINK_CLOSE) } else { None };
     let any_close = text.added_token(THINK_CLOSE);
     let tool_open = text.added_token(TOOL_OPEN);
@@ -3085,6 +3274,8 @@ fn start_qwen_active_task<'t>(
     Ok(QwenStartOutcome::Started(QwenActiveTask {
         id,
         slot,
+        admit_seq,
+        park_slab: owned_slab,
         body,
         cancel,
         started,
@@ -3129,10 +3320,12 @@ fn step_qwen_active_task(
     output: &Output,
     active: &mut QwenActiveTask<'_>,
     budget: StepBudget,
+    prefill_cap: Option<usize>,
     has_waiters: &dyn Fn() -> bool,
-) -> Result<bool, Failure> {
+    should_yield_decode: &dyn Fn() -> bool,
+) -> Result<QwenStepStatus, Failure> {
     if active.cancel.load(Ordering::SeqCst) {
-        return Ok(false);
+        return Ok(QwenStepStatus::Done);
     }
     engine
         .model
@@ -3209,7 +3402,17 @@ fn step_qwen_active_task(
                 }
             }
         };
-        task.step(&mut engine.model, budget, &stop, has_waiters, &mut on_progress, &mut on_token, constraint.as_mut())
+        task.step_with_prefill_cap_and_decode_yield(
+            &mut engine.model,
+            budget,
+            prefill_cap,
+            &stop,
+            has_waiters,
+            should_yield_decode,
+            &mut on_progress,
+            &mut on_token,
+            constraint.as_mut(),
+        )
     };
     if let Some(failure) = active.decode_error.take() {
         return Err(failure);
@@ -3225,10 +3428,12 @@ fn step_qwen_active_task(
         }
     };
     if let Some((keep, period)) = active.found_loop.take() {
-        return handle_qwen_loop_restart(engine, text, active, keep, period);
+        return handle_qwen_loop_restart(engine, text, active, keep, period)
+            .map(|cont| if cont { QwenStepStatus::Continue } else { QwenStepStatus::Done });
     }
     match outcome {
-        StepOutcome::Yield { .. } => Ok(true),
+        StepOutcome::Yield { .. } => Ok(QwenStepStatus::Continue),
+        StepOutcome::NeedPagedPreempt => Ok(QwenStepStatus::NeedPagedPreempt),
         StepOutcome::Done => {
             for waited in active.waiting.drain(..) {
                 active.sent += 1;
@@ -3241,7 +3446,7 @@ fn step_qwen_active_task(
             if let Some(failure) = active.decode_error.take() {
                 return Err(failure);
             }
-            Ok(false)
+            Ok(QwenStepStatus::Done)
         }
     }
 }
@@ -3257,6 +3462,7 @@ fn handle_qwen_loop_restart(
     period: usize,
 ) -> Result<bool, Failure> {
     if active.first_metrics.is_none() {
+        active.task.finalize_profile(&mut engine.model, true);
         active.first_metrics = Some(active.task.take_metrics());
     }
     let cut = keep.max(active.sent);
@@ -3309,8 +3515,199 @@ fn handle_qwen_loop_restart(
     Ok(true)
 }
 
+/// Phase 4C: Run one shared multi-request batched prefill pass across all eligible prefill tasks.
+/// Returns `(fatal_exit, ran_batch, need_paged_preempt)`.
+fn step_qwen_prefill_batch(
+    engine: &Arc<Mutex<Engine>>,
+    output: &Output,
+    tracker: &JobTracker,
+    active_tasks: &mut Vec<QwenActiveTask<'_>>,
+    active_decode_count: usize,
+) -> (bool, bool, bool) {
+    use straydog_engine::model::QwenPrefillBatchEntry;
+
+    let eligible_mask: Vec<bool> = active_tasks
+        .iter()
+        .map(|a| !a.cancel.load(Ordering::SeqCst) && a.task.prefill_batch_eligible(!a.image_spans.is_empty()))
+        .collect();
+    let eligible_indices: Vec<usize> = eligible_mask
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &ok)| ok.then_some(idx))
+        .collect();
+    if eligible_indices.len() < 2 {
+        return (false, false, false);
+    }
+
+    let res = {
+        let mut eng = engine.lock().unwrap();
+        let _running = straydog_engine::banks::RequestRunning::begin();
+        let mut callbacks: Vec<(Box<dyn Fn() -> bool + '_>, Box<dyn FnMut(usize, usize) + '_>)> =
+            Vec::with_capacity(eligible_indices.len());
+        let mut task_refs: Vec<&mut straydog_engine::model::QwenTask> = Vec::with_capacity(eligible_indices.len());
+
+        for (active, &eligible) in active_tasks.iter_mut().zip(eligible_mask.iter()) {
+            if !eligible {
+                continue;
+            }
+            let cached = active.task.prefill_cached();
+            let QwenActiveTask {
+                ref id,
+                ref cancel,
+                ref mut read,
+                ref mut task,
+                ..
+            } = *active;
+            let cancel_fn: Box<dyn Fn() -> bool + '_> = Box::new(move || cancel.load(Ordering::SeqCst));
+            let on_progress: Box<dyn FnMut(usize, usize) + '_> = Box::new(move |done: usize, total: usize| {
+                *read = (done, total);
+                output.send(&json!({"id": id, "event": "progress", "done": done, "total": total, "cached": cached}));
+            });
+            callbacks.push((cancel_fn, on_progress));
+            task_refs.push(task);
+        }
+
+        let mut entries: Vec<QwenPrefillBatchEntry<'_>> = task_refs
+            .into_iter()
+            .zip(callbacks.iter_mut())
+            .map(|(task, (cancel_fn, on_progress))| QwenPrefillBatchEntry {
+                task,
+                cancelled: &**cancel_fn,
+                on_progress: &mut **on_progress,
+            })
+            .collect();
+
+        eng.model.step_prefill_batch_tasks(&mut entries, active_decode_count)
+    };
+
+    match res {
+        Ok(outcome) => {
+            let ran = outcome.ran_batch;
+            let need_preempt = outcome.need_paged_preempt;
+            let mut failed_by_active: std::collections::HashMap<usize, String> = outcome
+                .failed_entries
+                .into_iter()
+                .filter_map(|(entry_idx, msg)| eligible_indices.get(entry_idx).copied().map(|ai| (ai, msg)))
+                .collect();
+            let mut fatal_exit = false;
+            for idx in (0..active_tasks.len()).rev() {
+                if let Some(err_msg) = failed_by_active.remove(&idx) {
+                    let failure = engine_failed(err_msg, concat!(file!(), ":", line!(), " model.step_prefill_batch_tasks"));
+                    let mut fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+                    let failed = active_tasks.remove(idx);
+                    let slot = failed.slot;
+                    let id = failed.id;
+                    {
+                        let mut eng = engine.lock().unwrap();
+                        if let Err(exc) = eng.model.finish_slot(slot, false) {
+                            eprintln!("Straydog could not release slot {slot} after prefill post-process error: {exc}");
+                            fatal = true;
+                        }
+                        let adm = eng.model.admission_check(0);
+                        tracker.set_pressure_str(adm.pressure);
+                        tracker.set_effective_parallel(adm.effective_parallel);
+                    }
+                    tracker.finish(&id);
+                    output.send(&qwen_failure_event(&id, failure));
+                    if fatal {
+                        fatal_exit = true;
+                    }
+                    continue;
+                }
+                if active_tasks[idx].task.phase().is_none() {
+                    let finished = active_tasks.remove(idx);
+                    let keep = !finished.cancel.load(Ordering::SeqCst);
+                    let slot = finished.slot;
+                    let id = finished.id.clone();
+                    let (done_or_err, adm) = {
+                        let mut eng = engine.lock().unwrap();
+                        let done = build_qwen_active_done(&mut eng, finished, output);
+                        let _ = eng.model.finish_slot(slot, keep);
+                        let adm = eng.model.admission_check(0);
+                        (done, adm)
+                    };
+                    tracker.set_pressure_str(adm.pressure);
+                    tracker.set_effective_parallel(adm.effective_parallel);
+                    match done_or_err {
+                        Ok(mut done) => {
+                            done["pressure"] = adm.pressure.into();
+                            done["effective_parallel"] = adm.effective_parallel.into();
+                            tracker.finish(&id);
+                            output.send(&done);
+                        }
+                        Err(failure) => {
+                            let fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+                            tracker.finish(&id);
+                            output.send(&qwen_failure_event(&id, failure));
+                            if fatal {
+                                fatal_exit = true;
+                            }
+                        }
+                    }
+                }
+            }
+            (fatal_exit, ran, need_preempt)
+        }
+        Err(message) => {
+            let failure = engine_failed(message, concat!(file!(), ":", line!(), " model.step_prefill_batch_tasks"));
+            let mut fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+            let msg = failure.message.clone();
+            if fatal {
+                for active in active_tasks.drain(..) {
+                    let slot = active.slot;
+                    let id = active.id;
+                    if let Ok(mut eng) = engine.lock() {
+                        let _ = eng.model.finish_slot(slot, false);
+                    }
+                    tracker.finish(&id);
+                    output.send(&qwen_failure_event(
+                        &id,
+                        Failure {
+                            message: msg.clone(),
+                            class: failure.class,
+                            fatal: true,
+                            kind: failure.kind,
+                        },
+                    ));
+                }
+                return (true, true, false);
+            }
+            // Non-fatal error: fail only participating prefill tasks so active decode tasks survive.
+            for idx in (0..active_tasks.len()).rev() {
+                if !eligible_mask[idx] {
+                    continue;
+                }
+                let active = active_tasks.remove(idx);
+                let slot = active.slot;
+                let id = active.id;
+                {
+                    let mut eng = engine.lock().unwrap();
+                    if let Err(exc) = eng.model.finish_slot(slot, false) {
+                        eprintln!("Straydog could not release slot {slot} after prefill batch error: {exc}");
+                        fatal = true;
+                    }
+                    let adm = eng.model.admission_check(0);
+                    tracker.set_pressure_str(adm.pressure);
+                    tracker.set_effective_parallel(adm.effective_parallel);
+                }
+                tracker.finish(&id);
+                output.send(&qwen_failure_event(
+                    &id,
+                    Failure {
+                        message: msg.clone(),
+                        class: failure.class,
+                        fatal,
+                        kind: failure.kind,
+                    },
+                ));
+            }
+            (fatal, true, false)
+        }
+    }
+}
+
 /// Run one E2 Continuous Slot Batching round across all eligible decode tasks in `active_tasks`.
-/// Returns `(fatal_exit, ran_batch)` so `serve_qwen_multi` can either continue or fall back to E1.
+/// Returns `(fatal_exit, ran_batch, need_paged_preempt)`.
 fn step_qwen_e2_batch(
     engine: &Arc<Mutex<Engine>>,
     text: &Text,
@@ -3318,7 +3715,7 @@ fn step_qwen_e2_batch(
     tracker: &JobTracker,
     active_tasks: &mut Vec<QwenActiveTask<'_>>,
     rr_cursor: usize,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     use straydog_engine::model::{QwenBatchEntry, QwenBatchTaskOutcome};
 
     let token_bytes = text.token_bytes();
@@ -3457,7 +3854,7 @@ fn step_qwen_e2_batch(
                         kind: failure.kind,
                     }));
                 }
-                return (true, true);
+                return (true, true, false);
             }
             // Non-fatal error: fail ONLY E2-participating tasks; unrelated Prefill/image/constrained tasks survive (Claude P1-2).
             for idx in (0..active_tasks.len()).rev() {
@@ -3485,11 +3882,12 @@ fn step_qwen_e2_batch(
                     kind: failure.kind,
                 }));
             }
-            return (fatal, true);
+            return (fatal, true, false);
         }
     };
 
     let ran_batch = batch.ran_batch;
+    let need_preempt = batch.need_paged_preempt;
     let mut fatal_exit = false;
     // Process outcomes in reverse index order so removals preserve lower indices.
     for (idx, outcome) in batch.outcomes.into_iter().enumerate().rev() {
@@ -3558,7 +3956,7 @@ fn step_qwen_e2_batch(
                     let id = finished.id.clone();
                     let (done_or_err, adm) = {
                         let mut eng = engine.lock().unwrap();
-                        let done = build_qwen_active_done(&eng, finished, output);
+                        let done = build_qwen_active_done(&mut eng, finished, output);
                         let _ = eng.model.finish_slot(slot, keep_slot);
                         let adm = eng.model.admission_check(0);
                         (done, adm)
@@ -3644,7 +4042,7 @@ fn step_qwen_e2_batch(
                 }
                 let (done_or_err, adm) = {
                     let mut eng = engine.lock().unwrap();
-                    let done = build_qwen_active_done(&eng, finished, output);
+                    let done = build_qwen_active_done(&mut eng, finished, output);
                     let _ = eng.model.finish_slot(slot, keep_slot);
                     let adm = eng.model.admission_check(0);
                     (done, adm)
@@ -3676,10 +4074,66 @@ fn step_qwen_e2_batch(
             eng.after_request();
         }
     }
-    (fatal_exit, ran_batch)
+    (fatal_exit, ran_batch, need_preempt)
 }
 
-fn build_qwen_active_done(engine: &Engine, mut active: QwenActiveTask<'_>, output: &Output) -> Result<Value, Failure> {
+/// Preempt the youngest ticket-holding non-Pinned active task to Host Park (`preempted_tasks`),
+/// freeing its physical `SharedPaged` VRAM pages so surviving task(s) can immediately retry.
+/// Returns `(fatal_exit, preempted_any)`.
+fn preempt_youngest_paged_victim<'t>(
+    engine: &Arc<Mutex<Engine>>,
+    output: &Output,
+    tracker: &JobTracker,
+    active_tasks: &mut Vec<QwenActiveTask<'t>>,
+    preempted_tasks: &mut Vec<QwenPreemptedTask<'t>>,
+) -> (bool, bool) {
+    let victim_slot = {
+        let eng = engine.lock().unwrap();
+        eng.model.choose_paged_preempt_victim()
+    };
+    let Some(victim_slot) = victim_slot else {
+        return (false, false);
+    };
+    let Some(v_idx) = active_tasks.iter().position(|t| t.slot == victim_slot) else {
+        return (false, false);
+    };
+    let mut victim = active_tasks.remove(v_idx);
+    let park_res = {
+        let mut eng = engine.lock().unwrap();
+        match victim.park_slab.as_deref_mut() {
+            Some(slab) => eng.model.park_slot_to_host(victim_slot, slab),
+            None => Err(format!("missing Host Park slab on ticket-holding slot {victim_slot}")),
+        }
+    };
+    match park_res {
+        Ok(parked) => {
+            preempted_tasks.push(QwenPreemptedTask { active: victim, parked, bypass_count: 0 });
+            (false, true)
+        }
+        Err(message) => {
+            let failure = engine_failed(message, concat!(file!(), ":", line!(), " model.park_slot_to_host"));
+            let mut fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+            let id = victim.id;
+            {
+                let mut eng = engine.lock().unwrap();
+                if let Err(exc) = eng.model.finish_slot(victim_slot, false) {
+                    eprintln!("Straydog could not release slot {victim_slot} after failed Host Park: {exc}");
+                    fatal = true;
+                }
+                let adm = eng.model.admission_check(0);
+                tracker.set_pressure_str(adm.pressure);
+                tracker.set_effective_parallel(adm.effective_parallel);
+            }
+            tracker.finish(&id);
+            output.send(&qwen_failure_event(&id, failure));
+            (fatal, true)
+        }
+    }
+}
+
+fn build_qwen_active_done(engine: &mut Engine, mut active: QwenActiveTask<'_>, output: &Output) -> Result<Value, Failure> {
+    let ok = !active.cancel.load(Ordering::SeqCst);
+    active.task.finalize_profile(&mut engine.model, ok);
     if let Some(detok) = active.stream.take() {
         let rest = detok.finish().map_err(|exc| session_lost(exc.to_string()))?;
         if !rest.is_empty() {
@@ -3694,6 +4148,11 @@ fn build_qwen_active_done(engine: &Engine, mut active: QwenActiveTask<'_>, outpu
         "stop"
     };
     let mut timings = active.first_metrics.take().unwrap_or_else(|| active.task.take_metrics());
+    if engine.model.weights.dflash2 {
+        timings.insert("engine_drafter".into(), json!("DFlash2"));
+    } else if engine.model.weights.drafter {
+        timings.insert("engine_drafter".into(), json!("MTP"));
+    }
     timings.insert("encode_seconds".into(), json!(active.encode_seconds));
     if active.image_count > 0 {
         timings.insert("images".into(), json!(active.image_count));
@@ -3755,10 +4214,19 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
             .spawn(move || {
                 let _panic_guard = ModelThreadGuard::new(Arc::clone(&tracker), output.clone());
                 let quantum = qwen_decode_quantum();
+                let (context_limit, max_parallel_seats) = {
+                    let eng = engine.lock().unwrap();
+                    (eng.model.context, eng.model.total_slots().max(1))
+                };
                 let mut deferred_cmds: VecDeque<ServedCmd> = VecDeque::new();
                 let mut waiting_kept: Vec<QwenWaitingKept> = Vec::new();
                 let mut queued_runs: VecDeque<QwenQueuedRun> = VecDeque::new();
                 let mut active_tasks: Vec<QwenActiveTask<'_>> = Vec::new();
+                let mut preempted_tasks: Vec<QwenPreemptedTask<'_>> = Vec::new();
+                // HIGH-1 anti-thrash latch: set after Host Park preemption and cleared once any
+                // active task completes, fails, or cancels (or `active_tasks.is_empty()`),
+                // preventing park -> immediate-restore livelock/thrashing before pages are freed.
+                let mut defer_restore_until_release = false;
                 let mut rr_cursor: usize = 0;
 
                 let handle_control = |cmd: ServedCmd| {
@@ -3807,7 +4275,11 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                 };
 
                 loop {
-                    if active_tasks.is_empty() && queued_runs.is_empty() && deferred_cmds.is_empty() {
+                    if active_tasks.is_empty()
+                        && preempted_tasks.is_empty()
+                        && queued_runs.is_empty()
+                        && deferred_cmds.is_empty()
+                    {
                         if waiting_kept.is_empty() {
                             match rx.recv() {
                                 Ok(cmd) => deferred_cmds.push_back(cmd),
@@ -3908,11 +4380,12 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                     }
                     while matches!(deferred_cmds.front(), Some(ServedCmd::Chat { .. })) {
                         if let Some(ServedCmd::Chat { id, body, cancel, started }) = deferred_cmds.pop_front() {
+                            let approx_prompt = estimate_prompt_tokens(&body);
                             let approx_max = match body.get("max_tokens") {
-                                Some(pyjson::Value::Int(v)) => (*v).clamp(1, 32768) as usize,
+                                Some(pyjson::Value::Int(v)) => (*v).clamp(1, context_limit as i128) as usize,
+                                Some(pyjson::Value::Null) => context_limit.saturating_sub(approx_prompt).max(1),
                                 _ => 512,
                             };
-                            let approx_prompt = estimate_prompt_tokens(&body);
                             queued_runs.push_back(QwenQueuedRun {
                                 id,
                                 body,
@@ -3922,10 +4395,90 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                                 max_new: approx_max,
                                 skip_kept: false,
                                 kept_ready: None,
+                                bypass_count: 0,
+                                slab_defer_bytes: 0,
+                                park_slab: None,
                             });
                         }
                     }
-                    // Sweep cancelled queued runs and admit into S1 slots up to `effective_parallel`.
+                    if active_tasks.is_empty() {
+                        defer_restore_until_release = false;
+                    }
+                    // Phase D: Unconditionally sweep cancelled Host-Parked tasks and priority-restore
+                    // parked tasks in `admit_seq` ascending order BEFORE admitting new `queued_runs`.
+                    if !preempted_tasks.is_empty() {
+                        let mut p_idx = 0usize;
+                        while p_idx < preempted_tasks.len() {
+                            if preempted_tasks[p_idx].active.cancel.load(Ordering::SeqCst) {
+                                let p = preempted_tasks.remove(p_idx);
+                                {
+                                    let mut eng = engine.lock().unwrap();
+                                    eng.model.release_preempted_ticket(p.parked.ticket.id);
+                                    let adm = eng.model.admission_check(0);
+                                    tracker.set_pressure_str(adm.pressure);
+                                    tracker.set_effective_parallel(adm.effective_parallel);
+                                }
+                                tracker.finish(&p.active.id);
+                                output.send(&json!({
+                                    "id": p.active.id,
+                                    "event": "done",
+                                    "finish_reason": "cancelled",
+                                    "usage": {
+                                        "prompt_tokens": p.active.prompt_len,
+                                        "completion_tokens": p.active.generated,
+                                        "total_tokens": p.active.prompt_len + p.active.generated,
+                                        "cached_tokens": 0,
+                                    },
+                                    "timings": {"encode_seconds": p.active.encode_seconds},
+                                }));
+                                continue;
+                            }
+                            p_idx += 1;
+                        }
+                        preempted_tasks.sort_by_key(|p| p.active.admit_seq);
+                        if !defer_restore_until_release {
+                            while !preempted_tasks.is_empty() && active_tasks.len() < max_parallel_seats {
+                                let restore_res = {
+                                    let mut eng = engine.lock().unwrap();
+                                    let p = &mut preempted_tasks[0];
+                                    match p.active.park_slab.as_deref_mut() {
+                                        Some(slab) => eng.model.restore_parked_slot(&p.parked, slab),
+                                        None => Err("missing Host Park slab during parked task restore".into()),
+                                    }
+                                };
+                                match restore_res {
+                                    Ok(Some(new_slot)) => {
+                                        let mut restored = preempted_tasks.remove(0).active;
+                                        restored.slot = new_slot;
+                                        restored.task.set_slot(new_slot);
+                                        active_tasks.push(restored);
+                                    }
+                                    Ok(None) => break,
+                                    Err(message) => {
+                                        let p = preempted_tasks.remove(0);
+                                        let failure = engine_failed(message, concat!(file!(), ":", line!(), " model.restore_parked_slot"));
+                                        let fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+                                        {
+                                            let mut eng = engine.lock().unwrap();
+                                            eng.model.release_preempted_ticket(p.parked.ticket.id);
+                                            let adm = eng.model.admission_check(0);
+                                            tracker.set_pressure_str(adm.pressure);
+                                            tracker.set_effective_parallel(adm.effective_parallel);
+                                        }
+                                        tracker.finish(&p.active.id);
+                                        output.send(&qwen_failure_event(&p.active.id, failure));
+                                        if fatal {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Sweep cancelled queued runs and admit into S1/SharedPaged slots with candidate-level
+                    // bounded bypass (`MAX_BYPASS_SKIPS = 8`) and `ram_low` solo-1 guarantee (`HIGH-2`).
+                    // MEDIUM-1 & HIGH-1: Do not admit new queued work while recovery from a preemption is
+                    // pending (`defer_restore_until_release`) or a parked task has hit `MAX_BYPASS_SKIPS`.
                     if !queued_runs.is_empty() {
                         let mut keep = VecDeque::with_capacity(queued_runs.len());
                         while let Some(q) = queued_runs.pop_front() {
@@ -3941,48 +4494,155 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                             }
                         }
                         queued_runs = keep;
-                        while let Some(front) = queued_runs.front() {
-                            let expected = front.prompt_len.saturating_add(front.max_new);
-                            let adm = {
-                                let mut eng = engine.lock().unwrap();
-                                eng.model.admission_check(expected)
-                            };
-                            tracker.set_pressure_str(adm.pressure);
-                            tracker.set_effective_parallel(adm.effective_parallel);
-                            if active_tasks.len() >= adm.effective_parallel {
+                        let parked_blocks_new = defer_restore_until_release
+                            || preempted_tasks
+                                .first()
+                                .is_some_and(|p| p.bypass_count >= MAX_BYPASS_SKIPS);
+                        'admit_scan: while !parked_blocks_new
+                            && !queued_runs.is_empty()
+                            && active_tasks.len() < max_parallel_seats
+                        {
+                            if preempted_tasks
+                                .first()
+                                .is_some_and(|p| p.bypass_count >= MAX_BYPASS_SKIPS)
+                            {
                                 break;
                             }
-                            let q = queued_runs.pop_front().unwrap();
-                            let q_id = q.id.clone();
-                            let has_other_active = !active_tasks.is_empty();
-                            let started_task = {
-                                let mut eng = engine.lock().unwrap();
-                                let _running = straydog_engine::banks::RequestRunning::begin();
-                                start_qwen_active_task(&mut eng, &text, &output, q, has_other_active)
-                            };
-                            match started_task {
-                                Ok(QwenStartOutcome::Started(task)) => active_tasks.push(task),
-                                Ok(QwenStartOutcome::Cancelled) => {
-                                    // Cancelled before starting: release tracker/ACTIVE_LOAD (P1-1).
-                                    tracker.finish(&q_id);
+                            let window = queue_bypass_window(queued_runs.len(), queued_runs[0].bypass_count);
+                            let mut idx = 0usize;
+                            let mut admitted_any = false;
+                            while idx < window && active_tasks.len() < max_parallel_seats {
+                                // MEDIUM-2 & HIGH-1: Re-query `required_park_slab_bytes` (O(1), no
+                                // tokenize) alongside `admission_check`. If `current_needed_slab == 0`
+                                // (e.g. GPU drained and candidate is now solo), clear `slab_defer_bytes`
+                                // and admit immediately even if host RAM did not grow!
+                                let defer_slab = queued_runs[idx].slab_defer_bytes;
+                                let cand_prompt = queued_runs[idx].prompt_len;
+                                let cand_max = queued_runs[idx].max_new;
+                                let expected = cand_prompt.saturating_add(cand_max);
+                                let (current_needed_slab, adm) = {
+                                    let mut eng = engine.lock().unwrap();
+                                    let need = if defer_slab > 0 {
+                                        eng.model.required_park_slab_bytes(cand_prompt, cand_max)
+                                    } else {
+                                        0
+                                    };
+                                    (need, eng.model.admission_check(expected))
+                                };
+                                if defer_slab > 0 {
+                                    if should_skip_deferred_slab(
+                                        defer_slab,
+                                        current_needed_slab,
+                                        straydog_engine::host::available_bytes(),
+                                    ) {
+                                        queued_runs[idx].slab_defer_bytes = current_needed_slab;
+                                        idx += 1;
+                                        continue;
+                                    }
+                                    queued_runs[idx].slab_defer_bytes = 0;
                                 }
-                                Ok(QwenStartOutcome::WaitingKept(w)) => {
-                                    waiting_kept.push(w);
-                                }
-                                Ok(QwenStartOutcome::Requeue(q)) => {
-                                    queued_runs.push_front(q);
-                                    tracker.set_pressure_str("ram");
-                                    tracker.set_effective_parallel(1);
-                                    break;
-                                }
-                                Err((id, failure)) => {
-                                    let fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
-                                    tracker.finish(&id);
-                                    output.send(&qwen_failure_event(&id, failure));
-                                    if fatal {
-                                        return;
+                                match decide_queue_candidate_action(active_tasks.len(), adm.pressure, adm.effective_parallel) {
+                                    QueueCandidateAction::StopScan => {
+                                        tracker.set_pressure_str(adm.pressure);
+                                        tracker.set_effective_parallel(adm.effective_parallel);
+                                        break 'admit_scan;
+                                    }
+                                    QueueCandidateAction::SkipCandidate => {
+                                        if idx == 0 {
+                                            tracker.set_pressure_str(adm.pressure);
+                                            tracker.set_effective_parallel(adm.effective_parallel);
+                                        }
+                                        idx += 1;
+                                        continue;
+                                    }
+                                    QueueCandidateAction::TryAdmit => {
+                                        tracker.set_pressure_str(adm.pressure);
+                                        tracker.set_effective_parallel(adm.effective_parallel);
                                     }
                                 }
+                                let mut cand = queued_runs.remove(idx).unwrap();
+                                let q_id = cand.id.clone();
+                                let has_other_active = !active_tasks.is_empty() || !preempted_tasks.is_empty();
+                                let mut attempt = 0u8;
+                                let started_task = loop {
+                                    let res = {
+                                        let mut eng = engine.lock().unwrap();
+                                        let _running = straydog_engine::banks::RequestRunning::begin();
+                                        start_qwen_active_task(&mut eng, &text, &output, cand, has_other_active)
+                                    };
+                                    match res {
+                                        Ok(QwenStartOutcome::NeedParkSlab { mut q, slab_bytes }) if attempt < 2 => {
+                                            attempt += 1;
+                                            // Lock-free Host Park slab allocation & page-touch outside `engine.lock()`.
+                                            match allocate_host_park_slab(slab_bytes) {
+                                                Some(slab) => {
+                                                    q.slab_defer_bytes = 0;
+                                                    q.park_slab = Some(slab);
+                                                    cand = q;
+                                                    continue;
+                                                }
+                                                None => {
+                                                    q.slab_defer_bytes = slab_bytes;
+                                                    q.park_slab = None;
+                                                    break Ok(QwenStartOutcome::DeferredKvOrSlab(q));
+                                                }
+                                            }
+                                        }
+                                        Ok(QwenStartOutcome::NeedParkSlab { mut q, slab_bytes }) => {
+                                            q.slab_defer_bytes = slab_bytes;
+                                            q.park_slab = None;
+                                            break Ok(QwenStartOutcome::DeferredKvOrSlab(q));
+                                        }
+                                        other => break other,
+                                    }
+                                };
+                                match started_task {
+                                    Ok(QwenStartOutcome::Started(task)) => {
+                                        if idx > 0 && !queued_runs.is_empty() {
+                                            queued_runs[0].bypass_count = queued_runs[0].bypass_count.saturating_add(1);
+                                        }
+                                        if let Some(parked_head) = preempted_tasks.first_mut() {
+                                            parked_head.bypass_count = parked_head.bypass_count.saturating_add(1);
+                                        }
+                                        active_tasks.push(task);
+                                        admitted_any = true;
+                                        break;
+                                    }
+                                    Ok(QwenStartOutcome::Cancelled) => {
+                                        tracker.finish(&q_id);
+                                        admitted_any = true;
+                                        break;
+                                    }
+                                    Ok(QwenStartOutcome::WaitingKept(w)) => {
+                                        waiting_kept.push(w);
+                                        admitted_any = true;
+                                        break;
+                                    }
+                                    Ok(QwenStartOutcome::DeferredKvOrSlab(q)) => {
+                                        queued_runs.insert(idx, q);
+                                        idx += 1;
+                                    }
+                                    Ok(QwenStartOutcome::RequeueRam(q)) => {
+                                        queued_runs.insert(idx, q);
+                                        tracker.set_pressure_str("ram");
+                                        tracker.set_effective_parallel(1);
+                                        break 'admit_scan;
+                                    }
+                                    Ok(QwenStartOutcome::NeedParkSlab { .. }) => unreachable!(),
+                                    Err((id, failure)) => {
+                                        let fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+                                        tracker.finish(&id);
+                                        output.send(&qwen_failure_event(&id, failure));
+                                        if fatal {
+                                            return;
+                                        }
+                                        admitted_any = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !admitted_any {
+                                break;
                             }
                         }
                     }
@@ -3994,7 +4654,119 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                         continue;
                     }
                     if active_tasks.is_empty() {
+                        if !preempted_tasks.is_empty() {
+                            if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(5)) {
+                                deferred_cmds.push_back(cmd);
+                            }
+                        }
                         continue;
+                    }
+                    // Phase 4C: Immediately flush any tasks that finished prefill and already have
+                    // first-token logits ready (`needs_first_token_flush`). Each flush is pure CPU
+                    // sampling (< 0.1 ms, zero GPU work), emitting TTFT immediately and allowing all
+                    // freshly prefilled tasks to join the full N-seat E2 batch together without
+                    // serial E1 turns or transitional 2..N-1 graph captures.
+                    if active_tasks.len() > 1 {
+                        let mut flush_idx = 0usize;
+                        while flush_idx < active_tasks.len() {
+                            if !active_tasks[flush_idx].cancel.load(Ordering::SeqCst)
+                                && active_tasks[flush_idx].task.needs_first_token_flush()
+                            {
+                                let active_now = active_tasks.len();
+                                let has_waiters = || tracker.active_count() > active_now;
+                                let outcome = {
+                                    let mut eng = engine.lock().unwrap();
+                                    let _running = straydog_engine::banks::RequestRunning::begin();
+                                    step_qwen_active_task(
+                                        &mut eng,
+                                        &text,
+                                        &output,
+                                        &mut active_tasks[flush_idx],
+                                        StepBudget::Tokens(1),
+                                        None,
+                                        &has_waiters,
+                                        &|| false,
+                                    )
+                                };
+                                match outcome {
+                                    Ok(QwenStepStatus::Continue) => {}
+                                    Ok(QwenStepStatus::NeedPagedPreempt) => {
+                                        let (fatal_exit, preempted) = preempt_youngest_paged_victim(
+                                            &engine,
+                                            &output,
+                                            &tracker,
+                                            &mut active_tasks,
+                                            &mut preempted_tasks,
+                                        );
+                                        if fatal_exit {
+                                            return;
+                                        }
+                                        if preempted {
+                                            defer_restore_until_release = true;
+                                            break;
+                                        }
+                                    }
+                                    Ok(QwenStepStatus::Done) => {
+                                        defer_restore_until_release = false;
+                                        let finished = active_tasks.remove(flush_idx);
+                                        let keep = !finished.cancel.load(Ordering::SeqCst);
+                                        let slot = finished.slot;
+                                        let id = finished.id.clone();
+                                        let (done_or_err, adm) = {
+                                            let mut eng = engine.lock().unwrap();
+                                            let done = build_qwen_active_done(&mut eng, finished, &output);
+                                            let _ = eng.model.finish_slot(slot, keep);
+                                            let adm = eng.model.admission_check(0);
+                                            (done, adm)
+                                        };
+                                        tracker.set_pressure_str(adm.pressure);
+                                        tracker.set_effective_parallel(adm.effective_parallel);
+                                        match done_or_err {
+                                            Ok(mut done) => {
+                                                done["pressure"] = adm.pressure.into();
+                                                done["effective_parallel"] = adm.effective_parallel.into();
+                                                tracker.finish(&id);
+                                                output.send(&done);
+                                            }
+                                            Err(failure) => {
+                                                let fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+                                                tracker.finish(&id);
+                                                output.send(&qwen_failure_event(&id, failure));
+                                                if fatal {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    Err(failure) => {
+                                        defer_restore_until_release = false;
+                                        let fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
+                                        let failed = active_tasks.remove(flush_idx);
+                                        let slot = failed.slot;
+                                        let id = failed.id;
+                                        {
+                                            let mut eng = engine.lock().unwrap();
+                                            let _ = eng.model.finish_slot(slot, false);
+                                            let adm = eng.model.admission_check(0);
+                                            tracker.set_pressure_str(adm.pressure);
+                                            tracker.set_effective_parallel(adm.effective_parallel);
+                                        }
+                                        tracker.finish(&id);
+                                        output.send(&qwen_failure_event(&id, failure));
+                                        if fatal {
+                                            return;
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            flush_idx += 1;
+                        }
+                        if active_tasks.is_empty() {
+                            rr_cursor = 0;
+                            continue;
+                        }
                     }
                     rr_cursor %= active_tasks.len();
                     let mut idx = rr_cursor;
@@ -4013,15 +4785,94 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                             .task
                             .e2_eligible(!active_tasks[idx].image_spans.is_empty(), active_tasks[idx].constraint.is_some());
                     let supports_e2 = engine.lock().unwrap().model.supports_e2_batch();
-                    if supports_e2 && e2_ready_count >= 2 && idx_e2_eligible {
-                        let (fatal_exit, ran_batch) =
-                            step_qwen_e2_batch(&engine, &text, &output, &tracker, &mut active_tasks, idx);
+                    let supports_prefill_batch = engine.lock().unwrap().model.supports_prefill_batch();
+                    let prefill_ready_count = active_tasks
+                        .iter()
+                        .filter(|t| {
+                            !t.cancel.load(Ordering::SeqCst)
+                                && t.task.prefill_batch_eligible(!t.image_spans.is_empty())
+                        })
+                        .count();
+                    let active_decode_count = active_tasks
+                        .iter()
+                        .filter(|t| {
+                            !t.cancel.load(Ordering::SeqCst)
+                                && t.task.phase() == Some(StepPhase::Decode)
+                        })
+                        .count();
+                    let idx_prefill_eligible = !active_tasks[idx].cancel.load(Ordering::SeqCst)
+                        && active_tasks[idx]
+                            .task
+                            .prefill_batch_eligible(!active_tasks[idx].image_spans.is_empty());
+                    if supports_prefill_batch && prefill_ready_count >= 2 && idx_prefill_eligible {
+                        let active_before = active_tasks.len();
+                        let (fatal_exit, ran_prefill, need_preempt) =
+                            step_qwen_prefill_batch(&engine, &output, &tracker, &mut active_tasks, active_decode_count);
+                        if active_tasks.len() < active_before {
+                            defer_restore_until_release = false;
+                        }
                         if fatal_exit {
                             return;
                         }
                         if active_tasks.is_empty() {
                             rr_cursor = 0;
                             continue;
+                        }
+                        if need_preempt {
+                            let (p_fatal, preempted) = preempt_youngest_paged_victim(
+                                &engine,
+                                &output,
+                                &tracker,
+                                &mut active_tasks,
+                                &mut preempted_tasks,
+                            );
+                            if p_fatal {
+                                return;
+                            }
+                            if preempted {
+                                defer_restore_until_release = true;
+                                continue;
+                            }
+                        }
+                        if ran_prefill {
+                            let next_decode = active_tasks
+                                .iter()
+                                .position(|t| t.task.phase() == Some(StepPhase::Decode));
+                            rr_cursor = next_decode.unwrap_or_else(|| (idx + 1) % active_tasks.len());
+                            continue;
+                        }
+                        rr_cursor %= active_tasks.len();
+                        idx = rr_cursor;
+                    }
+                    if supports_e2 && e2_ready_count >= 2 && idx_e2_eligible {
+                        let active_before = active_tasks.len();
+                        let (fatal_exit, ran_batch, need_preempt) =
+                            step_qwen_e2_batch(&engine, &text, &output, &tracker, &mut active_tasks, idx);
+                        if active_tasks.len() < active_before {
+                            defer_restore_until_release = false;
+                        }
+                        if fatal_exit {
+                            return;
+                        }
+                        if active_tasks.is_empty() {
+                            rr_cursor = 0;
+                            continue;
+                        }
+                        if need_preempt {
+                            let (p_fatal, preempted) = preempt_youngest_paged_victim(
+                                &engine,
+                                &output,
+                                &tracker,
+                                &mut active_tasks,
+                                &mut preempted_tasks,
+                            );
+                            if p_fatal {
+                                return;
+                            }
+                            if preempted {
+                                defer_restore_until_release = true;
+                                continue;
+                            }
                         }
                         // Give any waiting non-E2 task (Prefill, image, constrained Plain) the very next turn;
                         // otherwise rotate `rr_cursor` across E2 participants for fair row-cap remainder sharing.
@@ -4061,24 +4912,118 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                         StepBudget::Tokens(adaptive_quantum)
                     };
                     let active_now = active_tasks.len();
-                    let has_waiters = || tracker.active_count() > active_now;
+                    let deferred_now = queued_runs.len() + preempted_tasks.len();
+                    let waiting_kept_now = waiting_kept.len();
+                    let vram_slots_cap = engine.lock().unwrap().model.vram_slots();
+                    let has_waiters = || tracker.active_count() > active_now + preempted_tasks.len();
+                    // Phase B.2: E2-only (`supports_e2`, i.e. `vram_slots >= 2`) decode pass-boundary yield.
+                    // Yields after 1 decode pass (~8 ms) only when yielding can genuinely form/advance
+                    // concurrent work:
+                    //  (a) a sibling active task is in Prefill,
+                    //  (b) siblings can form an E2 batch (`>= 1` E2 sibling if self is E2-eligible,
+                    //      or `>= 2` E2 siblings if self is non-E2 so non-E2 tasks are never starved
+                    //      by a single E2 sibling), OR
+                    //  (c) a free VRAM seat exists and a newly arrived waiter (excluding deferred
+                    //      `queued_runs` and in-flight `waiting_kept` transfers) can join immediately.
+                    // `!supports_e2` keeps `adaptive_quantum` 100% unchanged.
+                    let self_e2_eligible = active_tasks[idx]
+                        .task
+                        .e2_eligible(!active_tasks[idx].image_spans.is_empty(), active_tasks[idx].constraint.is_some());
+                    let (mut sibling_prefill_count, mut sibling_e2_count) = (0usize, 0usize);
+                    for (pos, t) in active_tasks.iter().enumerate() {
+                        if pos == idx || t.cancel.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        if t.task.phase() == Some(StepPhase::Prefill) {
+                            sibling_prefill_count += 1;
+                        } else if t.task.e2_eligible(!t.image_spans.is_empty(), t.constraint.is_some()) {
+                            sibling_e2_count += 1;
+                        }
+                    }
+                    let has_free_seat = active_now < vram_slots_cap;
+                    let should_yield_decode = || {
+                        should_yield_decode_pass(
+                            supports_e2,
+                            self_e2_eligible,
+                            sibling_prefill_count,
+                            sibling_e2_count,
+                            has_free_seat,
+                            tracker.active_count(),
+                            active_now,
+                            deferred_now,
+                            waiting_kept_now,
+                        )
+                    };
+                    let prefill_cap = if active_tasks[idx].task.phase() == Some(StepPhase::Prefill) && active_decode_count > 0 {
+                        Some(1024)
+                    } else {
+                        None
+                    };
                     let outcome = {
                         let mut eng = engine.lock().unwrap();
                         let _running = straydog_engine::banks::RequestRunning::begin();
-                        step_qwen_active_task(&mut eng, &text, &output, &mut active_tasks[idx], budget, &has_waiters)
+                        step_qwen_active_task(
+                            &mut eng,
+                            &text,
+                            &output,
+                            &mut active_tasks[idx],
+                            budget,
+                            prefill_cap,
+                            &has_waiters,
+                            &should_yield_decode,
+                        )
                     };
                     match outcome {
-                        Ok(true) => {
+                        Ok(QwenStepStatus::Continue) => {
                             rr_cursor = idx + 1;
                         }
-                        Ok(false) => {
+                        Ok(QwenStepStatus::NeedPagedPreempt) => {
+                            let (p_fatal, preempted) = preempt_youngest_paged_victim(
+                                &engine,
+                                &output,
+                                &tracker,
+                                &mut active_tasks,
+                                &mut preempted_tasks,
+                            );
+                            if p_fatal {
+                                return;
+                            }
+                            if preempted {
+                                defer_restore_until_release = true;
+                            } else {
+                                // No preemptible victim exists (e.g. solo task unexpectedly exhausted pool).
+                                defer_restore_until_release = false;
+                                let failed = active_tasks.remove(idx);
+                                let slot = failed.slot;
+                                let id = failed.id;
+                                {
+                                    let mut eng = engine.lock().unwrap();
+                                    let _ = eng.model.finish_slot(slot, false);
+                                    let adm = eng.model.admission_check(0);
+                                    tracker.set_pressure_str(adm.pressure);
+                                    tracker.set_effective_parallel(adm.effective_parallel);
+                                }
+                                tracker.finish(&id);
+                                output.send(&qwen_failure_event(
+                                    &id,
+                                    session_lost(straydog_engine::paged_kv::PagedWriteError::Exhausted.to_string()),
+                                ));
+                            }
+                            if !active_tasks.is_empty() {
+                                rr_cursor %= active_tasks.len();
+                            } else {
+                                rr_cursor = 0;
+                            }
+                        }
+                        Ok(QwenStepStatus::Done) => {
+                            defer_restore_until_release = false;
                             let finished = active_tasks.remove(idx);
                             let keep = !finished.cancel.load(Ordering::SeqCst);
                             let slot = finished.slot;
                             let id = finished.id.clone();
                             let done_res = {
                                 let mut eng = engine.lock().unwrap();
-                                let done = build_qwen_active_done(&eng, finished, &output);
+                                let done = build_qwen_active_done(&mut eng, finished, &output);
                                 let _ = eng.model.finish_slot(slot, keep);
                                 let adm = eng.model.admission_check(0);
                                 (done, adm)
@@ -4126,6 +5071,7 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                                 continue;
                             }
                             let failed = active_tasks.remove(idx);
+                            defer_restore_until_release = false;
                             let slot = failed.slot;
                             let id = failed.id;
                             let mut fatal = failure.fatal || failure.class == ErrorClass::EngineLost;
@@ -4167,6 +5113,12 @@ fn serve_qwen_multi(engine: Arc<Mutex<Engine>>, text: Arc<Text>, output: Output)
                 }
                 for q in queued_runs.drain(..) {
                     tracker.finish(&q.id);
+                }
+                for p in preempted_tasks.drain(..) {
+                    if let Ok(mut eng) = engine.lock() {
+                        eng.model.release_preempted_ticket(p.parked.ticket.id);
+                    }
+                    tracker.finish(&p.active.id);
                 }
                 for a in active_tasks.drain(..) {
                     tracker.finish(&a.id);
@@ -4274,6 +5226,9 @@ pub(crate) fn engine_failed(message: impl Into<String>, site: &str) -> Failure {
         && !message.ends_with(straydog_engine::model::IMAGE_REFUSED)
         && !message.ends_with("exceeds the allocated context")
         && !message.ends_with("lacks free pages for admission")
+        && !message.contains("Paged KV physical page pool exhausted")
+        && !message.contains("insufficient host park RAM budget")
+        && !message.contains("SharedPaged KV")
         && !message.ends_with("constraint left no token to choose");
     let class = if fatal { ErrorClass::EngineLost } else { ErrorClass::SessionLost };
     Failure { message: format!("{site}: {message}"), class, fatal, kind: None }
@@ -4701,6 +5656,11 @@ fn run(engine: &mut Engine, text: &Text, output: &Output, id: &str, body: &pyjso
         "stop"
     };
     let mut timings = engine.model.last_metrics.clone();
+    if engine.model.weights.dflash2 {
+        timings.insert("engine_drafter".into(), json!("DFlash2"));
+    } else if engine.model.weights.drafter {
+        timings.insert("engine_drafter".into(), json!("MTP"));
+    }
     timings.insert("encode_seconds".into(), json!(encode_seconds));
     if !spans.is_empty() {
         timings.insert("images".into(), json!(spans.len()));
@@ -4737,6 +5697,34 @@ fn reasoning_closed(prompt: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Pure decision helper for Phase B.2 E2-only decode pass-boundary yield.
+#[allow(clippy::too_many_arguments)]
+fn should_yield_decode_pass(
+    supports_e2: bool,
+    self_e2_eligible: bool,
+    sibling_prefill_count: usize,
+    sibling_e2_count: usize,
+    has_free_seat: bool,
+    tracker_active_count: usize,
+    active_now: usize,
+    deferred_now: usize,
+    waiting_kept_now: usize,
+) -> bool {
+    if !supports_e2 {
+        return false;
+    }
+    let sibling_can_form_e2 = if self_e2_eligible {
+        sibling_e2_count >= 1
+    } else {
+        sibling_e2_count >= 2
+    };
+    let known_inflight = active_now
+        .saturating_add(deferred_now)
+        .saturating_add(waiting_kept_now);
+    let has_new_arrived_waiter = has_free_seat && tracker_active_count > known_inflight;
+    sibling_prefill_count > 0 || sibling_can_form_e2 || has_new_arrived_waiter
 }
 
 #[cfg(test)]
@@ -5422,5 +6410,64 @@ mod tests {
         // Double finish must not underflow.
         tracker.finish("req-cancel");
         assert_eq!(tracker.active_count(), 0);
+    }
+
+    #[test]
+    fn should_yield_decode_pass_guards_non_e2_fairness_and_waiting_kept() {
+        // !supports_e2 never yields regardless of siblings or waiters.
+        assert!(!super::should_yield_decode_pass(false, true, 1, 2, true, 5, 1, 0, 0));
+
+        // H1 regression: non-E2 task (e.g. image decode) alongside only ONE E2-eligible sibling
+        // cannot form an E2 batch by yielding, so it must keep its full adaptive quantum.
+        assert!(!super::should_yield_decode_pass(true, false, 0, 1, true, 2, 2, 0, 0));
+        // Non-E2 task alongside TWO E2-eligible siblings yields so the pair can batch in E2.
+        assert!(super::should_yield_decode_pass(true, false, 0, 2, true, 3, 3, 0, 0));
+        // E2-eligible task alongside ONE E2-eligible sibling yields so they batch together.
+        assert!(super::should_yield_decode_pass(true, true, 0, 1, true, 2, 2, 0, 0));
+        // Any task yields when a sibling is in Prefill so prefill completes and joins E2 promptly.
+        assert!(super::should_yield_decode_pass(true, true, 1, 0, false, 2, 2, 0, 0));
+
+        // M1 regression: in-flight `waiting_kept` transfers must not trigger continuous 1-pass yield.
+        assert!(!super::should_yield_decode_pass(true, true, 0, 0, true, 2, 1, 0, 1));
+        assert!(!super::should_yield_decode_pass(true, true, 0, 0, true, 3, 1, 1, 1));
+        // A newly arrived waiter beyond `active + deferred + waiting_kept` triggers yield iff a seat is free.
+        assert!(super::should_yield_decode_pass(true, true, 0, 0, true, 4, 1, 1, 1));
+        assert!(!super::should_yield_decode_pass(true, true, 0, 0, false, 4, 1, 1, 1));
+    }
+
+    #[test]
+    fn high2_ram_low_admits_solo_first_and_bounded_bypass_stops_at_8() {
+        use super::{decide_queue_candidate_action, queue_bypass_window, QueueCandidateAction, MAX_BYPASS_SKIPS};
+
+        // Round-5 HIGH-2 regression: under `ram_low` (`pressure == "ram"`, `effective_parallel == 1`),
+        // when `active_tasks.is_empty()` (`active_len == 0`), the 1st request MUST be admitted solo!
+        assert_eq!(decide_queue_candidate_action(0, "ram", 1), QueueCandidateAction::TryAdmit);
+        // Once 1 request is active under `ram_low`, the 2nd request stops the scan cleanly.
+        assert_eq!(decide_queue_candidate_action(1, "ram", 1), QueueCandidateAction::StopScan);
+        assert_eq!(decide_queue_candidate_action(2, "ram", 1), QueueCandidateAction::StopScan);
+
+        // Under non-RAM pressure (e.g. "vram" when head has `max_tokens: null`), head is skipped
+        // so smaller queued candidates behind it can be evaluated without blocking the queue.
+        assert_eq!(decide_queue_candidate_action(1, "vram", 1), QueueCandidateAction::SkipCandidate);
+        assert_eq!(decide_queue_candidate_action(1, "none", 8), QueueCandidateAction::TryAdmit);
+
+        // Bounded bypass anti-starvation barrier: up to MAX_BYPASS_SKIPS (8) skips allowed, then
+        // window collapses to 1 (strict head-only) so the head request is never starved.
+        assert_eq!(MAX_BYPASS_SKIPS, 8);
+        assert_eq!(queue_bypass_window(0, 0), 0);
+        assert_eq!(queue_bypass_window(12, 0), 9);
+        assert_eq!(queue_bypass_window(12, 7), 9);
+        assert_eq!(queue_bypass_window(12, 8), 1);
+        assert_eq!(queue_bypass_window(12, 99), 1);
+
+        // Slab-defer regression (Phase D HIGH-1):
+        // 1. While still overcommitted (`current_needed_slab > 0`) and RAM below `floor + slab`, skip without re-tokenizing.
+        let floor = straydog_engine::paged_kv::HOST_PARK_FREE_FLOOR_BYTES;
+        let slab = 512 << 20;
+        assert!(super::should_skip_deferred_slab(slab, slab, floor + (128 << 20)));
+        // 2. Once active tasks finish (`current_needed_slab == 0`), candidate MUST admit immediately even though RAM stayed low!
+        assert!(!super::should_skip_deferred_slab(slab, 0, floor + (128 << 20)));
+        // 3. When RAM rises above `floor + slab`, candidate also stops skipping.
+        assert!(!super::should_skip_deferred_slab(slab, slab, floor + slab));
     }
 }

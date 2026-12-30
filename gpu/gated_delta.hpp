@@ -384,6 +384,76 @@ const float* gdn_history_snapshot_kernel(Device& d, const float* history, size_t
         count4);
     return snapshot;
 }
+// E2 batched DeltaNet history copy: snapshots each participating slot's conv history into its own
+// disjoint region in `d.input + gdn_history_offset + s * snap_stride_floats` (zero inter-slot conflict,
+// 1 launch across all slots instead of `num_slots` launches).
+__global__ void __launch_bounds__(256) gdn_copy_history_batch_kernel(
+    const E2StaticTable* __restrict__ stat, const E2BatchMeta* __restrict__ meta,
+    uint32_t layer_idx, float* __restrict__ snap_base, size_t snap_stride_floats) {
+    SD_KERNEL_ACQUIRE;
+    const uint32_t s = blockIdx.x;
+    if (s >= meta->num_slots) return;
+    const uint32_t slot = meta->slots[s].slot_id;
+    const float4* src = reinterpret_cast<const float4*>(stat->gdn[layer_idx][slot].conv);
+    float4* dst = reinterpret_cast<float4*>(snap_base + size_t(s) * snap_stride_floats);
+    const size_t count4 = snap_stride_floats / 4;
+    for (size_t i = threadIdx.x; i < count4; i += blockDim.x) dst[i] = src[i];
+}
+// E2 batched DeltaNet recurrence: `blockIdx.x` = value head, `blockIdx.y` = participant slot index (fixed 8-slot grid).
+// Bit-exact with per-slot `gdn_tokens<H>` while cutting ~420 launches/pass across 30 DeltaNet layers.
+template<class H>
+__global__ void __launch_bounds__(gdn_threads) gdn_tokens_batch_kernel(
+    const E2StaticTable* __restrict__ stat, const E2BatchMeta* __restrict__ meta,
+    uint32_t layer_idx, const float* __restrict__ snap_base, size_t snap_stride_floats,
+    const float* coefficients, const float* bias, const float* decay, const float* norm,
+    const float* projections, size_t stride, float* output, uint32_t b_pad) {
+    SD_KERNEL_ACQUIRE;
+    const uint32_t s = blockIdx.y;
+    if (s == 0u) {
+        for (uint32_t r = meta->total_steps; r < b_pad; ++r) {
+            if (threadIdx.x < 128u) output[size_t(r) * H::gate + size_t(blockIdx.x) * 128u + threadIdx.x] = 0.0f;
+        }
+    }
+    if (s >= meta->num_slots) return;
+    const E2SlotMeta sm = meta->slots[s];
+    if (sm.rows == 0) return;
+    const E2GdnSlotPtrs ptrs = stat->gdn[layer_idx][sm.slot_id];
+    const float* history_in = snap_base + size_t(s) * snap_stride_floats;
+    gdn_tokens_head<H>(blockIdx.x, ptrs.recurrent, history_in, ptrs.recurrent, ptrs.conv,
+                       coefficients, bias, decay, norm,
+                       projections + size_t(sm.row_off) * stride, stride,
+                       size_t(sm.rows), ptrs.snapshot, output + size_t(sm.row_off) * H::gate);
+}
+// Build a validated E2 batched DeltaNet history copy descriptor for fusion into `hc_decode_qwen`.
+// Validates `d.input_capacity` upfront BEFORE HC launches so the fused writer is always in bounds.
+template<class M>
+HcCopyBatch gdn_history_copy_batch(Device& d, uint32_t layer_idx, size_t parts) {
+    constexpr size_t e2_slots = E2StaticTable::max_slots;
+    const size_t snap_stride = 4 * QwenLayer<M>::channels / parts;
+    if (gdn_history_offset + e2_slots * snap_stride > d.input_capacity)
+        throw std::runtime_error("DeltaNet E2 batch history scratch exceeds capacity");
+    return {d.e2_static_dev, d.e2_meta_dev, d.input + gdn_history_offset, snap_stride, layer_idx, 0u};
+}
+template<class M, class H>
+void gdn_tokens_batch(Device& d, uint32_t layer_idx, size_t parts, size_t num_slots,
+                      void* const* p, const float* projections, size_t stride, float* output,
+                      size_t b_pad = 0, bool conv_already_copied = false) {
+    (void)num_slots;
+    constexpr size_t e2_slots = E2StaticTable::max_slots;
+    const size_t snap_stride = 4 * QwenLayer<M>::channels / parts;
+    if (gdn_history_offset + e2_slots * snap_stride > d.input_capacity)
+        throw std::runtime_error("DeltaNet E2 batch history scratch exceeds capacity");
+    float* snap_base = d.input + gdn_history_offset;
+    if (!conv_already_copied) {
+        gdn_copy_history_batch_kernel<<<unsigned(e2_slots), 256, 0, d.stream>>>(
+            d.e2_static_dev, d.e2_meta_dev, layer_idx, snap_base, snap_stride);
+    }
+    gdn_tokens_batch_kernel<H><<<dim3(unsigned(H::value), unsigned(e2_slots)), gdn_threads, 0, d.stream>>>(
+        d.e2_static_dev, d.e2_meta_dev, layer_idx, snap_base, snap_stride,
+        static_cast<const float*>(p[5]), static_cast<const float*>(p[6]),
+        static_cast<const float*>(p[7]), static_cast<const float*>(p[8]),
+        projections, stride, output, uint32_t(b_pad));
+}
 // gdn_history_snapshot's copy for a HyperConnection's launch to carry (HcCopy).
 template<class M>
 HcCopy gdn_history_copy(Device& d, const float* history, size_t parts) {

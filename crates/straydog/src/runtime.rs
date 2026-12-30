@@ -145,10 +145,12 @@ struct Activity {
 }
 
 /// What a request's speculation did, whichever worker ran it: the drafts it verified and the
-/// drafts it kept, and by drafter (those that made any) the same. The Qwen3.8 worker reports its
-/// MTP drafter's as `drafted_tokens` and `accepted_tokens`; the worker of a model read on demand
-/// reports all the drafts as `draft_tokens` and `accepted_drafts`, of which DSpark's are
-/// `engine_draft_tokens` and `accepted_engine_drafts` and the rest prompt lookup's.
+/// drafts it kept, and by drafter (those that made any) the same. The Qwen (`qwen4exp`) worker
+/// reports its drafter's counts as `drafted_tokens` and `accepted_tokens` (with `engine_drafter`
+/// naming `"DFlash2"` or `"MTP"`, defaulting to `"mtp"` for backward compatibility); the worker of
+/// a model read on demand reports all the drafts as `draft_tokens` and `accepted_drafts`, of which
+/// the engine drafter's are `engine_draft_tokens` and `accepted_engine_drafts` and the rest prompt
+/// lookup's.
 fn speculation(timings: &Value) -> (u64, u64, Value) {
     let count = |key: &str| timings[key].as_u64().unwrap_or(0);
     let mut drafters = Vec::new();
@@ -166,20 +168,27 @@ fn speculation(timings: &Value) -> (u64, u64, Value) {
         (drafted, accepted)
     } else {
         let (drafted, accepted) = (count("drafted_tokens"), count("accepted_tokens"));
-        add("mtp", drafted, accepted);
+        let kind = timings["engine_drafter"].as_str().unwrap_or("mtp").to_ascii_lowercase();
+        add(&kind, drafted, accepted);
         (drafted, accepted)
     };
     (drafted, accepted, Value::Array(drafters))
 }
 
-/// The passes a reply's decode took: counted by the worker of a model read on demand, by rows by that of a partially resident one;
-/// null from a worker that says neither.
+/// The passes a reply's decode took: counted by the worker of a model read on demand (`decode_passes`),
+/// by rows by that of a partially resident `qwen4exp` model (`partial_detail.passes`), or by
+/// `speculative_passes` on a fully resident `qwen4exp` model; null when none is reported or zero.
 fn decode_passes(timings: &Value) -> Value {
     if timings["decode_passes"].is_u64() {
         return timings["decode_passes"].clone();
     }
-    timings["partial_detail"]["passes"].as_array()
-        .map_or(Value::Null, |passes| passes.iter().filter_map(Value::as_u64).sum::<u64>().into())
+    if let Some(passes) = timings["partial_detail"]["passes"].as_array() {
+        return passes.iter().filter_map(Value::as_u64).sum::<u64>().into();
+    }
+    match timings["speculative_passes"].as_u64() {
+        Some(passes) if passes > 0 => passes.into(),
+        _ => Value::Null,
+    }
 }
 
 /// Where a generated token's experts were computed or found, whichever worker ran it, and what of its time went to them. A partially
@@ -402,9 +411,17 @@ fn trees(settings: &Settings) -> Result<Vec<PathBuf>, String> {
     Ok(bundle::verity_pins_in(&settings.model, settings.bundle)?.iter().map(|(asset, _)| bundle::tree_path(&settings.data_dir, asset)).collect())
 }
 
-/// Whether verity trees are still to be built before the worker can start.
+/// Whether verity trees are still to be built (missing or stale/mismatched against the current
+/// pins) before the worker can start.
 pub fn missing_trees(settings: &Settings) -> Result<bool, String> {
-    Ok(trees(settings)?.iter().any(|tree| !tree.is_file()))
+    use straydog_engine::{bundle, verity};
+    Ok(bundle::verity_files_in(&settings.model, settings.bundle)?.iter().any(|(_, asset, digest)| {
+        let tree = bundle::tree_path(&settings.data_dir, asset);
+        !matches!(
+            verity::parse_digest(digest),
+            Ok(expected) if verity::Verifier::open(&tree, asset.bytes, &expected, verity::BLOCK).is_ok()
+        )
+    }))
 }
 
 /// `--check-model`: whether the model the settings name loads as it is, said in one line. Every
@@ -464,22 +481,22 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
     }
     trees.extend(straydog_engine::host::memory_limit_files());
     let tree_directory = Some(settings.data_dir.join("verity")).filter(|directory| directory.is_dir());
+    let add_exposed = |files: &mut Vec<PathBuf>, directories: &mut Vec<PathBuf>, path: PathBuf| {
+        if let Some(parent) = path.parent() {
+            if !directories.iter().any(|dir| dir == parent) {
+                directories.push(parent.to_path_buf());
+            }
+        }
+        if !files.iter().any(|existing| existing == &path) {
+            files.push(path);
+        }
+    };
     if settings.bundle.is_on_demand() {
         let pins = bundle::on_demand(settings.bundle)?;
         let sidecars = pins.sidecars.iter().map(|sidecar| &sidecar.asset);
         let mut files: Vec<PathBuf> =
             pins.shards.iter().chain(&pins.resources).chain(sidecars).map(|asset| settings.model.join(&asset.name)).collect();
         let mut directories: Vec<PathBuf> = [settings.model.clone()].into_iter().chain(tree_directory).collect();
-        let add_exposed = |files: &mut Vec<PathBuf>, directories: &mut Vec<PathBuf>, path: PathBuf| {
-            if let Some(parent) = path.parent() {
-                if !directories.iter().any(|dir| dir == parent) {
-                    directories.push(parent.to_path_buf());
-                }
-            }
-            if !files.iter().any(|existing| existing == &path) {
-                files.push(path);
-            }
-        };
         // (the built vision encoder and every pinned prebuilt GGUF sidecar present: their verity trees are among `trees`)
         if let Some(vision) = bundle::vision_source(settings.bundle)?
             .map(|vision| settings.model.join(&vision.asset.name))
@@ -556,6 +573,9 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
     if let Some(vision) = &settings.model_vision {
         files.push(vision.clone());
         directories.extend(vision.parent().map(std::path::Path::to_path_buf));
+    }
+    for (adapter, _) in &settings.lora {
+        add_exposed(&mut files, &mut directories, adapter.clone());
     }
     files.extend(trees);
     directories.extend(tree_directory);
@@ -713,7 +733,7 @@ pub fn ready_summary(ready: &Value) -> String {
     } else {
         "no speculation".into()
     };
-    // (Muse-Glimmer's LoRA adapters, each with its strength)
+    // (LoRA adapters attached to the model, each with its strength)
     let lora: String = placement["lora"]
         .as_array()
         .map(|adapters| {
@@ -3782,6 +3802,8 @@ mod tests {
         // NemoChonk MTP and Muse-Glimmer DFlash2 report engine_drafter
         activity.record(&json!({"usage": {}, "timings": {"draft_tokens": 20, "accepted_drafts": 14, "engine_draft_tokens": 18, "accepted_engine_drafts": 13, "engine_drafter": "MTP"}}));
         activity.record(&json!({"usage": {}, "timings": {"draft_tokens": 12, "accepted_drafts": 8, "engine_draft_tokens": 12, "accepted_engine_drafts": 8, "engine_drafter": "DFlash2"}}));
+        // Qwen4 / Qwen3.8 with DFlash2 reports drafted_tokens + engine_drafter: "DFlash2"
+        activity.record(&json!({"usage": {}, "timings": {"drafted_tokens": 50, "accepted_tokens": 35, "engine_drafter": "DFlash2"}}));
         let seen: Vec<(Value, Value, Value)> = activity.recent.iter()
             .map(|entry| (entry["drafted_tokens"].clone(), entry["accepted_tokens"].clone(), entry["drafters"].clone())).collect();
         assert_eq!(seen[0], (json!(40), json!(31), json!([{"kind": "dspark", "drafted": 25, "accepted": 18},
@@ -3792,6 +3814,7 @@ mod tests {
         assert_eq!(seen[4], (json!(20), json!(14), json!([{"kind": "mtp", "drafted": 18, "accepted": 13},
                                                           {"kind": "lookup", "drafted": 2, "accepted": 1}])));
         assert_eq!(seen[5], (json!(12), json!(8), json!([{"kind": "dflash2", "drafted": 12, "accepted": 8}])));
+        assert_eq!(seen[6], (json!(50), json!(35), json!([{"kind": "dflash2", "drafted": 50, "accepted": 35}])));
     }
 
     /// Where a token's experts came from and how many passes a reply took are said the same way of both workers.
@@ -3805,12 +3828,16 @@ mod tests {
         // (a model without experts counts none, and a cancelled request may say nothing)
         activity.record(&json!({"usage": {}, "timings": {"decode_passes": 9, "experts_per_token": {"vram": 0.0, "host": 0.0, "drive": 0.0, "cpu": 0.0}}}));
         activity.record(&json!({"usage": {}, "timings": {}}));
+        // Fully resident Qwen4 / Qwen3.8 reports `speculative_passes` (0 -> null, >0 -> count).
+        activity.record(&json!({"usage": {}, "timings": {"speculative_passes": 210}}));
+        activity.record(&json!({"usage": {}, "timings": {"speculative_passes": 0}}));
         let seen = |entry: usize, key: &str| activity.recent[entry][key].clone();
         assert_eq!(seen(0, "experts"), json!({"vram": 300.0, "assist": 20.0, "cpu": 40.0, "swaps": 3.0, "wait_ms": 8.0, "cpu_ms": 6.0}));
         assert_eq!((seen(0, "decode_passes"), seen(0, "decode_seconds"), seen(0, "resume_seconds")), (json!(14), json!(2.5), json!(0.2)));
         assert_eq!(seen(1, "experts"), json!({"vram": 230.0, "host": 12.0, "drive": 1.5, "cpu": 0.0}));
         assert_eq!((seen(1, "decode_passes"), seen(1, "prefill_experts")), (json!(9), json!({"vram": 5, "host": 4, "drive": 3})));
         assert_eq!((seen(2, "experts"), seen(3, "experts"), seen(3, "decode_passes")), (Value::Null, Value::Null, Value::Null));
+        assert_eq!((seen(4, "decode_passes"), seen(5, "decode_passes")), (json!(210), Value::Null));
     }
 
     /// A worker's overview is taken off its frames: a ready frame's replaces an earlier worker's, a request's adds to it.

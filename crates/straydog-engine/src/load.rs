@@ -177,6 +177,16 @@ pub fn load(weights: &mut Weights, group: &mut Group, pending: Vec<Vec<Pending>>
             group.backends[*device].write(upload, &bytes?)?;
         }
     }
+    // Mark every completed deferred weight allocation as uploaded so in-place RDNA4 SoA repacking
+    // (layer Q8_0 dense projections and Q8_0 output head) sees its exact GPU allocation size.
+    for (device, uploads) in pending.iter().enumerate() {
+        let mut marked = std::collections::HashSet::with_capacity(uploads.len());
+        for upload in uploads {
+            if marked.insert(upload.pointer as usize) {
+                group.backends[device].mark_uploaded(upload.pointer)?;
+            }
+        }
+    }
     Ok(())
 }
 

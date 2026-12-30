@@ -41,6 +41,10 @@ use crate::width;
 /// that cost no drafting and are nearly always accepted: all accepted, 20K, milliseconds a token by the pass's rows 4.21 at four,
 /// 3.47 at eight.
 pub const MAX_DRAFTS: usize = crate::gpu::VERIFY_MAX - 1;
+/// Qwen4-35B-A3B expanded verification capacity (`qwen_verify_max = 64`, `<= 14` rows per slot).
+pub const QWEN_VERIFY_MAX: usize = crate::gpu::QWEN_VERIFY_MAX;
+/// Qwen4-35B-A3B maximum per-slot drafts (`13` drafts + `1` token = `14` rows, preserving `qsa_history = 16`).
+pub const QWEN_MAX_DRAFTS: usize = 13;
 /// The per-layer (PLE) n-gram embedding table, read by rows from the host.
 const PLE_TABLE: &str = "per_layer_token_embd.weight";
 /// Most rows a verification pass takes: a token and its drafts.
@@ -90,8 +94,11 @@ const DRAFT_CUT: f32 = 0.6;
 /// 0.35 (each prompt faster, +3.3% to +8.0%). Drawn drafts keep [`DRAWN_DRAFT_CUT`]: the model card's sampling took 210.9 tok/s at 0.3
 /// against 207.1 at 0.15.
 const QWEN4_DRAFT_CUT: f32 = 0.35;
-/// Qwen4-35B-A3B draft vocabulary rows (first 32768 + up to 16384 in-context extras: 3x less head read per draft).
-const QWEN4_DRAFT_ROWS: u64 = 32_768;
+/// Qwen4-35B-A3B multi-GPU draft vocabulary rows (first 65,536 + seeded Japanese/CJK extras + dynamic context extras).
+/// On 2×R9700, 65,536 + 12,288 = 77,824 splits evenly at 38,912 rows/GPU, covering English/code/math (<64K) and CJK seeds.
+const QWEN4_DRAFT_ROWS: u64 = 65_536;
+/// Single-GPU Qwen4 draft vocabulary rows (first 32,768 + seeded JP/CJK + dynamic context extras on both CUDA and HIP).
+const QWEN4_SINGLE_DRAFT_ROWS: u64 = 32_768;
 /// [`DRAFT_CUT`] of a partially resident model: its pass costs 17 ms with a second row at 23, nearly all of it the row's CPU experts,
 /// so a draft pays from about 0.35. At 0.3 (IQ2_XS, 12 GiB) a token took 13.9 ms, against 14.3 at 0.6.
 const PARTIAL_DRAFT_CUT: f32 = 0.3;
@@ -107,8 +114,9 @@ const DRAFT_ROWS: u64 = 100_000;
 /// Tokens past DRAFT_ROWS a draft's vocabulary holds at most (sd_draft_vocabulary's space).
 /// CUDA reserves 24,576 extras so single-GPU Qwen4 can keep 16,384 seeded Japanese/CJK rows plus 8,192 dynamic context rows.
 const DRAFT_EXTRAS: usize = if cfg!(feature = "hip") { 16384 } else { 24576 };
-/// Seeded Japanese/CJK extra tokens installed at load for single-GPU CUDA Qwen4 reduced draft vocabulary.
-const DRAFT_SEED_LIMIT: usize = 16384;
+/// Seeded Japanese/CJK extra tokens installed at load for Qwen4/Qwen3.8 reduced draft vocabularies:
+/// leaves 4,096 dynamic context slots on HIP (16,384 cap) and 8,192 on CUDA (24,576 cap).
+const DRAFT_SEED_LIMIT: usize = if cfg!(feature = "hip") { 12_288 } else { 16_384 };
 
 /// Whether single-GPU CUDA reduced draft vocabulary is enabled (default on; STRAYDOG_DRAFT_VOCAB=0/off disables it).
 fn single_cuda_draft_vocab_enabled() -> bool {
@@ -246,6 +254,166 @@ pub(crate) fn plan_qwen_vram_slots(total_slots: usize, min_free_vram: u64, one_s
     plan_qwen_vram_slots_with_headroom(total_slots, min_free_vram, one_slot_bytes, VRAM_SLOT_HEADROOM)
 }
 
+/// Graph and small-allocation headroom (`512 MiB`) reserved inside `budget` for `SharedPaged`
+/// once real physical free VRAM is measured and `slot0_verify_reserve_bytes + PAGED_PHYSICAL_FRAG_MARGIN`
+/// (`256 MiB`) have been subtracted separately (avoids double-counting `VERIFY_BYTES` in `VRAM_SLOT_HEADROOM`).
+pub(crate) const PAGED_GRAPH_HEADROOM: u64 = 512 << 20;
+
+/// Compute per-GPU headroom reserved before sizing `SlotLayout::SharedPaged`:
+/// - When `physical_measured` is `true` (real physical free VRAM queried via `hipMemGetInfo` /
+///   NVML + DXGI, and `slot0_verify_reserve_bytes + PAGED_PHYSICAL_FRAG_MARGIN` subtracted separately):
+///   reserves `max(512 MiB, 4% of gpu_budget)` for runtime/BLAS/KFD/graph overhead (e.g. `1.22 GiB`
+///   on a 30.5 GiB R9700, preventing `hipMalloc` OOM during concurrent GEMM priming).
+/// - When `vision_enabled_on_gpu` is `true` (`mmproj` loaded on GPU 0): protects at least
+///   `PAGED_GRAPH_HEADROOM + auto_vram_reserve_bytes(shape.hidden)` on BOTH `Auto` and `Fixed(n)`
+///   so Vision resident weights and image encoding never OOM.
+/// - When `physical_measured` is `false` (probe fallback): conservatively restores
+///   `max(VRAM_SLOT_HEADROOM, Backend::slack(budget)) + 512 MiB` (+ Vision reserve if enabled).
+pub(crate) fn paged_vram_slot_headroom(
+    _mode: ParallelMode,
+    shape: Shape,
+    gpu_budget: u64,
+    vision_enabled_on_gpu: bool,
+    physical_measured: bool,
+) -> u64 {
+    let base = if physical_measured {
+        PAGED_GRAPH_HEADROOM.max(gpu_budget * 4 / 100)
+    } else {
+        const FALLBACK_PARK_HEADROOM: u64 = 512 << 20;
+        VRAM_SLOT_HEADROOM
+            .max(crate::gpu::Backend::slack(gpu_budget))
+            .saturating_add(FALLBACK_PARK_HEADROOM)
+    };
+    if vision_enabled_on_gpu {
+        let vision_res = crate::qwen_vision::auto_vram_reserve_bytes(shape.hidden);
+        if physical_measured {
+            base.max(PAGED_GRAPH_HEADROOM.saturating_add(vision_res))
+        } else {
+            base.saturating_add(vision_res)
+        }
+    } else {
+        base
+    }
+}
+
+/// Fold per-GPU `(effective_free, budget, physical_measured)` readings into the minimum usable
+/// VRAM across all GPUs after subtracting `verify_reserve_est` and each GPU's exact
+/// [`paged_vram_slot_headroom`] (with GPU Vision reserve applied strictly on GPU 0).
+pub(crate) fn paged_per_gpu_min_usable(
+    mode: ParallelMode,
+    shape: Shape,
+    per_gpu: &[(u64, u64, bool)],
+    verify_reserve_est: u64,
+    vision_enabled_gpu0: bool,
+) -> u64 {
+    if per_gpu.is_empty() {
+        return 0;
+    }
+    per_gpu
+        .iter()
+        .enumerate()
+        .map(|(gpu_idx, &(free, bud, phys))| {
+            let headroom =
+                paged_vram_slot_headroom(mode, shape, bud, vision_enabled_gpu0 && gpu_idx == 0, phys);
+            free.saturating_sub(verify_reserve_est).saturating_sub(headroom)
+        })
+        .min()
+        .unwrap_or(0)
+}
+
+/// Physical alignment/runtime fragmentation margin subtracted beside `verify_reserve_est`
+/// before sizing the `SharedPaged` KV pool (protects subsequent `prepare_decoder` + HIP/CUDA graphs).
+pub(crate) const PAGED_PHYSICAL_FRAG_MARGIN: u64 = 256 << 20;
+
+/// Single source of truth for whether a model placement is eligible for `SlotLayout::SharedPaged`.
+/// Shared between the `experts_both` admission check and actual Paged KV allocation so both agree.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn is_paged_candidate(
+    resident: bool,
+    host: bool,
+    spill_kv: bool,
+    drafter: bool,
+    backends_len: usize,
+    parts: bool,
+    parallel: ParallelMode,
+    batch_capacity: usize,
+) -> bool {
+    resident
+        && !host
+        && !spill_kv
+        && !drafter
+        && (backends_len == 1 || parts)
+        && parallel != ParallelMode::Single
+        && batch_capacity == 256
+}
+
+/// Per-GPU extra VRAM reservation added on top of `planned_state_bytes` (which already contains
+/// slot 0's full `1× context` KV) when deciding whether `experts_both` fits under
+/// `ParallelMode::Fixed(req)`.
+/// - When `paged_candidate == true`: reserves only `SharedPaged` fixed per-seat state for the
+///   `(req_seats - 1)` extra seats, slot 0's shape-computed verify reserve, physical fragmentation
+///   margin, incremental headroom above `Backend::slack`, and any physical VRAM deficit relative
+///   to logical budget (never double-counting `minimum_pages` already covered by `planned`).
+/// - When `paged_candidate == false`: preserves the legacy full-context continuous-KV slot reserve.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn experts_both_fixed_parallel_reserve(
+    paged_candidate: bool,
+    req: usize,
+    host: bool,
+    shape: Shape,
+    context64: u64,
+    parts: bool,
+    kv_format: crate::gpu::KvFormat,
+    drafting_keep: bool,
+    has_dflash2: bool,
+    gpu_budget: u64,
+    vision_enabled_on_gpu: bool,
+    physical_measured: bool,
+    physical_deficit: u64,
+) -> u64 {
+    if host {
+        return 0;
+    }
+    if paged_candidate {
+        let req_seats = req.clamp(1, crate::paged_kv::QWEN_PAGED_MAX_SEATS);
+        if req_seats < 2 {
+            return 0;
+        }
+        let fixed_extra = (req_seats as u64 - 1).saturating_mul(
+            crate::paged_kv::paged_fixed_slot_bytes_per_gpu(shape, parts, has_dflash2),
+        );
+        let verify_res = crate::paged_kv::shape_slot0_verify_reserve_bytes(shape, parts)
+            .saturating_add(PAGED_PHYSICAL_FRAG_MARGIN);
+        let headroom = paged_vram_slot_headroom(
+            ParallelMode::Fixed(req),
+            shape,
+            gpu_budget,
+            vision_enabled_on_gpu,
+            physical_measured,
+        );
+        let extra_headroom = headroom.saturating_sub(crate::gpu::Backend::slack(gpu_budget));
+        fixed_extra
+            .saturating_add(verify_res)
+            .saturating_add(extra_headroom)
+            .saturating_add(physical_deficit)
+    } else {
+        let req_slots = req.clamp(1, 16);
+        if req_slots < 2 {
+            return 0;
+        }
+        (req_slots as u64 - 1)
+            .saturating_mul(vram_slot_bytes_per_gpu(
+                shape,
+                context64,
+                parts,
+                kv_format,
+                drafting_keep,
+                has_dflash2,
+            ))
+            .saturating_add(VRAM_SLOT_HEADROOM)
+    }
+}
+
 /// Compute per-GPU headroom reserved before allocating additional E2 VRAM slots.
 /// - `ParallelMode::Auto`: protects Vision resident weights + max-image workspace + margin +
 ///   `PARK_MARGIN` (512 MiB) + `Backend::slack` so `N == 1` Vision & parking never degrade (P1-1).
@@ -355,7 +523,7 @@ enum Saved {
     /// The checkpoint slot another kind took at the same place.
     Slot(usize),
 }
-const VOCABULARY: usize = 248320;
+pub const VOCABULARY: usize = 248320;
 
 /// Host bytes of one sequence's state before the GPU takes its attention and recurrence: each
 /// attention layer's (the MTP layer's too, `drafting`) QSA K/V, pooled indexer keys and the
@@ -636,7 +804,7 @@ fn starting_kv_named(value: Option<&str>, context: usize) -> usize {
 
 /// A verification's buffers beside partially resident layers (`verify_reserve`), and the VRAM for expert slots a drafter must
 /// leave to stay: a pass of rows the CPU would mostly compute gains little.
-const VERIFY_BYTES: u64 = 130 << 20;
+const VERIFY_BYTES: u64 = 160 << 20;
 const DRAFTER_SLOT_ROOM: u64 = 128 << 20;
 /// Speed first for a partially resident model: STRAYDOG_EXPERT_FLOOR, a router weight below which a route the CPU would run is
 /// left out of its token (its weight taken as 0). Unset or 0: every route runs.
@@ -938,16 +1106,27 @@ fn drawn_cut(pass_seconds: &[f64], at: usize) -> f32 {
 /// phase with DS41_PROFILE set, else a partially resident model's [`decode_part`]s alone. The host's
 /// clock alone: every call a phase covers returns after its device work, so no extra synchronization
 /// is added.
-#[derive(Default)]
 struct Profile {
     /// Every phase is timed and reported (DS41_PROFILE).
     every: bool,
     phases: BTreeMap<&'static str, f64>,
     /// The phases of the pass under way, until its rows are known.
     pass: BTreeMap<&'static str, f64>,
-    rows: [(u64, f64, BTreeMap<&'static str, f64>); VERIFY_ROWS + 1],
+    rows: [(u64, f64, BTreeMap<&'static str, f64>); QWEN_VERIFY_MAX + 1],
     /// A partially resident model's export wait and CPU seconds so far, for what each pass adds.
     hybrid: (f64, f64),
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            every: false,
+            phases: BTreeMap::new(),
+            pass: BTreeMap::new(),
+            rows: std::array::from_fn(|_| (0, 0.0, BTreeMap::new())),
+            hybrid: (0.0, 0.0),
+        }
+    }
 }
 
 impl Profile {
@@ -969,6 +1148,26 @@ impl Profile {
         for (name, spent) in std::mem::take(&mut self.pass) {
             *self.phases.entry(name).or_default() += spent;
             *self.rows[rows].2.entry(name).or_default() += spent;
+        }
+    }
+
+    /// Merge a scaled share of another `Profile` (e.g. a shared E2 batch pass) into this task's profile.
+    fn merge_scaled(&mut self, other: &Profile, pass_rows: usize, pass_seconds: f64, scale: f64) {
+        if scale <= 0.0 {
+            return;
+        }
+        let r = pass_rows.clamp(1, QWEN_VERIFY_MAX);
+        self.rows[r].0 += 1;
+        self.rows[r].1 += pass_seconds * scale;
+        for (&name, &spent) in &other.phases {
+            let part = spent * scale;
+            *self.phases.entry(name).or_default() += part;
+            *self.rows[r].2.entry(name).or_default() += part;
+        }
+        for (&name, &spent) in &other.pass {
+            let part = spent * scale;
+            *self.phases.entry(name).or_default() += part;
+            *self.rows[r].2.entry(name).or_default() += part;
         }
     }
 }
@@ -1907,6 +2106,12 @@ pub struct Model {
     copy_width: Option<width::CopyWidth>,
     /// Full-residency DFlash2 online expectation-optimal draft width policy (`T(k) / E(k)`).
     dflash2_policy: crate::dflash2::Policy,
+    /// Dedicated whole-batch E2 DFlash2 width policy (`T_E2(V) = a_E2 + b_E2 * V` + per-bucket warmup filter).
+    e2_dflash2_policy: crate::dflash2::E2DFlash2Policy,
+    /// Lazily cached token embedding row for `dflash2::MASK_TOKEN_ID` (immutable per model).
+    dflash2_mask_emb: Option<Vec<f32>>,
+    /// Persistent Solo/E2 Qwen4 medium-match (`4..=7`) copy vs DFlash2 `ms/tok` telemetry across requests.
+    medium_copy_policy: crate::drafts::Policy,
     /// The drafts were held by [`Model::pin_drafts`] (a test, or STRAYDOG_PIPELINE_DRAFTS): no width an earlier run chose is taken then.
     drafts_held: bool,
     /// Tests only: the seconds a pass is taken to have taken by its rows, in place of the clock ([`Model::script_pass_seconds`]).
@@ -2022,6 +2227,10 @@ pub struct Model {
     slot_meta: Vec<VramSlotMeta>,
     /// Wall-clock seconds of the most recent S1 slot switch (for adaptive quantum sizing, P1-6).
     last_switch_seconds: f64,
+    /// Optional merged output-head (`output.weight`) LoRA factors attached to head-evaluating GPU(s).
+    head_lora: Option<crate::head_lora::HeadLora>,
+    /// Shared 256-token Paged KV pool allocator (`Some` iff `slot_layout == SlotLayout::SharedPaged`).
+    paged_kv: Option<crate::paged_kv::PagedKvAllocator>,
 }
 
 /// A measurement of what a verification pass costs by its rows (examples/prefill --force-rows): the rows are the sequence's next
@@ -2059,7 +2268,24 @@ impl Model {
         self.weights.shape
     }
 
-    /// Number of independent full-context VRAM slots (`>= 2` enables O(1) VRAM switching and E2 batching).
+    /// Maximum total rows in one E2 batched verification/DFlash2 pass: up to `QWEN_VERIFY_MAX` (64)
+    /// for full-resident Qwen4, clamped to the largest E2 fixed-grid bucket `{8, 16, 24, 32, 48, 64}`
+    /// that fits `self.prefill_batch_size` (so small `--batch-size < 64` never exceeds MoE plan capacity),
+    /// and `VERIFY_ROWS` (8) otherwise.
+    pub(super) fn e2_verify_rows(&self) -> usize {
+        if self.weights.shape.model == crate::bundle::QWEN4 && !self.partial {
+            let cap = self.prefill_batch_size.min(QWEN_VERIFY_MAX);
+            for &bucket in &[64usize, 48, 32, 24, 16, 8] {
+                if bucket <= cap {
+                    return bucket;
+                }
+            }
+            VERIFY_ROWS
+        } else {
+            VERIFY_ROWS
+        }
+    }
+
     pub fn vram_slots(&self) -> usize {
         self.vram_slots
     }
@@ -2097,10 +2323,36 @@ impl Model {
 
     /// [`Model::new`] with explicit concurrent S1 slot planning (`--parallel <1|N|auto>`).
     pub fn new_with_parallel(
+        weights: Weights,
+        group: Group,
+        settings: &Settings,
+        parallel: ParallelMode,
+        progress: Progress,
+    ) -> Result<Model> {
+        Self::new_with_parallel_and_lora(weights, group, settings, parallel, None, progress)
+    }
+
+    /// [`Model::new_with_parallel`] with an optional merged output-head (`output.weight`) LoRA.
+    pub fn new_with_parallel_and_lora(
+        weights: Weights,
+        group: Group,
+        settings: &Settings,
+        parallel: ParallelMode,
+        head_lora: Option<crate::head_lora::HeadLora>,
+        progress: Progress,
+    ) -> Result<Model> {
+        Self::new_with_parallel_lora_and_vision(weights, group, settings, parallel, head_lora, false, progress)
+    }
+
+    /// [`Model::new_with_parallel_and_lora`] with explicit `vision_enabled` (`mmproj` active) so
+    /// `SharedPaged` sizing reserves Vision VRAM iff a vision projector is actually loaded.
+    pub fn new_with_parallel_lora_and_vision(
         mut weights: Weights,
         mut group: Group,
         settings: &Settings,
         parallel: ParallelMode,
+        head_lora: Option<crate::head_lora::HeadLora>,
+        vision_enabled: bool,
         progress: Progress,
     ) -> Result<Model> {
         let mut clock = Instant::now();
@@ -2153,14 +2405,14 @@ impl Model {
             // The layers in parts on two GPUs that hold them so (Group::enable_parts), else split by layers.
             let mut placed = (None, None);
             if group.enable_parts()? {
-                placed = resident_placement(&weights, &group, context64, asked, drafting, keep_drafter, fits, hard_keep_count)?;
+                placed = resident_placement(&weights, &group, context64, asked, drafting, keep_drafter, fits, hard_keep_count, head_lora.as_ref())?;
                 if placed.0.is_none() {
                     group.disable_parts()?;
                 }
             }
             if placed.0.is_none() {
                 // (none fitting either way, the note stays the parts' when they were tried: the placement a little more VRAM gives)
-                let split = working_split(&weights, &mut group, context64, asked, drafting, keep_drafter, fits, hard_keep_count)?;
+                let split = working_split(&weights, &mut group, context64, asked, drafting, keep_drafter, fits, hard_keep_count, head_lora.as_ref())?;
                 placed = (split.0, if split.0.is_some() { split.1 } else { placed.1.or(split.1) });
             }
             placement_note = placed.1;
@@ -2173,38 +2425,56 @@ impl Model {
                 // (and Qwen4 alone on one RDNA4 GPU, its layers whole)
                 let alone = cfg!(feature = "hip") && weights.shape.model == crate::bundle::QWEN4 && group.backends.len() == 1;
                 if (derived || named) && (group.parts() || alone) {
-                    (wide, wide_note) = wide_placement(&weights, &group, context64, batch, keep, drafting, host, hard_keep_count)?;
+                    (wide, wide_note) = wide_placement(&weights, &group, context64, batch, keep, drafting, host, hard_keep_count, head_lora.as_ref())?;
                 }
                 // Every routed expert and the whole shared expert on both GPUs where the VRAM the placement leaves holds them beside its
                 // state and its widest batch (Group::set_experts_both): a prompt batch's experts of each device's own rows without the
                 // exchanges of the parts' sums (Qwen4 on two R9700: a fresh 8K read 0.70 -> 0.62 s, 32K 3.00 -> 2.69-2.81 s, 14.4 -> 24.8
                 // GiB a device). STRAYDOG_EXPERTS_BOTH=0 keeps the halves (README, Numerics: the sums' order is another).
-                // Design §2.3: Under `ParallelMode::Auto`, `experts_both` and `wide` ALWAYS take priority (zero N=1 degradation);
-                // under explicit `ParallelMode::Fixed(n >= 2)` with VRAM K/V, reserve `(n - 1)` extra full-context VRAM slots
-                // before allowing `experts_both` so explicit `--parallel N` gets VRAM priority.
+                // Design §2.3 & Track 1: Under `ParallelMode::Auto`, `experts_both` and `wide` ALWAYS take priority (zero N=1 degradation);
+                // under explicit `ParallelMode::Fixed(n >= 2)` with VRAM K/V, reserve extra `SharedPaged` per-seat fixed state + headroom
+                // when `paged_candidate`, or `(n - 1)` extra full-context continuous VRAM slots otherwise.
                 if group.parts() && weights.shape.model == crate::bundle::QWEN4
                     && std::env::var("STRAYDOG_EXPERTS_BOTH").map_or(true, |value| value != "0") {
+                    let paged_candidate_pre = is_paged_candidate(
+                        resident,
+                        host,
+                        false,
+                        weights.drafter,
+                        group.backends.len(),
+                        group.parts(),
+                        parallel,
+                        group.batch_capacity(),
+                    );
                     group.set_experts_both(true);
                     let mut planned = group.planned_state_bytes(context64, batch.max(wide) as u64, drafting, host)?;
                     if let ParallelMode::Fixed(req) = parallel {
-                        let req_slots = req.clamp(1, 16);
-                        if req_slots >= 2 && !host {
-                            let reserve = (req_slots as u64 - 1)
-                                .saturating_mul(vram_slot_bytes_per_gpu(
-                                    weights.shape,
-                                    context64,
-                                    group.parts(),
-                                    crate::gpu::KvFormat::selected(),
-                                    drafting && keep,
-                                    keep && weights.dflash2,
-                                ))
-                                .saturating_add(VRAM_SLOT_HEADROOM);
-                            for p in &mut planned {
-                                *p = p.saturating_add(reserve);
-                            }
+                        for (gpu_idx, (p, backend)) in planned.iter_mut().zip(&group.backends).enumerate() {
+                            let (used_cur, budget_cur) = backend.memory_effective().unwrap_or((0, 0));
+                            let logical_free = budget_cur.saturating_sub(used_cur);
+                            let (eff_free, gpu_budget, phys) = backend
+                                .effective_free_vram()
+                                .unwrap_or((logical_free, budget_cur, false));
+                            let physical_deficit = logical_free.saturating_sub(eff_free);
+                            let reserve = experts_both_fixed_parallel_reserve(
+                                paged_candidate_pre,
+                                req,
+                                host,
+                                weights.shape,
+                                context64,
+                                group.parts(),
+                                crate::gpu::KvFormat::selected(),
+                                drafting && keep,
+                                keep && weights.dflash2,
+                                gpu_budget,
+                                vision_enabled && gpu_idx == 0,
+                                phys,
+                                physical_deficit,
+                            );
+                            *p = p.saturating_add(reserve);
                         }
                     }
-                    if group.pin_lack_model_for(&planned_resident_requirements(&weights, keep, hard_keep_count), Some(&planned), hard_keep_count.map(|k| k as u64))? != 0 {
+                    if group.pin_lack_model_for(&planned_resident_requirements(&weights, keep, hard_keep_count, head_lora.as_ref()), Some(&planned), hard_keep_count.map(|k| k as u64))? != 0 {
                         group.set_experts_both(false);
                     }
                 }
@@ -2244,7 +2514,10 @@ impl Model {
         }
         if !resident && !host && host_capable {
             let kinds = (0..weights.shape.layers).map(|layer| weights.expert_kinds(layer)).collect::<Result<Vec<_>>>()?;
-            let requirements = partial_requirements(weights.dense_requirements(), &kinds, group.prestage_slots(), weights.shape);
+            let mut requirements = partial_requirements(weights.dense_requirements(), &kinds, group.prestage_slots(), weights.shape);
+            if let Some(lora) = head_lora.as_ref() {
+                requirements.extend(lora.vram_requirements());
+            }
             let requirements = if drafting || (settings.speculative > 0 && weights.dflash2) {
                 let mut drafter_reqs = weights.drafter_requirements();
                 if weights.dflash2 {
@@ -2291,9 +2564,31 @@ impl Model {
                 parallel
             );
         }
+        let paged_candidate = is_paged_candidate(
+            resident,
+            host,
+            spill_kv,
+            weights.drafter,
+            group.backends.len(),
+            group.parts(),
+            parallel,
+            group.batch_capacity(),
+        );
+        let max_paged_seats = match parallel {
+            ParallelMode::Auto => crate::paged_kv::QWEN_PAGED_AUTO_MAX_PARALLEL,
+            ParallelMode::Fixed(n) => n.clamp(1, crate::paged_kv::QWEN_PAGED_MAX_SEATS),
+            ParallelMode::Single => 1,
+        };
         let reserve_context = if spill_kv { start as u64 } else { context64 };
-        group.reserve_model_state(reserve_context, batch.max(wide) as u64, drafting, host)?;
-        let checkpoint_slots_count = CONCURRENT_SLOT_BASE + if total_slots > 1 { total_slots } else { 0 };
+        group.reserve_model_state_ex(reserve_context, batch.max(wide) as u64, drafting, host, paged_candidate)?;
+        let checkpoint_slots_count = CONCURRENT_SLOT_BASE
+            + if paged_candidate {
+                max_paged_seats.max(total_slots)
+            } else if total_slots > 1 {
+                total_slots
+            } else {
+                0
+            };
         let checkpoint_bytes = group.reserve_checkpoints(checkpoint_slots_count)?;
         let now = Instant::now();
         let slots: Vec<QwenSlotMeta> = (0..total_slots)
@@ -2390,6 +2685,9 @@ impl Model {
             width: None,
             copy_width: None,
             dflash2_policy: crate::dflash2::Policy::new(),
+            e2_dflash2_policy: crate::dflash2::E2DFlash2Policy::new(),
+            dflash2_mask_emb: None,
+            medium_copy_policy: crate::drafts::Policy::new(QWEN_VERIFY_MAX),
             drafts_held: false,
             pass_clock: None,
             assist: None,
@@ -2445,6 +2743,8 @@ impl Model {
             slots,
             slot_meta: Vec::new(),
             last_switch_seconds: 0.0,
+            head_lora,
+            paged_kv: None,
         };
         // Placement allocates every weight before any is read; reading then fills them.
         model.group.defer_uploads();
@@ -2485,7 +2785,11 @@ impl Model {
         }
         // SAFETY of the borrow: the operand points into the weights, which outlive the group.
         let head: Operand<'static> = unsafe { std::mem::transmute(model.projection("output.weight")?) };
+        let (head_key, head_kind) = (head.key.clone(), head.kind);
         model.group.pin_head(&head)?;
+        if let Some(lora) = model.head_lora.as_ref() {
+            model.group.attach_head_lora(lora, head.rows)?;
+        }
         if model.group.parts() {
             // (the head's mixer on every GPU, each half of a verification's head mixing the rows its GPU holds: placed now, not by the
             // first pass)
@@ -2509,6 +2813,7 @@ impl Model {
         crate::load::load(loading, &mut model.group, pending, &keep, progress)?;
         load_seconds.push(("read", lap(&mut clock)));
         model.group.experts_finalize()?;
+        model.group.repack_head_q8_soa(&head_key, head_kind)?;
         load_seconds.push(("expert layout", lap(&mut clock)));
         crate::host::commit_note("read");
         // Apply opt-in Qwen3.8 routed expert pruning (`--expert-keep` / `STRAYDOG_EXPERT_KEEP`).
@@ -2547,7 +2852,9 @@ impl Model {
         model.group.finish_model_state()?;
         load_seconds.push(("host_state", lap(&mut clock)));
         crate::host::commit_note("host K/V");
-        model.prepare_decoder(model.kv_capacity as u64, true)?;
+        if !paged_candidate {
+            model.prepare_decoder(model.kv_capacity as u64, true)?;
+        }
         if model.partial && model.pipeline.frozen_slots() {
             // (before the verification buffers: the first device keeps a second window of them)
             model.group.pipeline_setup(model.pipeline.windows(model.group.backends.len()), true)?;
@@ -2569,15 +2876,14 @@ impl Model {
             // before the slots take the rest (34 MB: 17 slots of 17855).
             let draft_rows = model.draft_rows();
             if drafting && model.weights.drafter && cfg!(feature = "cuda") {
-                if model.group.backends.len() == 1 && model.weights.shape.model == crate::bundle::QWEN4 {
-                    if single_cuda_draft_vocab_enabled() {
-                        model.init_single_cuda_draft_vocabulary(&head, draft_rows)?;
-                    }
-                } else {
-                    model.draft_vocabulary = model.group.draft_vocabulary(&head, draft_rows, &[], true)?;
+                if model.group.backends.len() != 1
+                    || model.weights.shape.model != crate::bundle::QWEN4
+                    || single_cuda_draft_vocab_enabled()
+                {
+                    model.init_seeded_draft_vocabulary(&head, draft_rows, false)?;
                 }
             } else if dflash2_requested && model.weights.dflash2 {
-                model.draft_vocabulary = model.group.draft_vocabulary_dflash2(&head, draft_rows, &[], true)?;
+                model.init_seeded_draft_vocabulary(&head, draft_rows, true)?;
             }
             let slots = model.group.create_expert_slots()?;
             if model.group.backends.len() == 2 {
@@ -2598,20 +2904,165 @@ impl Model {
         }
         let draft_rows = model.draft_rows();
         if drafting && model.resident && model.weights.drafter {
-            if cfg!(feature = "cuda") && model.group.backends.len() == 1 && model.weights.shape.model == crate::bundle::QWEN4 {
-                if single_cuda_draft_vocab_enabled() {
-                    model.init_single_cuda_draft_vocabulary(&head, draft_rows)?;
-                }
-            } else {
-                model.draft_vocabulary = model.group.draft_vocabulary(&head, draft_rows, &[], true)?;
+            if !cfg!(feature = "cuda")
+                || model.group.backends.len() != 1
+                || model.weights.shape.model != crate::bundle::QWEN4
+                || single_cuda_draft_vocab_enabled()
+            {
+                model.init_seeded_draft_vocabulary(&head, draft_rows, false)?;
             }
         } else if dflash2_requested && model.resident && model.weights.dflash2 {
-            model.draft_vocabulary = model.group.draft_vocabulary_dflash2(&head, draft_rows, &[], true)?;
+            model.init_seeded_draft_vocabulary(&head, draft_rows, true)?;
+        }
+        // Phase 3: Shared 256-token Paged KV pool (`SlotLayout::SharedPaged`) on full-residency VRAM-KV setups.
+        // Measured AFTER slot 0's non-KV fixed states (weights + DeltaNet + PLE + DFlash2 + draft vocab)
+        // are allocated, BEFORE any QSA KV/Indexer allocation, so 1x context + up to 8 seats fit cleanly.
+        if paged_candidate {
+            let mut paged_ready = false;
+            if model.resident
+                && !model.partial
+                && !model.host_kv
+                && !model.weights.drafter
+                && (model.group.backends.len() == 1 || model.group.parts())
+                && model.kv_capacity == model.context
+            {
+                let _ = model.group.ensure_ple_slot0_buffers();
+                let verify_reserve_est = model
+                    .group
+                    .slot0_verify_reserve_bytes(drafting)
+                    .saturating_add(PAGED_PHYSICAL_FRAG_MARGIN);
+                // Vision runs only on GPU 0 (`worker::vision_on_device`), so only GPU 0 reserves
+                // `auto_vram_reserve_bytes` when `vision_enabled` (avoids shrinking TP=2 GPU 1's pool).
+                let per_gpu_free: Vec<(u64, u64, bool)> = model
+                    .group
+                    .backends
+                    .iter()
+                    .map(|b| b.effective_free_vram().unwrap_or((0, 0, false)))
+                    .collect();
+                let min_usable = paged_per_gpu_min_usable(
+                    parallel,
+                    model.weights.shape,
+                    &per_gpu_free,
+                    verify_reserve_est,
+                    vision_enabled,
+                );
+                let min_free_after_slot0_fixed = per_gpu_free
+                    .iter()
+                    .map(|&(f, _, _)| f.saturating_sub(verify_reserve_est))
+                    .min()
+                    .unwrap_or(0);
+                let qsa_layers = model.weights.shape.attention_layers();
+                let kv_planes_per_gpu = if model.group.parts() { 2 } else { 4 };
+                let kv_row_bytes = crate::gpu::KvFormat::selected().row_bytes();
+                let page_bytes_per_gpu = crate::paged_kv::paged_kv_page_bytes_per_gpu(
+                    qsa_layers,
+                    kv_planes_per_gpu,
+                    kv_row_bytes,
+                );
+                let fixed_slot_bytes_per_gpu = crate::paged_kv::paged_fixed_slot_bytes_per_gpu(
+                    model.weights.shape,
+                    model.group.parts(),
+                    model.dflash2_active(),
+                );
+                if let Some(plan) = crate::paged_kv::plan_qwen_paged_kv(
+                    parallel,
+                    model.context,
+                    min_usable,
+                    0,
+                    page_bytes_per_gpu,
+                    fixed_slot_bytes_per_gpu,
+                ) {
+                    if let Some(warn) = &plan.warning {
+                        eprintln!("WARN Straydog qwen4exp SharedPaged: {warn}");
+                    }
+                    if let ParallelMode::Fixed(req) = parallel {
+                        let target_seats = req.min(crate::paged_kv::QWEN_PAGED_MAX_SEATS);
+                        if plan.seats < target_seats {
+                            eprintln!(
+                                "WARN Straydog qwen4exp SharedPaged: requested --parallel {req} (effective cap {target_seats}) clamped to {} seats due to available VRAM",
+                                plan.seats
+                            );
+                        }
+                    }
+                    let setup_res: Result<()> = (|| {
+                        model.group.create_paged_kv(
+                            context64,
+                            drafting,
+                            plan.total_pages as u32,
+                            plan.seats as u32,
+                        )?;
+                        model.prepare_decoder(model.kv_capacity as u64, true)?;
+                        model.group.configure_paged_vram_slots(plan.seats)?;
+                        Ok(())
+                    })();
+                    match setup_res {
+                        Ok(()) => {
+                            let num_gpus = model.group.backends.len() as u64;
+                            let now = Instant::now();
+                            model.vram_slots = plan.seats;
+                            model.total_slots = plan.seats;
+                            model.slot_layout = SlotLayout::SharedPaged;
+                            model.slot_meta = (0..plan.seats).map(|_| VramSlotMeta::default()).collect();
+                            model.slots = (0..plan.seats)
+                                .map(|_| QwenSlotMeta {
+                                    status: SlotStatus::Free,
+                                    last_used: now,
+                                    planned_tokens: 0,
+                                    state: None,
+                                })
+                                .collect();
+                            // Phase D: Enable Host Park preemption budget (`(state_ram_bytes / 2).min(4 GiB)`
+                            // bounded by `available_bytes - (TEND_FLOOR_BYTES + 2 GiB)`).
+                            let host_park_budget = crate::paged_kv::default_host_park_budget_bytes(
+                                model.weights.host_memory_bytes,
+                                crate::host::available_bytes(),
+                            );
+                            model.paged_kv = Some(crate::paged_kv::PagedKvAllocator::new(
+                                plan.total_pages,
+                                plan.seats,
+                                model.context,
+                                plan.page_bytes_per_gpu.saturating_mul(num_gpus),
+                                plan.fixed_slot_bytes_per_gpu.saturating_mul(num_gpus),
+                                host_park_budget,
+                            ));
+                            paged_ready = true;
+                            eprintln!(
+                                "Straydog qwen4exp SharedPaged KV: {} seats, {} pages ({} tok pool, {:.2} GiB/GPU pool, {:.1} MiB/seat, host park budget {:.2} GiB, min free {:.2} GiB)",
+                                plan.seats,
+                                plan.total_pages,
+                                plan.total_pages * crate::paged_kv::PAGE_TOKENS,
+                                (plan.total_pages as u64 * plan.page_bytes_per_gpu) as f64 / (1u64 << 30) as f64,
+                                plan.fixed_slot_bytes_per_gpu as f64 / (1u64 << 20) as f64,
+                                host_park_budget as f64 / (1u64 << 30) as f64,
+                                min_free_after_slot0_fixed as f64 / (1u64 << 30) as f64,
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "WARN Straydog qwen4exp SharedPaged setup failed ({err}); falling back to continuous KV"
+                            );
+                            let _ = model.group.destroy_paged_kv();
+                        }
+                    }
+                } else if let ParallelMode::Fixed(req) = parallel {
+                    if req >= 2 {
+                        eprintln!(
+                            "WARN Straydog qwen4exp SharedPaged: requested --parallel {req} did not fit in SharedPaged VRAM pool (usable {:.2} GiB/GPU); falling back to continuous KV",
+                            min_usable as f64 / (1u64 << 30) as f64,
+                        );
+                    }
+                }
+            }
+            if !paged_ready {
+                model.group.reserve_continuous_qsa_kv(model.kv_capacity as u64, drafting)?;
+                model.prepare_decoder(model.kv_capacity as u64, true)?;
+            }
         }
         // E2: Configure independent full-context VRAM slots on full-residency VRAM-KV setups (1 GPU or TP=2 parts).
         // Under `ParallelMode::Auto`, `wide` and `experts_both` already ran above (N=1 zero degradation);
         // we allocate as many full-context VRAM slots as fit in remaining VRAM (falling back cleanly to E1 if < 2 fit).
-        if model.resident
+        if model.slot_layout != SlotLayout::SharedPaged
+            && model.resident
             && !model.partial
             && !model.host_kv
             && (model.group.backends.len() == 1 || model.group.parts())
@@ -2709,8 +3160,12 @@ impl Model {
         model.drafts = start;
         model.width = (model.partial && most > 0).then(|| width::Chooser::new(most, start));
         // (a partially resident model's rows cost it far more: as many as it drafts. Its copies, kept nearly whole, take one draft or the most
-        // by what their own passes cost a token: [`width::CopyWidth`])
-        model.copy_drafts = if model.partial || most == 0 { start } else { VERIFY_ROWS - 1 };
+        // by what their own passes cost a token: [`width::CopyWidth`]; fully resident Qwen4 allows up to 13 copied drafts on long verbatim matches)
+        model.copy_drafts = if model.partial || most == 0 {
+            start
+        } else {
+            model.pass_rows() - 1
+        };
         model.copy_width = (model.partial && most > 1).then(|| width::CopyWidth::new(most));
         // (STRAYDOG_PIPELINE_DRAFTS with the pipeline or `freeze`: the drafts of every pass held, not chosen by the passes' times)
         if model.pipeline.frozen_slots() {
@@ -2738,7 +3193,13 @@ impl Model {
 
     /// The most rows a pass of this placement takes.
     pub fn pass_rows(&self) -> usize {
-        if self.partial { PARTIAL_ROWS } else { VERIFY_ROWS }
+        if self.partial {
+            PARTIAL_ROWS
+        } else if self.weights.shape.model == crate::bundle::QWEN4 {
+            crate::dflash2::QWEN4_COPY_BLOCK_SIZE
+        } else {
+            VERIFY_ROWS
+        }
     }
 
     /// The drafts a pass offers now: a partially resident model's width in force ([`width::Chooser`]).
@@ -3079,7 +3540,7 @@ impl Model {
     }
 
     fn resident_requirements(&self, drafter: bool) -> Vec<(String, u64)> {
-        planned_resident_requirements(&self.weights, drafter, self.hard_keep_count())
+        planned_resident_requirements(&self.weights, drafter, self.hard_keep_count(), self.head_lora.as_ref())
     }
 
     // ---- placement ----
@@ -3165,7 +3626,10 @@ impl Model {
             return Ok(false);
         }
         let kinds = (0..self.weights.shape.layers).map(|layer| self.weights.expert_kinds(layer)).collect::<Result<Vec<_>>>()?;
-        let requirements = partial_requirements(self.weights.dense_requirements(), &kinds, self.group.prestage_slots(), self.weights.shape);
+        let mut requirements = partial_requirements(self.weights.dense_requirements(), &kinds, self.group.prestage_slots(), self.weights.shape);
+        if let Some(lora) = self.head_lora.as_ref() {
+            requirements.extend(lora.vram_requirements());
+        }
         // The drafter when its layer and a verification's buffers leave the expert slots their share.
         let mut drafter_reqs = self.weights.drafter_requirements();
         if self.weights.dflash2 {
@@ -3236,11 +3700,19 @@ impl Model {
 /// 25 balanced their work there (20000 tokens 10.2 -> 9.0 s, decode unchanged).
 const EVEN_SPLIT: usize = 25;
 
-/// Full-residency pinned weight requirements (including DFlash2 weights and scratch overhead when `drafter` is kept).
-fn planned_resident_requirements(weights: &Weights, drafter: bool, hard_keep: Option<usize>) -> Vec<(String, u64)> {
+/// Full-residency pinned weight requirements (including DFlash2 weights/overhead and head LoRA when active).
+fn planned_resident_requirements(
+    weights: &Weights,
+    drafter: bool,
+    hard_keep: Option<usize>,
+    head_lora: Option<&crate::head_lora::HeadLora>,
+) -> Vec<(String, u64)> {
     let mut reqs = weights.resident_requirements_for(drafter && weights.has_drafter(), hard_keep);
     if drafter && weights.dflash2 {
         reqs.push(("@dflash2:state".into(), dflash2::DFLASH2_STATE_OVERHEAD));
+    }
+    if let Some(lora) = head_lora {
+        reqs.extend(lora.vram_requirements());
     }
     reqs
 }
@@ -3249,8 +3721,8 @@ fn planned_resident_requirements(weights: &Weights, drafter: bool, hard_keep: Op
 /// balancing bytes moves toward [`EVEN_SPLIT`] while the placement stays as good.
 #[allow(clippy::too_many_arguments)]
 fn working_split(weights: &Weights, group: &mut Group, context: u64, prefill: usize, drafting: bool, keep_drafter: bool, vram_kv: bool,
-                 hard_keep: Option<usize>) -> Result<(Option<(bool, bool, usize)>, Option<String>)> {
-    let placed = resident_placement(weights, group, context, prefill, drafting, keep_drafter, vram_kv, hard_keep)?;
+                 hard_keep: Option<usize>, head_lora: Option<&crate::head_lora::HeadLora>) -> Result<(Option<(bool, bool, usize)>, Option<String>)> {
+    let placed = resident_placement(weights, group, context, prefill, drafting, keep_drafter, vram_kv, hard_keep, head_lora)?;
     let (Some(baseline), Some(balanced)) = (placed.0, group.split()) else { return Ok(placed) };
     if !group.expert_parallel()? || balanced <= EVEN_SPLIT {
         return Ok(placed);
@@ -3258,7 +3730,7 @@ fn working_split(weights: &Weights, group: &mut Group, context: u64, prefill: us
     let as_good = |(keep, host, batch): (bool, bool, usize)| keep >= baseline.0 && (!host || baseline.1) && batch >= baseline.2;
     for split in EVEN_SPLIT..balanced {
         group.set_split(split)?;
-        let placement = resident_placement(weights, group, context, prefill, drafting, keep_drafter, vram_kv, hard_keep)?;
+        let placement = resident_placement(weights, group, context, prefill, drafting, keep_drafter, vram_kv, hard_keep, head_lora)?;
         if placement.0.is_some_and(as_good) {
             return Ok(placement);
         }
@@ -3358,7 +3830,7 @@ fn placement_candidates(prefill: usize, vram_kv: bool) -> Vec<(bool, usize)> {
 /// what the least of them (the last) lacked: what full residency needs.
 #[allow(clippy::too_many_arguments)]
 fn resident_placement(weights: &Weights, group: &Group, context: u64, prefill: usize, drafting: bool, keep_drafter: bool, vram_kv: bool,
-                      hard_keep: Option<usize>) -> Result<(Option<(bool, bool, usize)>, Option<String>)> {
+                      hard_keep: Option<usize>, head_lora: Option<&crate::head_lora::HeadLora>) -> Result<(Option<(bool, bool, usize)>, Option<String>)> {
     let candidates = placement_candidates(prefill, vram_kv);
     let keeps: &[bool] = if keep_drafter { &[true, false] } else { &[false] };
     let (mut first, mut last): (Option<String>, Option<String>) = (None, None);
@@ -3366,7 +3838,7 @@ fn resident_placement(weights: &Weights, group: &Group, context: u64, prefill: u
     for keep in keeps {
         for (host, batch) in &candidates {
             let planned = group.planned_state_bytes(context, *batch as u64, drafting && *keep, *host)?;
-            let requirements = planned_resident_requirements(weights, *keep, hard_keep);
+            let requirements = planned_resident_requirements(weights, *keep, hard_keep, head_lora);
             let lack = group.pin_lack_model_for(&requirements, Some(&planned), active_experts)?;
             if lack == 0 {
                 return Ok((Some((*keep, *host, *batch)), first));
@@ -3396,14 +3868,14 @@ fn resident_placement(weights: &Weights, group: &Group, context: u64, prefill: u
 /// grows with the rows is the decoder's rows and the MTP layer's), and decode never sees them.
 #[allow(clippy::too_many_arguments)]
 fn wide_placement(weights: &Weights, group: &Group, context: u64, batch: usize, keep: bool, drafting: bool, host: bool,
-                  hard_keep: Option<usize>) -> Result<(usize, Option<String>)> {
+                  hard_keep: Option<usize>, head_lora: Option<&crate::head_lora::HeadLora>) -> Result<(usize, Option<String>)> {
     let rows: Vec<usize> = match std::env::var("STRAYDOG_PREFILL_WIDE").ok().as_deref() {
         Some("off" | "0") => return Ok((0, None)),
         Some(rows) => rows.parse().ok().into_iter().collect(),
         None if group.parts() => WIDE_ROWS.to_vec(),
         None => vec![QWEN4_ONE_GPU_WIDE_ROWS],
     };
-    let requirements = planned_resident_requirements(weights, keep, hard_keep);
+    let requirements = planned_resident_requirements(weights, keep, hard_keep, head_lora);
     let active_experts = hard_keep.map(|k| k as u64);
     let mut note = None;
     for rows in rows.into_iter().filter(|rows| *rows > batch && *rows as u64 <= crate::gpu::PREFILL_ROWS_MAX) {
@@ -3483,8 +3955,12 @@ mod prefill;
 pub mod ranking_qwen38;
 
 #[doc(hidden)]
+pub use checkpoint::ParkedSlotRecord;
 pub use generate::fail_next_e2_ple_for_test;
-pub use generate::{QwenBatchEntry, QwenBatchResult, QwenBatchTaskOutcome, QwenTask};
+pub use generate::{
+    QwenBatchEntry, QwenBatchResult, QwenBatchTaskOutcome, QwenPrefillBatchEntry,
+    QwenPrefillBatchOutcome, QwenTask,
+};
 
 #[cfg(all(test, feature = "prefill-observer", any(feature = "hip", feature = "cuda")))]
 #[path = "../layer_prefill_diagnostics.rs"]

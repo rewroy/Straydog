@@ -157,6 +157,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -249,13 +250,13 @@ constexpr size_t moe_grouped_front = 3520 + 1280 + 640 + 80, moe_grouped_row = m
 // moe_tokens_experts' scores beyond them; up to sixteen rows keep the size every batch had, whichever the layers).
 constexpr size_t moe_workspace_floats(size_t rows, bool parts) {
     return std::max({std::min(rows, moe_chunk_rows) * moe_row_floats(parts) + 65536, rows * (parts ? part_scratch_row : batch_scratch_row),
-                     std::min<size_t>(rows, 16) * 49302 + 65536});
+                     std::min<size_t>(rows, 64) * 49302 + 65536});
 }
 struct Matrix {
     const uint8_t* data;
     size_t row_bytes, rows, cols, input_offset, output_offset, launch_offset;
     int kind;
-    uint32_t layout=0;   // Qwen routed gate/up: 0 native, 1 capacity-preserving SoA.
+    uint32_t layout=0;   // 0 native, 1 capacity-preserving SoA (routed MoE / DFlash2 4-row), 2 unified 16-row Q8_0 SoA.
 };
 static_assert(sizeof(Matrix)==64);
 struct ExpertBankLayout { int kind; size_t rows,cols,count; uint32_t layout; bool packing=false; };
@@ -291,6 +292,7 @@ struct ResidentMoe {
     // Original routed bank geometry, before the verified load fills its allocation.
     Matrix routed_banks[2]{};
     size_t routed_count=0;
+    size_t held_count=0;
     bool pack_routed=false;
     // Partial residency: routed experts live in device slots (null data when absent)
     // and are otherwise read from the authenticated host mapping.
@@ -484,6 +486,29 @@ struct ExpertSlots {
 struct DecoderSlotState {
     void* states[3]{};        // linear: [conv, recurrent, nullptr]; qsa: [kv, index, scratch]
     float* snapshot = nullptr; // linear only (slots 1..N allocate snapshot ONLY; projections shared)
+    uint32_t paged_slot = 0;   // qsa paged mode: logical slot index into Device::paged_kv
+};
+struct PagedKvDesc {
+    const int32_t* page_table = nullptr;
+    uint32_t* oob_flag = nullptr;
+    uint32_t layer_idx = 0;
+    uint32_t total_pages = 0;
+    uint32_t kv_planes = 0;
+    uint32_t max_pages = 0;
+};
+struct PagedKvPool {
+    bool active = false;
+    uint32_t qsa_layers = 0;
+    uint32_t total_pages = 0;
+    uint32_t max_slots = 0;
+    uint32_t max_pages_per_slot = 0;
+    uint32_t kv_planes = 0;
+    size_t active_slot = 0;
+    uint8_t* kv_pool = nullptr;
+    float* index_pool = nullptr;
+    int32_t* page_table_dev = nullptr;
+    float* history_dev = nullptr;
+    uint32_t* oob_flag_dev = nullptr;
 };
 struct PleSlotState {
     void* history = nullptr;
@@ -495,6 +520,72 @@ struct DFlash2SlotState {
     size_t ring_begin = 0;
     size_t ring_end = 0;
 };
+// Split Static/Dynamic E2 batch metadata (Phase 4B):
+// - `E2StaticTable` holds per-layer per-slot DeltaNet & QSA rolling-history pointers (uploaded once
+//   when VRAM slots are configured; immutable across passes so graphs stay 100% slot-independent).
+// - `E2BatchMeta` (<= 2 KiB) holds dynamic per-pass slot/row/group descriptors (H2D once before `run_graph_e2_lru`).
+// Expanded Qwen4 verification/E2 row limit (shared across ple.hpp, verify_span.hpp, dflash2.hpp, device_abi.hpp).
+constexpr size_t qwen_verify_max = 64;
+struct E2GdnSlotPtrs {
+    float* conv;
+    float* recurrent;
+    float* snapshot;
+};
+struct E2GdnLayerPtrs {
+    const float* coefficients;
+    const float* bias;
+    const float* decay;
+    const float* norm;
+    const float* projections;
+    size_t proj_stride;
+};
+struct E2StaticTable {
+    static constexpr size_t max_layers = 64;
+    static constexpr size_t max_slots = 8;
+    E2GdnSlotPtrs gdn[max_layers][max_slots];
+    E2GdnLayerPtrs gdn_layer[max_layers];
+    float* qsa_history[max_layers][max_slots];
+};
+struct E2SlotMeta {
+    uint32_t slot_id;
+    uint32_t row_off;
+    uint32_t rows;
+    uint32_t position;
+    uint32_t rope_delta;
+};
+struct E2RowGroupMeta {
+    uint32_t slot_id;
+    uint32_t row_off;
+    uint32_t group_rows; // 1..=4
+    uint32_t slot_idx;
+};
+struct E2BatchMeta {
+    E2SlotMeta slots[8];         // 160 B
+    E2RowGroupMeta groups[24];   // 384 B (math max for <=8 slots, <=64 rows is 22 groups)
+    uint32_t row_to_slot[64];    // 256 B
+    uint32_t row_to_sidx[64];    // 256 B
+    uint32_t row_local_off[64];  // 256 B
+    uint32_t positions[64];      // 256 B
+    uint32_t ropes[64];          // 256 B
+    uint32_t num_slots;
+    uint32_t total_steps;
+    uint32_t total_groups;
+    uint32_t page_table_stride;
+};
+static_assert(sizeof(E2BatchMeta) <= 2048, "E2BatchMeta must fit within 2 KiB");
+// Device-side routed expert deduplication worklist for multi-row Qwen4 E2/decode verification.
+// Default activation threshold is 17 rows (active for 17..=64-row Qwen4 E2 batches;
+// explicitly activatable for 2..=16 rows via `STRAYDOG_MOE_GROUPED_DECODE=1` for 0-ULP parity testing; 4 KiB cap).
+struct alignas(16) MoeDecodeWorklist {
+    uint32_t unique_count;
+    uint32_t total_held_routes;
+    uint32_t valid_steps;
+    uint32_t pad;
+    uint16_t active_experts[256];
+    uint16_t expert_offsets[257];
+    uint16_t packed_routes[512];
+};
+static_assert(sizeof(MoeDecodeWorklist) <= 4096, "MoeDecodeWorklist must fit within 4 KiB");
 struct DecoderLayer {
     std::vector<void*> pointers,dependencies;
     std::vector<int> kinds;
@@ -506,6 +597,8 @@ struct DecoderLayer {
     void* moe_rows=nullptr;
     float* workspace=nullptr;
     size_t context=0,index=0,capacity=0;
+    uint32_t paged_qsa_layer = UINT32_MAX;   // QSA layer index (0..qsa_layers-1) when Device::paged_kv.active
+    uint32_t active_paged_slot = 0;          // active slot index into Device::paged_kv
     float* snapshot=nullptr;      // speculative verification: DeltaNet states before the tokens
     float* projections=nullptr;   // and the tokens' DeltaNet projections for replay
     size_t verified=0;            // tokens of the last uncommitted verification
@@ -561,7 +654,7 @@ constexpr size_t kv_mirror_margin = 8;
 // and is read in one run). kv_t is a byte of it; copies, stage and mirrors count in rows of Device::kv_row bytes.
 typedef uint8_t kv_t;
 constexpr unsigned kv_row_f16 = 512, kv_row_q8 = 272;
-constexpr size_t attention_score_bytes = max_batch * 24 * 2052 * 4;   // decode attention partials (QSA prefill marks)
+constexpr size_t attention_score_bytes = std::max<size_t>(max_batch * 24 * 2052 * 4, size_t(64) * 16 * 65 * 258 * 4);   // decode attention partials (64-row Qwen4 E2 + QSA prefill marks)
 constexpr size_t io_arena_bytes = size_t(32) << 20;   // page-locked transfer staging per device
 
 // What a failed GPU call says, never NULL. The CUDA runtime returns NULL from cudaGetErrorString when the NVIDIA driver cannot be loaded
@@ -1018,6 +1111,7 @@ struct Device {
     // Pre-quantized Q8 GEMV input staging in L2-resident device memory (zero LDS overhead for wide V / large cols).
     uint32_t* q8_stage = nullptr;
     size_t q8_stage_bytes = 0;
+    MoeDecodeWorklist* moe_decode_worklist = nullptr;
     // 16-row SoA Q4_K / Q8_0 weight registries (in-place repacked static uploads on RDNA4) and self-resetting split-K tile counters.
     struct Q4kSoaMeta { size_t rows = 0; size_t cols = 0; };
     std::unordered_map<const uint8_t*, Q4kSoaMeta> q4k_soa;
@@ -1115,6 +1209,17 @@ struct Device {
     size_t draft_rows = 0, draft_extra_count = 0, draft_extra_capacity = 0, draft_extra_row_bytes = 0;
     uint8_t* draft_extras = nullptr;
     int32_t* draft_extra_tokens = nullptr;
+    // Output-head (`output.weight`) LoRA adapter(s) merged along rank (`sd_set_head_lora`).
+    struct HeadLora {
+        float* a = nullptr;       // [rank, hidden] F32 (pre-scaled)
+        void* b = nullptr;        // [rank, b_stride] F32 or __half
+        float* t = nullptr;       // [verify_max, rank] F32 dedicated scratch
+        size_t rank = 0;          // 0 = disabled, 1..=64
+        size_t hidden = 0;
+        size_t vocab = 0;
+        size_t b_stride = 0;      // columns stored in `b`: vocab on head owner, split on split-head peer
+        bool b_f16 = false;
+    } head_lora;
     bool head_timing_enabled = false;
     uint64_t head_timing_calls[2]{};
     double head_timing_ms[6]{};
@@ -1153,6 +1258,7 @@ struct Device {
     std::map<std::pair<size_t,size_t>,std::pair<std::vector<uint8_t>,void*>> gdn_replays_alt;   // the other window's (sd_set_window)
     // E2 continuous slot batching state (`qwen4exp`, VRAM-resident slots):
     size_t active_vram_slot = 0;
+    PagedKvPool paged_kv;
     std::vector<PleSlotState> ple_slots;
     std::vector<DFlash2SlotState> dflash2_slots;
     uint64_t batch_pending_mask = 0;
@@ -1160,6 +1266,13 @@ struct Device {
     std::unordered_map<std::string, size_t> batch_graph_seen;
     std::unordered_set<std::string> batch_graph_registered;
     std::map<std::tuple<size_t,size_t,size_t,size_t>, std::pair<std::vector<uint8_t>, void*>> gdn_batch_replays;
+    // Phase 4B: split static/dynamic E2 batch metadata & bounded LRU E2 graph cache (`max_e2_graphs = 64`).
+    E2StaticTable* e2_static_dev = nullptr;
+    E2BatchMeta* e2_meta_dev = nullptr;
+    bool e2_static_dirty = true;
+    std::unordered_map<std::string, CachedGraph> e2_graphs;
+    std::list<std::string> e2_graph_lru;
+    std::unordered_map<std::string, std::list<std::string>::iterator> e2_graph_lru_pos;
     // The DFlash2 block-diffusion drafter's state and its target-layer taps (gpu/dflash2.hpp): the drafter's shape and the layers
     // tapped (set by sd_dflash2_enable_tap, from the target model).
     std::unique_ptr<DFlash2State> dflash2;
@@ -1346,6 +1459,15 @@ struct Device {
             cleanup(hipGraphExecDestroy(entry.second.executable));
             cleanup(hipGraphDestroy(entry.second.graph));
         }
+        for (auto& entry : e2_graphs) {
+            cleanup(hipGraphExecDestroy(entry.second.executable));
+            cleanup(hipGraphDestroy(entry.second.graph));
+        }
+        e2_graphs.clear();
+        e2_graph_lru.clear();
+        e2_graph_lru_pos.clear();
+        if (e2_static_dev) cleanup(hipFree(e2_static_dev));
+        if (e2_meta_dev) cleanup(hipFree(e2_meta_dev));
         for (auto& g : retired_graphs) {
             if (g.executable) cleanup(hipGraphExecDestroy(g.executable));
             if (g.graph) cleanup(hipGraphDestroy(g.graph));

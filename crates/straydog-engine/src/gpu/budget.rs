@@ -132,11 +132,13 @@ pub(super) const MOE_GROUPED_ROW: u64 = 5520 + 11 * 2560 + 22;
 /// had). `rows` * MOE_ROW + 65536 up to a chunk, where the layers are whole.
 pub(super) fn moe_workspace_floats(rows: u64, parts: bool) -> u64 {
     let (row, scratch) = if parts { (MOE_PART_ROW, PART_SCRATCH_ROW) } else { (MOE_ROW, BATCH_SCRATCH_ROW) };
-    (rows.min(MOE_CHUNK_ROWS) * row + 65536).max(rows * scratch).max(rows.min(16) * MOE_ROW + 65536)
+    (rows.min(MOE_CHUNK_ROWS) * row + 65536).max(rows * scratch).max(rows.min(QWEN_VERIFY_MAX as u64) * MOE_ROW + 65536)
 }
 /// Rows of the peer's batch one pass of expert-parallel help takes (see `@moe:helper`).
 pub(super) const HELP_ROWS: u64 = 2048;
 pub const VERIFY_MAX: usize = 8;
+/// Qwen4-35B-A3B expanded speculative/E2 verification capacity (up to 64 total rows, <= 14 per slot).
+pub const QWEN_VERIFY_MAX: usize = 64;
 pub const VOCABULARY: u64 = 248320;
 /// The floats after a decode head's logits that the device fills with its non-finite checks' verdicts.
 pub(super) const DECODE_HEAD_FLAGS: u64 = 64;
@@ -151,7 +153,7 @@ pub fn decoder_workspace_bytes(capacity: u64) -> u64 {
 /// kept beneath it.
 pub(super) fn prefill_moe_floats(capacity: u64, grouped: bool) -> u64 {
     if grouped {
-        (capacity * MOE_GROUPED_ROW + 65536).max(capacity.min(16) * MOE_ROW + 65536).max(capacity * BATCH_SCRATCH_ROW)
+        (capacity * MOE_GROUPED_ROW + 65536).max(capacity.min(QWEN_VERIFY_MAX as u64) * MOE_ROW + 65536).max(capacity * BATCH_SCRATCH_ROW)
     } else {
         capacity * MOE_ROW + 65536
     }
@@ -244,8 +246,8 @@ pub(crate) fn rows_lock_refusal(bytes: u64, lockable: u64) -> Option<String> {
 }
 
 /// What `sd_create` counts of a device's budget from 2 GiB up: its input and output (64 MiB each), the expanded GEMMs (128), half input (32),
-/// BLAS (16) and attention scores (48).
-pub(super) const DEVICE_WORKSPACES: u64 = (64 + 64 + 128 + 32 + 16 << 20) + 256 * 24 * 2052 * 4;
+/// BLAS (16), QSA 2-stage histogram (`qsa_two_bytes` = 8 MiB) and attention scores (`max(256*24*2052*4, 64*16*65*258*4)` = 68,689,920 B).
+pub(super) const DEVICE_WORKSPACES: u64 = (64 + 64 + 128 + 32 + 16 + 8 << 20) + 64 * 16 * 65 * 258 * 4;
 
 /// The VRAM [`Backend::state_plan`] and `sd_create` count of a budget of one GPU for a partially resident Qwen3.8 without a drafter, K/V
 /// in host memory: its workspaces, the indexers and scratch of a K/V of `kv` positions, the recurrent state and the K/V stage.

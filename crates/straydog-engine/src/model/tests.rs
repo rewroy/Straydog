@@ -323,7 +323,7 @@ mod placement_candidate_tests {
         let drafter = vec![("mtp.fc_hidden.weight".into(), 4096), ("blk.48.ffn_gate_exps.weight".into(), 1u64 << 30)];
         assert_eq!(partial_drafter_requirements(target.clone(), drafter),
                    [target[0].clone(), ("mtp.fc_hidden.weight".into(), 4096),
-                    ("@verify:buffers".into(), 136_314_880), ("@hybrid:slots".into(), 134_217_728)]);
+                    ("@verify:buffers".into(), 167_772_160), ("@hybrid:slots".into(), 134_217_728)]);
     }
 
     /// The same real placement gate used before reserve: a short context newly eligible for
@@ -1204,5 +1204,225 @@ mod interleave_tests {
         assert!(!wrong.observe(11.0, 13.9, 4.5));
         assert!(!wrong.observe(14.0, 5.2, 1.7));
         assert!(!wrong.observe(13.2, 5.7, 1.8));
+    }
+}
+
+#[cfg(test)]
+mod paged_headroom_tests {
+    use super::{
+        paged_per_gpu_min_usable, paged_vram_slot_headroom, ParallelMode, PAGED_GRAPH_HEADROOM,
+        PAGED_PHYSICAL_FRAG_MARGIN, VRAM_SLOT_HEADROOM,
+    };
+
+    #[test]
+    fn r9700_single_gpu_unlocks_8_seats_both_text_only_and_with_vision() {
+        let shape = crate::shape::QWEN4;
+        // 1xR9700 (31.86 GiB): budget ~30.5 GiB, effective free after weights + slot 0 fixed ~6.74 GiB.
+        let min_budget = (30.5 * (1u64 << 30) as f64) as u64;
+        let eff_free_raw = (6.74 * (1u64 << 30) as f64) as u64;
+        let verify_reserve_est = (206 << 20) + PAGED_PHYSICAL_FRAG_MARGIN;
+        let qsa_layers = shape.attention_layers();
+        let page_bytes = crate::paged_kv::paged_kv_page_bytes_per_gpu(
+            qsa_layers,
+            4,
+            crate::gpu::KvFormat::Q8.row_bytes(),
+        );
+        let fixed_slot_bytes = crate::paged_kv::paged_fixed_slot_bytes_per_gpu(shape, false, true);
+
+        for mode in [ParallelMode::Auto, ParallelMode::Fixed(8)] {
+            // Text-only (no GPU Vision): 4% runtime slack (~1.22 GiB) + 256 MiB frag -> 8 seats + 350K+ tok.
+            let usable_text = paged_per_gpu_min_usable(
+                mode,
+                shape,
+                &[(eff_free_raw, min_budget, true)],
+                verify_reserve_est,
+                false,
+            );
+            let plan_text = crate::paged_kv::plan_qwen_paged_kv(
+                mode,
+                262_144,
+                usable_text,
+                0,
+                page_bytes,
+                fixed_slot_bytes,
+            )
+            .expect("1xR9700 text-only must fit SharedPaged cleanly");
+            assert_eq!(plan_text.seats, 8, "1xR9700 text-only {mode:?} must unlock 8 seats");
+            assert!(
+                plan_text.total_pages * crate::paged_kv::PAGE_TOKENS >= 350_000,
+                "1xR9700 text-only {mode:?} pool {} tok must be >= 350K",
+                plan_text.total_pages * crate::paged_kv::PAGE_TOKENS
+            );
+
+            // Vision enabled (`mmproj-BF16.gguf` on GPU 0): full Vision reserve protected on BOTH
+            // Auto and Fixed(8), STILL unlocking 8 full seats + 275K+ tok pool on 1xR9700.
+            let usable_vis = paged_per_gpu_min_usable(
+                mode,
+                shape,
+                &[(eff_free_raw, min_budget, true)],
+                verify_reserve_est,
+                true,
+            );
+            let plan_vis = crate::paged_kv::plan_qwen_paged_kv(
+                mode,
+                262_144,
+                usable_vis,
+                0,
+                page_bytes,
+                fixed_slot_bytes,
+            )
+            .expect("1xR9700 with Vision must fit SharedPaged cleanly");
+            assert_eq!(plan_vis.seats, 8, "1xR9700 with Vision {mode:?} must unlock 8 seats");
+            assert!(
+                plan_vis.total_pages * crate::paged_kv::PAGE_TOKENS >= 275_000,
+                "1xR9700 with Vision {mode:?} pool {} tok must be >= 275K",
+                plan_vis.total_pages * crate::paged_kv::PAGE_TOKENS
+            );
+        }
+        assert_eq!(PAGED_PHYSICAL_FRAG_MARGIN, 256 << 20);
+    }
+
+    #[test]
+    fn tp2_applies_vision_reserve_only_to_gpu0_and_fallback_headroom_invariants() {
+        let shape = crate::shape::QWEN4;
+        let min_budget = 30u64 << 30;
+        let vision_res = crate::qwen_vision::auto_vram_reserve_bytes(shape.hidden);
+        assert!(vision_res > 0);
+        let runtime_slack = PAGED_GRAPH_HEADROOM.max(min_budget * 4 / 100);
+        let vis_headroom = runtime_slack.max(PAGED_GRAPH_HEADROOM.saturating_add(vision_res));
+        // TP=2: GPU 0 has 18 GiB free, GPU 1 has 16 GiB free; Vision reserve applies ONLY to GPU 0,
+        // so usable is min(18 GiB - vis_headroom, 16 GiB - runtime_slack) = 16 GiB - runtime_slack.
+        let min_usable_tp2 = paged_per_gpu_min_usable(
+            ParallelMode::Auto,
+            shape,
+            &[(18 << 30, min_budget, true), (16 << 30, min_budget, true)],
+            0,
+            true,
+        );
+        assert_eq!(min_usable_tp2, (16 << 30) - runtime_slack);
+
+        let fallback_base = VRAM_SLOT_HEADROOM
+            .max(crate::gpu::Backend::slack(min_budget))
+            .saturating_add(512 << 20);
+        for mode in [ParallelMode::Auto, ParallelMode::Fixed(8), ParallelMode::Fixed(4)] {
+            assert_eq!(
+                paged_vram_slot_headroom(mode, shape, min_budget, false, true),
+                runtime_slack
+            );
+            assert_eq!(
+                paged_vram_slot_headroom(mode, shape, min_budget, true, true),
+                vis_headroom,
+                "Vision reserve must apply to {mode:?}"
+            );
+            assert_eq!(
+                paged_vram_slot_headroom(mode, shape, min_budget, false, false),
+                fallback_base,
+                "Physical probe failure must fall back conservatively for {mode:?}"
+            );
+            assert_eq!(
+                paged_vram_slot_headroom(mode, shape, min_budget, true, false),
+                fallback_base.saturating_add(vision_res)
+            );
+        }
+    }
+
+    #[test]
+    fn experts_both_fixed_parallel_reserve_uses_paged_fixed_state_not_continuous_kv() {
+        use super::{experts_both_fixed_parallel_reserve, is_paged_candidate, vram_slot_bytes_per_gpu};
+        const GIB: u64 = 1 << 30;
+        let shape = crate::shape::QWEN4;
+        let gpu_budget = (30.5 * GIB as f64) as u64;
+        let context64 = 262_144u64;
+
+        // SharedPaged candidate matches all conditions cleanly.
+        assert!(is_paged_candidate(true, false, false, false, 2, true, ParallelMode::Fixed(8), 256));
+        assert!(!is_paged_candidate(true, false, false, true, 2, true, ParallelMode::Fixed(8), 256));
+        assert!(!is_paged_candidate(true, true, false, false, 2, true, ParallelMode::Fixed(8), 256));
+        assert!(!is_paged_candidate(true, false, false, false, 2, true, ParallelMode::Single, 256));
+
+        // On 2xR9700 Qwen4 --parallel 8 (Q8, 256K): SharedPaged reserve must be small (~1.13 GiB), NOT ~12.7 GiB!
+        let paged_res = experts_both_fixed_parallel_reserve(
+            true,
+            8,
+            false,
+            shape,
+            context64,
+            true,
+            crate::gpu::KvFormat::Q8,
+            false,
+            true,
+            gpu_budget,
+            false,
+            true,
+            0,
+        );
+        let legacy_res = experts_both_fixed_parallel_reserve(
+            false,
+            8,
+            false,
+            shape,
+            context64,
+            true,
+            crate::gpu::KvFormat::Q8,
+            false,
+            true,
+            gpu_budget,
+            false,
+            true,
+            0,
+        );
+        assert!(paged_res < 2 * GIB, "SharedPaged reserve should be < 2 GiB, got {paged_res}");
+        assert!(legacy_res > 12 * GIB, "Legacy continuous-KV reserve should be > 12 GiB, got {legacy_res}");
+        assert_eq!(
+            legacy_res,
+            7 * vram_slot_bytes_per_gpu(shape, context64, true, crate::gpu::KvFormat::Q8, false, true)
+                + VRAM_SLOT_HEADROOM
+        );
+        // Fixed(16) clamps to QWEN_PAGED_MAX_SEATS (=8) under SharedPaged; host=true reserves 0.
+        assert_eq!(
+            experts_both_fixed_parallel_reserve(
+                true, 16, false, shape, context64, true, crate::gpu::KvFormat::Q8, false, true, gpu_budget, false, true, 0
+            ),
+            paged_res
+        );
+        assert_eq!(
+            experts_both_fixed_parallel_reserve(
+                true, 8, true, shape, context64, true, crate::gpu::KvFormat::Q8, false, true, gpu_budget, true, true, 0
+            ),
+            0
+        );
+        // Vision enabled on GPU 0 and physical_measured=false both raise the reservation conservatively.
+        let paged_vis = experts_both_fixed_parallel_reserve(
+            true, 8, false, shape, context64, true, crate::gpu::KvFormat::Q8, false, true, gpu_budget, true, true, 0
+        );
+        let paged_unmeasured = experts_both_fixed_parallel_reserve(
+            true, 8, false, shape, context64, true, crate::gpu::KvFormat::Q8, false, true, gpu_budget, false, false, 0
+        );
+        assert!(paged_vis > paged_res, "vision reserve must raise paged_vis={paged_vis} > {paged_res}");
+        assert!(paged_unmeasured > paged_res, "fallback headroom must raise paged_unmeasured={paged_unmeasured} > {paged_res}");
+
+        // Physical VRAM deficit is folded directly into the SharedPaged reservation.
+        let paged_res_deficit = experts_both_fixed_parallel_reserve(
+            true,
+            8,
+            false,
+            shape,
+            context64,
+            true,
+            crate::gpu::KvFormat::Q8,
+            false,
+            true,
+            gpu_budget,
+            false,
+            true,
+            2 * GIB,
+        );
+        assert_eq!(paged_res_deficit, paged_res + 2 * GIB);
+
+        // Shape-based slot0 verify reserve matches exact TP=1 / TP=2 DeltaNet geometry.
+        let verify_tp2 = crate::paged_kv::shape_slot0_verify_reserve_bytes(shape, true);
+        let verify_tp1 = crate::paged_kv::shape_slot0_verify_reserve_bytes(shape, false);
+        assert_eq!(verify_tp2, 80_858_880);
+        assert_eq!(verify_tp1, 161_713_920);
     }
 }

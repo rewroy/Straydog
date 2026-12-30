@@ -96,6 +96,89 @@ int sd_head_timing_read(void* handle,uint64_t* calls,double* milliseconds) {
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
+int sd_set_head_lora(void* handle, const float* a_f32, const void* b_data, int b_f16,
+                     uint64_t rank, uint64_t hidden, uint64_t vocab, uint64_t b_stride) {
+    try {
+        Device& d = device(handle);
+        if (d.op_recording) throw std::runtime_error("head LoRA must be configured outside graph capture");
+        hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+        check(hipStreamIsCapturing(d.stream, &capture));
+        if (capture != hipStreamCaptureStatusNone)
+            throw std::runtime_error("head LoRA must be configured outside graph capture");
+        auto drop_head_graphs = [&]() {
+            bool synced = false;
+            for (auto g = d.graphs.begin(); g != d.graphs.end();) {
+                if (g->first.rfind("output-head", 0) == 0) {
+                    if (!synced) { check(hipStreamSynchronize(d.stream)); synced = true; }
+                    check(hipGraphExecDestroy(g->second.executable));
+                    check(hipGraphDestroy(g->second.graph));
+                    g = d.graphs.erase(g);
+                } else {
+                    ++g;
+                }
+            }
+        };
+        auto release_old = [&](void* old_a, void* old_b, void* old_t) {
+            if (old_a || old_b || old_t) check(hipStreamSynchronize(d.stream));
+            std::string first_err;
+            for (void* ptr : {old_a, old_b, old_t}) {
+                if (ptr && sd_release(handle, ptr) != 0 && first_err.empty()) first_err = last_error;
+            }
+            if (!first_err.empty()) throw std::runtime_error(first_err);
+        };
+        if (rank == 0) {
+            drop_head_graphs();
+            void* old_a = d.head_lora.a;
+            void* old_b = d.head_lora.b;
+            void* old_t = d.head_lora.t;
+            d.head_lora = {};
+            release_old(old_a, old_b, old_t);
+            return 0;
+        }
+        if (rank > head_lora_rank_max || hidden == 0 || vocab == 0 || b_stride == 0 || b_stride > vocab ||
+            (b_f16 != 0 && b_f16 != 1) || !a_f32 || !b_data)
+            throw std::runtime_error("invalid Straydog head LoRA configuration");
+        const size_t r = size_t(rank), h = size_t(hidden), v = size_t(vocab), bs = size_t(b_stride);
+        if (r > SIZE_MAX / h || (r * h) > SIZE_MAX / sizeof(float) ||
+            r > SIZE_MAX / bs || (r * bs) > SIZE_MAX / (b_f16 ? sizeof(__half) : sizeof(float)))
+            throw std::runtime_error("Straydog head LoRA allocation overflow");
+        const size_t a_bytes = r * h * sizeof(float);
+        const size_t b_bytes = r * bs * (b_f16 ? sizeof(__half) : sizeof(float));
+        const size_t t_bytes = qwen_verify_max * r * sizeof(float);
+        // Allocate and upload the replacement before disturbing the active LoRA or cached graphs so
+        // a validation/allocation/upload failure leaves the previously attached LoRA intact.
+        void* dev_a = nullptr;
+        void* dev_b = nullptr;
+        void* dev_t = nullptr;
+        try {
+            dev_a = allocate(d, a_bytes);
+            dev_b = allocate(d, b_bytes);
+            dev_t = allocate(d, t_bytes);
+            upload(d, dev_a, a_f32, a_bytes);
+            upload(d, dev_b, b_data, b_bytes);
+            check(hipStreamSynchronize(d.stream));
+        } catch (...) {
+            for (void* ptr : {dev_t, dev_b, dev_a}) {
+                if (ptr) (void)sd_release(handle, ptr);
+            }
+            throw;
+        }
+        drop_head_graphs();
+        void* old_a = d.head_lora.a;
+        void* old_b = d.head_lora.b;
+        void* old_t = d.head_lora.t;
+        d.head_lora.a = static_cast<float*>(dev_a);
+        d.head_lora.b = dev_b;
+        d.head_lora.t = static_cast<float*>(dev_t);
+        d.head_lora.rank = r;
+        d.head_lora.hidden = h;
+        d.head_lora.vocab = v;
+        d.head_lora.b_stride = bs;
+        d.head_lora.b_f16 = b_f16 != 0;
+        release_old(old_a, old_b, old_t);
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
 int sd_execution_counts(void* handle,uint64_t* graphs,uint64_t* replays,uint64_t* resident) {
     try {
         if (!graphs || !replays || !resident) throw std::runtime_error("invalid execution counters");
@@ -513,11 +596,18 @@ void* sd_create(int ordinal, uint64_t budget) {
             value->route_counter = static_cast<unsigned*>(allocate(*value, 4));
             check(hipMemsetAsync(value->route_counter, 0, 4, value->stream));
         }
-        constexpr size_t q8_stage_cap = size_t(2) << 20; // 2 MiB: holds up to 16 x 32768 Q8 vectors
+        constexpr size_t q8_stage_cap = size_t(4) << 20; // 4 MiB: holds up to 64 x 16384 Q8 vectors or 576 MoE routes
         if (budget_available(*value) >= q8_stage_cap + allocation_tail) {
             value->q8_stage = static_cast<uint32_t*>(allocate(*value, q8_stage_cap));
             value->q8_stage_bytes = q8_stage_cap;
         }
+#if defined(__HIPCC__)
+        constexpr size_t moe_wl_cap = 4096;
+        if (budget_available(*value) >= moe_wl_cap + allocation_tail) {
+            value->moe_decode_worklist = static_cast<MoeDecodeWorklist*>(allocate(*value, moe_wl_cap));
+            check(hipMemsetAsync(value->moe_decode_worklist, 0, moe_wl_cap, value->stream));
+        }
+#endif
         constexpr size_t q4k_tile_done_cap = 8192; // 32 KiB: self-resetting split-K completion counters (up to 131,072 rows)
         if (budget_available(*value) >= q4k_tile_done_cap * sizeof(uint32_t) + allocation_tail) {
             value->q4k_tile_done = static_cast<uint32_t*>(allocate(*value, q4k_tile_done_cap * sizeof(uint32_t)));
@@ -556,6 +646,35 @@ int sd_memory_effective(void* handle,uint64_t* used,uint64_t* budget) {
         *used=checked_sum({uint64_t(d.used),uint64_t(d.retained_reserve)}); *budget=d.budget;
         return 0;
     } catch (const std::exception& error) { last_error=error.what(); return -1; }
+}
+int sd_device_free_bytes(void* handle, uint64_t* free_bytes, uint64_t* total_bytes) {
+    try {
+        const auto& d = device(handle);
+        if (!free_bytes || !total_bytes) throw std::runtime_error("invalid device free memory counters");
+        size_t free_b = 0, total_b = 0;
+#if defined(_WIN32) && !defined(__HIPCC__)
+        hipDeviceProp_t prop{};
+        on_device(d.ordinal, [&]() {
+            check(hipGetDeviceProperties(&prop, d.ordinal));
+            check(hipMemGetInfo(&free_b, &total_b));
+        });
+        uint64_t avail = uint64_t(free_b);
+        uint64_t measured = 0;
+        if (nvml_free_bytes(prop, measured)) avail = std::min<uint64_t>(avail, measured);
+        const DxgiMemoryInfo dxgi = dxgi_memory_info(prop);
+        if (SUCCEEDED(dxgi.status)) {
+            const uint64_t dxgi_free = dxgi.memory.Budget > dxgi.memory.CurrentUsage
+                ? (dxgi.memory.Budget - dxgi.memory.CurrentUsage) : 0;
+            avail = std::min<uint64_t>(avail, dxgi_free);
+        }
+        *free_bytes = avail;
+#else
+        on_device(d.ordinal, [&]() { check(hipMemGetInfo(&free_b, &total_b)); });
+        *free_bytes = uint64_t(free_b);
+#endif
+        *total_bytes = uint64_t(total_b);
+        return 0;
+    } catch (const std::exception& error) { last_error = error.what(); return -1; }
 }
 
 void* sd_upload(void* handle, const void* data, uint64_t bytes) {
@@ -749,6 +868,17 @@ int sd_fill_rows(void* filler, void* pointer, uint64_t offset, uint64_t pitch, c
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
+int sd_mark_uploaded(void* handle, const void* pointer) {
+    try {
+        auto& value = device(handle);
+        if (!pointer) throw std::runtime_error("invalid Straydog mark_uploaded");
+        auto found = value.allocations.find(const_cast<void*>(pointer));
+        if (found == value.allocations.end()) throw std::runtime_error("unknown Straydog allocation");
+        value.uploaded[static_cast<const uint8_t*>(pointer)] = found->second;
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
 // The device bytes sd_release would give back for `pointer` (its size and the allocation tail), without releasing it.
 int sd_allocation_bytes(void* handle, const void* pointer, uint64_t* bytes) {
     try {
@@ -768,6 +898,8 @@ int sd_release(void* handle, void* pointer) {
         if (found == value.allocations.end()) throw std::runtime_error("unknown Straydog allocation");
         if (pointer == value.layer_prefill_storage) throw std::runtime_error("cannot release an active layer prefill bank");
         if (pointer == value.expansions) throw std::runtime_error("cannot release active Straydog expansions");
+        if (pointer == value.head_lora.a || pointer == value.head_lora.b || pointer == value.head_lora.t)
+            throw std::runtime_error("cannot release an active Straydog head LoRA buffer");
         for (const auto& entry : value.resident) {
             const auto& plan=*entry.second;
             if (plan.table==pointer || plan.workspace==pointer ||
@@ -808,6 +940,14 @@ int sd_release(void* handle, void* pointer) {
                 check(hipGraphDestroy(graph->second.graph));
                 graph=value.graphs.erase(graph);
             } else ++graph;
+        }
+        for (const auto& entry : value.e2_graphs) {
+            const auto& dependencies = entry.second.dependencies;
+            if (std::find(dependencies.begin(), dependencies.end(), pointer) != dependencies.end()) {
+                clear_e2_graphs(value);
+                value.e2_static_dirty = true;
+                break;
+            }
         }
         if (value.kv_stage_owner == pointer) { value.kv_stage_owner = nullptr; value.kv_stage_valid = 0; }
         value.kv_mirrors.erase(pointer);
@@ -1292,10 +1432,18 @@ static int kv_grow_layer(void* handle, uint64_t layer, uint64_t capacity, uint64
 }
 
 int sd_kv_grow(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, void** state, void** index_state) {
+    try {
+        if (device(handle).paged_kv.active)
+            throw std::runtime_error("sd_kv_grow is disabled in SharedPaged KV mode");
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
     return kv_grow_layer(handle, layer, capacity, valid, false, state, index_state);
 }
 
 int sd_kv_grow_to_host(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, void** state, void** index_state) {
+    try {
+        if (device(handle).paged_kv.active)
+            throw std::runtime_error("sd_kv_grow_to_host is disabled in SharedPaged KV mode");
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
     return kv_grow_layer(handle, layer, capacity, valid, true, state, index_state);
 }
 

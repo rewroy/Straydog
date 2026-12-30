@@ -35,6 +35,8 @@ void sd_destroy(void* handle);
 int sd_memory(void* handle, uint64_t* used, uint64_t* budget);
 // Budget admission includes the live allocator reserve; sd_memory remains requested bytes.
 int sd_memory_effective(void* handle, uint64_t* used, uint64_t* budget);
+/* Real physical device VRAM free/total bytes via hipMemGetInfo / cudaMemGetInfo. */
+int sd_device_free_bytes(void* handle, uint64_t* free_bytes, uint64_t* total_bytes);
 /* Raise the budget while serving (GPU memory freed by other programs since the start, under `auto`); never below what is allocated. */
 int sd_set_budget(void* handle, uint64_t budget);
 
@@ -68,6 +70,8 @@ void sd_filler_destroy(void* filler);
 int sd_fill(void* filler, void* pointer, uint64_t offset, const void* host, uint64_t bytes);
 /* sd_fill of `height` rows of `width` bytes, `host_pitch` apart in host memory, to rows `pitch` apart from `offset`. */
 int sd_fill_rows(void* filler, void* pointer, uint64_t offset, uint64_t pitch, const void* host, uint64_t host_pitch, uint64_t width, uint64_t height);
+/* Mark a deferred allocation populated via sd_fill / sd_fill_rows as immutable uploaded weight data (using its GPU allocation size). */
+int sd_mark_uploaded(void* handle, const void* pointer);
 int sd_release(void* handle, void* pointer);
 /* The device bytes sd_release would give back for `pointer`, without releasing it. */
 int sd_allocation_bytes(void* handle, const void* pointer, uint64_t* bytes);
@@ -729,9 +733,45 @@ int sd_qwen_clear_vram_slots(void* handle);
 int sd_verify_batch_queue(void* handle, uint64_t begin, uint64_t end, const sd_batch_slot* slots, uint64_t num_slots, const float* input);
 int sd_ple_front_batch(void* handle, void* const* pointers, const int* kinds, const sd_batch_slot* slots, uint64_t num_slots, void* kept, uint64_t layer, const float* embeddings);
 int sd_ple_replay_batch(void* handle, void* const* pointers, const int* kinds, uint64_t slot, uint64_t row_off, uint64_t kept_rows, void* kept, const float* embeddings);
+typedef struct {
+    uint64_t slot;
+    uint64_t row_off;
+    uint64_t rows_fed;
+    uint64_t kept;
+} sd_verify_commit_slot;
+
+typedef struct {
+    uint64_t slot;
+    uint64_t row_off;
+    uint64_t base_pos;
+    uint64_t rows;
+} sd_dflash2_ingest_slot;
+
 int sd_verify_batch_commit(void* handle, uint64_t begin, uint64_t end, uint64_t slot, uint64_t row_off, uint64_t rows_fed, uint64_t kept);
+int sd_verify_batch_commit_many(void* handle, uint64_t begin, uint64_t end, const sd_verify_commit_slot* slots, uint64_t num_slots);
 int sd_verify_batch_abort(void* handle, uint64_t begin, uint64_t end, uint64_t slot);
 int sd_dflash2_ingest_verify_slot(void* handle, uint64_t slot, uint64_t row_off, uint64_t base_pos, uint64_t rows);
+int sd_dflash2_ingest_verify_batch(void* handle, const sd_dflash2_ingest_slot* slots, uint64_t num_slots);
+
+/* Multi-request batched prefill (Phase 4C) */
+typedef struct {
+    uint32_t slot;
+    uint32_t row_off;
+    uint32_t rows;
+    uint32_t position;
+    uint32_t tap_off;
+    uint32_t tap_rows;
+    uint32_t want_output;
+    uint32_t reserved;
+} sd_prefill_slot;
+
+int sd_prefill_span_multi(void* handle, uint64_t begin, uint64_t end, const sd_prefill_slot* slots, uint64_t num_slots,
+                          const float* input, float* output, uint64_t output_rows);
+int sd_prefill_parts_multi(void* first, void* second, uint64_t begin, uint64_t end, const sd_prefill_slot* slots,
+                           uint64_t num_slots, const float* input, float* output, uint64_t output_rows);
+int sd_prefill_ple_multi(void* handle, void* const* pointers, const int* kinds, const sd_prefill_slot* slots,
+                         uint64_t num_slots, const float* embeddings, uint64_t layer);
+int sd_dflash2_ingest_prefill_slot(void* handle, uint64_t slot, uint64_t tap_off, uint64_t base_pos, uint64_t rows);
 int sd_draft_step(void* handle, void* const* mtp, const int* mtp_kinds, uint64_t layer, uint64_t position, uint64_t steps, const float* embeddings, const float* hidden, uint64_t previous, void* const* head, const int* head_kinds, uint64_t vocabulary, uint64_t split, void* peer_head, int32_t* token, float* confidence, uint64_t top, float* best);
 // A drafting step's MTP layer queued with nothing waited for (sd_draft_step without its head): on each device of a layer in
 // parts, the host queueing both before sd_draft_head.
@@ -756,6 +796,9 @@ int sd_head_timing_enable(void* handle, int enabled);
 // split device total, and sum(total - max(local projection, peer projection)). Totals run from mixed rows ready through
 // choice/confidence/merge before download, including dispatch, reduction and link waits. Each interval stays on one GPU.
 int sd_head_timing_read(void* handle, uint64_t* calls, double* milliseconds);
+/* Attach (rank > 0) or clear (rank == 0) merged output-head (`output.weight`) LoRA factors on a device. */
+int sd_set_head_lora(void* handle, const float* a_f32, const void* b_data, int b_f16,
+                     uint64_t rank, uint64_t hidden, uint64_t vocab, uint64_t b_stride);
 int sd_execution_counts(void* handle, uint64_t* graphs, uint64_t* replays, uint64_t* resident);
 
 /* Resident experts and two-GPU links */
@@ -903,6 +946,9 @@ int sd_cpu_rows_int8(int kind, int level, const uint8_t* row, uint64_t stride, u
    kernels; 1 where the format has none at this level. */
 int sd_cpu_rows_int8_pair(int kind, int level, const uint8_t* row, uint64_t stride, uint32_t count, const float* x0, const float* x1,
                           uint64_t cols, float* out0, float* out1);
+/* sd_cpu_rows_int8 for 3 or 4 routes of one expert at once (the engine's triple/quad kernels); 1 where none exists at this level. */
+int sd_cpu_rows_int8_multi(int kind, int level, const uint8_t* row, uint64_t stride, uint32_t count, const float* const* xs,
+                           uint32_t routes, uint64_t cols, float* const* outs);
 int sd_quantize_q2_0(const uint16_t* input, uint64_t count, uint8_t* output);
 
 /* Host exchanges: page-locked host memory a device's ops read and write within a pass, so a host
@@ -1548,6 +1594,20 @@ int sd_op_muse_sum_half_finish(void* const* handles, float* const* outs,
 int sd_op_linear_relu2(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols,
                        const float* input, uint64_t input_stride, uint64_t steps,
                        float* output, uint64_t output_stride, float clamp);
+
+/* Shared 256-token Paged KV pool for qwen4exp full-resident VRAM-KV (SlotLayout::SharedPaged). */
+int sd_paged_kv_create(void* handle, uint32_t qsa_layers, uint32_t total_pages,
+                       uint32_t max_slots, uint32_t max_pages_per_slot, uint32_t kv_planes,
+                       void** kv_pool_out, void** index_pool_out);
+int sd_paged_kv_destroy(void* handle);
+int sd_paged_kv_set_table(void* handle, uint64_t slot, uint64_t first_page, uint64_t count,
+                          const int32_t* phys_pages);
+int sd_paged_kv_cow_copy(void* handle, uint32_t src_phys, uint32_t dst_phys, uint32_t prefix_tokens);
+int sd_paged_kv_copy_pages(void* handle, uint32_t qsa_layer_idx, const int32_t* phys_pages,
+                           uint64_t page_count, void* host_kv, float* host_idx, int to_device);
+int sd_paged_kv_copy_history(void* handle, uint64_t slot, uint32_t qsa_layer_idx,
+                             float* host_hist, int to_device);
+int sd_paged_kv_oob_check(void* handle, uint32_t* out_flag);
 
 #ifdef __cplusplus
 }

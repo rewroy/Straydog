@@ -346,6 +346,79 @@ impl Backend {
         Ok(output)
     }
 
+    /// Multi-request batched prefill span across 2..=8 VRAM-resident slots (Phase 4C).
+    pub fn prefill_layers_multi(
+        &mut self,
+        begin: usize,
+        end: usize,
+        slots: &[PrefillSlot],
+        values: Option<&[f32]>,
+        output_rows: u64,
+    ) -> Result<Vec<f32>> {
+        let total_steps: u64 = slots.iter().map(|s| u64::from(s.rows)).sum();
+        if begin >= end
+            || end > self.shape.layers
+            || end - begin > 4
+            || !(2..=8).contains(&slots.len())
+            || !(2..=self.prefill_capacity).contains(&total_steps)
+        {
+            return Err("invalid Straydog multi-slot prefill span".into());
+        }
+        if let Some(values) = values {
+            if values.len() as u64 != total_steps * self.width() as u64 || !values.iter().all(|v| v.is_finite()) {
+                return Err("invalid Straydog multi-slot prefill input".into());
+            }
+        }
+        let mut output = vec![0f32; output_rows as usize * self.width()];
+        let target = if output_rows > 0 { output.as_mut_ptr() } else { std::ptr::null_mut() };
+        // SAFETY: validated slots, optional values, and output buffer.
+        check(unsafe {
+            ffi::sd_prefill_span_multi(
+                self.handle,
+                begin as u64,
+                end as u64,
+                slots.as_ptr(),
+                slots.len() as u64,
+                values.map_or(std::ptr::null(), <[f32]>::as_ptr),
+                target,
+                output_rows,
+            )
+        })?;
+        Ok(output)
+    }
+
+    /// Multi-request batched prefill PLE in place on `layer`'s decoder workspace (Phase 4C).
+    pub fn prefill_ple_multi(
+        &mut self,
+        prefix: &str,
+        slots: &[PrefillSlot],
+        embeddings: &[f32],
+        operands: &[Operand],
+        layer: u64,
+    ) -> Result<()> {
+        let total_steps: usize = slots.iter().map(|s| s.rows as usize).sum();
+        if slots.len() < 2
+            || !(2..=self.prefill_capacity as usize).contains(&total_steps)
+            || embeddings.len() != total_steps * self.hidden()
+        {
+            return Err("invalid Straydog multi-slot prefill PLE".into());
+        }
+        let (pointers, kinds, _state) = self.ple_operands(prefix, operands)?;
+        // SAFETY: operands, slots, and embeddings validated above.
+        check(unsafe {
+            ffi::sd_prefill_ple_multi(
+                self.handle,
+                pointers.as_ptr(),
+                kinds.as_ptr(),
+                slots.as_ptr(),
+                slots.len() as u64,
+                embeddings.as_ptr(),
+                layer,
+            )
+        })?;
+        Ok(())
+    }
+
     /// [`Backend::prefill_layers`] with all `steps` rows written into `output` (`steps` rows of [`WIDTH`]) instead of a new vector: the
     /// layer-ordered prefill writes each layer's rows back where they were read from, and a fresh vector a chunk is every row's pages
     /// zeroed and faulted in again for each layer (32K rows: 1.2 GiB a layer, 16 million faults a prefill on Windows).
@@ -562,17 +635,25 @@ impl Backend {
         Ok(results)
     }
 
-    pub(super) fn rows(values: &[f32], width: usize) -> Result<usize> {
+    pub(super) fn verify_max(&self) -> usize {
+        if self.shape.model == crate::bundle::QWEN4 { QWEN_VERIFY_MAX } else { VERIFY_MAX }
+    }
+
+    pub(super) fn rows_for(values: &[f32], width: usize, max_rows: usize) -> Result<usize> {
         let count = values.len() / width;
-        if !values.len().is_multiple_of(width) || !(1..=VERIFY_MAX).contains(&count) || !values.iter().all(|value| value.is_finite()) {
+        if !values.len().is_multiple_of(width) || !(1..=max_rows).contains(&count) || !values.iter().all(|value| value.is_finite()) {
             return Err("invalid Straydog speculative rows".into());
         }
         Ok(count)
     }
 
-    /// Up to [`VERIFY_MAX`] consecutive tokens through resident layers [begin, end).
+    pub(super) fn rows(values: &[f32], width: usize) -> Result<usize> {
+        Self::rows_for(values, width, VERIFY_MAX)
+    }
+
+    /// Up to `self.verify_max()` consecutive tokens through resident layers [begin, end).
     pub fn verify_span(&mut self, begin: usize, end: usize, values: &[f32], position: u64) -> Result<Vec<f32>> {
-        let steps = Self::rows(values, self.width())?;
+        let steps = Self::rows_for(values, self.width(), self.verify_max())?;
         if begin >= end || end > self.shape.mtp_layer() + 1 || position > self.shape.context as u64 - steps as u64 {
             return Err("invalid Straydog verification span".into());
         }
@@ -588,7 +669,7 @@ impl Backend {
 
     /// [`Backend::verify_span`] with its rows left in the workspace, nothing read back (the head reads them there, [`Rows::Layer`]).
     pub fn verify_span_kept(&mut self, begin: usize, end: usize, values: &[f32], position: u64) -> Result<()> {
-        let steps = Self::rows(values, self.width())?;
+        let steps = Self::rows_for(values, self.width(), self.verify_max())?;
         if begin >= end || end > self.shape.mtp_layer() + 1 || position > self.shape.context as u64 - steps as u64 {
             return Err("invalid Straydog verification span".into());
         }
@@ -599,7 +680,8 @@ impl Backend {
     /// [`Backend::verify_span`] over the rows the layers before it left in its workspace (a first layer and a PLE layer queued on this
     /// device: nothing uploaded), its rows read back.
     pub fn verify_span_in_place(&mut self, begin: usize, end: usize, steps: usize, position: u64) -> Result<Vec<f32>> {
-        if begin >= end || end > self.shape.mtp_layer() + 1 || !(1..=VERIFY_MAX).contains(&steps) || position > self.shape.context as u64 - steps as u64 {
+        let vmax = self.verify_max();
+        if begin >= end || end > self.shape.mtp_layer() + 1 || !(1..=vmax).contains(&steps) || position > self.shape.context as u64 - steps as u64 {
             return Err("invalid Straydog verification span".into());
         }
         let mut output = vec![0f32; steps * self.width()];
@@ -617,17 +699,18 @@ impl Backend {
         check(unsafe { ffi::sd_verify_reserve(self.handle) }).map(drop)
     }
 
-    /// Up to [`VERIFY_MAX`] tokens through resident layers [begin, end) with nothing waited for or read back: their rows stay in the
+    /// Up to `self.verify_max()` tokens through resident layers [begin, end) with nothing waited for or read back: their rows stay in the
     /// workspace for [`Backend::ple_front`] to continue from.
     pub fn verify_queue(&mut self, begin: usize, end: usize, values: &[f32], position: u64) -> Result<()> {
-        let steps = Self::rows(values, self.width())?;
+        let steps = Self::rows_for(values, self.width(), self.verify_max())?;
         self.verify_queue_rows(begin, end, Some(values), steps, position)
     }
 
     /// [`Backend::verify_queue`] of `steps` rows, from `values` or (None) from the span's workspace, where the layers
     /// before it or a handoff ([`prefill_handoff`]) left them.
     pub fn verify_queue_rows(&mut self, begin: usize, end: usize, values: Option<&[f32]>, steps: usize, position: u64) -> Result<()> {
-        if begin >= end || end > self.shape.mtp_layer() + 1 || !(1..=VERIFY_MAX).contains(&steps) || position > self.shape.context as u64 - steps as u64
+        let vmax = self.verify_max();
+        if begin >= end || end > self.shape.mtp_layer() + 1 || !(1..=vmax).contains(&steps) || position > self.shape.context as u64 - steps as u64
             || values.is_some_and(|values| values.len() != steps * self.width())
         {
             return Err("invalid Straydog verification span".into());
@@ -642,10 +725,11 @@ impl Backend {
     /// PLE layer's.
     pub fn ple_front(&mut self, prefix: &str, layer: usize, embeddings: &[f32], operands: &[Operand])
                      -> Result<(Vec<f32>, Vec<f32>)> {
-        let steps = Self::rows(embeddings, self.hidden())?;
+        let vmax = self.verify_max();
+        let steps = Self::rows_for(embeddings, self.hidden(), vmax)?;
         let state = self.state(&format!("@ple:{prefix}"), 10, self.width() as u64, false)?;
         let snapshot = self.state(&format!("@ple-snapshot:{prefix}"), 10, self.width() as u64, false)?;
-        let kept = self.state(&format!("@ple-rows:{prefix}"), VERIFY_MAX as u64, self.width() as u64, false)?;
+        let kept = self.state(&format!("@ple-rows:{prefix}"), vmax as u64, self.width() as u64, false)?;
         let (pointers, kinds) = self.operands(operands)?;
         let (mut first, mut hidden) = (vec![0f32; steps * self.width()], vec![0f32; steps * self.width()]);
         // SAFETY: `steps` rows of each array; the states are this device's.
@@ -659,10 +743,11 @@ impl Backend {
 
     /// [`Backend::ple_front`] with nothing read back or waited for: the layers after it continue from the workspace.
     pub fn ple_front_queue(&mut self, prefix: &str, layer: usize, embeddings: &[f32], operands: &[Operand]) -> Result<()> {
-        let steps = Self::rows(embeddings, self.hidden())?;
+        let vmax = self.verify_max();
+        let steps = Self::rows_for(embeddings, self.hidden(), vmax)?;
         let state = self.state(&format!("@ple:{prefix}"), 10, self.width() as u64, false)?;
         let snapshot = self.state(&format!("@ple-snapshot:{prefix}"), 10, self.width() as u64, false)?;
-        let kept = self.state(&format!("@ple-rows:{prefix}"), VERIFY_MAX as u64, self.width() as u64, false)?;
+        let kept = self.state(&format!("@ple-rows:{prefix}"), vmax as u64, self.width() as u64, false)?;
         let (pointers, kinds) = self.operands(operands)?;
         // SAFETY: `steps` rows of embeddings; the states are this device's; no rows out.
         check(unsafe {
@@ -674,7 +759,7 @@ impl Backend {
 
     /// Plain-decode PLE over the row [`Backend::decode_span_queue`] left in `layer`'s workspace (no snapshot, no wait).
     pub fn ple_decode_queue(&mut self, prefix: &str, layer: usize, embeddings: &[f32], operands: &[Operand]) -> Result<()> {
-        let steps = Self::rows(embeddings, self.hidden())?;
+        let steps = Self::rows_for(embeddings, self.hidden(), self.verify_max())?;
         let state = self.state(&format!("@ple:{prefix}"), 10, self.width() as u64, false)?;
         let (pointers, kinds) = self.operands(operands)?;
         // SAFETY: `steps` rows of embeddings; state is this device's; null snapshot/kept skips rollback copies.
@@ -688,7 +773,7 @@ impl Backend {
     /// After a partial acceptance: the PLE state back as [`Backend::ple_front`] snapshotted it, then the layer over the
     /// first rows' first `kept` rows (queued, not waited for).
     pub fn ple_replay(&mut self, prefix: &str, embeddings: &[f32], operands: &[Operand]) -> Result<()> {
-        let steps = Self::rows(embeddings, self.hidden())?;
+        let steps = Self::rows_for(embeddings, self.hidden(), self.verify_max())?;
         let state = self.state_entry(&format!("@ple:{prefix}"))?;
         let snapshot = self.state_entry(&format!("@ple-snapshot:{prefix}"))?;
         let kept = self.state_entry(&format!("@ple-rows:{prefix}"))?;
@@ -709,9 +794,10 @@ impl Backend {
 
     /// Ensure slot 0 PLE buffers (`@ple:`, `@ple-snapshot:`, `@ple-rows:`) exist before configuring VRAM slots.
     pub fn ensure_ple_slot0_buffers(&mut self, prefix: &str) -> Result<()> {
+        let vmax = self.verify_max();
         let _ = self.state(&format!("@ple:{prefix}"), 10, self.width() as u64, false)?;
         let _ = self.state(&format!("@ple-snapshot:{prefix}"), 10, self.width() as u64, false)?;
-        let _ = self.state(&format!("@ple-rows:{prefix}"), VERIFY_MAX as u64, self.width() as u64, false)?;
+        let _ = self.state(&format!("@ple-rows:{prefix}"), vmax as u64, self.width() as u64, false)?;
         Ok(())
     }
 
@@ -723,11 +809,12 @@ impl Backend {
         slots: &[BatchSlot],
         values: Option<&[f32]>,
     ) -> Result<()> {
+        let vmax = self.verify_max();
         let total_steps: usize = slots.iter().map(|s| s.rows as usize).sum();
         if begin >= end
             || end > self.shape.layers
             || slots.len() < 2
-            || !(2..=VERIFY_MAX).contains(&total_steps)
+            || !(2..=vmax).contains(&total_steps)
             || values.is_some_and(|v| v.len() != total_steps * self.width())
         {
             return Err("invalid Straydog E2 batch verification span".into());
@@ -834,6 +921,29 @@ impl Backend {
         .map(drop)
     }
 
+    /// Commit multiple participating E2 slots across `(begin..end)` in a single batched DeltaNet replay kernel.
+    pub fn verify_batch_commit_many(
+        &mut self,
+        begin: usize,
+        end: usize,
+        slots: &[VerifyCommitSlot],
+    ) -> Result<()> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: live device handle and valid `VerifyCommitSlot` slice; validated on native side.
+        check(unsafe {
+            ffi::sd_verify_batch_commit_many(
+                self.handle,
+                begin as u64,
+                end as u64,
+                slots.as_ptr(),
+                slots.len() as u64,
+            )
+        })
+        .map(drop)
+    }
+
     /// Abort one participating slot from the pending E2 batch mask (non-fatal per-slot or full-batch failure).
     pub fn verify_batch_abort(&mut self, begin: usize, end: usize, slot: usize) -> Result<()> {
         // SAFETY: live device handle.
@@ -919,7 +1029,7 @@ impl Backend {
     #[allow(clippy::too_many_arguments)]
     pub fn output_head(&mut self, operands: &[Operand], values: &[f32], logits: bool, top: usize, confidence: bool,
                        split: Option<(u64, *mut c_void)>, inv_temp: Option<f32>) -> Result<Head> {
-        let steps = Self::rows(values, self.width())?;
+        let steps = Self::rows_for(values, self.width(), self.verify_max())?;
         self.output_head_rows(operands, Rows::Host(values), steps, logits, top, confidence, split, None, inv_temp).map(|(head, _)| head)
     }
 
@@ -932,7 +1042,8 @@ impl Backend {
     pub fn output_head_rows(&mut self, operands: &[Operand], rows: Rows, steps: usize, logits: bool, top: usize, confidence: bool,
                             split: Option<(u64, *mut c_void)>, peer_hc: Option<[*mut c_void; 3]>,
                             inv_temp: Option<f32>) -> Result<(Head, Vec<f32>)> {
-        if !(1..=VERIFY_MAX).contains(&steps) || matches!(rows, Rows::Host(values) if values.len() != steps * self.width()) {
+        let vmax = self.verify_max();
+        if !(1..=vmax).contains(&steps) || matches!(rows, Rows::Host(values) if values.len() != steps * self.width()) {
             return Err("invalid Straydog output head rows".into());
         }
         let vocabulary = operands.get(3).map_or(0, |operand| operand.rows);

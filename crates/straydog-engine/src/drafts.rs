@@ -16,6 +16,13 @@ const LONGEST: usize = 32;
 /// A match of this many tokens (the policy's widest) is verified without asking a drafter.
 pub const LONG_MATCH: usize = 8;
 
+/// Qwen4 medium-match threshold (`4..=7` matched tokens): skips DFlash2 only when measured
+/// `medium_copy_ms_per_tok < dflash_ms_per_tok` (with a periodic 32-match probe).
+pub const QWEN_MEDIUM_MATCH: usize = 4;
+
+/// Qwen4 long-match threshold (`>= 8` matched tokens): copies immediately without running DFlash2.
+pub const QWEN_LONG_MATCH: usize = 8;
+
 /// How many recent positions each 3-gram keeps so common delimiters do not evict earlier long matches.
 const HISTORY_SLOTS: usize = 8;
 
@@ -137,15 +144,45 @@ pub struct Policy {
     rate: f64,
     /// Passes left without drafts after the rate fell low.
     resting: usize,
+    /// Decayed sum of pure pass ms and emitted tokens on Solo Qwen medium-match (`4..=7`) copy passes
+    /// (`ms_sum / tok_sum` avoids Jensen's inequality bias from averaging per-pass ratios).
+    medium_ms_sum: f64,
+    medium_tok_sum: f64,
+    medium_mpt_samples: u32,
+    medium_seen: u64,
+    /// Decayed sum of per-seat pure pass ms and emitted tokens on E2 Qwen medium-match (`4..=7`) copy passes.
+    e2_medium_ms_sum: f64,
+    e2_medium_tok_sum: f64,
+    e2_medium_mpt_samples: u32,
+    e2_medium_seen: u64,
 }
 
 /// Below this acceptance rate, drafts rest for [`REST`] passes.
 const LOW_RATE: f64 = 0.35;
 const REST: usize = 32;
+const MEDIUM_PROBE_PERIOD: u64 = 32;
 
 impl Policy {
     pub fn new(rows: usize) -> Policy {
-        Policy { rows, rate: 0.6, resting: 0 }
+        Policy {
+            rows,
+            rate: 0.6,
+            resting: 0,
+            medium_ms_sum: 0.0,
+            medium_tok_sum: 0.0,
+            medium_mpt_samples: 0,
+            medium_seen: 0,
+            e2_medium_ms_sum: 0.0,
+            e2_medium_tok_sum: 0.0,
+            e2_medium_mpt_samples: 0,
+            e2_medium_seen: 0,
+        }
+    }
+
+    /// Whether long-match copy drafting is currently resting after sustained rejections.
+    #[inline]
+    pub fn is_resting(&self) -> bool {
+        self.resting > 0
     }
 
     /// How many of a match's drafts to verify, given how many tokens it matched.
@@ -166,6 +203,84 @@ impl Policy {
             _ => 7,
         };
         wanted.min(self.rows - 1)
+    }
+
+    /// Qwen4 full-residency copy width scaling (`4..=7 => 4, 8..=15 => 7, 16+ => max_drafts`).
+    pub fn width_qwen(&mut self, matched: usize, max_drafts: usize) -> usize {
+        self.width_qwen_dflash(matched, max_drafts, true)
+    }
+
+    /// Qwen DFlash2 copy width scaling: preserves HEAD (`8..=15 => 5`) on Qwen3.8 / partial residency
+    /// while unlocking `4..=7 => 4` and `8..=15 => 7` on Qwen4 full residency.
+    pub fn width_qwen_dflash(&mut self, matched: usize, max_drafts: usize, is_qwen4_full: bool) -> usize {
+        if self.rows < 2 || max_drafts == 0 || matched < SHORTEST {
+            return 0;
+        }
+        if self.resting > 0 {
+            self.resting -= 1;
+            return 0;
+        }
+        let wanted = match matched {
+            0..=3 => 1,
+            4..=7 => if is_qwen4_full { 4 } else { 2 },
+            8..=15 => if is_qwen4_full { 7 } else { 5 },
+            _ => max_drafts,
+        };
+        wanted.min(max_drafts).min(self.rows - 1)
+    }
+
+    /// Whether a Solo Qwen medium match (`4..=7` tokens) should bypass DFlash2 in favor of 0-ms copy.
+    pub fn should_copy_qwen_medium(&mut self, matched: usize, dflash_ms_per_tok: Option<f64>) -> bool {
+        self.should_copy_qwen_medium_for(matched, dflash_ms_per_tok, false)
+    }
+
+    /// Mode-aware (`is_e2`) medium-match (`4..=7` tokens) copy gate: compares Solo `ms/tok` strictly
+    /// against Solo `dflash_ms_per_tok` and E2 per-seat `ms/tok` strictly against E2 `dflash_ms_per_tok_per_seat`.
+    pub fn should_copy_qwen_medium_for(
+        &mut self,
+        matched: usize,
+        dflash_ms_per_tok: Option<f64>,
+        is_e2: bool,
+    ) -> bool {
+        if !(QWEN_MEDIUM_MATCH..QWEN_LONG_MATCH).contains(&matched) || self.rows < 2 || self.resting > 0 {
+            return false;
+        }
+        let (seen, samples, ms_sum, tok_sum) = if is_e2 {
+            (&mut self.e2_medium_seen, self.e2_medium_mpt_samples, self.e2_medium_ms_sum, self.e2_medium_tok_sum)
+        } else {
+            (&mut self.medium_seen, self.medium_mpt_samples, self.medium_ms_sum, self.medium_tok_sum)
+        };
+        let idx = *seen;
+        *seen = seen.saturating_add(1);
+        if samples < 1 || idx % MEDIUM_PROBE_PERIOD == 0 {
+            return true;
+        }
+        let ratio = if tok_sum > 0.0 { ms_sum / tok_sum } else { f64::INFINITY };
+        // Selection-bias discount (0.72x): 4..7-token n-gram hits occur on locally predictable spans
+        // where DFlash2 also outperforms its global request-average `ms/tok`.
+        dflash_ms_per_tok.is_some_and(|dm| ratio < 0.72 * dm)
+    }
+
+    /// Record pure verify `ms` and accepted count for a Solo Qwen medium-match (`4..=7`) copy pass.
+    pub fn record_medium_copy_pass(&mut self, accepted: usize, pure_pass_ms: f64) {
+        self.record_medium_copy_pass_for(accepted, pure_pass_ms, false);
+    }
+
+    /// Mode-aware (`is_e2`) medium-match (`4..=7`) copy `ms/token` recorder.
+    pub fn record_medium_copy_pass_for(&mut self, accepted: usize, pure_pass_ms: f64, is_e2: bool) {
+        if !pure_pass_ms.is_finite() || pure_pass_ms <= 0.1 || pure_pass_ms >= 500.0 {
+            return;
+        }
+        let toks = (1 + accepted) as f64;
+        let (ms_sum, tok_sum, samples) = if is_e2 {
+            (&mut self.e2_medium_ms_sum, &mut self.e2_medium_tok_sum, &mut self.e2_medium_mpt_samples)
+        } else {
+            (&mut self.medium_ms_sum, &mut self.medium_tok_sum, &mut self.medium_mpt_samples)
+        };
+        const DECAY: f64 = 0.80;
+        *ms_sum = *ms_sum * DECAY + pure_pass_ms;
+        *tok_sum = *tok_sum * DECAY + toks;
+        *samples = samples.saturating_add(1);
     }
 
     /// The most tokens a verification takes is now `rows`.
@@ -281,5 +396,48 @@ mod tests {
         assert_eq!(policy.width(12), 0);
         assert_eq!(Policy::new(1).width(12), 0);
         assert_eq!(Policy::new(2).width(12), 1);
+    }
+
+    #[test]
+    fn qwen_width_scales_past_legacy_caps() {
+        let mut policy = Policy::new(16);
+        assert_eq!(policy.width_qwen(5, 13), 4);
+        assert_eq!(policy.width_qwen(8, 13), 7);
+        assert_eq!(policy.width_qwen(16, 13), 13);
+        assert_eq!(policy.width_qwen(16, 7), 7);
+    }
+
+    #[test]
+    fn qwen_medium_copy_gate_compares_ms_per_token_and_reprobes_every_32() {
+        let mut policy = Policy::new(16);
+        // First medium match probes unconditionally (`idx = 0`).
+        assert!(policy.should_copy_qwen_medium(5, Some(2.6)));
+        policy.record_medium_copy_pass(0, 7.5); // 7.5 ms/tok (bad delimiter copy)
+        // Now medium_mpt_ema (7.5) >= 0.72 * dflash_mpt (1.872): must decline until periodic probe at idx=32!
+        for step in 1..32 {
+            assert!(
+                !policy.should_copy_qwen_medium(5, Some(2.6)),
+                "must skip unprofitable medium copy at step {step}"
+            );
+        }
+        // Step 32 triggers periodic re-probe:
+        assert!(policy.should_copy_qwen_medium(5, Some(2.6)));
+        // When medium copy becomes fast (4 accepted in 8.0 ms = 1.6 ms/tok < 0.72 * 2.6 = 1.872 ms/tok), gate opens:
+        for _ in 0..10 {
+            policy.record_medium_copy_pass(4, 8.0);
+        }
+        assert!(policy.should_copy_qwen_medium(6, Some(2.6)));
+    }
+
+    #[test]
+    fn qwen_medium_copy_rejections_do_not_rest_long_match_copy() {
+        let mut policy = Policy::new(16);
+        assert!(policy.should_copy_qwen_medium(5, Some(2.5)));
+        policy.record_medium_copy_pass(0, 8.5);
+        assert!(!policy.should_copy_qwen_medium(5, Some(2.5)));
+        // Long-match (8+) copy stays completely active (`resting == 0`) because medium probes do not touch `Policy::record`.
+        assert_eq!(policy.width_qwen(12, 7), 7);
+        // Qwen3.8 / partial DFlash2 preserves HEAD width (8..=15 => 5).
+        assert_eq!(policy.width_qwen_dflash(12, 7, false), 5);
     }
 }

@@ -1538,10 +1538,18 @@ size_t gemv_waves(const Matrix& m, unsigned lanes);
 void gemv(Device& d, const Matrix* matrices, size_t count, const float* input, float* output,
           size_t vectors=1, size_t input_stride=0, size_t output_stride=0, const GemvResidual& residual={},
           unsigned min_lanes=0);
+void gemv_qwen(Device& d, const Matrix* matrices, size_t count, const float* input, float* output,
+               size_t vectors=1, size_t input_stride=0, size_t output_stride=0, const GemvResidual& residual={},
+               unsigned min_lanes=0);
 bool gemv_q8_wide_try(Device& d, const Matrix* matrices, size_t count, const float* input, float* output,
                       size_t vectors, size_t input_stride, size_t output_stride, const LinkTail* tail,
-                      unsigned min_lanes = 0);
+                      unsigned min_lanes = 0, const GemvResidual& residual = {});
 bool gemv_linked_launch_multi(Device& d, const Matrix& matrix, const float* input, size_t steps, float* output,
                               const LinkTail& tail, unsigned min_lanes = 0);
 bool q8_gemv_soa_try(Device& d, const FixedGemv& list, const float* input, size_t vectors,
                      float* output, const LinkTail* tail = nullptr, float relu_clamp = 0.0f);
+#if defined(__HIPCC__)
+bool q8_repack_soa_16row(Device& d, uint8_t* data, size_t rows, size_t cols, void* tmp_scratch, size_t tmp_bytes);
+void q8_soa_gemv_prestaged(Device& d, const FixedGemv& list, size_t vectors, const uint32_t* stage,
+                           float* output, const LinkTail* tail = nullptr, float relu_clamp = 0.0f);
+#endif

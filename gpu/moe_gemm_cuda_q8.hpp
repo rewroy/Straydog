@@ -173,7 +173,7 @@ __device__ __forceinline__ MoeQ8Raw<Kind> moe_q8_fetch(const MoeQ8Source& s, uin
         #pragma unroll
         for (int i = 0; i < 8; ++i) r.h[3 + i] = codes[i];
     } else {
-        if constexpr (Kind == 16 || Kind == 18 || Kind == 21 || Kind == 22) {
+        if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 21 || Kind == 22) {
             if (s.soa) {
                 // (expert_soa_fields' places; an SoA matrix has hidden columns, a unit to every 32: Qwen3.8 80 a row)
                 const size_t count = size_t(s.rows) * s.units, index = size_t(unit / 4) * s.rows * 4 + size_t(row) * 4 + unit % 4;
@@ -182,6 +182,10 @@ __device__ __forceinline__ MoeQ8Raw<Kind> moe_q8_fetch(const MoeQ8Source& s, uin
                 if constexpr (Kind == 16) {
                     r.h[3] = fields[count + index];
                     r.h[0] = reinterpret_cast<const uint16_t*>(s.at + 8 * count)[size_t(unit / 8) * s.rows + row];
+                } else if constexpr (Kind == 17) {
+                    r.h[3] = fields[count + index];
+                    r.h[5] = s.at[8 * count + index];
+                    r.h[0] = reinterpret_cast<const uint16_t*>(s.at + 9 * count)[size_t(unit / 8) * s.rows + row];
                 } else if constexpr (Kind == 22) {
                     r.h[3] = fields[count + index];
                     r.h[5] = s.at[8 * count + index];
@@ -235,7 +239,7 @@ __device__ __forceinline__ ExpertQ8Unit moe_q8_join(const MoeQ8Raw<Kind>& r, boo
         u.scale = u.signs >> 28;
     } else {
         u.q1 = r.h[3] | (r.h[4] << 16);
-        if constexpr (Kind == 17) u.scale = (r.h[5] >> (8 * (ib & 1))) & 255;
+        if constexpr (Kind == 17) u.scale = (r.h[5] >> byte) & 255;
         else if constexpr (Kind == 18) { u.signs = r.h[5] | (r.h[6] << 16); u.scale = u.signs >> 28; }
         else {
             u.signs = r.h[5] | (r.h[6] << 16);

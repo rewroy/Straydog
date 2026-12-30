@@ -108,7 +108,7 @@ fn make_mxfp4_matrix(seed: u64, rows: usize, cols: usize) -> (Vec<u8>, Vec<f32>)
 
 #[test]
 fn nemo_hc_layernorm_and_relu2_match_cpu() {
-    let mut gpu = Backend::new(0, 256 << 20).expect("GPU device 0 required");
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
     let rows = 5usize;
     let width = 3072usize;
     let eps = 1e-5f32;

@@ -233,6 +233,16 @@ template<> struct MoeUnit<17> {   // IQ2_XS: a half is 16 grid/sign words and 4 
         for (int i = 0; i < 4; ++i) { qs[i] = q0[i]; qs[4 + i] = q1[i]; }
         scales = moe_u32(b + 66 + 4 * half); d = moe_u16(b);
     }
+    __device__ void load_soa(const Matrix& m, size_t row, size_t unit, unsigned half) {
+        scales = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const ExpertSoaFields f = expert_soa_fields<17>(m, row, unit * 8 + half * 4 + i);
+            qs[2 * i] = f.q0; qs[2 * i + 1] = f.q1;
+            scales |= f.scale << (8 * i);
+            if (i == 0) d = f.d;
+        }
+    }
     __device__ void decode(int p, const uint32_t* table, uint32_t (&out)[4]) const {
         const int i = p / 4, g = p % 4;
         const unsigned q = (qs[2 * i + g / 2] >> (16 * (g % 2))) & 0xffff;
@@ -655,7 +665,7 @@ constexpr int moe_wave_n = 2;
 // SoA only changes a specialized unit's fields: its span and the activation K order stay native.
 template<int kind, bool allow_soa>
 __device__ __forceinline__ void moe_load_unit(MoeUnit<kind>& unit, const Matrix& weights, size_t row, size_t index, unsigned half) {
-    if constexpr (allow_soa && (kind == 16 || kind == 18 || kind == 21 || kind == 22)) {
+    if constexpr (allow_soa && (kind == 16 || kind == 17 || kind == 18 || kind == 21 || kind == 22)) {
         if (weights.layout == 1) {
             unit.load_soa(weights, row, index, half);
             return;

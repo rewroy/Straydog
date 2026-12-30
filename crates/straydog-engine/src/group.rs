@@ -185,6 +185,8 @@ pub struct Group {
     prestage: u64,
     /// The model's sizes: its layers (the MTP layer after them), its experts and their width.
     shape: Shape,
+    /// Whether INT8-activation decode projections (`STRAYDOG_Q8 != 0`) are enabled on this group.
+    q8_enabled: bool,
     /// The thread beside the caller's in [`Group::on_both`], made at its first call.
     queuer: Option<Queuer>,
 }
@@ -233,7 +235,8 @@ impl Group {
         }
         // A decode row's projections take INT8 activations + bitwise-exact lanes-wave INT8 WMMA
         // for 5..=16-vector verify/head GEMVs (STRAYDOG_Q8=0 keeps them F32; STRAYDOG_Q8_WMMA=0 disables WMMA).
-        if std::env::var("STRAYDOG_Q8").map_or(true, |value| value != "0") {
+        let q8_enabled = std::env::var("STRAYDOG_Q8").map_or(true, |value| value != "0");
+        if q8_enabled {
             let wmma = std::env::var("STRAYDOG_Q8_WMMA").map_or(true, |value| value != "0");
             for backend in &backends {
                 if wmma {
@@ -246,7 +249,7 @@ impl Group {
         let baseline = backends.iter().map(|backend| backend.memory().map(|(used, _)| used)).collect::<Result<_>>()?;
         // An even split until the weights are balanced.
         let starts = (0..devices.len()).map(|index| (index * shape.layers).div_ceil(devices.len())).collect();
-        let mut group = Group { backends, starts, baseline, split_mode, linked: false, parts: false, mtp_parts: false, experts_both: false, prestage: 0, shape, queuer: None };
+        let mut group = Group { backends, starts, baseline, split_mode, linked: false, parts: false, mtp_parts: false, experts_both: false, prestage: 0, shape, q8_enabled, queuer: None };
         group.assign_roles()?;
         Ok(group)
     }
@@ -536,6 +539,10 @@ impl Group {
             groups[self.index(key)] += size;
             if parallel && key == "output.weight" {
                 groups[0] += size / 2;   // the lower vocabulary half the first GPU evaluates
+            } else if parallel && key == "@head_lora:b" {
+                groups[0] += size / 2;   // the lower vocabulary half of B_T on GPU 0
+            } else if parallel && key == "@head_lora:at" {
+                groups[0] += size;       // A_scaled and scratch t on GPU 0
             }
         }
         let mut lack = 0;
@@ -864,6 +871,193 @@ impl Group {
         Ok(())
     }
 
+    /// Exact per-GPU VRAM bytes `verify_reserve()` will allocate for slot 0's DeltaNet layers
+    /// (max across GPUs), for measuring post-slot0-fixed free VRAM before sizing `SharedPaged`.
+    pub fn slot0_verify_reserve_bytes(&self, drafter: bool) -> u64 {
+        (0..self.backends.len())
+            .map(|i| {
+                let layers = self.owned_layers(i, drafter);
+                self.backends[i].slot0_verify_reserve_bytes(&layers)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Pre-allocate slot 0 PLE buffers on PLE-owning GPUs before measuring post-slot0-fixed VRAM.
+    pub fn ensure_ple_slot0_buffers(&mut self) -> Result<()> {
+        for index in self.ple_devices("blk.1.") {
+            self.backends[index].ensure_ple_slot0_buffers("blk.1.")?;
+        }
+        Ok(())
+    }
+
+    /// Create the shared 256-token Paged KV pool across all GPUs with atomic rollback on error.
+    pub fn create_paged_kv(
+        &mut self,
+        context: u64,
+        drafter: bool,
+        total_pages: u32,
+        max_slots: u32,
+    ) -> Result<()> {
+        let mut created = 0usize;
+        for index in 0..self.backends.len() {
+            let layers = self.owned_layers(index, drafter);
+            if let Err(err) = self.backends[index].create_paged_kv(context, &layers, total_pages, max_slots) {
+                for prev in &mut self.backends[..created] {
+                    let _ = prev.destroy_paged_kv();
+                }
+                return Err(err);
+            }
+            created += 1;
+        }
+        Ok(())
+    }
+
+    /// Destroy the shared Paged KV pool on all GPUs.
+    pub fn destroy_paged_kv(&mut self) -> Result<()> {
+        for backend in &mut self.backends {
+            backend.destroy_paged_kv()?;
+        }
+        Ok(())
+    }
+
+    /// Configure `total_slots` (`>= 2`) fixed non-KV VRAM slots sharing the active `PagedKvPool`
+    /// across all GPUs with atomic rollback on error.
+    pub fn configure_paged_vram_slots(&mut self, total_slots: usize) -> Result<()> {
+        if total_slots <= 1 {
+            return Ok(());
+        }
+        self.verify_reserve()?;
+        self.ensure_ple_slot0_buffers()?;
+        let mut configured = 0usize;
+        for backend in &mut self.backends {
+            if let Err(err) = backend.configure_paged_vram_slots(total_slots) {
+                for prev in &mut self.backends[..configured] {
+                    prev.rollback_vram_slots();
+                }
+                return Err(err);
+            }
+            configured += 1;
+        }
+        Ok(())
+    }
+
+    /// Apply a `PageTablePatch` across all GPUs with two-phase TP=2 rollback if a peer GPU fails.
+    pub fn paged_kv_apply_patch(
+        &mut self,
+        patch: &crate::paged_kv::PageTablePatch,
+        prev_table: &[i32],
+    ) -> Result<()> {
+        let mut applied = 0usize;
+        for backend in &mut self.backends {
+            if let Err(err) = backend.paged_kv_set_table(patch.slot, patch.first_page, &patch.phys_pages) {
+                let end = (patch.first_page + patch.phys_pages.len()).min(prev_table.len());
+                if patch.first_page < end {
+                    let restore = &prev_table[patch.first_page..end];
+                    for prev in &mut self.backends[..applied] {
+                        let _ = prev.paged_kv_set_table(patch.slot, patch.first_page, restore);
+                    }
+                }
+                return Err(err);
+            }
+            applied += 1;
+        }
+        Ok(())
+    }
+
+    /// Execute a [`WritePlan`](crate::paged_kv::WritePlan) (CoW D2D prefix copies followed by
+    /// page-table patches) across all GPUs with two-phase rollback on any GPU failure.
+    pub fn paged_kv_apply_write_plan(
+        &mut self,
+        plan: &crate::paged_kv::WritePlan,
+        prev_tables: &[Vec<i32>],
+    ) -> Result<()> {
+        for cow in &plan.cow_copies {
+            for backend in &self.backends {
+                backend.paged_kv_cow_copy(cow.src_phys, cow.dst_phys, cow.prefix_tokens as u32)?;
+            }
+        }
+        let mut applied_patches: Vec<&crate::paged_kv::PageTablePatch> = Vec::with_capacity(plan.table_patches.len());
+        for patch in &plan.table_patches {
+            let prev = prev_tables.get(patch.slot).map(Vec::as_slice).unwrap_or(&[]);
+            if let Err(err) = self.paged_kv_apply_patch(patch, prev) {
+                for done in applied_patches.into_iter().rev() {
+                    let p = prev_tables.get(done.slot).map(Vec::as_slice).unwrap_or(&[]);
+                    let end = (done.first_page + done.phys_pages.len()).min(p.len());
+                    if done.first_page < end {
+                        let restore = &p[done.first_page..end];
+                        for backend in &mut self.backends {
+                            let _ = backend.paged_kv_set_table(done.slot, done.first_page, restore);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+            applied_patches.push(patch);
+        }
+        Ok(())
+    }
+
+    /// Check the latched Paged KV OOB sentinel across all GPUs (`0` = clean).
+    pub fn paged_kv_oob_check(&self) -> Result<u32> {
+        let mut flag = 0u32;
+        for backend in &self.backends {
+            flag |= backend.paged_kv_oob_check()?;
+        }
+        Ok(flag)
+    }
+
+    /// Park an active `SharedPaged` VRAM slot across all GPUs into a caller-owned Host Park slab.
+    pub fn paged_kv_park_slot(
+        &mut self,
+        slot: usize,
+        phys_pages: &[i32],
+        slab_words: &mut [u32],
+    ) -> Result<Vec<crate::gpu::BackendParkedSlotMeta>> {
+        let mut metas = Vec::with_capacity(self.backends.len());
+        let mut offset = 0usize;
+        for backend in &mut self.backends {
+            let meta = backend.paged_kv_park_slot(slot, phys_pages, &mut slab_words[offset..])?;
+            offset = offset.saturating_add(meta.used_words);
+            metas.push(meta);
+        }
+        Ok(metas)
+    }
+
+    /// Restore a Host-Parked `SharedPaged` VRAM slot across all GPUs onto `slot` with `phys_pages`.
+    pub fn paged_kv_unpark_slot(
+        &mut self,
+        slot: usize,
+        phys_pages: &[i32],
+        metas: &[crate::gpu::BackendParkedSlotMeta],
+        slab_words: &mut [u32],
+    ) -> Result<()> {
+        if metas.len() != self.backends.len() {
+            return Err(format!(
+                "Straydog Host Park GPU count mismatch (metas {}, backends {})",
+                metas.len(),
+                self.backends.len()
+            ));
+        }
+        let mut offset = 0usize;
+        for (backend, meta) in self.backends.iter_mut().zip(metas.iter()) {
+            let end = offset
+                .checked_add(meta.used_words)
+                .ok_or("Straydog Host Park slab offset overflow")?;
+            if end > slab_words.len() {
+                return Err("Straydog Host Park slab truncated on restore".into());
+            }
+            backend.paged_kv_unpark_slot(slot, phys_pages, meta, &mut slab_words[offset..end])?;
+            offset = end;
+        }
+        Ok(())
+    }
+
+    /// Whether all GPUs have an active shared Paged KV pool.
+    pub fn paged_kv_active(&self) -> bool {
+        !self.backends.is_empty() && self.backends.iter().all(|b| b.paged_kv.is_some())
+    }
+
     /// Switch all GPUs to VRAM slot `slot` in O(1), rolling back earlier GPUs on peer error.
     pub fn select_vram_slot(&mut self, slot: usize) -> Result<()> {
         let prev = self.backends.first().map_or(0, |b| b.active_vram_slot);
@@ -953,6 +1147,26 @@ impl Group {
         self.backends[owner].verify_batch_commit(begin, end, slot, row_off, rows_fed, kept)
     }
 
+    /// Commit multiple slots across `(0..L)` in one batched DeltaNet replay kernel on all GPUs.
+    pub fn verify_batch_commit_many(
+        &mut self,
+        begin: usize,
+        end: usize,
+        slots: &[crate::gpu::VerifyCommitSlot],
+    ) -> Result<()> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        if self.in_parts(begin, end) {
+            return self
+                .backends
+                .iter_mut()
+                .try_for_each(|b| b.verify_batch_commit_many(begin, end, slots));
+        }
+        let owner = self.owner(begin);
+        self.backends[owner].verify_batch_commit_many(begin, end, slots)
+    }
+
     /// Abort one slot from the pending E2 batch mask across all GPUs.
     pub fn verify_batch_abort(&mut self, begin: usize, end: usize, slot: usize) -> Result<()> {
         if self.in_parts(begin, end) {
@@ -985,6 +1199,34 @@ impl Group {
         }
         let owner = self.owner_of_span(begin, end)?;
         self.backends[owner].prefill_layers(begin, end, values, position, steps, output_rows)
+    }
+
+    /// Multi-request batched prefill span across 2..=8 VRAM-resident slots (Phase 4C).
+    pub fn prefill_layers_multi(
+        &mut self,
+        begin: usize,
+        end: usize,
+        slots: &[crate::gpu::PrefillSlot],
+        values: Option<&[f32]>,
+        output_rows: u64,
+    ) -> Result<Vec<f32>> {
+        let total_steps: u64 = slots.iter().map(|s| u64::from(s.rows)).sum();
+        if self.in_parts(begin, end) {
+            if !(2..=crate::gpu::PREFILL_ROWS_MAX).contains(&total_steps) {
+                return Err("invalid Straydog multi-slot prefill span of parts".into());
+            }
+            return crate::gpu::prefill_parts_multi(
+                &self.backends[0],
+                &self.backends[1],
+                begin,
+                end,
+                slots,
+                values,
+                output_rows,
+            );
+        }
+        let owner = self.owner_of_span(begin, end)?;
+        self.backends[owner].prefill_layers_multi(begin, end, slots, values, output_rows)
     }
 
     /// [`Group::prefill_layers`] with every row written into `output` (`steps` rows of the model's width) rather than a new vector
@@ -1162,6 +1404,19 @@ impl Group {
     pub fn prefill_ple(&mut self, prefix: &str, embeddings: &[f32], operands: &[Operand]) -> Result<()> {
         for index in self.ple_devices(prefix) {
             self.backends[index].prefill_ple(prefix, embeddings, operands, 1)?;
+        }
+        Ok(())
+    }
+
+    pub fn prefill_ple_multi(
+        &mut self,
+        prefix: &str,
+        slots: &[crate::gpu::PrefillSlot],
+        embeddings: &[f32],
+        operands: &[Operand],
+    ) -> Result<()> {
+        for index in self.ple_devices(prefix) {
+            self.backends[index].prefill_ple_multi(prefix, slots, embeddings, operands, 1)?;
         }
         Ok(())
     }
@@ -1379,6 +1634,61 @@ impl Group {
                                    split, head.cols);
         self.backends[0].pin(std::slice::from_ref(&lower))?;
         Ok(Some((split, self.backends[0].prepare(&lower)?.pointer)))
+    }
+
+    /// Upload merged output-head LoRA factors to the head-owning GPU (full `B_T`) and, when two-GPU
+    /// split head is active, the lower half `B_T[:, 0..split)` to GPU 0. Middle GPUs in 3..=4-GPU
+    /// groups allocate zero LoRA bytes.
+    pub fn attach_head_lora(&mut self, lora: &crate::head_lora::HeadLora, vocab: u64) -> Result<()> {
+        if vocab as usize != lora.vocab {
+            return Err(format!("head LoRA vocabulary {} does not match head rows {vocab}", lora.vocab));
+        }
+        let last = self.backends.len() - 1;
+        let full_b = lora.b_slice_bytes(lora.vocab)?;
+        self.backends[last].set_head_lora(
+            &lora.a_scaled,
+            &full_b,
+            lora.b_t.is_f16(),
+            lora.rank,
+            lora.hidden,
+            lora.vocab,
+            lora.vocab,
+        )?;
+        if self.backends.len() >= 2 && self.expert_parallel()? && self.linked {
+            let split = (vocab / 2) as usize;
+            let low_b = lora.b_slice_bytes(split)?;
+            self.backends[0].set_head_lora(
+                &lora.a_scaled,
+                &low_b,
+                lora.b_t.is_f16(),
+                lora.rank,
+                lora.hidden,
+                lora.vocab,
+                split,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// In-place 16-row SoA repack of `Q8_0` vocabulary heads (`head_key` on the last GPU and,
+    /// in two-GPU split mode, `{head_key}:rows0` on GPU 0) on RDNA4 when Q8 decode is enabled.
+    pub fn repack_head_q8_soa(&mut self, head_key: &str, head_kind: u32) -> Result<()> {
+        if !cfg!(feature = "hip") || !self.q8_enabled || head_kind != 8 {
+            return Ok(());
+        }
+        let last = self.backends.len() - 1;
+        let repacked_main = self.backends[last].repack_q8_soa_key(head_key)?;
+        if !matches!(repacked_main, Some(true)) && self.backends[last].hybrid_supported().unwrap_or(false) {
+            eprintln!("Straydog warning: {head_key} Q8_0 SoA repack was not applied ({repacked_main:?}) on GPU {last}");
+        }
+        if self.backends.len() >= 2 && self.expert_parallel()? && self.linked {
+            let low_key = format!("{head_key}:rows0");
+            let repacked_low = self.backends[0].repack_q8_soa_key(&low_key)?;
+            if !matches!(repacked_low, Some(true)) && self.backends[0].hybrid_supported().unwrap_or(false) {
+                eprintln!("Straydog warning: {low_key} Q8_0 SoA repack was not applied ({repacked_low:?}) on GPU 0");
+            }
+        }
+        Ok(())
     }
 
     /// The MTP layer's K/V and indexer gone with a dropped drafter (see [`Backend::drop_mtp_layer_state`]).
@@ -1625,6 +1935,17 @@ impl Group {
         Ok(())
     }
 
+    /// Whether [`Group::draft_vocabulary`] or [`Group::draft_vocabulary_dflash2`] is active on this placement.
+    pub(crate) fn supports_draft_vocabulary(&self, dflash2: bool) -> Result<bool> {
+        if dflash2 {
+            return Ok(true);
+        }
+        if self.backends.len() == 1 && self.shape.model == crate::bundle::QWEN4 {
+            return Ok(cfg!(feature = "hip") || cfg!(feature = "cuda"));
+        }
+        Ok(self.expert_parallel()? && self.linked)
+    }
+
     /// Enable or update a draft's reduced vocabulary on the head device (works on both single-GPU
     /// and 2-GPU split-head placements; used by DFlash2's shared `lm_head`).
     pub fn draft_vocabulary_dflash2(&mut self, head: &Operand, rows: u64, tokens: &[u32], reset: bool) -> Result<bool> {
@@ -1813,6 +2134,21 @@ impl Group {
         self.backends[last].dflash2_ingest_verify_slot(slot, row_off, base_pos, rows)
     }
 
+    /// Single batched verify-tap ingest across `1..=8` committed E2 slots.
+    pub fn dflash2_ingest_verify_batch(&self, slots: &[crate::gpu::DFlash2IngestSlot]) -> Result<()> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        if self.dflash2_parts() {
+            for backend in &self.backends {
+                backend.dflash2_ingest_verify_batch(slots)?;
+            }
+            return Ok(());
+        }
+        let last = self.backends.len() - 1;
+        self.backends[last].dflash2_ingest_verify_batch(slots)
+    }
+
     /// For 2-GPU RDNA4 layer-parts prefill: gather each device's half of rows that overlapped
     /// `[tap_begin, tap_begin + tap_count)` so the head device (and device 0 in TP=2 mode) has all rows.
     pub fn dflash2_gather_prefill_parts(
@@ -1847,6 +2183,66 @@ impl Group {
         Ok(())
     }
 
+    /// Multi-slot counterpart of [`Self::dflash2_gather_prefill_parts`] for `prefill_span_parts_multi`.
+    pub fn dflash2_gather_prefill_parts_multi(
+        &self,
+        slots: &[crate::gpu::PrefillSlot],
+        total_steps: usize,
+    ) -> Result<()> {
+        if !self.parts || self.backends.len() != 2 || total_steps == 0 {
+            return Ok(());
+        }
+        let own0_count = total_steps.div_ceil(2);
+        for s in slots {
+            let tap_rows = s.tap_rows as usize;
+            if tap_rows == 0 {
+                continue;
+            }
+            let tap_src_lo = (s.row_off + s.rows) as usize - tap_rows;
+            let tap_src_hi = tap_src_lo + tap_rows;
+            // Device 0 rows [0, own0_count) -> Device 1
+            let lo0 = tap_src_lo.max(0);
+            let hi0 = tap_src_hi.min(own0_count);
+            if lo0 < hi0 {
+                let dst = s.tap_off as usize + (lo0 - tap_src_lo);
+                crate::gpu::dflash2_copy_tap(&self.backends[1], &self.backends[0], true, dst, dst, hi0 - lo0, 0x1f)?;
+            }
+            // Device 1 rows [own0_count, total_steps) -> Device 0 (when DFlash2 is TP=2)
+            if self.dflash2_parts() {
+                let lo1 = tap_src_lo.max(own0_count);
+                let hi1 = tap_src_hi.min(total_steps);
+                if lo1 < hi1 {
+                    let dst = s.tap_off as usize + (lo1 - tap_src_lo);
+                    crate::gpu::dflash2_copy_tap(&self.backends[0], &self.backends[1], true, dst, dst, hi1 - lo1, 0x1f)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ingest `rows` prefill target features from `dflash_prefill_tap + tap_off * feat` into `slot`'s DFlash2 ring.
+    pub fn dflash2_ingest_prefill_slot(&self, slot: usize, tap_off: usize, base_pos: u64, rows: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if self.dflash2_parts() {
+            for backend in &self.backends {
+                backend.dflash2_ingest_prefill_slot(slot, tap_off, base_pos, rows)?;
+            }
+            return Ok(());
+        }
+        let last = self.backends.len() - 1;
+        if !self.parts && self.backends.len() > 1 {
+            for index in 0..last {
+                let mask = self.dflash2_slot_mask(index);
+                if mask != 0 {
+                    crate::gpu::dflash2_copy_tap(&self.backends[last], &self.backends[index], true, tap_off, tap_off, rows, mask)?;
+                }
+            }
+        }
+        self.backends[last].dflash2_ingest_prefill_slot(slot, tap_off, base_pos, rows)
+    }
+
     /// Ingest `rows` (`1..=2048`) prefill target features into DFlash2's sliding KV ring.
     pub fn dflash2_ingest_prefill(&self, base_pos: u64, rows: usize) -> Result<()> {
         if rows == 0 {
@@ -1872,6 +2268,9 @@ impl Group {
 
     /// Run DFlash2 draft + shared target `lm_head` back-to-back with a single GPU-to-host sync,
     /// returning `(h_proj [(block_size - 1) * 256], top_k [block_size - 1][top])`.
+    /// In TP=2 mode, pre-validates draft shape and initialization state on both ranks, launches
+    /// both GPUs concurrently via `on_both` to eliminate launch skew at the first SumLink barrier,
+    /// and settles SumLink if either launch or head projection fails.
     pub fn dflash2_draft_and_head(
         &mut self,
         start_pos: u64,
@@ -1882,17 +2281,42 @@ impl Group {
     ) -> Result<(Vec<f32>, Vec<Vec<(f32, u32)>>)> {
         let last = self.backends.len() - 1;
         let split = self.pin_head(head)?;
-        if self.dflash2_parts() {
-            self.backends[0].dflash2_draft_async(start_pos, block_size, noise_embeddings)?;
+        let tp2 = self.dflash2_parts();
+        if tp2 {
+            self.backends[0].dflash2_validate_draft(block_size, noise_embeddings)?;
+            self.backends[last].dflash2_validate_draft(block_size, noise_embeddings)?;
+            let launched = self.on_both(
+                |backend| backend.dflash2_draft_async(start_pos, block_size, noise_embeddings),
+                |backend| backend.dflash2_draft_async(start_pos, block_size, noise_embeddings),
+            );
+            if let Err(err) = launched {
+                if let Err(settle_err) = crate::gpu::parts_settle(&self.backends[0], &self.backends[1]) {
+                    eprintln!("straydog: DFlash2 TP=2 parts_settle after draft launch error failed: {settle_err}");
+                }
+                return Err(err);
+            }
+        } else {
+            self.backends[last].dflash2_draft_async(start_pos, block_size, noise_embeddings)?;
         }
-        self.backends[last].dflash2_draft_async(start_pos, block_size, noise_embeddings)?;
-        let (top_k, h_proj) = self.backends[last].dflash2_head_with_proj(head, block_size - 1, top, split)?;
+        let head_res = self.backends[last].dflash2_head_with_proj(head, block_size - 1, top, split);
+        let (top_k, h_proj) = match head_res {
+            Ok(out) => out,
+            Err(err) => {
+                if tp2 {
+                    if let Err(settle_err) = crate::gpu::parts_settle(&self.backends[0], &self.backends[1]) {
+                        eprintln!("straydog: DFlash2 TP=2 parts_settle after head error failed: {settle_err}");
+                    }
+                }
+                return Err(err);
+            }
+        };
         Ok((h_proj, top_k))
     }
 
     /// Run one multi-slot E2 batched DFlash2 draft + shared target `lm_head` pass with a single
     /// GPU-to-host sync, returning packed `(h_proj [total_gamma * 256], top_k [total_gamma][top])`.
-    /// In TP=2 mode, pre-validates both devices before launching either to avoid SumLink timeouts.
+    /// In TP=2 mode, pre-validates slots and noise length on both devices before launching both
+    /// concurrently via `on_both`, and settles SumLink if launch or head projection fails.
     pub fn dflash2_draft_and_head_batch(
         &mut self,
         slots: &[crate::gpu::DFlash2BatchSlot],
@@ -1907,15 +2331,36 @@ impl Group {
         let total_gamma = total_rows.saturating_sub(slots.len());
         let last = self.backends.len() - 1;
         let split = self.pin_head(head)?;
-        if self.dflash2_parts() {
-            self.backends[0].dflash2_validate_batch(slots)?;
-            self.backends[last].dflash2_validate_batch(slots)?;
-            self.backends[0].dflash2_draft_batch_async(slots, noise_embeddings)?;
+        let tp2 = self.dflash2_parts();
+        if tp2 {
+            self.backends[0].dflash2_validate_batch_with_noise(slots, noise_embeddings)?;
+            self.backends[last].dflash2_validate_batch_with_noise(slots, noise_embeddings)?;
+            let launched = self.on_both(
+                |backend| backend.dflash2_draft_batch_async(slots, noise_embeddings),
+                |backend| backend.dflash2_draft_batch_async(slots, noise_embeddings),
+            );
+            if let Err(err) = launched {
+                if let Err(settle_err) = crate::gpu::parts_settle(&self.backends[0], &self.backends[1]) {
+                    eprintln!("straydog: DFlash2 TP=2 batch parts_settle after draft launch error failed: {settle_err}");
+                }
+                return Err(err);
+            }
         } else {
-            self.backends[last].dflash2_validate_batch(slots)?;
+            self.backends[last].dflash2_validate_batch_with_noise(slots, noise_embeddings)?;
+            self.backends[last].dflash2_draft_batch_async(slots, noise_embeddings)?;
         }
-        self.backends[last].dflash2_draft_batch_async(slots, noise_embeddings)?;
-        let (top_k, h_proj) = self.backends[last].dflash2_head_with_proj(head, total_gamma, top, split)?;
+        let head_res = self.backends[last].dflash2_head_with_proj(head, total_gamma, top, split);
+        let (top_k, h_proj) = match head_res {
+            Ok(out) => out,
+            Err(err) => {
+                if tp2 {
+                    if let Err(settle_err) = crate::gpu::parts_settle(&self.backends[0], &self.backends[1]) {
+                        eprintln!("straydog: DFlash2 TP=2 batch parts_settle after head error failed: {settle_err}");
+                    }
+                }
+                return Err(err);
+            }
+        };
         Ok((h_proj, top_k))
     }
 
@@ -2218,9 +2663,13 @@ impl Group {
     /// Reserve each layer's state on its owner (and the MTP layer's) before accepting
     /// requests; under expert parallelism, link the GPUs with inboxes for a prefill batch.
     pub fn reserve_model_state(&mut self, context: u64, prefill: u64, drafter: bool, host_attention: bool) -> Result<()> {
+        self.reserve_model_state_ex(context, prefill, drafter, host_attention, false)
+    }
+
+    pub fn reserve_model_state_ex(&mut self, context: u64, prefill: u64, drafter: bool, host_attention: bool, skip_qsa_kv: bool) -> Result<()> {
         for index in 0..self.backends.len() {
             let layers = self.owned_layers(index, drafter);
-            self.backends[index].reserve_model_state(context, &layers, prefill, host_attention)?;
+            self.backends[index].reserve_model_state_ex(context, &layers, prefill, host_attention, skip_qsa_kv)?;
         }
         if self.expert_parallel()? && !self.linked {
             let (first, second) = self.backends.split_at_mut(1);
@@ -2230,6 +2679,16 @@ impl Group {
                 Backend::link_sums(&mut first[0], &mut second[0], sums_capacity(context, prefill))?;
             }
             self.linked = true;
+        }
+        Ok(())
+    }
+
+    /// Allocate continuous `@qsa:` and `@indexer:` states across all GPUs (fallback when deferred
+    /// `SharedPaged` planning declines).
+    pub fn reserve_continuous_qsa_kv(&mut self, context: u64, drafter: bool) -> Result<()> {
+        for index in 0..self.backends.len() {
+            let layers = self.owned_layers(index, drafter);
+            self.backends[index].reserve_continuous_qsa_kv(context, &layers)?;
         }
         Ok(())
     }
@@ -2559,9 +3018,9 @@ mod wide_batch_link_tests {
     fn the_peer_link_of_the_parts_keeps_the_rows_a_decode_pass_needs_and_the_layer_splits_the_batch() {
         assert_eq!((peer_rows(262144, 4096, false), peer_rows(262144, 4096, true)), (4096, 1024));
         assert_eq!((peer_rows(262144, 8192, false), peer_rows(262144, 8192, true)), (MOE_CHUNK_ROWS, 1024));
-        // (a context or a batch shorter than the rows bounds both; what a split output head's half of the vocabulary takes of 8 rows, a pass's most (`verify_max`), fits)
+        // (a context or a batch shorter than the rows bounds both; what a split output head's half of the vocabulary takes of a 16-row chunk plus 256-float metadata fits)
         assert_eq!((peer_rows(1000, 4096, true), peer_rows(262144, 256, true)), (1000, 256));
-        assert!(8 * 124_160 + 64 <= PARTS_PEER_ROWS * 2560);
+        assert!(16 * 124_160 + 256 <= PARTS_PEER_ROWS * 2560);
     }
 
     #[test]
@@ -2615,5 +3074,84 @@ mod wide_batch_link_tests {
         let p0 = Group::gather_kept_bank(&bank, total_experts, &ids[f0 as usize..(f0 + c0) as usize], "r0").unwrap();
         let p1 = Group::gather_kept_bank(&bank, total_experts, &ids[f1 as usize..(f1 + c1) as usize], "r1").unwrap();
         assert_eq!(p0.rows + p1.rows, 321 * 2);
+    }
+
+    #[cfg(any(feature = "hip", feature = "cuda"))]
+    #[test]
+    fn group_attach_head_lora_and_pin_lack_account_for_lora_vram() {
+        let Ok(mut group) = Group::new(&[0], &[512 << 20], SplitMode::Experts, crate::shape::QWEN4) else {
+            eprintln!("SKIPPED: group_attach_head_lora requires a CUDA/HIP GPU");
+            return;
+        };
+        let hidden = crate::shape::QWEN4.hidden;
+        let vocab = 1024usize;
+        let mut pairs = std::collections::BTreeMap::new();
+        pairs.insert(
+            crate::head_lora::SITE.to_string(),
+            crate::arch::muse_glimmer::lora::Pair {
+                rank: 2,
+                a: vec![0.125; 2 * hidden],
+                a_dims: [hidden, 2],
+                b: vec![0.25; vocab * 2],
+                b_dims: [2, vocab],
+                b_quant_type: 1,
+                scale: 1.0,
+            },
+        );
+        let adapter = crate::arch::muse_glimmer::lora::Adapter {
+            name: "test.gguf".into(),
+            sha256: "00".into(),
+            alpha: 2.0,
+            strength: 1.0,
+            pairs,
+        };
+        let hl = crate::head_lora::HeadLora::from_adapters(&[adapter], "Qwen4-35B-A3B", hidden, vocab).unwrap();
+
+        // Vocab mismatch must fail closed.
+        assert!(group.attach_head_lora(&hl, vocab as u64 + 1).is_err());
+        // Valid attach succeeds and consumes device VRAM.
+        let used_before = group.info().unwrap()["allocated_bytes"].as_u64().unwrap();
+        group.attach_head_lora(&hl, vocab as u64).unwrap();
+        let used_after = group.info().unwrap()["allocated_bytes"].as_u64().unwrap();
+        assert!(used_after > used_before, "attach_head_lora must allocate device memory");
+
+        // Verify `pin_lack_model_for` counts `@head_lora:b` and `@head_lora:at` against the remaining budget.
+        let big = 1u64 << 30; // 1 GiB > 512 MiB budget
+        let lack_b = group.pin_lack_model_for(&[("@head_lora:b".to_string(), big)], None, None).unwrap();
+        assert!(lack_b > 0, "@head_lora:b must be counted in pin_lack_model_for");
+        let lack_at = group.pin_lack_model_for(&[("@head_lora:at".to_string(), big)], None, None).unwrap();
+        assert!(lack_at > 0, "@head_lora:at must be counted in pin_lack_model_for");
+
+        // On 2-GPU systems, link GPU 0 & GPU 1 and use an asymmetric budget (GPU 0 small, GPU 1 large)
+        // so that both `attach_head_lora`'s GPU 0 upload and `pin_lack_model_for`'s GPU 0 accounting
+        // are exercised independently of GPU 1.
+        if straydog_gpu::device_count().unwrap_or(0) >= 2 {
+            let Ok(mut g2) = Group::new(&[0, 1], &[512 << 20, 2048 << 20], SplitMode::Experts, crate::shape::QWEN4) else {
+                eprintln!("SKIPPED: 2-GPU Group::new failed");
+                return;
+            };
+            g2.configure_gemm(2, true).unwrap();
+            assert!(g2.expert_parallel().unwrap(), "2-GPU RDNA4 Experts group with half GEMM must enable expert_parallel");
+            {
+                let (left, right) = g2.backends.split_at_mut(1);
+                right[0].link_peer(&mut left[0], 256).unwrap();
+            }
+            g2.linked = true;
+            let gpu0_before = g2.backends[0].info().unwrap()["allocated_bytes"].as_u64().unwrap();
+            let gpu1_before = g2.backends[1].info().unwrap()["allocated_bytes"].as_u64().unwrap();
+            g2.attach_head_lora(&hl, vocab as u64).unwrap();
+            let gpu0_after = g2.backends[0].info().unwrap()["allocated_bytes"].as_u64().unwrap();
+            let gpu1_after = g2.backends[1].info().unwrap()["allocated_bytes"].as_u64().unwrap();
+            assert!(gpu0_after > gpu0_before, "2-GPU attach_head_lora must upload lower B_T slice to GPU 0");
+            assert!(gpu1_after > gpu1_before, "2-GPU attach_head_lora must upload full B_T to GPU 1");
+
+            // GPU 1 has 2048 MiB (easily holds 1200 MiB and 600 MiB), while GPU 0 has 512 MiB:
+            // `@head_lora:b` = 1200 MiB -> GPU 0 needs 600 MiB > 512 MiB => lack > 0 ONLY via GPU 0 half-accounting.
+            // `@head_lora:at` = 600 MiB -> GPU 0 needs 600 MiB > 512 MiB => lack > 0 ONLY via GPU 0 replication.
+            let lack2_b = g2.pin_lack_model_for(&[("@head_lora:b".to_string(), 1200 << 20)], None, None).unwrap();
+            let lack2_at = g2.pin_lack_model_for(&[("@head_lora:at".to_string(), 600 << 20)], None, None).unwrap();
+            assert!(lack2_b > 0, "2-GPU pin_lack_model_for must account for @head_lora:b half on GPU 0");
+            assert!(lack2_at > 0, "2-GPU pin_lack_model_for must account for @head_lora:at on GPU 0");
+        }
     }
 }

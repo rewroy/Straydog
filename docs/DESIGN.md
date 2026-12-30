@@ -1287,6 +1287,34 @@ for bit. A deliberate numerical change is checked against an F32-GEMM run, then 
     (IQ2_XXS layers), 84.9 -> 59.0 us (IQ2_S), the down alone 18.7 -> 10.0 (one thread 93 -> 32); served at 5.5 GiB, 42.1 -> 48.4
     tok/s. Formats
     without integer kernels, and CPUs without AVX2, keep F32; `STRAYDOG_CPU_INT8=0` keeps it everywhere.
+    When speculative verification or prefill routes 3 or 4 activations to the same CPU expert (`gpu/cpu_int8.hpp`,
+    `sd_cpu_rows_int8_multi`), 3-row (`triple`) and 4-row (`quad`) INT8 kernels read and unpack each quantized weight block
+    once across all active rows for `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, and `IQ2_S` (AVX-512 and AVX2) and `Q4_K`, `Q5_K`,
+    `Q6_K`, and `IQ4_NL` (AVX2), preserving 0-ULP bit-identity against single-row and pair kernels across all ISA dispatch
+    levels (including VEX-encoded `_mm256_dpbusd_avx_epi32` on AVX-VNNI CPUs).
+  - **Output-head LoRA (`qwen4exp`).** `--lora` / `--lora-scaled` adapters targeting `output.weight` (`head_lora.rs`,
+    total merged rank `<= 64`, `<= 64 MiB` per device; any other site is refused) are concatenated along rank with
+    `strength * alpha / rank` pre-multiplied into `A_scaled [rank, hidden]` (F32) and `B` transposed to coalesced
+    `B_T [rank, vocab]` (F16 when all adapters store F16 `lora_b`, else F32). `apply_head_lora` (`gpu/verify_span.hpp`)
+    runs a 0-ULP batch-invariant reduction (`head_lora_a_kernel`, with `SD_KERNEL_ACQUIRE` for direct-link 2-GPU reads)
+    followed by a 1D `head_lora_b_kernel<B_F16, STEPS>` reading each `B_T` element once across `1..=8` rows, wired into
+    `output_head` (including `extras`, `top_k`, and `confidence`), `output_head_split`, `decode_head`, and `dflash2_head`
+    (single and split); unfused fallback prefill/decode paths fail closed when a head LoRA is attached. On two-GPU split
+    heads, the head-owning GPU holds full `B_T` while GPU 0 holds the lower slice `B_T[:, 0..split)` (`Group::attach_head_lora`),
+    and both devices must match in rank or fail closed. Placement and `Group::pin_lack_model_for` account for
+    `@head_lora:b` (split half on GPU 0) and `@head_lora:at` (replicated on GPU 0) before sizing expert slots;
+    `sd_set_head_lora` validates, allocates, and uploads atomically before swapping, drops cached `output-head*` graphs,
+    and includes `(a, b, t)` in `output_head` graph dependencies.
+  - **Reduced draft vocabulary & DFlash2 width policy (`qwen4exp`).** Because >93–99.9% of Qwen4/Qwen3.8 Japanese/CJK
+    tokens sit past `QWEN4_DRAFT_ROWS` (`65,536` on multi-GPU split heads, `32,768` on single-GPU Qwen4) and `DRAFT_ROWS`
+    (`100,000`), `Model::init_seeded_draft_vocabulary` pre-seeds kana, Japanese punctuation, single-char CJK, and lowest-ID
+    multi-char CJK tokens (`12,288` on HIP leaving `4,096` dynamic slots; `16,384` on CUDA leaving `8,192`) for both MTP
+    and DFlash2 across Qwen4 and Qwen3.8, leaving half the dynamic capacity free on overflow reset to avoid thrashing.
+    `sd_draft_vocabulary` commits `draft_rows` only after VRAM budget checks and allocations succeed so budget-exceeded
+    fallback cleanly preserves full-vocabulary drafting. `dflash2::Policy` skips the cold first draft pass (`draft_warmed`),
+    separates pure verify latency `ema_ms[0..=7]` from the already-spent drafter sunk cost `draft_ema_ms` so the linear
+    regression slope is unskewed and `choose_drafts` minimizes `(draft_ema_ms + verify_ms(k)) / (1 + E[accepted(k)])`, and
+    scales its unprofitable-pause threshold proportionally to `draft_ema_ms`.
   - A prompt batch streams each expert the slots do not hold over the bus, whatever its rows; the CPU computes a route at a time.
     So the experts with the fewest rows go to the CPU (`prompt_cpu_share`, `gpu/resident_moe.hpp`): while the bus streams the rest,
     the CPU computes their routes from the batch's rows (copied back as the experts go the other way), and their results reach their
@@ -1765,20 +1793,13 @@ pass or a prompt batch at once, each its part, a half-size Qwen3.8 layer (`QwenH
   second launch (four more blocks), and at one or two rows stage one takes 24-row blocks of 768 threads
   (two a WGP: all 56 run at once, where 44 blocks of 1024 threads took two rounds of 32): a pass 1-2%
   shorter, bit for bit.
-- **A draft's vocabulary.** A draft's head reads the head's first 100000 rows, split between the
-  GPUs, and the rows of the tokens past them that the sequence has held, copied on the second GPU
-  (`sd_draft_vocabulary`, at most 16384; 34 MB). The first 100000 tokens are English, code and the
-  common CJK characters (every token of the served cases' replies); past them are multi-character
-  CJK words and other scripts (a Japanese text's tokens: 82% below 100000, 97-99.6% with the tokens
-  of the text before it). A draft step reads 40% of the head's rows: the same drafts and 141.5 to
-  146.6 tok/s on English at 20K, 127.9 to 132.0 at 60K; on Japanese 125.9 to 126.8 (fewer drafts
-  accepted, 73.5 to 69.5%, outweighed by shorter passes). Verification reads the whole head.
-  A partially resident model on CUDA uses it too
-  (its head is split across the two GPUs the same way, and the 34 MB are taken before the expert slots
-  are sized): on two RTX 4090 at IQ3_S, 900 tokens of code, a draft step took 2.26 ms of which the head
-  1.90 ms of GPU time, and 1.07 ms with the head's 0.72 (50000 rows: 0.72 ms and 0.37); the draft's share of a
-  generated token 1.1-1.5 to 0.65-0.72 ms, and the share of drafts accepted 0.875-0.929 (7 runs) to
-  0.877-0.924 (7 runs). With the launches above, served at real
+- **A draft's vocabulary.** A draft's head reads the head's base rows (`100,000` on Qwen3.8, `65,536` on
+  multi-GPU Qwen4, `32,768` on single-GPU Qwen4), split between the GPUs, plus pre-seeded Japanese/CJK tokens
+  (`12,288` on HIP / `16,384` on CUDA) and dynamic in-context tokens past the base rows (`sd_draft_vocabulary`,
+  total extras cap `16,384` on HIP / `24,576` on CUDA). Verification reads the whole head.
+  In the original Qwen3.8 unseeded 100,000-row rollout (34 MB on HIP), a draft step read 40% of the head's rows:
+  141.5 to 146.6 tok/s on English at 20K, 127.9 to 132.0 at 60K, and on two RTX 4090 at IQ3_S, 900 tokens of code,
+  a draft step took 2.26 ms of which the head 1.90 ms of GPU time, down to 1.07 ms (head 0.72 ms). With the launches above, served at real
   use a pass of 1 / 2 / 3 / 4 rows at 20K 12.95 / 16.07 / 19.26 / 21.45 to 12.24 / 15.05 / 17.90 /
   19.87 ms, at 60K 13.91 / 17.28 / 20.98 / 23.15 to 13.14 / 16.22 / 19.67 / 21.50.
 - **Measured** greedy in-process at IQ3_S, 20K tokens: a pass of 1 / 2 / 3 / 4 rows 14.83 / 17.28 /
@@ -2056,17 +2077,83 @@ Qwen4-35B-A3B is the same `qwen4exp` architecture at other sizes (`shape.rs`), s
 beside Qwen3.8's: 40 layers, a hidden width of 2048, 16 attention heads and 32 DeltaNet value heads, 256 experts of width 512 with
 8 routes, a HyperConnection rank of 256 and PLE rows of 128. It declares 1,048,576 tokens and is served at most 262,144, what the
 GPU library addresses; its state takes 23,936 bytes a token.
-- **Bundle.** Unsloth's UD-Q4_K_XL: two shards and the official tokenizer, template and config files. Its MTP layer is in its
-  own first GGUF (the updated one; a model fetched before the update is read against its own shard's pins), and its vision
-  encoder is pinned as Qwen3.8's is (§8.1). Its template renders the reasoning levels it takes. Setup offers it after Qwen3.8 (§9).
+- **Bundles.** Unsloth Dynamic 3.5 `UD-Q4_K_XL` (36.6 GB) and `UD-IQ2_XS` (24.5 GB, low-VRAM): each has two shards (sharing the
+  identical 11.52 GB `IQ4_NL` Engram second shard) and the official tokenizer, template and config files. The MTP layer is in the
+  first GGUF, and the vision encoder is pinned as Qwen3.8's is (§8.1). Other quantizations run unpinned (`LOCAL`). Its template
+  renders the reasoning levels it takes. Setup offers it after Qwen3.8 (§9).
 - **Drafts.** Its own MTP layer drafts unless `--model-draft` names a DFlash2 drafter, which then drafts from the next layer's
   attention input (that layer's HyperConnection mix of the normed streams), as it was trained. Greedy chains are cut at 0.35 (its
   passes are about 8.5 ms on two R9700), drawn drafts at 0.3.
 - **One RDNA4 GPU.** Prompts in batches of 2,048 rows, long ones of 4,096; every prompt scans DeltaNet in chunks and fuses its
-  HyperConnections; a prompt's MTP rows stay on the device; the decode's experts run through the INT8 K-quant pairs and the MTP
+  HyperConnections; a prompt's MTP rows stay on the device; the decode's experts run through the INT8 K-quant pairs, fused
+  `moe_qwen4_router_shared` (96 blocks = 32 router + 64 shared gate/up+SiLU blocks covering full width `F=512`), and MTP/DFlash2
   drafts read the draft vocabulary.
 - **Two GPUs.** As Qwen3.8's layers in parts, with every expert on both devices for a prompt where the VRAM holds them ("Experts
-  on both GPUs" above).
+  on both GPUs" above). In TP=2 DFlash2 mode, `dflash2_draft_and_head` (shape/initialization pre-check) and
+  `dflash2_draft_and_head_batch` (slot/noise pre-check) pre-validate both ranks and launch both GPUs concurrently via `on_both`
+  (settling SumLink on launch or head failure), and `dflash2_sum_conv_add_kernel` / `dflash2_sum_conv_add_batch_kernel` reload
+  `branch_out` post-barrier for zero scratch spill (`private_segment_fixed_size = 0`).
+- **RDNA4 HyperConnection finish & MoE down.** On RDNA4, Qwen4's `hc_decode_finish_q8` quantizes each 32-element group of the
+  low-rank `SiLU(mean)` activation in-warp to INT8 and computes the `up` projection with `v_dot4_i32_iu8` (zero `int8 -> fp16`
+  conversions, halved inner dot instructions, 288 B/token LDS, 0-ULP batch invariance across `V=1..8`, verified against F32 HC
+  weights in unit tests; empirically observed 11/12 vs 8/12 with the prior FP16 finish in greedy matches against `STRAYDOG_HC_Q8=0`
+  on 12 prompts), and matches CUDA's `hc_decode_finish_q8_cuda` by restricting `inverse`, `norm`, `x`, and `hc_sigmoid(total)`
+  loads/evaluations to `sub == 0` lanes (87.5% reduction). `resident_expert_down_kq8` skips `xs` accumulation when not required by
+  Q6_K/Q8_0.
+- **Step B full optimization (64-row 8-seat E2, real physical VRAM SharedPaged, Host Park preemption, batched prefill).**
+  - *Transport & lossless stopping.* HTTP listener enables `TCP_NODELAY`; `dflash2::Policy` builds a lower-convex predicted latency
+    curve `T(k)` (`StepStopper`) with greedy `top_prob` NaN guard and sequential pre-draw stopping so speculative acceptance remains
+    mathematically lossless.
+  - *Shared 256-token Paged KV (`SlotLayout::SharedPaged`), `experts_both` admission, & GPU0 Vision protection.* Full-residency Qwen4 sizes its shared physical
+    KV + sparse-indexer page pool (`PAGE_TOKENS = 256`, `+256 B` GDDR6 channel pad, LDS `k_ptrs`/`v_ptrs` cache, strided 128-group
+    scan, `SD_KERNEL_ACQUIRE` device-scope coherence, OOB guard flag verified on slot completion) from real physical VRAM headroom
+    (including `--parallel auto`), accounting for `SharedPaged` reservation during `experts_both` admission so 2×R9700 retains
+    `experts_both` across 8 VRAM-resident seats (`57.4 / 61.0 GiB`, 64K prefill **11,805 tok/s**). Short TP=2 prefills gate
+    `moe_rows` symmetrically on `min(own.count, other.count) >= 128 && batch_half(d, least)` so prompts under 256 rows use TP=2
+    128-expert FP16 gather/scatter instead of reading all 256 experts on both GPUs (note: F32 `moe_rows` vs FP16 gather/scatter
+    differs in rounding order at `< 256` rows). On 1×R9700 (`28.3 / 30.5 GiB`), GPU0 Vision encoder + scratch headroom is reserved
+    so `--mmproj` stays resident without evicting KV seats. `PagedKvAllocator` tracks `Active`/`Cached`/`Free` states, atomic prefix
+    CoW, per-slot `pending_initial` reservation, and synchronized checkpoint renames/swaps (`root` ↔ `root_before`, `turn` → `prior`,
+    `mark` → `mark_before`), falling back cleanly to continuous KV if setup fails.
+  - *64-row verify, 6-bucket fixed-grid E2 graphs, RDNA4 INT8 WMMA, & host gap compression.* GPU verify capacity expands to
+    `qwen_verify_max = 64` across GEMV, `hc_q8_wide` (RDNA4 INT8 WMMA with fused `HcCopyBatch`), F16 `HeadLora`, PLE,
+    Expert-Grouped MoE (512-bit parallel LDS worklist `moe_build_decode_worklist_kernel`, `held_count` grid, `moe_grouped_pairs_kq8`
+    with hoisted Q4_K nibble unpack + `uint4` loads, `moe_grouped_down_kq8`, 2D 64-WG `moe_shared_down_wide_kq8`), QSA,
+    `q8_soa_wmma_kwave8`/`mtile` (8-wave parallel 8 KiB LDS reduction, `M_TILES >= 2` `sched_barrier`, 64-bit `link_send64` PCIe
+    packing), `qwen_part_sum` (CU-aware read-ahead cap + 1-row/block `full_row` for `steps = 33..=64`), and DFlash2 (RDNA4 16-row
+    Q8_0 SoA + INT8 WMMA + CU-capped multi-block `dflash2_sum_conv_add_batch_kernel`; 0 B scratch spill across all audited Qwen4
+    kernels, `SPILLS=59` baseline unchanged). E2 decode serves 2..=8 concurrent seats at full DFlash2 width (`8 × 8 = 64` rows) using
+    fixed-grid 6-bucket graphs (`B_pad ∈ {8, 16, 24, 32, 48, 64}`) with coupled padding-row skip, split static/dynamic
+    `E2StaticTable` + `E2BatchMeta`, 1-wakeup `rayon` parallel DFlash2 selector (`seats >= 3`), zero-`switch_slot` Stage 1 & Step 4c
+    commits (`vram_slots >= 2`), cached MASK embedding + batched anchor/PLE fetches, batched Phase 4 commits, and E2-only
+    pass-boundary yields (zero per-token yield overhead when `active == 1`). On `N=1`, `step_stopper_for_drafted_pass` keeps `k == 0`
+    pre-draw above `0.12` to prevent prose 0-draft lock-in, and specialized `N=1` MoE/part_sum templates + 1-read `SH_TILE=8` shared
+    down minimize single-stream pass latency. Verbatim n-gram long matches (`QWEN_LONG_MATCH`) allow up to 13 copied drafts
+    (`<= 14` rows), while DFlash2 stays locked at its empirically optimal trained `block_size = 8` (`7` drafts).
+  - *SharedPaged Host Park preemption & automatic restore.* Under pool exhaustion with concurrent sessions, `PagedKvAllocator` issues
+    persistent `ParkTicket`s (`admit_seq`, `slab_bytes`, `worst_pages`, `initial_committed_pages`) and selects the youngest
+    non-Pinned ticket-holder as victim; `park_slot_to_host` copies active KV/indexer/GDN/PLE/DFlash2 ring state via D2H into a
+    pre-allocated 4-byte-aligned host `Box<[u32]>` slab (allocated outside `engine.lock()`), freeing VRAM pages for surviving seats,
+    and automatically restores parked tasks in `admit_seq` order (`try_admit_restoring`, `defer_restore_until_release` anti-thrash
+    latch, fail-closed restore cleanup, `MAX_BYPASS_SKIPS = 8` bounded bypass, `ram_low` solo-1 guarantee).
+  - *1-pass short-prompt capture & multi-request batched prefill.* `capture_possible` extends in-batch trailing `"turn"`/`"step"`
+    checkpoint capture (`CAPTURE_TAIL = 12`, with `qsa_save_history` preserving all `qsa_history = 16` indexer ring rows for safe
+    resume) to fully resident non-pipelined reads (`!could_pipeline`, covering all single-batch reads and non-`keeps_mtp_rows`
+    single-GPU reads, independent of drafter/speculative settings so drafted and undrafted runs keep identical batch boundaries),
+    cutting short-prompt TTFT nearly in half. `prefill_span_multi` /
+    `prefill_span_parts_multi` / `prefill_ple_multi` batch 2..=8 text prefills in one 3-stage pass (shared FP16 input projections &
+    Grouped MoE → per-slot DeltaNet/PLE/Paged QSA → shared FP16 output projections), skipping tiny `< 256`-token trailing non-`root`
+    splits in batched multi-slot prefill, dynamically capping prefill chunks to `min(batch, 1024)` when decode is active, flushing
+    ready first-token logits immediately (`needs_first_token_flush`) before E2 entry, and isolating per-slot post-processing errors.
+  - *Measured BetterBench (`--with-cache --passes 10 --reasoning-effort none`, `UD-Q4_K_XL` + DFlash2 + `langfix-ja` LoRA).*
+    2×R9700 (`--parallel 8`): single-stream combined **350.0 tok/s** (TTFT p50 55 ms, update p99 12.0 ms), concurrency aggregate
+    **298.9 / 415.2 / 567.5 / 740.1 tok/s** at levels 1/2/4/8 (48/48 OK, TTFT p50 **50.2 / 59.2 / 81.4 / 96.7 ms**, 136.5 tok/s
+    per-req median at level 8), prefill **8,904 → 11,805 tok/s** (2K → 64K), multi-turn cache **99% hit** (TTFT 45.8–47.0 ms).
+    1×R9700 (`--parallel 8` / `--parallel auto`): single-stream combined **264.7 tok/s** (TTFT p50 62 ms, update p99 16.4 ms),
+    concurrency aggregate **220.7 / 308.7 / 415.8 / 530.2 tok/s** (`--parallel 8`, TTFT p50 **61.4 / 74.0 / 101.9 / 126.6 ms**) and
+    **212.5 / 306.6 / 414.7 / 513.2 tok/s** (`--parallel auto`, TTFT p50 125.9 ms at level 8) at levels 1/2/4/8 (48/48 OK), prefill
+    **6,353 → 6,637 tok/s** (2K → 64K), multi-turn cache **99% hit** (TTFT 50.6–52.4 ms), live `--mmproj` Vision image encode
+    resident on GPU0 (`0` warnings/OOM).
 - **CUDA.** The Q8_0 HyperConnection decode multiplies with dp4a.
 - **CPU.** A partially resident placement's experts (K-quants) on AVX2 and AVX-512; setup finds a 4 GiB GPU holds it on Linux.
 
@@ -2403,7 +2490,8 @@ is smaller than the model (`crates/straydog-engine/src/arch/muse_glimmer`, `gpu/
   tables, coalescing per-step metadata into one H2D upload per shard while keeping single-token embedding writes within the 8 KiB
   inline transfer threshold. On RDNA4, static Q4_K, Q8_0, and promoted F16 weights repack in-place (0 B extra VRAM) into 16-row SoA
   layouts for coalesced single-row `vec1` and pipelined multi-row fused Gate+Up+SwiGLU WMMA kernels (`2..=12` rows, 0-ULP parity),
-  with optional LoRA adapters (`--lora`, `--lora-scaled`) fused into attention, FFN, and part-link reductions. On CUDA `sm_80+`, dense
+  with optional LoRA adapters (`--lora`, `--lora-scaled`) fused into attention, FFN, and part-link reductions (for `qwen4exp`
+  `output.weight` head LoRAs, see the `qwen4exp` placement section above). On CUDA `sm_80+`, dense
   projections run through FP16 Tensor Core `mma.sync` kernels.
 - **Two GPUs.** Tensor-parallel halves of every layer's heads, FFN width, and vocabulary. Attention output and FFN down
   projections send 64-bit packed partial sums directly over the peer part link from the GEMV/WMMA epilogue (`muse_wmma_linear_send`),

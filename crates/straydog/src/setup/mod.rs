@@ -122,7 +122,8 @@ impl Provision for Pinned {
             dspark: extras.contains(&Extra::Dspark),
             dflash: extras.contains(&Extra::Dflash),
             mtp: extras.contains(&Extra::Mtp),
-            vision: extras.contains(&Extra::Vision),
+            // Non-on-demand Qwen vision is placed beside the bundle directory by `self.fetch_vision` below.
+            vision: entry.id.is_on_demand() && extras.contains(&Extra::Vision),
             table: entry.table.clone(),
         };
         straydog_provision::fetch_extras(&place.bundle, entry.id, offline, Some(&place.data), wanted, progress)?;
@@ -149,10 +150,45 @@ impl Provision for Pinned {
         if entry.id.is_on_demand() {
             return straydog_provision::fetch_on_demand_vision(&place.bundle, entry.id, offline, Some(&place.data), progress);
         }
-        // (one file for every quantization, beside their directories: a server finds it there)
+        // Reuse an already authenticated projector inside `place.bundle` (e.g. placed by `straydog fetch`)
+        // instead of downloading a duplicate into `beside` (matches `present_bytes` accounting).
+        // If a corrupt/mismatched file sits inside `place.bundle`, back it up and install the verified
+        // projector into `place.bundle` because server auto-discovery (`qwen_vision_in`) checks `place.bundle`
+        // before `beside`.
+        match straydog_provision::existing_qwen_vision(&place.bundle, entry.id.model, progress)? {
+            straydog_provision::QwenVisionState::Valid(path) => {
+                println!("verified {}", path.display());
+                return Ok(());
+            }
+            straydog_provision::QwenVisionState::Invalid(_) => {
+                let path = straydog_provision::repair_qwen_vision(&place.bundle, entry.id.model, offline, progress)?;
+                println!("verified {}", path.display());
+                return Ok(());
+            }
+            straydog_provision::QwenVisionState::Missing => {}
+        }
+        // (one file for every quantization, beside their directories: a server finds it there;
+        //  if `beside` holds a mismatched file, leave it untouched and fetch into `place.bundle` to shadow it)
         let beside = place.bundle.parent().unwrap_or(&place.bundle);
-        if let Some(path) = straydog_provision::fetch_qwen_vision(beside, entry.id.model, offline, progress)? {
-            println!("verified {}", path.display());
+        match straydog_provision::existing_qwen_vision(beside, entry.id.model, progress)? {
+            straydog_provision::QwenVisionState::Valid(path) => {
+                println!("verified {}", path.display());
+            }
+            straydog_provision::QwenVisionState::Missing => {
+                if let Some(path) = straydog_provision::fetch_qwen_vision(beside, entry.id.model, offline, progress)? {
+                    println!("verified {}", path.display());
+                }
+            }
+            straydog_provision::QwenVisionState::Invalid(path) => {
+                if offline {
+                    eprintln!(
+                        "Straydog warning: {} does not match the pinned vision encoder while offline (remove or replace it before starting the server, as auto-discovery checks that path)",
+                        path.display()
+                    );
+                } else if let Some(installed) = straydog_provision::fetch_qwen_vision(&place.bundle, entry.id.model, false, progress)? {
+                    println!("verified {}", installed.display());
+                }
+            }
         }
         Ok(())
     }
@@ -746,7 +782,7 @@ mod tests {
         assert!(said.contains("2 x GPU (31.9 GiB each)") || said.contains("GPUs (ROCm/HIP)"), "{said}");
         let first = said.lines().find(|line| line.contains("1) ")).unwrap_or_default();
         assert!(first.contains("DeepSeek-V4.1-Flash-1214") && first.contains("Unsloth") && first.contains("UD-IQ1_M") && first.contains("recommended"), "{said}");
-        assert!(said.contains("Please give a number from 1 to 14."), "{said}");
+        assert!(said.contains("Please give a number from 1 to 15."), "{said}");
         assert_eq!(outcome.bundle, straydog_engine::bundle::Id { model: straydog_engine::bundle::DEEPSEEK_1214, provider: straydog_engine::bundle::UNSLOTH, quant: "UD-IQ1_M" });
         assert_eq!(outcome.extras, [Extra::Vision]);
         assert_eq!(outcome.place.bundle, root.join("models").join("DeepSeek-V4.1-Flash-1214").join("Unsloth-UD-IQ1_M"));

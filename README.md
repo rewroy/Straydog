@@ -136,7 +136,8 @@ recommended ahead of ISTA-DASLab bundles by `straydog setup`.
 | | ISTA-DASLab | `IQ3_XXS` | 75.8 GB | |
 | | ISTA-DASLab | `IQ2_XS` | 68.0 GB | |
 | | ISTA-DASLab | `Q2_0` | 66.4 GB | fastest |
-| Qwen4-35B-A3B | Unsloth | `UD-Q4_K_XL` | 36.2 GB | Apache-2.0; MTP layer in the model's GGUF (+0.9 GB vision projector) |
+| Qwen4-35B-A3B | Unsloth | `UD-Q4_K_XL` | 36.6 GB | Dynamic 3.5; Apache-2.0; MTP layer in the model's GGUF (+0.9 GB vision projector) + LoRA |
+| | Unsloth | `UD-IQ2_XS` | 24.5 GB | Dynamic 3.5; low-VRAM (~4.2 GiB incl. margin, full VRAM on 16 GB Linux); shares Engram shard + LoRA |
 | Muse-Glimmer-1.5-30B | Unsloth | `UD-Q4_K_XL` | 15.7 GB | Apache-2.0; DFlash2 (11 drafts default) + Vision + LoRA |
 | | Unsloth | `Q8_0` | 29.6 GB | Apache-2.0; DFlash2 (`Q8_0`) + Vision + LoRA |
 | NemoChonk-Nano-95B-A7B-Preview | Unsloth | `UD-Q4_K_XL` | 53.4 GB | 2 shards; reasoning (`[THINK]`) + tool calls + MTP (`Q8_0`) + Vision (`mmproj-F16.gguf`); up to 1M ctx |
@@ -149,6 +150,11 @@ A LoRA adapter for it (a GGUF file of `general.type = adapter`) is added with `-
 at another strength; either can be repeated. Its terms on `attn_output`, `ffn_down` and the token embedding are added to those
 weights' outputs, and the model's own files are left as they are; an adapter that changes any other weight is refused. Saved
 prompts and kept conversations of a start with adapters are kept apart from those without.
+
+For **Qwen4-35B-A3B** and **Qwen3.8-Flash-Next** (`qwen4exp`), `--lora FILE` and `--lora-scaled FILE SCALE` (repeatable)
+attach `output.weight` LoRA adapters (total merged rank up to 64, F32 or F16 `lora_b`, e.g. language-leak fixes) across
+single-GPU, two-GPU split-head, MTP, and DFlash2 paths without modifying model shards; an adapter targeting any weight
+other than `output.weight` is refused, and prefix/conversation caches are isolated from runs without adapters.
 
 For **NemoChonk-Nano-95B-A7B-Preview**, `straydog setup` and `straydog fetch` fetch both the pinned
 MTP drafter (`mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`, 3.53 GB into `mtp/`, SHA-256 and

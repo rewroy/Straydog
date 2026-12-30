@@ -8,7 +8,7 @@
 
 constexpr size_t Q4K_STAGE_SLOT_BYTES = 128u * 1024u; // 64 KiB xh + 4 KiB xsum (up to cols = 32,768)
 constexpr size_t Q4K_STAGE_XSUM_OFF   = 64u * 1024u;
-constexpr size_t Q4K_STAGE_PARTS_OFF  = 256u * 1024u; // 1,792 KiB left in 2 MiB d.q8_stage for split-K partials
+constexpr size_t Q4K_STAGE_PARTS_OFF  = 256u * 1024u; // 3,840 KiB left in 4 MiB d.q8_stage for split-K partials
 
 // Repack `batch_tiles` contiguous 16-row tiles of native row-major Q4_K into 16-row SoA Q4_K.
 // Grid: batch_tiles * units blocks of 32 threads (1 wave per tile-superblock).

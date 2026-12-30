@@ -256,6 +256,14 @@ __global__ void __launch_bounds__(256) hc_decode_partial_wide(Matrix down, Matri
 // A copy that rides in a HyperConnection's second launch (blocks from `first_block` on): a DeltaNet layer's convolution history
 // into the scratch its tokens read (gdn_history_snapshot's copy, a launch a layer less). count 0: none.
 struct HcCopy { const float4* from = nullptr; float4* to = nullptr; uint32_t count = 0, first_block = 0; };
+struct HcCopyBatch {
+    const E2StaticTable* stat = nullptr;
+    const E2BatchMeta* meta = nullptr;
+    float* snap_base = nullptr;
+    size_t snap_stride_floats = 0;
+    uint32_t layer_idx = 0;
+    uint32_t first_block = 0;
+};
 __device__ __forceinline__ bool hc_copy_block(const HcCopy& copy) {
     if (blockIdx.x < copy.first_block) return false;
     for (size_t i = size_t(blockIdx.x - copy.first_block) * blockDim.x + threadIdx.x; i < copy.count; i += size_t(gridDim.x - copy.first_block) * blockDim.x)
@@ -653,15 +661,9 @@ __device__ __forceinline__ void hc_load_q8_block(const uint8_t* block, float& d,
 
 // Qwen4 (H=2048, R=256) two-launch mixed-precision HyperConnection for V=1..8:
 // Launch 1 (hc_decode_q8_partial, 64 blocks x 256t, 2 rows/wave): quantizes x*norm to INT8 in LDS alongside RMS,
-// runs down with v_dot4_i32_i8 / dp4a, and computes 4 inject rows in parallel on blk=0..3.
-// Launch 2: RDNA4 runs hc_decode_finish_f16 (v_dot2_f32_f16); CUDA runs hc_decode_finish_q8_cuda with
+// runs down with v_dot4_i32_iu8 / dp4a, and computes 4 inject rows in parallel on blk=0..3.
+// Launch 2: RDNA4 runs hc_decode_finish_q8 (v_dot4_i32_iu8); CUDA runs hc_decode_finish_q8_cuda with
 // 32-bit aligned Q8_0 block loads and full F32 low-rank activations.
-#if defined(__HIPCC__)
-using hc_f16x2 = _Float16 __attribute__((ext_vector_type(2)));
-__device__ __forceinline__ hc_f16x2 hc_s8x2_to_f16x2(uint32_t p) {
-    return hc_f16x2{ _Float16(int(int8_t(p & 0xFFu))), _Float16(int(int8_t((p >> 8) & 0xFFu))) };
-}
-#endif
 template<class M, int inject_kind, int V>
 __global__ void __launch_bounds__(256) hc_decode_q8_partial(Matrix down, Matrix inject, bool has_inject,
                                                             const float* x, const float* norm, float* partial, float* inverse) { SD_KERNEL_ACQUIRE;
@@ -763,20 +765,40 @@ __global__ void __launch_bounds__(256) hc_decode_q8_partial(Matrix down, Matrix 
 }
 
 #if defined(__HIPCC__)
+// RDNA4 INT8-dot (v_dot4_i32_iu8) HyperConnection finish for Qwen4 (H=2048, R=256, V=1..8):
+// Quantizes each 32-element group of SiLU(mean) in-warp via wave shuffles (zero extra barriers,
+// 288 B/token LDS vs 512 B/token FP16), eliminates 64 int8->fp16 conversions per thread and
+// halves inner dot instructions (8 sudot4 vs 16 fdot2 per token), eliminates dot[V] register array,
+// and restricts x/norm/inverse/sigmoid to sub==0 lanes (87.5% fewer posterior loads/expf).
+// Batch-invariant (0-ULP bit-identical across V=1..8).
 template<class M, int V>
-__global__ void __launch_bounds__(256) hc_decode_finish_f16(Matrix up, bool has_inject, const float* partial, const float* inverse,
-                                                            const float* x, const float* norm, float* output, size_t output_stride,
-                                                            HcCopy copy) { SD_KERNEL_ACQUIRE;
+__global__ void __launch_bounds__(256) hc_decode_finish_q8(Matrix up, bool has_inject, const float* partial, const float* inverse,
+                                                           const float* x, const float* norm, float* output, size_t output_stride,
+                                                           HcCopy copy) { SD_KERNEL_ACQUIRE;
     constexpr size_t H = M::hidden, R = M::hc_rank, S = hc_decode_stride<M>;
-    static_assert(H == 2048 && R == 256 && V >= 1 && V <= 8, "Qwen4 H=2048 R=256 V=1..8 FP16-dot finish HC");
+    static_assert(H == 2048 && R == 256 && V >= 1 && V <= 8, "Qwen4 H=2048 R=256 V=1..8 INT8-dot finish HC");
     if (copy.count && hc_copy_block(copy)) return;
     const uint32_t t = threadIdx.x, wave = t >> 5, lane = t & 31u;
-    __shared__ __align__(16) _Float16 low[V][R];
+    __shared__ __align__(16) uint32_t low_q[V][R / 4];
+    __shared__ __align__(16) float low_d[V][R / 32];
     #pragma unroll
     for (int v = 0; v < V; ++v) {
         const float* own = partial + size_t(v) * hc_decode_scratch<M>;
         const float mean = ((own[t] + own[S + t]) + (own[2u * S + t] + own[3u * S + t])) * 0.25f;
-        low[v][t] = _Float16(mean * hc_sigmoid(mean));
+        const float lv = mean * hc_sigmoid(mean);
+        float top = fabsf(lv);
+        top = fmaxf(top, __shfl_xor(top, 16, 32));
+        top = fmaxf(top, __shfl_xor(top, 8, 32));
+        top = fmaxf(top, __shfl_xor(top, 4, 32));
+        top = fmaxf(top, __shfl_xor(top, 2, 32));
+        top = fmaxf(top, __shfl_xor(top, 1, 32));
+        const float inv_q = top > 0.0f ? 127.0f / top : 0.0f;
+        const uint32_t b = uint32_t(int(rintf(lv * inv_q)) & 255);
+        const uint32_t b1 = __shfl_down(b, 1, 32);
+        const uint32_t b2 = __shfl_down(b, 2, 32);
+        const uint32_t b3 = __shfl_down(b, 3, 32);
+        if ((lane & 3u) == 0u) low_q[v][wave * 8u + (lane >> 2)] = b | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        if (lane == 0u) low_d[v][wave] = top * (1.0f / 127.0f);
     }
     if (has_inject && blockIdx.x == 0u && t < 4u) {
         const size_t k = R + t;
@@ -790,8 +812,10 @@ __global__ void __launch_bounds__(256) hc_decode_finish_f16(Matrix up, bool has_
     __syncthreads();
     const uint32_t stream = lane >> 3, sub = lane & 7u;
     float inverses[V];
-    #pragma unroll
-    for (int v = 0; v < V; ++v) inverses[v] = inverse[size_t(v) * hc_decode_scratch<M> + stream];
+    if (sub == 0u) {
+        #pragma unroll
+        for (int v = 0; v < V; ++v) inverses[v] = inverse[size_t(v) * hc_decode_scratch<M> + stream];
+    }
     #pragma unroll 1
     for (uint32_t j = 0; j < 2u; ++j) {
         const uint32_t col = blockIdx.x * 16u + wave * 2u + j;
@@ -800,35 +824,42 @@ __global__ void __launch_bounds__(256) hc_decode_finish_f16(Matrix up, bool has_
         const float d = gemv_half(*reinterpret_cast<const uint16_t*>(blk));
         const gemv_word4 q0 = *reinterpret_cast<const gemv_word4_u*>(blk + 2);
         const gemv_word4 q1 = *reinterpret_cast<const gemv_word4_u*>(blk + 18);
-        const float nr = norm[row];
-        float dot[V] = {};
-        #pragma unroll 1
-        for (int i = 0; i < 4; ++i) {
-            const uint32_t p0 = q0[i], p1 = q1[i];
-            const hc_f16x2 wa = hc_s8x2_to_f16x2(p0), wb = hc_s8x2_to_f16x2(p0 >> 16);
-            const hc_f16x2 wc = hc_s8x2_to_f16x2(p1), wd = hc_s8x2_to_f16x2(p1 >> 16);
-            #pragma unroll
-            for (int v = 0; v < V; ++v) {
-                const hc_f16x2* la = reinterpret_cast<const hc_f16x2*>(&low[v][sub * 32u + i * 4]);
-                const hc_f16x2* lb = reinterpret_cast<const hc_f16x2*>(&low[v][sub * 32u + 16u + i * 4]);
-                float acc = dot[v];
-                acc = __builtin_amdgcn_fdot2(wa, la[0], acc, false);
-                acc = __builtin_amdgcn_fdot2(wb, la[1], acc, false);
-                acc = __builtin_amdgcn_fdot2(wc, lb[0], acc, false);
-                acc = __builtin_amdgcn_fdot2(wd, lb[1], acc, false);
-                dot[v] = acc;
-            }
-        }
+        const float nr = (sub == 0u) ? norm[row] : 0.0f;
         #pragma unroll
         for (int v = 0; v < V; ++v) {
-            float total = d * dot[v];
-            total += __shfl_xor(total, 4, 32);
-            total += __shfl_xor(total, 2, 32);
-            total += __shfl_xor(total, 1, 32);
-            float value = hc_sigmoid(total) * (x[size_t(v) * 4u * H + row] * inverses[v] * nr);
-            value += __shfl_xor(value, 8, 32);
-            value += __shfl_xor(value, 16, 32);
-            if (lane == 0) output[size_t(v) * output_stride + col] = value * 0.25f;
+            const uint4* x4 = reinterpret_cast<const uint4*>(&low_q[v][sub * 8u]);
+            const uint4 xa = x4[0], xb = x4[1];
+            int acc = 0;
+            acc = gemv_dot_s8s8(q0[0], xa.x, acc);
+            acc = gemv_dot_s8s8(q0[1], xa.y, acc);
+            acc = gemv_dot_s8s8(q0[2], xa.z, acc);
+            acc = gemv_dot_s8s8(q0[3], xa.w, acc);
+            acc = gemv_dot_s8s8(q1[0], xb.x, acc);
+            acc = gemv_dot_s8s8(q1[1], xb.y, acc);
+            acc = gemv_dot_s8s8(q1[2], xb.z, acc);
+            acc = gemv_dot_s8s8(q1[3], xb.w, acc);
+            float total;
+            {
+                #pragma clang fp contract(off)
+                total = (d * low_d[v][sub]) * float(acc);
+                total += __shfl_xor(total, 4, 32);
+                total += __shfl_xor(total, 2, 32);
+                total += __shfl_xor(total, 1, 32);
+            }
+            float value = 0.0f;
+            if (sub == 0u) {
+                const float sig = hc_sigmoid(total);
+                {
+                    #pragma clang fp contract(off)
+                    value = sig * (x[size_t(v) * 4u * H + row] * inverses[v] * nr);
+                }
+            }
+            {
+                #pragma clang fp contract(off)
+                value += __shfl_xor(value, 8, 32);
+                value += __shfl_xor(value, 16, 32);
+                if (lane == 0u) output[size_t(v) * output_stride + col] = value * 0.25f;
+            }
         }
     }
 }
@@ -951,7 +982,7 @@ void hc_decode_vectors(Device& d, const Matrix* matrices, bool has_inject, const
                 hc_decode_q8_partial<M, 0, V><<<64, 256, 0, d.stream>>>(down, inject, true, x, norm, partial, inverse);
             else
                 hc_decode_q8_partial<M, 30, V><<<64, 256, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse);
-            hc_decode_finish_f16<M, V><<<columns / 16 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own);
+            hc_decode_finish_q8<M, V><<<columns / 16 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own);
             check(hipGetLastError());
             return;
         }
@@ -1029,5 +1060,668 @@ void hc_decode(Device& d, const Matrix* matrices, bool has_inject, const float* 
         case 8: hc_decode_vectors<M, 8>(d, matrices, has_inject, x, scratch, output, output_stride, copy); break;
         default: throw std::runtime_error("invalid Straydog HyperConnection vector count");
     }
+}
+// Wide (9 <= vectors <= 64) 0-ULP Qwen4 HyperConnection staged in `d.q8_stage`:
+// Stage 1: per-(stream, vector) RMS + inject dots + INT8 quantization of x*norm (bit-exact with hc_decode_q8_partial).
+// Stage 2: Q8_0 `down` projection across all V vectors (HIP: RDNA4 INT8 WMMA 2D 1 M-tile/block over L2-resident weights; CUDA: 1 row/wave).
+// Stage 3a: per-vector 4-stream mean + SiLU + inject outputs + low-rank staging in d.q8_stage (INT8 on HIP, F32 on CUDA).
+// Stage 3b: Q8_0 `up` projection + HcCopy/HcCopyBatch + sigmoid-gated residual mix (bit-exact with hc_decode_finish_q8 / _cuda).
+#if !defined(__HIPCC__)
+constexpr size_t hc_wide_stream_words = 512 + 64; // H/4 uint32_t xq + H/32 float xd per (vector, stream)
+
+template<class M, int inject_kind>
+__global__ void __launch_bounds__(256) hc_q8_wide_quant_kernel(
+    Matrix inject, bool has_inject, const float* x, const float* norm,
+    uint32_t* q8_stage, float* partial, float* inverse) { SD_KERNEL_ACQUIRE;
+    constexpr size_t H = M::hidden, R = M::hc_rank, S = hc_decode_stride<M>;
+    static_assert(H == 2048 && R == 256, "Qwen4 H=2048 R=256 wide HC stage 1");
+    const uint32_t t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    const uint32_t stream = blockIdx.x;
+    const uint32_t v = blockIdx.y;
+    __shared__ float reduce[8];
+    __shared__ float ireduce[4][8];
+    const float* ns = norm + size_t(stream) * H;
+    const float4 n0 = gemv_load4(ns + t * 8u), n1 = gemv_load4(ns + t * 8u + 4u);
+    const float* xs = x + size_t(v) * 4u * H + size_t(stream) * H + t * 8u;
+    const float4 a0 = gemv_load4(xs), a1 = gemv_load4(xs + 4u);
+    float sq = ((a0.x * a0.x + a0.y * a0.y) + (a0.z * a0.z + a0.w * a0.w))
+             + ((a1.x * a1.x + a1.y * a1.y) + (a1.z * a1.z + a1.w * a1.w));
+    for (unsigned off = 16; off; off >>= 1) sq += __shfl_xor(sq, off, 32);
+    if (lane == 0) reduce[wave] = sq;
+    const float4 p0 = make_float4(a0.x * n0.x, a0.y * n0.y, a0.z * n0.z, a0.w * n0.w);
+    const float4 p1 = make_float4(a1.x * n1.x, a1.y * n1.y, a1.z * n1.z, a1.w * n1.w);
+    if (has_inject) {
+        #pragma unroll
+        for (uint32_t k = 0; k < 4u; ++k) {
+            float iw[8];
+            hc_load8<inject_kind>(inject.data + size_t(k) * inject.row_bytes, size_t(stream) * (H / 8) + t, iw);
+            float idot = fmaf(iw[0], p0.x, fmaf(iw[1], p0.y, fmaf(iw[2], p0.z, iw[3] * p0.w)))
+                       + fmaf(iw[4], p1.x, fmaf(iw[5], p1.y, fmaf(iw[6], p1.z, iw[7] * p1.w)));
+            for (unsigned off = 16; off; off >>= 1) idot += __shfl_xor(idot, off, 32);
+            if (lane == 0) ireduce[k][wave] = idot;
+        }
+    }
+    float top = fmaxf(fmaxf(fmaxf(fabsf(p0.x), fabsf(p0.y)), fmaxf(fabsf(p0.z), fabsf(p0.w))),
+                      fmaxf(fmaxf(fabsf(p1.x), fabsf(p1.y)), fmaxf(fabsf(p1.z), fabsf(p1.w))));
+    top = fmaxf(top, __shfl_xor(top, 1, 32));
+    top = fmaxf(top, __shfl_xor(top, 2, 32));
+    const float inv_q = top > 0.0f ? 127.0f / top : 0.0f;
+    uint32_t* st = q8_stage + (size_t(v) * 4u + size_t(stream)) * hc_wide_stream_words;
+    st[2u * t] = hc_q8_pack4(p0, inv_q);
+    st[2u * t + 1u] = hc_q8_pack4(p1, inv_q);
+    if ((t & 3u) == 0u) reinterpret_cast<float*>(st + 512)[t >> 2] = top * (1.0f / 127.0f);
+    __syncthreads();
+    if (t == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) total += reduce[i];
+        const float scale = 1.0f / sqrtf(total / float(H) + 1e-6f);
+        inverse[size_t(v) * hc_decode_scratch<M> + stream] = scale;
+        if (has_inject) {
+            #pragma unroll
+            for (uint32_t k = 0; k < 4u; ++k) {
+                float itot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) itot += ireduce[k][i];
+                partial[size_t(v) * hc_decode_scratch<M> + size_t(stream) * S + R + k] = itot * scale;
+            }
+        }
+    }
+}
+
+template<class M>
+__global__ void __launch_bounds__(256) hc_q8_wide_down_kernel(
+    Matrix down, const uint32_t* q8_stage, const float* inverse, float* partial, uint32_t vectors) { SD_KERNEL_ACQUIRE;
+    constexpr size_t H = M::hidden, R = M::hc_rank, S = hc_decode_stride<M>;
+    static_assert(H == 2048 && R == 256, "Qwen4 H=2048 R=256 wide HC stage 2");
+    const uint32_t t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    const uint32_t stream = blockIdx.x >> 5;   // 4 streams
+    const uint32_t blk = blockIdx.x & 31u;     // 32 blocks x 8 rows = 256 rows
+    const uint32_t row = blk * 8u + wave;
+    const uint8_t* ptr = down.data + size_t(row) * down.row_bytes + size_t(stream) * 64u * 34u;
+    float da, db;
+    uint32_t qa[8], qb[8];
+    hc_load_q8_block(ptr + lane * 34u, da, qa);
+    hc_load_q8_block(ptr + (lane + 32u) * 34u, db, qb);
+    const uint32_t v_chunk = (vectors + gridDim.y - 1u) / gridDim.y;
+    const uint32_t v0 = blockIdx.y * v_chunk;
+    const uint32_t v_end = (v0 + v_chunk < vectors) ? (v0 + v_chunk) : vectors;
+    #pragma unroll 1
+    for (uint32_t v = v0; v < v_end; ++v) {
+        const uint32_t* st = q8_stage + (size_t(v) * 4u + size_t(stream)) * hc_wide_stream_words;
+        const float* xd = reinterpret_cast<const float*>(st + 512);
+        const uint4* x4a = reinterpret_cast<const uint4*>(st + lane * 8u);
+        const uint4* x4b = reinterpret_cast<const uint4*>(st + (lane + 32u) * 8u);
+        const uint4 xa0 = x4a[0], xa1 = x4a[1];
+        int acca = 0;
+        acca = gemv_dot_s8s8(qa[0], xa0.x, acca); acca = gemv_dot_s8s8(qa[1], xa0.y, acca);
+        acca = gemv_dot_s8s8(qa[2], xa0.z, acca); acca = gemv_dot_s8s8(qa[3], xa0.w, acca);
+        acca = gemv_dot_s8s8(qa[4], xa1.x, acca); acca = gemv_dot_s8s8(qa[5], xa1.y, acca);
+        acca = gemv_dot_s8s8(qa[6], xa1.z, acca); acca = gemv_dot_s8s8(qa[7], xa1.w, acca);
+        float sum = fmaf(da * xd[lane], float(acca), 0.0f);
+        const uint4 xb0 = x4b[0], xb1 = x4b[1];
+        int accb = 0;
+        accb = gemv_dot_s8s8(qb[0], xb0.x, accb); accb = gemv_dot_s8s8(qb[1], xb0.y, accb);
+        accb = gemv_dot_s8s8(qb[2], xb0.z, accb); accb = gemv_dot_s8s8(qb[3], xb0.w, accb);
+        accb = gemv_dot_s8s8(qb[4], xb1.x, accb); accb = gemv_dot_s8s8(qb[5], xb1.y, accb);
+        accb = gemv_dot_s8s8(qb[6], xb1.z, accb); accb = gemv_dot_s8s8(qb[7], xb1.w, accb);
+        sum = fmaf(db * xd[lane + 32u], float(accb), sum);
+        for (unsigned off = 16; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
+        if (lane == 0) {
+            const float sc = inverse[size_t(v) * hc_decode_scratch<M> + stream];
+            partial[size_t(v) * hc_decode_scratch<M> + size_t(stream) * S + row] = sum * sc;
+        }
+    }
+}
+#endif
+
+#if defined(__HIPCC__)
+constexpr size_t hc_wmma_stream_tile_words = 64 * 144; // 64 groups * (16*8 xq + 16 xd) per (stream, 16-vec M-tile)
+constexpr size_t hc_wmma_low_tile_words = 8 * 144;     // 8 groups * (16*8 xq + 16 xd) per 16-vec M-tile
+
+typedef int hc_i32x2 __attribute__((ext_vector_type(2)));
+typedef int hc_i32x8 __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ hc_i32x8 hc_wmma_iu8(uint2 a, uint2 b, hc_i32x8 c) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const hc_i32x2 va = {int(a.x), int(a.y)};
+    const hc_i32x2 vb = {int(b.x), int(b.y)};
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, va, true, vb, c, false);
+#else
+    (void)a; (void)b;
+    return c;
+#endif
+}
+
+// Stage 1 (HIP RDNA4 WMMA): per-(stream, vector) RMS + inject dots + 16-vector M-tile Q8_0 staging.
+// Padding rows `v >= active_steps` zero-fill their M-tile stage entries and skip global reads.
+template<class M, int inject_kind>
+__global__ void __launch_bounds__(256) hc_q8_wide_quant_wmma_kernel(
+    Matrix inject, bool has_inject, const float* x, const float* norm,
+    uint32_t* q8_stage, float* partial, float* inverse,
+    uint32_t vectors, uint32_t m_tiles, const E2BatchMeta* e2_meta) { SD_KERNEL_ACQUIRE;
+    constexpr size_t H = M::hidden, R = M::hc_rank, S = hc_decode_stride<M>;
+    static_assert(H == 2048 && R == 256, "Qwen4 H=2048 R=256 wide HC WMMA stage 1");
+    const uint32_t t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    const uint32_t stream = blockIdx.x;
+    const uint32_t v = blockIdx.y;
+    const uint32_t mt = v >> 4, vl = v & 15u;
+    const uint32_t grp = t >> 2, sub_t = t & 3u;
+    uint32_t* stage_mt = q8_stage + (size_t(stream) * size_t(m_tiles) + size_t(mt)) * hc_wmma_stream_tile_words;
+    uint32_t* xq_dst = stage_mt + (size_t(grp) * 16u + size_t(vl)) * 8u;
+    float* xd_dst = reinterpret_cast<float*>(stage_mt + 64u * 128u) + size_t(grp) * 16u + size_t(vl);
+    const uint32_t active_steps = e2_meta ? min(vectors, e2_meta->total_steps) : vectors;
+    if (v >= active_steps) {
+        xq_dst[sub_t * 2u] = 0u;
+        xq_dst[sub_t * 2u + 1u] = 0u;
+        if (sub_t == 0u) *xd_dst = 0.0f;
+        return;
+    }
+    __shared__ float reduce[8];
+    __shared__ float ireduce[4][8];
+    const float* ns = norm + size_t(stream) * H;
+    const float4 n0 = gemv_load4(ns + t * 8u), n1 = gemv_load4(ns + t * 8u + 4u);
+    const float* xs = x + size_t(v) * 4u * H + size_t(stream) * H + t * 8u;
+    const float4 a0 = gemv_load4(xs), a1 = gemv_load4(xs + 4u);
+    float sq = ((a0.x * a0.x + a0.y * a0.y) + (a0.z * a0.z + a0.w * a0.w))
+             + ((a1.x * a1.x + a1.y * a1.y) + (a1.z * a1.z + a1.w * a1.w));
+    for (unsigned off = 16; off; off >>= 1) sq += __shfl_xor(sq, off, 32);
+    if (lane == 0) reduce[wave] = sq;
+    const float4 p0 = make_float4(a0.x * n0.x, a0.y * n0.y, a0.z * n0.z, a0.w * n0.w);
+    const float4 p1 = make_float4(a1.x * n1.x, a1.y * n1.y, a1.z * n1.z, a1.w * n1.w);
+    if (has_inject) {
+        #pragma unroll
+        for (uint32_t k = 0; k < 4u; ++k) {
+            float iw[8];
+            hc_load8<inject_kind>(inject.data + size_t(k) * inject.row_bytes, size_t(stream) * (H / 8) + t, iw);
+            float idot = fmaf(iw[0], p0.x, fmaf(iw[1], p0.y, fmaf(iw[2], p0.z, iw[3] * p0.w)))
+                       + fmaf(iw[4], p1.x, fmaf(iw[5], p1.y, fmaf(iw[6], p1.z, iw[7] * p1.w)));
+            for (unsigned off = 16; off; off >>= 1) idot += __shfl_xor(idot, off, 32);
+            if (lane == 0) ireduce[k][wave] = idot;
+        }
+    }
+    float top = fmaxf(fmaxf(fmaxf(fabsf(p0.x), fabsf(p0.y)), fmaxf(fabsf(p0.z), fabsf(p0.w))),
+                      fmaxf(fmaxf(fabsf(p1.x), fabsf(p1.y)), fmaxf(fabsf(p1.z), fabsf(p1.w))));
+    top = fmaxf(top, __shfl_xor(top, 1, 32));
+    top = fmaxf(top, __shfl_xor(top, 2, 32));
+    const float inv_q = top > 0.0f ? 127.0f / top : 0.0f;
+    xq_dst[sub_t * 2u] = hc_q8_pack4(p0, inv_q);
+    xq_dst[sub_t * 2u + 1u] = hc_q8_pack4(p1, inv_q);
+    if (sub_t == 0u) *xd_dst = top * (1.0f / 127.0f);
+    __syncthreads();
+    if (t == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) total += reduce[i];
+        const float scale = 1.0f / sqrtf(total / float(H) + 1e-6f);
+        inverse[size_t(v) * hc_decode_scratch<M> + stream] = scale;
+        if (has_inject) {
+            #pragma unroll
+            for (uint32_t k = 0; k < 4u; ++k) {
+                float itot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) itot += ireduce[k][i];
+                partial[size_t(v) * hc_decode_scratch<M> + size_t(stream) * S + R + k] = itot * scale;
+            }
+        }
+    }
+}
+
+// Stage 2 (HIP RDNA4 WMMA): 0-ULP INT8 WMMA `down` projection (`gridDim = (64, m_tiles)`, 256 threads = 8 waves).
+// One 16-vector M-tile per blockIdx.y keeps VGPRs low (<= 112 -> 2x occupancy, 0 B spill), executes a single
+// `__syncthreads()`, skips pure-padding M-tiles immediately, and preserves exact `hc_decode_q8_partial`
+// leaf FMA (`g` + `g+32`) and `xor 16 -> 8 -> 4 -> 2 -> 1` reduction order.
+template<class M>
+__global__ void __launch_bounds__(256) hc_q8_wide_down_wmma_kernel(
+    Matrix down, const uint32_t* q8_stage, const float* inverse, float* partial,
+    uint32_t vectors, uint32_t m_tiles, const E2BatchMeta* e2_meta) { SD_KERNEL_ACQUIRE;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr size_t H = M::hidden, R = M::hc_rank, S = hc_decode_stride<M>;
+    static_assert(H == 2048 && R == 256, "Qwen4 H=2048 R=256 wide HC WMMA stage 2");
+    const uint32_t active_steps = e2_meta ? min(vectors, e2_meta->total_steps) : vectors;
+    const uint32_t active_m_tiles = (active_steps + 15u) >> 4;
+    const uint32_t mt = blockIdx.y;
+    if (mt >= active_m_tiles) return;
+
+    const uint32_t t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    const uint32_t r = lane & 15u, g = lane >> 4;
+    const uint32_t stream = blockIdx.x >> 4; // 0..3
+    const uint32_t tile = blockIdx.x & 15u;  // 0..15 (16 rows/block -> 256 rows)
+    const uint32_t row = tile * 16u + r;
+    const uint8_t* ptr = down.data + size_t(row) * down.row_bytes + size_t(stream) * 64u * 34u;
+    const uint32_t* stage_mt = q8_stage + (size_t(stream) * size_t(m_tiles) + size_t(mt)) * hc_wmma_stream_tile_words;
+    const float* xd_mt = reinterpret_cast<const float*>(stage_mt + 64u * 128u);
+
+    auto run_grp = [&](uint32_t grp, float (&dst)[8], bool accum_fma) {
+        const uint8_t* blk = ptr + size_t(grp) * 34u;
+        const float dw = gemv_half(*reinterpret_cast<const uint16_t*>(blk));
+        const hc_word2 wl = hc_load_word2(blk + 2u + size_t(g) * 8u);
+        const hc_word2 wh = hc_load_word2(blk + 18u + size_t(g) * 8u);
+        const uint2 w_lo = make_uint2(wl[0], wl[1]);
+        const uint2 w_hi = make_uint2(wh[0], wh[1]);
+        const uint32_t* pa = stage_mt + (size_t(grp) * 16u + size_t(r)) * 8u + size_t(g) * 2u;
+        const uint2 a_lo = *reinterpret_cast<const uint2*>(pa);
+        const uint2 a_hi = *reinterpret_cast<const uint2*>(pa + 4u);
+        hc_i32x8 dot = {};
+        dot = hc_wmma_iu8(a_lo, w_lo, dot);
+        dot = hc_wmma_iu8(a_hi, w_hi, dot);
+        const float* pxd = xd_mt + size_t(grp) * 16u + size_t(g) * 8u;
+        const float4 d0 = *reinterpret_cast<const float4*>(pxd);
+        const float4 d1 = *reinterpret_cast<const float4*>(pxd + 4u);
+        float dd[8];
+        {
+            #pragma clang fp contract(off)
+            dd[0] = dw * d0.x; dd[1] = dw * d0.y; dd[2] = dw * d0.z; dd[3] = dw * d0.w;
+            dd[4] = dw * d1.x; dd[5] = dw * d1.y; dd[6] = dw * d1.z; dd[7] = dw * d1.w;
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            dst[i] = fmaf(dd[i], float(dot[i]), accum_fma ? dst[i] : 0.0f);
+        }
+    };
+
+    float acc0[8] = {}, acc1[8] = {}, acc2[8] = {};
+    run_grp(wave, acc0, false);
+    run_grp(wave + 32u, acc0, true);
+    __builtin_amdgcn_sched_barrier(0);
+    run_grp(wave + 16u, acc1, false);
+    run_grp(wave + 48u, acc1, true);
+    {
+        #pragma clang fp contract(off)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc0[i] = acc0[i] + acc1[i];
+    }
+    __builtin_amdgcn_sched_barrier(0);
+
+    run_grp(wave + 8u, acc1, false);
+    run_grp(wave + 40u, acc1, true);
+    __builtin_amdgcn_sched_barrier(0);
+    run_grp(wave + 24u, acc2, false);
+    run_grp(wave + 56u, acc2, true);
+    {
+        #pragma clang fp contract(off)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc0[i] = acc0[i] + (acc1[i] + acc2[i]);
+    }
+
+    __shared__ float s_red[8][8][32];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) s_red[wave][i][lane] = acc0[i];
+    __syncthreads();
+
+    const uint32_t v = mt * 16u + g * 8u + wave;
+    if (v < active_steps) {
+        #pragma clang fp contract(off)
+        const float a0 = s_red[0][wave][lane] + s_red[4][wave][lane];
+        const float a1 = s_red[1][wave][lane] + s_red[5][wave][lane];
+        const float a2 = s_red[2][wave][lane] + s_red[6][wave][lane];
+        const float a3 = s_red[3][wave][lane] + s_red[7][wave][lane];
+        const float sum = (a0 + a2) + (a1 + a3);
+        const float sc = inverse[size_t(v) * hc_decode_scratch<M> + stream];
+        partial[size_t(v) * hc_decode_scratch<M> + size_t(stream) * S + row] = sum * sc;
+    }
+#else
+    (void)down; (void)q8_stage; (void)inverse; (void)partial; (void)vectors; (void)m_tiles; (void)e2_meta;
+#endif
+}
+
+// Stage 3a (HIP RDNA4 WMMA): 4-stream mean + SiLU + inject outputs + 16-vector M-tile low-rank Q8_0 staging.
+template<class M>
+__global__ void __launch_bounds__(256) hc_q8_wide_low_wmma_kernel(
+    bool has_inject, const float* partial, uint32_t* low_stage, float* output, size_t output_stride,
+    uint32_t vectors, const E2BatchMeta* e2_meta) { SD_KERNEL_ACQUIRE;
+    constexpr size_t H = M::hidden, R = M::hc_rank, S = hc_decode_stride<M>;
+    const uint32_t v = blockIdx.x, t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    const uint32_t mt = v >> 4, vl = v & 15u;
+    uint32_t* stage_mt = low_stage + size_t(mt) * hc_wmma_low_tile_words;
+    uint32_t* xq_dst = stage_mt + (size_t(wave) * 16u + size_t(vl)) * 8u;
+    float* xd_dst = reinterpret_cast<float*>(stage_mt + 8u * 128u) + size_t(wave) * 16u + size_t(vl);
+    const uint32_t active_steps = e2_meta ? min(vectors, e2_meta->total_steps) : vectors;
+    if (v >= active_steps) {
+        if ((lane & 3u) == 0u) xq_dst[lane >> 2] = 0u;
+        if (lane == 0u) *xd_dst = 0.0f;
+        if (has_inject && v < vectors && t < 4u) output[size_t(v) * output_stride + H + t] = 0.0f;
+        return;
+    }
+    const float* own = partial + size_t(v) * hc_decode_scratch<M>;
+    const float mean = ((own[t] + own[S + t]) + (own[2u * S + t] + own[3u * S + t])) * 0.25f;
+    const float lv = mean * hc_sigmoid(mean);
+    float top = fabsf(lv);
+    top = fmaxf(top, __shfl_xor(top, 16, 32));
+    top = fmaxf(top, __shfl_xor(top, 8, 32));
+    top = fmaxf(top, __shfl_xor(top, 4, 32));
+    top = fmaxf(top, __shfl_xor(top, 2, 32));
+    top = fmaxf(top, __shfl_xor(top, 1, 32));
+    const float inv_q = top > 0.0f ? 127.0f / top : 0.0f;
+    const uint32_t b = uint32_t(int(rintf(lv * inv_q)) & 255);
+    const uint32_t b1 = __shfl_down(b, 1, 32);
+    const uint32_t b2 = __shfl_down(b, 2, 32);
+    const uint32_t b3 = __shfl_down(b, 3, 32);
+    if ((lane & 3u) == 0u) xq_dst[lane >> 2] = b | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    if (lane == 0u) *xd_dst = top * (1.0f / 127.0f);
+    if (has_inject && t < 4u) {
+        const size_t k = R + t;
+        const float val = (own[k] + own[S + k]) + (own[2u * S + k] + own[3u * S + k]);
+        output[size_t(v) * output_stride + H + t] = 2.0f * hc_sigmoid(val * 0.25f);
+    }
+}
+
+// Stage 3b (HIP RDNA4 WMMA): 0-ULP INT8 WMMA `up` projection + fused HcCopy / HcCopyBatch + 4-stream gated mix.
+// Grid: `dim3(columns/16 + copy_blocks, m_tiles)` (one 16-vector M-tile per blockIdx.y -> low VGPRs, 0 B spill).
+// Preserves exact non-FMA `(d * ld) * float(acc)`, `xor 4 -> 2 -> 1`, and 4-stream `(val0+val1)+(val2+val3)` via
+// `#pragma clang fp contract(off)` on plain `*` / `+` operators so LLVM cannot contract into FMA across streams.
+template<class M>
+__global__ void __launch_bounds__(256) hc_q8_wide_finish_wmma_kernel(
+    Matrix up, const uint32_t* low_stage, const float* inverse,
+    const float* x, const float* norm, float* output, size_t output_stride,
+    uint32_t vectors, const E2BatchMeta* e2_meta,
+    HcCopy copy, HcCopyBatch batch_copy) { SD_KERNEL_ACQUIRE;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr size_t H = M::hidden, R = M::hc_rank;
+    static_assert(H == 2048 && R == 256, "Qwen4 H=2048 R=256 wide HC WMMA stage 3");
+    if (batch_copy.stat && blockIdx.x >= batch_copy.first_block) {
+        if (blockIdx.y == 0u) {
+            const uint32_t s = blockIdx.x - batch_copy.first_block;
+            if (s < batch_copy.meta->num_slots) {
+                const uint32_t slot = batch_copy.meta->slots[s].slot_id;
+                const float4* src = reinterpret_cast<const float4*>(batch_copy.stat->gdn[batch_copy.layer_idx][slot].conv);
+                float4* dst = reinterpret_cast<float4*>(batch_copy.snap_base + size_t(s) * batch_copy.snap_stride_floats);
+                const size_t count4 = batch_copy.snap_stride_floats / 4;
+                for (size_t i = threadIdx.x; i < count4; i += blockDim.x) dst[i] = src[i];
+            }
+        }
+        return;
+    }
+    if (copy.count && blockIdx.x >= copy.first_block) {
+        if (blockIdx.y == 0u) (void)hc_copy_block(copy);
+        return;
+    }
+
+    const uint32_t t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    const uint32_t r = lane & 15u, g = lane >> 4;
+    const uint32_t col = blockIdx.x * 16u + r;
+    const uint32_t mt = blockIdx.y;
+    const uint32_t active_steps = e2_meta ? min(vectors, e2_meta->total_steps) : vectors;
+    const uint32_t active_m_tiles = (active_steps + 15u) >> 4;
+    const uint32_t v = mt * 16u + g * 8u + wave;
+
+    if (mt >= active_m_tiles) {
+        if (v < vectors) output[size_t(v) * output_stride + col] = 0.0f;
+        return;
+    }
+
+    const uint32_t stream = wave >> 1;   // 0..3
+    const uint32_t half_sub = wave & 1u; // 0: subs {0,4,2,6}; 1: subs {1,5,3,7}
+    const uint8_t* ptr = up.data + (size_t(stream) * H + size_t(col)) * up.row_bytes;
+    const uint32_t* stage_mt = low_stage + size_t(mt) * hc_wmma_low_tile_words;
+    const float* xd_mt = reinterpret_cast<const float*>(stage_mt + 8u * 128u);
+
+    auto run_sub = [&](uint32_t sub, float (&dst)[8], bool add_plain) {
+        const uint8_t* blk = ptr + size_t(sub) * 34u;
+        const float dw = gemv_half(*reinterpret_cast<const uint16_t*>(blk));
+        const hc_word2 wl = hc_load_word2(blk + 2u + size_t(g) * 8u);
+        const hc_word2 wh = hc_load_word2(blk + 18u + size_t(g) * 8u);
+        const uint2 w_lo = make_uint2(wl[0], wl[1]);
+        const uint2 w_hi = make_uint2(wh[0], wh[1]);
+        const uint32_t* pa = stage_mt + (size_t(sub) * 16u + size_t(r)) * 8u + size_t(g) * 2u;
+        const uint2 a_lo = *reinterpret_cast<const uint2*>(pa);
+        const uint2 a_hi = *reinterpret_cast<const uint2*>(pa + 4u);
+        hc_i32x8 dot = {};
+        dot = hc_wmma_iu8(a_lo, w_lo, dot);
+        dot = hc_wmma_iu8(a_hi, w_hi, dot);
+        const float* pxd = xd_mt + size_t(sub) * 16u + size_t(g) * 8u;
+        const float4 d0 = *reinterpret_cast<const float4*>(pxd);
+        const float4 d1 = *reinterpret_cast<const float4*>(pxd + 4u);
+        {
+            #pragma clang fp contract(off)
+            const float dd[8] = {dw * d0.x, dw * d0.y, dw * d0.z, dw * d0.w,
+                                 dw * d1.x, dw * d1.y, dw * d1.z, dw * d1.w};
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float term = dd[i] * float(dot[i]);
+                dst[i] = add_plain ? (dst[i] + term) : term;
+            }
+        }
+    };
+
+    float acc0[8] = {}, acc1[8] = {};
+    run_sub(half_sub, acc0, false);
+    run_sub(half_sub + 4u, acc0, true);
+    run_sub(half_sub + 2u, acc1, false);
+    run_sub(half_sub + 6u, acc1, true);
+    {
+        #pragma clang fp contract(off)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc0[i] = acc0[i] + acc1[i];
+    }
+
+    __shared__ float s_red[8][8][32];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) s_red[wave][i][lane] = acc0[i];
+    __syncthreads();
+
+    if (v < active_steps) {
+        float tot0, tot1, tot2, tot3;
+        {
+            #pragma clang fp contract(off)
+            tot0 = s_red[0][wave][lane] + s_red[1][wave][lane];
+            tot1 = s_red[2][wave][lane] + s_red[3][wave][lane];
+            tot2 = s_red[4][wave][lane] + s_red[5][wave][lane];
+            tot3 = s_red[6][wave][lane] + s_red[7][wave][lane];
+        }
+        const float sig0 = hc_sigmoid(tot0);
+        const float sig1 = hc_sigmoid(tot1);
+        const float sig2 = hc_sigmoid(tot2);
+        const float sig3 = hc_sigmoid(tot3);
+        const float* inv_v = inverse + size_t(v) * hc_decode_scratch<M>;
+        const float* xv = x + size_t(v) * 4u * H + col;
+        const float nr0 = norm[col];
+        const float nr1 = norm[H + col];
+        const float nr2 = norm[2u * H + col];
+        const float nr3 = norm[3u * H + col];
+        {
+            #pragma clang fp contract(off)
+            const float val0 = sig0 * (xv[0] * inv_v[0] * nr0);
+            const float val1 = sig1 * (xv[H] * inv_v[1] * nr1);
+            const float val2 = sig2 * (xv[2u * H] * inv_v[2] * nr2);
+            const float val3 = sig3 * (xv[3u * H] * inv_v[3] * nr3);
+            const float value = (val0 + val1) + (val2 + val3);
+            output[size_t(v) * output_stride + col] = value * 0.25f;
+        }
+    } else if (v < vectors) {
+        output[size_t(v) * output_stride + col] = 0.0f;
+    }
+#else
+    (void)up; (void)low_stage; (void)inverse; (void)x; (void)norm; (void)output; (void)output_stride;
+    (void)vectors; (void)e2_meta; (void)copy; (void)batch_copy;
+#endif
+}
+#else
+template<class M>
+__global__ void __launch_bounds__(256) hc_q8_wide_low_cuda_kernel(
+    bool has_inject, const float* partial, float* low_stage, float* output, size_t output_stride) { SD_KERNEL_ACQUIRE;
+    constexpr size_t H = M::hidden, R = M::hc_rank, S = hc_decode_stride<M>;
+    const uint32_t v = blockIdx.x, t = threadIdx.x;
+    const float* own = partial + size_t(v) * hc_decode_scratch<M>;
+    const float mean = ((own[t] + own[S + t]) + (own[2u * S + t] + own[3u * S + t])) * 0.25f;
+    low_stage[size_t(v) * R + t] = mean * hc_sigmoid(mean);
+    if (has_inject && t < 4u) {
+        const size_t k = R + t;
+        const float val = (own[k] + own[S + k]) + (own[2u * S + k] + own[3u * S + k]);
+        output[size_t(v) * output_stride + H + t] = 2.0f * hc_sigmoid(val * 0.25f);
+    }
+}
+
+template<class M>
+__global__ void __launch_bounds__(256) hc_q8_wide_finish_cuda_kernel(
+    Matrix up, const float* low_stage, const float* inverse,
+    const float* x, const float* norm, float* output, size_t output_stride,
+    uint32_t vectors, HcCopy copy) { SD_KERNEL_ACQUIRE;
+    constexpr size_t H = M::hidden, R = M::hc_rank;
+    constexpr uint32_t row_bytes = 272u;
+    constexpr uint32_t stream_stride_u32 = 548u;
+    static_assert(H == 2048 && R == 256, "Qwen4 H=2048 R=256 wide CUDA HC stage 3");
+    if (copy.count && blockIdx.x >= copy.first_block) {
+        if (blockIdx.y == 0u) (void)hc_copy_block(copy);
+        return;
+    }
+    const uint32_t t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    const uint32_t ls = t >> 6, lt = t & 63u;
+    const uint4* up_src = reinterpret_cast<const uint4*>(up.data + (size_t(ls) * H + size_t(blockIdx.x) * 8u) * row_bytes);
+    __shared__ __align__(16) uint32_t up_lds[4][stream_stride_u32];
+    uint4* up_dst = reinterpret_cast<uint4*>(up_lds[ls]);
+    up_dst[lt] = up_src[lt];
+    up_dst[64u + lt] = up_src[64u + lt];
+    if (lt < 8u) up_dst[128u + lt] = up_src[128u + lt];
+    __syncthreads();
+
+    const uint32_t stream = lane >> 3, sub = lane & 7u;
+    const uint32_t col = blockIdx.x * 8u + wave;
+    const size_t row = size_t(stream) * H + col;
+    const float nr = (sub == 0u) ? norm[row] : 0.0f;
+    const uint32_t byte_off = wave * row_bytes + sub * 34u;
+    const uint32_t* wptr = &up_lds[stream][byte_off >> 2];
+    const bool odd = (sub & 1u) != 0u;
+    uint32_t w_words[8];
+    uint32_t w_prev = wptr[0];
+    const float d = gemv_half(odd ? (w_prev >> 16) : w_prev);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t w_cur = wptr[i + 1];
+        w_words[i] = odd ? w_cur : __funnelshift_r(w_prev, w_cur, 16);
+        w_prev = w_cur;
+    }
+    const uint32_t v_chunk = (vectors + gridDim.y - 1u) / gridDim.y;
+    const uint32_t v0 = blockIdx.y * v_chunk;
+    const uint32_t v_end = (v0 + v_chunk < vectors) ? (v0 + v_chunk) : vectors;
+    #pragma unroll 1
+    for (uint32_t v = v0; v < v_end; ++v) {
+        const float* lv = low_stage + size_t(v) * R + size_t(sub) * 32u;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t p = w_words[i];
+            const float4 a = *reinterpret_cast<const float4*>(lv + uint32_t(i) * 4u);
+            dot = fmaf(float(int8_t(uint8_t(p))), a.x, dot);
+            dot = fmaf(float(int8_t(uint8_t(p >> 8))), a.y, dot);
+            dot = fmaf(float(int8_t(uint8_t(p >> 16))), a.z, dot);
+            dot = fmaf(float(int8_t(uint8_t(p >> 24))), a.w, dot);
+        }
+        float total = d * dot;
+        total += __shfl_xor(total, 4, 32);
+        total += __shfl_xor(total, 2, 32);
+        total += __shfl_xor(total, 1, 32);
+        float value = 0.0f;
+        if (sub == 0u) {
+            const float inv = inverse[size_t(v) * hc_decode_scratch<M> + stream];
+            value = hc_sigmoid(total) * (x[size_t(v) * 4u * H + row] * inv * nr);
+        }
+        value += __shfl_xor(value, 8, 32);
+        value += __shfl_xor(value, 16, 32);
+        if (lane == 0u) output[size_t(v) * output_stride + col] = value * 0.25f;
+    }
+}
+#endif
+
+// Qwen4 multi-row HyperConnection supporting up to 64 vectors (`qwen_verify_max`):
+// - `vectors <= 8`: dispatches directly to `hc_decode()` (V=1..8 untouched), returns `false`.
+// - `9..=64`: 0-ULP RDNA4 INT8 WMMA path on HIP (returns `true` iff `batch_copy` was fused into
+//   stage 3b) or 0-ULP wide path on CUDA (returns `false`); otherwise 8-row chunks (returns `false`).
+template<class M>
+bool hc_decode_qwen(Device& d, const Matrix* matrices, bool has_inject, const float* x, float* scratch, float* output,
+                    size_t vectors = 1, size_t output_stride = M::hidden + 4, const HcCopy& copy = {},
+                    const E2BatchMeta* e2_meta = nullptr, const HcCopyBatch* batch_copy = nullptr) {
+    if (copy.count && batch_copy && batch_copy->stat) {
+        throw std::runtime_error("hc_decode_qwen: copy and batch_copy are mutually exclusive");
+    }
+    if (vectors <= 8) {
+        hc_decode<M>(d, matrices, has_inject, x, scratch, output, vectors, output_stride, copy);
+        return false;
+    }
+    if (vectors > 64) throw std::runtime_error("invalid Straydog Qwen HyperConnection vector count");
+    if constexpr (M::id == Qwen4::id) {
+        const Matrix& down = matrices[1];
+        const Matrix& up = matrices[2];
+        const Matrix inject = has_inject ? matrices[3] : matrices[1];
+        const size_t m_tiles = (vectors + 15) / 16;
+        const size_t needed_stage_bytes =
+#if defined(__HIPCC__)
+            m_tiles * 4 * hc_wmma_stream_tile_words * sizeof(uint32_t);
+#else
+            vectors * 4 * hc_wide_stream_words * sizeof(uint32_t);
+#endif
+        const bool backend_ok =
+#if defined(__HIPCC__)
+            d.rdna4;
+#else
+            up.row_bytes == 272 && (reinterpret_cast<uintptr_t>(up.data) & 15u) == 0u;
+#endif
+        if (backend_ok && hc_q8_enabled() && d.q8_stage &&
+            d.q8_stage_bytes >= needed_stage_bytes &&
+            d.stream != d.side_stream && d.stream != d.helper_stream &&
+            down.kind == 8 && up.kind == 8 && (!has_inject || inject.kind == 0 || inject.kind == 30)) {
+            const float* norm = reinterpret_cast<const float*>(matrices[0].data);
+            float* partial = scratch;
+            float* inverse = scratch + 4 * hc_decode_stride<M>;
+            constexpr unsigned columns = unsigned(M::hidden);
+#if defined(__HIPCC__)
+            const unsigned padded_vecs = unsigned(m_tiles * 16);
+            if (has_inject && inject.kind == 0)
+                hc_q8_wide_quant_wmma_kernel<M, 0><<<dim3(4u, padded_vecs), 256, 0, d.stream>>>(
+                    inject, true, x, norm, d.q8_stage, partial, inverse, uint32_t(vectors), uint32_t(m_tiles), e2_meta);
+            else
+                hc_q8_wide_quant_wmma_kernel<M, 30><<<dim3(4u, padded_vecs), 256, 0, d.stream>>>(
+                    inject, has_inject, x, norm, d.q8_stage, partial, inverse, uint32_t(vectors), uint32_t(m_tiles), e2_meta);
+            hc_q8_wide_down_wmma_kernel<M><<<dim3(64u, unsigned(m_tiles)), 256, 0, d.stream>>>(
+                down, d.q8_stage, inverse, partial, uint32_t(vectors), uint32_t(m_tiles), e2_meta);
+            hc_q8_wide_low_wmma_kernel<M><<<padded_vecs, 256, 0, d.stream>>>(
+                has_inject, partial, d.q8_stage, output, output_stride, uint32_t(vectors), e2_meta);
+            const bool fused_batch = batch_copy && batch_copy->stat != nullptr;
+            HcCopy own = copy;
+            HcCopyBatch own_batch = fused_batch ? *batch_copy : HcCopyBatch{};
+            const unsigned main_blocks = columns / 16u;
+            unsigned copy_blocks = 0u;
+            if (fused_batch) {
+                own.count = 0u;
+                own_batch.first_block = main_blocks;
+                copy_blocks = unsigned(E2StaticTable::max_slots);
+            } else if (own.count) {
+                own.first_block = main_blocks;
+                copy_blocks = 4u;
+            }
+            hc_q8_wide_finish_wmma_kernel<M><<<dim3(main_blocks + copy_blocks, unsigned(m_tiles)), 256, 0, d.stream>>>(
+                up, d.q8_stage, inverse, x, norm, output, output_stride, uint32_t(vectors), e2_meta,
+                own, own_batch);
+            check(hipGetLastError());
+            return fused_batch;
+#else
+            if (has_inject && inject.kind == 0)
+                hc_q8_wide_quant_kernel<M, 0><<<dim3(4u, unsigned(vectors)), 256, 0, d.stream>>>(
+                    inject, true, x, norm, d.q8_stage, partial, inverse);
+            else
+                hc_q8_wide_quant_kernel<M, 30><<<dim3(4u, unsigned(vectors)), 256, 0, d.stream>>>(
+                    inject, has_inject, x, norm, d.q8_stage, partial, inverse);
+            const unsigned v_tiles = vectors > 16 ? 2u : 1u;
+            hc_q8_wide_down_kernel<M><<<dim3(128u, v_tiles), 256, 0, d.stream>>>(
+                down, d.q8_stage, inverse, partial, uint32_t(vectors));
+            const unsigned copy_blocks = copy.count ? 4u : 0u;
+            HcCopy own_wide = copy;
+            own_wide.first_block = columns / 8u;
+            float* low_f = reinterpret_cast<float*>(d.q8_stage);
+            hc_q8_wide_low_cuda_kernel<M><<<unsigned(vectors), 256, 0, d.stream>>>(
+                has_inject, partial, low_f, output, output_stride);
+            hc_q8_wide_finish_cuda_kernel<M><<<dim3(columns / 8u + copy_blocks, v_tiles), 256, 0, d.stream>>>(
+                up, low_f, inverse, x, norm, output, output_stride, uint32_t(vectors), own_wide);
+            check(hipGetLastError());
+            return false;
+#endif
+        }
+    }
+    for (size_t off = 0; off < vectors; off += 8) {
+        const size_t chunk = std::min<size_t>(8, vectors - off);
+        hc_decode<M>(d, matrices, has_inject, x + off * 4 * M::hidden, scratch,
+                     output + off * output_stride, chunk, output_stride, off == 0 ? copy : HcCopy{});
+    }
+    return false;
 }
 

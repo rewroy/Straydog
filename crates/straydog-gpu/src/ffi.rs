@@ -79,6 +79,13 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_device_free_bytes(
+        handle: *mut ::std::os::raw::c_void,
+        free_bytes: *mut u64,
+        total_bytes: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_set_budget(handle: *mut ::std::os::raw::c_void, budget: u64)
         -> ::std::os::raw::c_int;
 }
@@ -161,6 +168,12 @@ unsafe extern "C" {
         host_pitch: u64,
         width: u64,
         height: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_mark_uploaded(
+        handle: *mut ::std::os::raw::c_void,
+        pointer: *const ::std::os::raw::c_void,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -2652,6 +2665,31 @@ unsafe extern "C" {
         kept: u64,
     ) -> ::std::os::raw::c_int;
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_verify_commit_slot {
+    pub slot: u64,
+    pub row_off: u64,
+    pub rows_fed: u64,
+    pub kept: u64,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_dflash2_ingest_slot {
+    pub slot: u64,
+    pub row_off: u64,
+    pub base_pos: u64,
+    pub rows: u64,
+}
+unsafe extern "C" {
+    pub fn sd_verify_batch_commit_many(
+        handle: *mut ::std::os::raw::c_void,
+        begin: u64,
+        end: u64,
+        slots: *const sd_verify_commit_slot,
+        num_slots: u64,
+    ) -> ::std::os::raw::c_int;
+}
 unsafe extern "C" {
     pub fn sd_verify_batch_abort(
         handle: *mut ::std::os::raw::c_void,
@@ -2665,6 +2703,70 @@ unsafe extern "C" {
         handle: *mut ::std::os::raw::c_void,
         slot: u64,
         row_off: u64,
+        base_pos: u64,
+        rows: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_ingest_verify_batch(
+        handle: *mut ::std::os::raw::c_void,
+        slots: *const sd_dflash2_ingest_slot,
+        num_slots: u64,
+    ) -> ::std::os::raw::c_int;
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_prefill_slot {
+    pub slot: u32,
+    pub row_off: u32,
+    pub rows: u32,
+    pub position: u32,
+    pub tap_off: u32,
+    pub tap_rows: u32,
+    pub want_output: u32,
+    pub reserved: u32,
+}
+unsafe extern "C" {
+    pub fn sd_prefill_span_multi(
+        handle: *mut ::std::os::raw::c_void,
+        begin: u64,
+        end: u64,
+        slots: *const sd_prefill_slot,
+        num_slots: u64,
+        input: *const f32,
+        output: *mut f32,
+        output_rows: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_prefill_parts_multi(
+        first: *mut ::std::os::raw::c_void,
+        second: *mut ::std::os::raw::c_void,
+        begin: u64,
+        end: u64,
+        slots: *const sd_prefill_slot,
+        num_slots: u64,
+        input: *const f32,
+        output: *mut f32,
+        output_rows: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_prefill_ple_multi(
+        handle: *mut ::std::os::raw::c_void,
+        pointers: *const *mut ::std::os::raw::c_void,
+        kinds: *const ::std::os::raw::c_int,
+        slots: *const sd_prefill_slot,
+        num_slots: u64,
+        embeddings: *const f32,
+        layer: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_ingest_prefill_slot(
+        handle: *mut ::std::os::raw::c_void,
+        slot: u64,
+        tap_off: u64,
         base_pos: u64,
         rows: u64,
     ) -> ::std::os::raw::c_int;
@@ -2766,6 +2868,18 @@ unsafe extern "C" {
         handle: *mut ::std::os::raw::c_void,
         calls: *mut u64,
         milliseconds: *mut f64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_set_head_lora(
+        handle: *mut ::std::os::raw::c_void,
+        a_f32: *const f32,
+        b_data: *const ::std::os::raw::c_void,
+        b_f16: ::std::os::raw::c_int,
+        rank: u64,
+        hidden: u64,
+        vocab: u64,
+        b_stride: u64,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -3305,6 +3419,19 @@ unsafe extern "C" {
         cols: u64,
         out0: *mut f32,
         out1: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_cpu_rows_int8_multi(
+        kind: ::std::os::raw::c_int,
+        level: ::std::os::raw::c_int,
+        row: *const u8,
+        stride: u64,
+        count: u32,
+        xs: *const *const f32,
+        routes: u32,
+        cols: u64,
+        outs: *const *mut f32,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -4541,9 +4668,10 @@ pub struct sd_muse_slot_attn_desc {
     pub page_table_len: u32,
     pub reserved: u32,
 }
-const _: () = assert!(::std::mem::size_of::<sd_muse_slot_attn_desc>() == 64);
 unsafe extern "C" {
-    pub fn sd_muse_supports_batched_attn(handle: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int;
+    pub fn sd_muse_supports_batched_attn(
+        handle: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn sd_op_muse_qk_norm_rope_kv_batched(
@@ -4565,82 +4693,6 @@ unsafe extern "C" {
         eps: f32,
         apply_rope: ::std::os::raw::c_int,
         kv_q8: ::std::os::raw::c_int,
-    ) -> ::std::os::raw::c_int;
-    pub fn sd_op_muse_qk_norm_rope_kv_paged(
-        handle: *mut ::std::os::raw::c_void,
-        q: *mut f32,
-        k: *const f32,
-        v: *const f32,
-        q_norm_w: *const f32,
-        k_norm_w: *const f32,
-        positions: *const i32,
-        rope_positions: *const i32,
-        rope_freqs: *const f32,
-        rows: u64,
-        q_heads: u64,
-        kv_heads: u64,
-        head_dim: u64,
-        eps: f32,
-        apply_rope: ::std::os::raw::c_int,
-        k_cache: *mut ::std::os::raw::c_void,
-        v_cache: *mut ::std::os::raw::c_void,
-        cache_rows: u64,
-        is_ring: ::std::os::raw::c_int,
-        kv_q8: ::std::os::raw::c_int,
-        page_table: *const i32,
-        page_table_len: u64,
-        page_size: u64,
-    ) -> ::std::os::raw::c_int;
-    pub fn sd_muse_kv_table_init_paged(
-        handle: *mut ::std::os::raw::c_void,
-        table_buf: *mut ::std::os::raw::c_void,
-        k_caches: *const *const ::std::os::raw::c_void,
-        v_caches: *const *const ::std::os::raw::c_void,
-        cache_rows: *const u64,
-        is_ring: *const ::std::os::raw::c_int,
-        kv_q8: *const ::std::os::raw::c_int,
-        layers: u64,
-        kv_heads: u64,
-        page_table: *const i32,
-        page_table_len: u64,
-        page_size: u64,
-    ) -> ::std::os::raw::c_int;
-    pub fn sd_op_muse_kv_copy_page(
-        handle: *mut ::std::os::raw::c_void,
-        table_buf: *const ::std::os::raw::c_void,
-        layers: u64,
-        kv_heads: u64,
-        src_page: u64,
-        dst_page: u64,
-        page_size: u64,
-    ) -> ::std::os::raw::c_int;
-    pub fn sd_op_muse_gqa_attention_paged(
-        handle: *mut ::std::os::raw::c_void,
-        q: *const f32,
-        k_cache: *const ::std::os::raw::c_void,
-        v_cache: *const ::std::os::raw::c_void,
-        cache_rows: u64,
-        positions: *const i32,
-        rope_positions: *const i32,
-        tree_ancestors: *const u8,
-        pos0_hint: i64,
-        window: u64,
-        gate: *const f32,
-        rows: u64,
-        heads: u64,
-        kv_heads: u64,
-        head_dim: u64,
-        scale: f32,
-        kv_q8: ::std::os::raw::c_int,
-        scratch: *mut f32,
-        scratch_bytes: u64,
-        out: *mut f32,
-        page_table: *const i32,
-        page_table_len: u64,
-        page_size: u64,
-        lora_a: *const f32,
-        lora_rank: u64,
-        lora_t_out: *mut f32,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -4712,6 +4764,33 @@ unsafe extern "C" {
         cache_rows: u64,
         is_ring: ::std::os::raw::c_int,
         kv_q8: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_qk_norm_rope_kv_paged(
+        handle: *mut ::std::os::raw::c_void,
+        q: *mut f32,
+        k: *const f32,
+        v: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        positions: *const i32,
+        rope_positions: *const i32,
+        rope_freqs: *const f32,
+        rows: u64,
+        q_heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        eps: f32,
+        apply_rope: ::std::os::raw::c_int,
+        k_cache: *mut ::std::os::raw::c_void,
+        v_cache: *mut ::std::os::raw::c_void,
+        cache_rows: u64,
+        is_ring: ::std::os::raw::c_int,
+        kv_q8: ::std::os::raw::c_int,
+        page_table: *const i32,
+        page_table_len: u64,
+        page_size: u64,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -4798,6 +4877,22 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_muse_kv_table_init_paged(
+        handle: *mut ::std::os::raw::c_void,
+        table_buf: *mut ::std::os::raw::c_void,
+        k_caches: *const *const ::std::os::raw::c_void,
+        v_caches: *const *const ::std::os::raw::c_void,
+        cache_rows: *const u64,
+        is_ring: *const ::std::os::raw::c_int,
+        kv_q8: *const ::std::os::raw::c_int,
+        layers: u64,
+        kv_heads: u64,
+        page_table: *const i32,
+        page_table_len: u64,
+        page_size: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_op_muse_kv_compact_batch(
         handle: *mut ::std::os::raw::c_void,
         table_buf: *const ::std::os::raw::c_void,
@@ -4806,6 +4901,17 @@ unsafe extern "C" {
         pos0: u64,
         path: *const u32,
         keep: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_kv_copy_page(
+        handle: *mut ::std::os::raw::c_void,
+        table_buf: *const ::std::os::raw::c_void,
+        layers: u64,
+        kv_heads: u64,
+        src_page: u64,
+        dst_page: u64,
+        page_size: u64,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -4922,6 +5028,36 @@ unsafe extern "C" {
         scratch: *mut f32,
         scratch_bytes: u64,
         out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_gqa_attention_paged(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const f32,
+        k_cache: *const ::std::os::raw::c_void,
+        v_cache: *const ::std::os::raw::c_void,
+        cache_rows: u64,
+        positions: *const i32,
+        rope_positions: *const i32,
+        tree_ancestors: *const u8,
+        pos0_hint: i64,
+        window: u64,
+        gate: *const f32,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: ::std::os::raw::c_int,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        out: *mut f32,
+        page_table: *const i32,
+        page_table_len: u64,
+        page_size: u64,
+        lora_a: *const f32,
+        lora_rank: u64,
+        lora_t_out: *mut f32,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -5391,5 +5527,65 @@ unsafe extern "C" {
         output: *mut f32,
         output_stride: u64,
         clamp: f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_paged_kv_create(
+        handle: *mut ::std::os::raw::c_void,
+        qsa_layers: u32,
+        total_pages: u32,
+        max_slots: u32,
+        max_pages_per_slot: u32,
+        kv_planes: u32,
+        kv_pool_out: *mut *mut ::std::os::raw::c_void,
+        index_pool_out: *mut *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_paged_kv_destroy(
+        handle: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_paged_kv_set_table(
+        handle: *mut ::std::os::raw::c_void,
+        slot: u64,
+        first_page: u64,
+        count: u64,
+        phys_pages: *const i32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_paged_kv_cow_copy(
+        handle: *mut ::std::os::raw::c_void,
+        src_phys: u32,
+        dst_phys: u32,
+        prefix_tokens: u32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_paged_kv_copy_pages(
+        handle: *mut ::std::os::raw::c_void,
+        qsa_layer_idx: u32,
+        phys_pages: *const i32,
+        page_count: u64,
+        host_kv: *mut ::std::os::raw::c_void,
+        host_idx: *mut f32,
+        to_device: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_paged_kv_copy_history(
+        handle: *mut ::std::os::raw::c_void,
+        slot: u64,
+        qsa_layer_idx: u32,
+        host_hist: *mut f32,
+        to_device: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_paged_kv_oob_check(
+        handle: *mut ::std::os::raw::c_void,
+        out_flag: *mut u32,
     ) -> ::std::os::raw::c_int;
 }

@@ -4328,3 +4328,735 @@ fn muse_gqa_shared_paged_prefill_decode_tree_compact_cow_match_contiguous() {
         );
     }
 }
+
+#[test]
+fn muse_p1_q4k_soa_pipelined_wmma_matches_row_major_to_bits() {
+    // Use two completely independent Backend instances: `ref_gpu` NEVER calls `muse_fast_vec1`
+    // (so `d.muse_q8_soa == false` and weights stay native row-major), while `soa_gpu` enables
+    // `muse_fast_vec1(true)` (repacking Q4_K/Q8_0 to SoA and dispatching WAVES=4 / SPAN=256 pipelined).
+    let mut ref_gpu = Backend::new(0, 1 << 30).expect("GPU device 0 (ref)");
+    ref_gpu.configure_gemm(2, true).expect("configure_gemm ref");
+    let ref_scratch = ref_gpu.buffer(16 << 20).unwrap();
+
+    let mut soa_gpu = Backend::new(0, 1 << 30).expect("GPU device 0 (soa)");
+    soa_gpu.configure_gemm(2, true).expect("configure_gemm soa");
+    soa_gpu.muse_fast_vec1(true).unwrap();
+    let soa_scratch = soa_gpu.buffer(16 << 20).unwrap();
+
+    let make_q4k = |seed: u64, rows: usize, cols: usize| -> Vec<u8> {
+        let mut s = seed;
+        let units = cols / 256;
+        let mut out = vec![0u8; rows * units * 144];
+        for r in 0..rows {
+            for u in 0..units {
+                let off = (r * units + u) * 144;
+                out[off..off + 2].copy_from_slice(&0x2c00u16.to_le_bytes()); // d = 1/16
+                out[off + 2..off + 4].copy_from_slice(&0x2800u16.to_le_bytes()); // dmin = 1/32
+                for i in 4..144 {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    out[off + i] = (s >> 56) as u8;
+                }
+            }
+        }
+        out
+    };
+    let make_q8 = |seed: u64, rows: usize, cols: usize| -> Vec<u8> {
+        let mut s = seed;
+        let blocks = cols / 32;
+        let mut out = vec![0u8; rows * blocks * 34];
+        for r in 0..rows {
+            for b in 0..blocks {
+                let off = (r * blocks + b) * 34;
+                out[off..off + 2].copy_from_slice(&0x2c00u16.to_le_bytes());
+                for i in 2..34 {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    out[off + i] = ((s >> 56) as i8).clamp(-60, 60) as u8;
+                }
+            }
+        }
+        out
+    };
+
+    // 1. Cover double-buffer wraparound (cols=768 = 3 units, cols=6656 = 26 units real Muse width),
+    //    partial tail block (rows=4112 not divisible by 64), and Q8_0 at rows=4096 (WAVES=4 threshold).
+    for &(kind, rows, cols, steps_list) in &[
+        (12u32, 4112usize, 768usize, &[2usize, 4, 8, 12, 16][..]),
+        (12u32, 4352usize, 6656usize, &[4usize, 8, 12][..]),
+        (8u32, 4096usize, 768usize, &[4usize, 12][..]),
+    ] {
+        let w_bytes = if kind == 12 { make_q4k(9101 + rows as u64, rows, cols) } else { make_q8(9151, rows, cols) };
+        let d_ref_w = ref_gpu.upload_bytes(&w_bytes).unwrap();
+        let d_soa_w = soa_gpu.upload_bytes(&w_bytes).unwrap();
+
+        for &steps in steps_list {
+            let x = det_vec(9110 + steps as u64, steps * cols, 0.4);
+            let d_x_ref = upload_f32(&mut ref_gpu, &x);
+            let d_x_soa = upload_f32(&mut soa_gpu, &x);
+            let d_out_ref = ref_gpu.buffer((steps * rows * 4) as u64).unwrap();
+            let d_out_soa = soa_gpu.buffer((steps * rows * 4) as u64).unwrap();
+
+            let ref_item = [crate::ops::Linear {
+                weights: d_ref_w,
+                kind,
+                rows: rows as u64,
+                cols: cols as u64,
+                first_row: 0,
+                input: d_x_ref.base(),
+                output: d_out_ref.base(),
+            }];
+            ref_gpu.muse_wmma_linears(&ref_item, steps as u64, cols as u64, rows as u64, &ref_scratch).unwrap();
+
+            let soa_item = [crate::ops::Linear {
+                weights: d_soa_w,
+                kind,
+                rows: rows as u64,
+                cols: cols as u64,
+                first_row: 0,
+                input: d_x_soa.base(),
+                output: d_out_soa.base(),
+            }];
+            soa_gpu.muse_wmma_linears(&soa_item, steps as u64, cols as u64, rows as u64, &soa_scratch).unwrap();
+
+            let out_ref = read_f32(&mut ref_gpu, &d_out_ref, steps * rows);
+            let out_soa = read_f32(&mut soa_gpu, &d_out_soa, steps * rows);
+            assert_eq!(
+                out_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                out_soa.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "Stage P1 kind={kind} rows={rows} cols={cols} steps={steps} diverged from row-major reference"
+            );
+        }
+
+        // Verify reference stayed untouched row-major, while candidate repacked in-place to SoA on HIP RDNA4.
+        let mut ref_check = vec![0u8; w_bytes.len()];
+        let mut soa_check = vec![0u8; w_bytes.len()];
+        ref_gpu.read_buffer(&d_ref_w, 0, &mut ref_check).unwrap();
+        soa_gpu.read_buffer(&d_soa_w, 0, &mut soa_check).unwrap();
+        assert_eq!(ref_check, w_bytes, "ref_gpu unexpectedly repacked weights (kind={kind})");
+        #[cfg(feature = "hip")]
+        if soa_gpu.muse_supports_batched_attn() {
+            assert_ne!(soa_check, w_bytes, "soa_gpu did not repack weights to SoA on HIP RDNA4 (kind={kind})");
+        }
+
+        // Exercise LoRA epilogue (rank=1 and rank=4): steps=4,8 hit pipelined SPAN=256; steps=12 hits WAVES=4 SoA.
+        if kind == 12 && rows == 4112 {
+            for &(steps, rank) in &[(4usize, 1usize), (8, 4), (12, 1)] {
+                let x = det_vec(9180 + steps as u64, steps * cols, 0.35);
+                let lora_b = det_vec(9190 + rank as u64, rank * rows, 0.15);
+                let lora_t = det_vec(9195 + steps as u64, steps * rank, 0.25);
+                let d_xr = upload_f32(&mut ref_gpu, &x);
+                let d_xs = upload_f32(&mut soa_gpu, &x);
+                let d_br = upload_f32(&mut ref_gpu, &lora_b);
+                let d_bs = upload_f32(&mut soa_gpu, &lora_b);
+                let d_tr = upload_f32(&mut ref_gpu, &lora_t);
+                let d_ts = upload_f32(&mut soa_gpu, &lora_t);
+                let d_or = ref_gpu.buffer((steps * rows * 4) as u64).unwrap();
+                let d_os = soa_gpu.buffer((steps * rows * 4) as u64).unwrap();
+                ref_gpu.muse_wmma_linear_lora(&d_ref_w, 12, rows as u64, cols as u64, d_xr.base(), steps as u64, d_or.base(), d_br.base(), d_tr.base(), rank as u64, &ref_scratch).unwrap();
+                soa_gpu.muse_wmma_linear_lora(&d_soa_w, 12, rows as u64, cols as u64, d_xs.base(), steps as u64, d_os.base(), d_bs.base(), d_ts.base(), rank as u64, &soa_scratch).unwrap();
+                let or = read_f32(&mut ref_gpu, &d_or, steps * rows);
+                let os = read_f32(&mut soa_gpu, &d_os, steps * rows);
+                assert_eq!(
+                    or.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    os.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "Stage P1 LoRA epilogue mismatch at steps={steps} rank={rank}"
+                );
+            }
+        }
+    }
+
+    // 1b. Exercise F16 SoA at rows=4096 (WAVES=4 threshold) against native row-major F16.
+    {
+        let f_rows = 4096usize;
+        let f_cols = 256usize;
+        let bf16_f32 = det_vec(9170, f_rows * f_cols, 0.45);
+        let mut bf16_bytes = Vec::with_capacity(f_rows * f_cols * 2);
+        for &v in &bf16_f32 {
+            let bits = (v.to_bits() >> 16) as u16;
+            bf16_bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+        let d_bf16_r = ref_gpu.upload_bytes(&bf16_bytes).unwrap();
+        let d_bf16_s = soa_gpu.upload_bytes(&bf16_bytes).unwrap();
+        let d_f16_r = ref_gpu.buffer((f_rows * f_cols * 2) as u64).unwrap();
+        let d_f16_s = soa_gpu.buffer((f_rows * f_cols * 2) as u64).unwrap();
+        ref_gpu.test_expand(&d_bf16_r, 30, f_rows as u64, f_cols as u64, &d_f16_r, true).unwrap();
+        soa_gpu.test_expand(&d_bf16_s, 30, f_rows as u64, f_cols as u64, &d_f16_s, false).unwrap();
+        for &steps in &[4usize, 12] {
+            let x = det_vec(9175 + steps as u64, steps * f_cols, 0.35);
+            let d_xr = upload_f32(&mut ref_gpu, &x);
+            let d_xs = upload_f32(&mut soa_gpu, &x);
+            let d_or = ref_gpu.buffer((steps * f_rows * 4) as u64).unwrap();
+            let d_os = soa_gpu.buffer((steps * f_rows * 4) as u64).unwrap();
+            let ir = [crate::ops::Linear { weights: d_f16_r, kind: 1, rows: f_rows as u64, cols: f_cols as u64, first_row: 0, input: d_xr.base(), output: d_or.base() }];
+            let is = [crate::ops::Linear { weights: d_f16_s, kind: 1, rows: f_rows as u64, cols: f_cols as u64, first_row: 0, input: d_xs.base(), output: d_os.base() }];
+            ref_gpu.muse_wmma_linears(&ir, steps as u64, f_cols as u64, f_rows as u64, &ref_scratch).unwrap();
+            soa_gpu.muse_wmma_linears(&is, steps as u64, f_cols as u64, f_rows as u64, &soa_scratch).unwrap();
+            let or = read_f32(&mut ref_gpu, &d_or, steps * f_rows);
+            let os = read_f32(&mut soa_gpu, &d_os, steps * f_rows);
+            assert_eq!(
+                or.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                os.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "Stage P1 F16 SoA WAVES=4 mismatch at steps={steps}"
+            );
+        }
+    }
+
+    // 2. Test PartLink fused send (`link_send128` + pipelined `!STEPS_LE8` + `vec1` + LoRA send) on 2-GPU hosts.
+    if let (Ok(mut gpu0), Ok(mut gpu1)) = (Backend::new(0, 1 << 30), Backend::new(1, 1 << 30)) {
+        gpu0.configure_gemm(2, true).unwrap();
+        gpu1.configure_gemm(2, true).unwrap();
+        let rows_p = 6656usize;
+        let cols_p = 768usize; // 3 superblocks -> exercises double-buffer wraparound
+        if Backend::link_parts(&mut gpu0, &mut gpu1, (16 * rows_p) as u64).is_ok() {
+            let w0_bytes = make_q4k(9201, rows_p, cols_p);
+            let w1_bytes = make_q4k(9202, rows_p, cols_p);
+            let d_w0 = gpu0.upload_bytes(&w0_bytes).unwrap();
+            let d_w1 = gpu1.upload_bytes(&w1_bytes).unwrap();
+            let d_w0_ref = ref_gpu.upload_bytes(&w0_bytes).unwrap();
+            let d_w1_ref = ref_gpu.upload_bytes(&w1_bytes).unwrap();
+            let scr0 = gpu0.buffer(16 << 20).unwrap();
+            let scr1 = gpu1.buffer(16 << 20).unwrap();
+
+            for &steps in &[1usize, 4, 8, 12, 16] {
+                gpu0.muse_fast_vec1(steps > 1).unwrap();
+                gpu1.muse_fast_vec1(steps > 1).unwrap();
+                let x = det_vec(9210 + steps as u64, steps * cols_p, 0.35);
+                let d_x0 = upload_f32(&mut gpu0, &x);
+                let d_x1 = upload_f32(&mut gpu1, &x);
+                let d_xr = upload_f32(&mut ref_gpu, &x);
+                let d_p0 = gpu0.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_p1 = gpu1.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_o0 = gpu0.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_o1 = gpu1.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_ref0 = ref_gpu.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_ref1 = ref_gpu.buffer((steps * rows_p * 4) as u64).unwrap();
+
+                let i0 = [crate::ops::Linear { weights: d_w0_ref, kind: 12, rows: rows_p as u64, cols: cols_p as u64, first_row: 0, input: d_xr.base(), output: d_ref0.base() }];
+                let i1 = [crate::ops::Linear { weights: d_w1_ref, kind: 12, rows: rows_p as u64, cols: cols_p as u64, first_row: 0, input: d_xr.base(), output: d_ref1.base() }];
+                ref_gpu.muse_wmma_linears(&i0, steps as u64, cols_p as u64, rows_p as u64, &ref_scratch).unwrap();
+                ref_gpu.muse_wmma_linears(&i1, steps as u64, cols_p as u64, rows_p as u64, &ref_scratch).unwrap();
+                let r0 = read_f32(&mut ref_gpu, &d_ref0, steps * rows_p);
+                let r1 = read_f32(&mut ref_gpu, &d_ref1, steps * rows_p);
+
+                gpu0.muse_wmma_linear_send(0, &d_w0, 12, rows_p as u64, cols_p as u64, d_x0.base(), steps as u64, d_p0.base()).unwrap();
+                gpu1.muse_wmma_linear_send(0, &d_w1, 12, rows_p as u64, cols_p as u64, d_x1.base(), steps as u64, d_p1.base()).unwrap();
+                gpu0.part_receive(0, d_p0.base() as *const std::ffi::c_void, (steps * rows_p) as u64, d_o0.base()).unwrap();
+                gpu1.part_receive(0, d_p1.base() as *const std::ffi::c_void, (steps * rows_p) as u64, d_o1.base()).unwrap();
+                let g0 = read_f32(&mut gpu0, &d_o0, steps * rows_p);
+                let g1 = read_f32(&mut gpu1, &d_o1, steps * rows_p);
+                let expected: Vec<u32> = r0.iter().zip(&r1).map(|(&a, &b)| (a + b).to_bits()).collect();
+                assert_eq!(g0.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected, "PartLink GPU0 mismatch at steps={steps}");
+                assert_eq!(g1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected, "PartLink GPU1 mismatch at steps={steps}");
+            }
+
+            // Exercise `muse_wmma_linear_send_lora` (LINKED=true + LoRA epilogue on both STEPS_LE8 and !STEPS_LE8 pipelined kernels).
+            gpu0.muse_fast_vec1(true).unwrap();
+            gpu1.muse_fast_vec1(true).unwrap();
+            for &(steps, rank) in &[(4usize, 1usize), (8, 4), (12, 1), (16, 4)] {
+                let x = det_vec(9250 + steps as u64, steps * cols_p, 0.35);
+                let b0 = det_vec(9260 + rank as u64, rank * rows_p, 0.12);
+                let b1 = det_vec(9265 + rank as u64, rank * rows_p, 0.12);
+                let t0 = det_vec(9270 + steps as u64, steps * rank, 0.2);
+                let t1 = det_vec(9275 + steps as u64, steps * rank, 0.2);
+                let d_x0 = upload_f32(&mut gpu0, &x);
+                let d_x1 = upload_f32(&mut gpu1, &x);
+                let d_xr = upload_f32(&mut ref_gpu, &x);
+                let d_b0 = upload_f32(&mut gpu0, &b0);
+                let d_b1 = upload_f32(&mut gpu1, &b1);
+                let d_b0r = upload_f32(&mut ref_gpu, &b0);
+                let d_b1r = upload_f32(&mut ref_gpu, &b1);
+                let d_t0 = upload_f32(&mut gpu0, &t0);
+                let d_t1 = upload_f32(&mut gpu1, &t1);
+                let d_t0r = upload_f32(&mut ref_gpu, &t0);
+                let d_t1r = upload_f32(&mut ref_gpu, &t1);
+                let d_p0 = gpu0.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_p1 = gpu1.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_o0 = gpu0.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_o1 = gpu1.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_ref0 = ref_gpu.buffer((steps * rows_p * 4) as u64).unwrap();
+                let d_ref1 = ref_gpu.buffer((steps * rows_p * 4) as u64).unwrap();
+
+                ref_gpu.muse_wmma_linear_lora(&d_w0_ref, 12, rows_p as u64, cols_p as u64, d_xr.base(), steps as u64, d_ref0.base(), d_b0r.base(), d_t0r.base(), rank as u64, &ref_scratch).unwrap();
+                ref_gpu.muse_wmma_linear_lora(&d_w1_ref, 12, rows_p as u64, cols_p as u64, d_xr.base(), steps as u64, d_ref1.base(), d_b1r.base(), d_t1r.base(), rank as u64, &ref_scratch).unwrap();
+                let r0 = read_f32(&mut ref_gpu, &d_ref0, steps * rows_p);
+                let r1 = read_f32(&mut ref_gpu, &d_ref1, steps * rows_p);
+
+                gpu0.muse_wmma_linear_send_lora(0, &d_w0, 12, rows_p as u64, cols_p as u64, d_x0.base(), steps as u64, d_p0.base(), d_b0.base(), d_t0.base(), rank as u64, &scr0).unwrap();
+                gpu1.muse_wmma_linear_send_lora(0, &d_w1, 12, rows_p as u64, cols_p as u64, d_x1.base(), steps as u64, d_p1.base(), d_b1.base(), d_t1.base(), rank as u64, &scr1).unwrap();
+                gpu0.part_receive(0, d_p0.base() as *const std::ffi::c_void, (steps * rows_p) as u64, d_o0.base()).unwrap();
+                gpu1.part_receive(0, d_p1.base() as *const std::ffi::c_void, (steps * rows_p) as u64, d_o1.base()).unwrap();
+                let g0 = read_f32(&mut gpu0, &d_o0, steps * rows_p);
+                let g1 = read_f32(&mut gpu1, &d_o1, steps * rows_p);
+                let expected: Vec<u32> = r0.iter().zip(&r1).map(|(&a, &b)| (a + b).to_bits()).collect();
+                assert_eq!(g0.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected, "PartLink LoRA GPU0 mismatch at steps={steps} rank={rank}");
+                assert_eq!(g1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected, "PartLink LoRA GPU1 mismatch at steps={steps} rank={rank}");
+            }
+        } else {
+            eprintln!("SKIP: PartLink 2-GPU sub-test (link_parts unavailable on this host)");
+        }
+    } else {
+        eprintln!("SKIP: PartLink 2-GPU sub-test (< 2 GPUs on this host)");
+    }
+}
+
+#[test]
+fn muse_p3_gqa_tree_smem_vt_and_reduce_prefetch_match_reference_to_bits() {
+    let mut gpu = Backend::new(0, 1 << 30).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
+    gpu.muse_fast_vec1(true).unwrap();
+
+    let dim = 128usize;
+    let scale = 1.0f32 / (dim as f32).sqrt();
+    let attn_scratch = gpu.buffer((16 * 32 * 64 * (dim + 2) * 4) as u64).unwrap();
+
+    // Helper: host-side exact reproduction of the original 4-head/block fused LoRA A reduction order.
+    let old_4w_lora_ref = |out: &[f32], lora_a: &[f32], rows: usize, heads: usize, rank: usize| -> Vec<f32> {
+        let cols = heads * 128;
+        let n_blks = (heads + 3) / 4;
+        let mut res = vec![0.0f32; rows * rank];
+        for r in 0..rows {
+            for k in 0..rank {
+                let mut blk_sums = [0.0f32; 32];
+                for b in 0..n_blks {
+                    let mut h_sums = [0.0f32; 4];
+                    for w in 0..4 {
+                        let h = b * 4 + w;
+                        if h < heads {
+                            let mut lanes = [0.0f32; 32];
+                            for lane in 0..32 {
+                                let d0 = lane * 4;
+                                let o_off = (r * heads + h) * 128 + d0;
+                                let a_off = k * cols + h * 128 + d0;
+                                let lp = lora_a[a_off + 3] * out[o_off + 3];
+                                let lp = lora_a[a_off + 2].mul_add(out[o_off + 2], lp);
+                                let lp = lora_a[a_off + 1].mul_add(out[o_off + 1], lp);
+                                let lp = lora_a[a_off + 0].mul_add(out[o_off + 0], lp);
+                                lanes[lane] = lp;
+                            }
+                            for off in [16usize, 8, 4, 2, 1] {
+                                let prev = lanes;
+                                for lane in 0..32 {
+                                    lanes[lane] = prev[lane] + prev[lane ^ off];
+                                }
+                            }
+                            h_sums[w] = lanes[0];
+                        }
+                    }
+                    blk_sums[b] = (h_sums[0] + h_sums[1]) + (h_sums[2] + h_sums[3]);
+                }
+                let mut lanes = blk_sums;
+                for off in [16usize, 8, 4, 2, 1] {
+                    let prev = lanes;
+                    for lane in 0..32 {
+                        lanes[lane] = prev[lane] + prev[lane ^ off];
+                    }
+                }
+                res[r * rank + k] = lanes[0];
+            }
+        }
+        res
+    };
+
+    // 1. GQA Tree Verify `smem_v_t` + `ALIAS_P` parity:
+    //    - 32-key straddling boundary (`base_pos = 125`) with splits==1 AND splits>1
+    //    - Multi-tile per split (`base_pos = 4125`) with splits>1 (catches stale smem_v_t / missing end-of-tile barrier)
+    //    - rows = 4, 8, 12; both kv_q8 = false (FP16) and kv_q8 = true (Q8)
+    let heads = 16usize;
+    let kv_heads = 1usize;
+    let q_norm_w = vec![1.0f32; dim];
+    let k_norm_w = vec![1.0f32; dim];
+    let d_qw = upload_f32(&mut gpu, &q_norm_w);
+    let d_kw = upload_f32(&mut gpu, &k_norm_w);
+
+    for &kv_q8 in &[false, true] {
+        let kv_row_bytes = if kv_q8 { super::engine::KV_Q8_HEAD_BYTES } else { dim * 2 };
+        for &base_pos in &[125usize, 4125usize] {
+            let max_rows = 12usize;
+            let cache_rows = base_pos + max_rows + 4;
+            let d_kc = gpu.buffer((cache_rows * kv_heads * kv_row_bytes) as u64).unwrap();
+            let d_vc = gpu.buffer((cache_rows * kv_heads * kv_row_bytes) as u64).unwrap();
+
+            // Fill history [0..base_pos) into KV cache in chunks of 1024.
+            let hist_k = det_vec(9300 + base_pos as u64 + u64::from(kv_q8), base_pos * kv_heads * dim, 0.4);
+            let hist_v = det_vec(9310 + base_pos as u64 + u64::from(kv_q8), base_pos * kv_heads * dim, 0.4);
+            let mut off = 0usize;
+            while off < base_pos {
+                let chunk = (base_pos - off).min(1024);
+                let q_dummy = vec![0.0f32; chunk * heads * dim];
+                let pos: Vec<i32> = (off..off + chunk).map(|p| p as i32).collect();
+                let d_q0 = upload_f32(&mut gpu, &q_dummy);
+                let d_k0 = upload_f32(&mut gpu, &hist_k[off * kv_heads * dim..(off + chunk) * kv_heads * dim]);
+                let d_v0 = upload_f32(&mut gpu, &hist_v[off * kv_heads * dim..(off + chunk) * kv_heads * dim]);
+                let d_p0 = upload_i32(&mut gpu, &pos);
+                gpu.muse_qk_norm_rope_kv(
+                    d_q0.base(), d_k0.base(), d_v0.base(), &d_qw, &d_kw, d_p0.base(), None,
+                    chunk as u64, heads as u64, kv_heads as u64, dim as u64, 1e-5,
+                    d_kc.base(), d_vc.base(), cache_rows as u64, false, kv_q8,
+                ).unwrap();
+                off += chunk;
+            }
+
+            // Build branching tree paths up to 12 nodes with varying depths (0..3) and non-contiguous ancestors.
+            let all_paths: [&[u8]; 12] = [
+                &[0],
+                &[0, 1],
+                &[0, 2],
+                &[0, 1, 3],
+                &[0, 1, 4],
+                &[0, 2, 5],
+                &[0, 2, 6],
+                &[0, 1, 3, 7],
+                &[0, 1, 4, 8],
+                &[0, 2, 5, 9],
+                &[0, 2, 5, 10],
+                &[0, 2, 6, 11],
+            ];
+
+            for &rows in &[4usize, 8, 12] {
+                let q_in = det_vec(9330 + rows as u64 + base_pos as u64, rows * heads * dim, 0.35);
+                let k_in = det_vec(9340 + rows as u64 + base_pos as u64, rows * kv_heads * dim, 0.35);
+                let v_in = det_vec(9350 + rows as u64 + base_pos as u64, rows * kv_heads * dim, 0.35);
+                let g_in = det_vec(9360 + rows as u64 + base_pos as u64, rows * heads * dim, 0.5);
+
+                let tree_pos: Vec<i32> = (0..rows).map(|r| (base_pos + r) as i32).collect();
+                let tree_rope_pos: Vec<i32> = (0..rows).map(|r| (base_pos + all_paths[r].len() - 1) as i32).collect();
+                let mut anc = vec![0u8; rows * 16];
+                for r in 0..rows {
+                    for (d, &node) in all_paths[r].iter().enumerate() {
+                        anc[r * 16 + d] = node;
+                    }
+                }
+                let d_q = upload_f32(&mut gpu, &q_in);
+                let d_k = upload_f32(&mut gpu, &k_in);
+                let d_v = upload_f32(&mut gpu, &v_in);
+                let d_g = upload_f32(&mut gpu, &g_in);
+                let d_tpos = upload_i32(&mut gpu, &tree_pos);
+                let d_trpos = upload_i32(&mut gpu, &tree_rope_pos);
+                let d_anc = gpu.buffer(anc.len() as u64).unwrap();
+                gpu.write_buffer(&d_anc, 0, &anc).unwrap();
+
+                // Append tree K/V at slots base_pos..base_pos+rows (without RoPE so Q/K match linear check cleanly).
+                gpu.muse_qk_norm_rope_kv(
+                    d_q.base(), d_k.base(), d_v.base(), &d_qw, &d_kw, d_tpos.base(), None,
+                    rows as u64, heads as u64, kv_heads as u64, dim as u64, 1e-5,
+                    d_kc.base(), d_vc.base(), cache_rows as u64, false, kv_q8,
+                ).unwrap();
+                let q_normed = read_f32(&mut gpu, &d_q, rows * heads * dim);
+
+                // (1a) Tree verify with splits == 1 (scratch = None) vs per-node 1-row linear ground truth (splits == 1): 0-ULP!
+                let d_out_tree_s1 = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
+                gpu.muse_gqa_attention_tree(
+                    d_q.base(), d_kc.base(), d_vc.base(), cache_rows as u64, d_tpos.base(), d_trpos.base(), d_anc.base(),
+                    0, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, kv_q8, None, d_out_tree_s1.base(),
+                ).unwrap();
+                let out_tree_s1 = read_f32(&mut gpu, &d_out_tree_s1, rows * heads * dim);
+
+                // (1b) Tree verify with splits > 1 (Some(&attn_scratch))
+                let d_out_tree_sp = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
+                gpu.muse_gqa_attention_tree(
+                    d_q.base(), d_kc.base(), d_vc.base(), cache_rows as u64, d_tpos.base(), d_trpos.base(), d_anc.base(),
+                    0, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, kv_q8, Some(&attn_scratch), d_out_tree_sp.base(),
+                ).unwrap();
+                let out_tree_sp = read_f32(&mut gpu, &d_out_tree_sp, rows * heads * dim);
+
+                // Verify against independent per-node 1-row linear verify on a compacted KV cache for representative nodes
+                // (root 0, first branch 1, second branch 2, and deepest leaf rows-1).
+                let d_kc_ref = gpu.buffer((cache_rows * kv_heads * kv_row_bytes) as u64).unwrap();
+                let d_vc_ref = gpu.buffer((cache_rows * kv_heads * kv_row_bytes) as u64).unwrap();
+                let mut kc_hist_bytes = vec![0u8; base_pos * kv_heads * kv_row_bytes];
+                let mut vc_hist_bytes = vec![0u8; base_pos * kv_heads * kv_row_bytes];
+                gpu.read_buffer(&d_kc, 0, &mut kc_hist_bytes).unwrap();
+                gpu.read_buffer(&d_vc, 0, &mut vc_hist_bytes).unwrap();
+                gpu.write_buffer(&d_kc_ref, 0, &kc_hist_bytes).unwrap();
+                gpu.write_buffer(&d_vc_ref, 0, &vc_hist_bytes).unwrap();
+                let mut kc_tree_bytes = vec![0u8; rows * kv_heads * kv_row_bytes];
+                let mut vc_tree_bytes = vec![0u8; rows * kv_heads * kv_row_bytes];
+                gpu.read_buffer(&d_kc, base_pos * kv_heads * kv_row_bytes, &mut kc_tree_bytes).unwrap();
+                gpu.read_buffer(&d_vc, base_pos * kv_heads * kv_row_bytes, &mut vc_tree_bytes).unwrap();
+
+                let check_nodes: Vec<usize> = vec![0, 1, 2, rows - 1];
+                let row_stride_b = kv_heads * kv_row_bytes;
+                for &node in &check_nodes {
+                    let path = all_paths[node];
+                    for (d, &anc_id) in path.iter().enumerate() {
+                        let src_off = anc_id as usize * row_stride_b;
+                        let dst_off = ((base_pos + d) * row_stride_b) as u64;
+                        gpu.write_buffer(&d_kc_ref, dst_off, &kc_tree_bytes[src_off..src_off + row_stride_b]).unwrap();
+                        gpu.write_buffer(&d_vc_ref, dst_off, &vc_tree_bytes[src_off..src_off + row_stride_b]).unwrap();
+                    }
+                    let d_qn = upload_f32(&mut gpu, &q_normed[node * heads * dim..(node + 1) * heads * dim]);
+                    let d_gn = upload_f32(&mut gpu, &g_in[node * heads * dim..(node + 1) * heads * dim]);
+                    let d_pn = upload_i32(&mut gpu, &[(base_pos + path.len() - 1) as i32]);
+                    let d_on = gpu.buffer((heads * dim * 4) as u64).unwrap();
+                    let d_on_sp = gpu.buffer((heads * dim * 4) as u64).unwrap();
+                    gpu.muse_gqa_attention(
+                        d_qn.base(), d_kc_ref.base(), d_vc_ref.base(), cache_rows as u64, d_pn.base(),
+                        0, Some(d_gn.base()), 1, heads as u64, kv_heads as u64, dim as u64, scale, kv_q8, None, d_on.base(),
+                    ).unwrap();
+                    gpu.muse_gqa_attention(
+                        d_qn.base(), d_kc_ref.base(), d_vc_ref.base(), cache_rows as u64, d_pn.base(),
+                        0, Some(d_gn.base()), 1, heads as u64, kv_heads as u64, dim as u64, scale, kv_q8, Some(&attn_scratch), d_on_sp.base(),
+                    ).unwrap();
+                    let ref_node = read_f32(&mut gpu, &d_on, heads * dim);
+                    let ref_node_sp = read_f32(&mut gpu, &d_on_sp, heads * dim);
+                    let got_s1 = &out_tree_s1[node * heads * dim..(node + 1) * heads * dim];
+                    let got_sp = &out_tree_sp[node * heads * dim..(node + 1) * heads * dim];
+                    assert_eq!(
+                        got_s1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        ref_node.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "P3 Tree Verify splits=1 0-ULP mismatch (kv_q8={kv_q8} base={base_pos} rows={rows} node={node})"
+                    );
+                    assert_eq!(
+                        got_sp.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        ref_node_sp.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "P3 Tree Verify splits>1 0-ULP mismatch (kv_q8={kv_q8} base={base_pos} rows={rows} node={node})"
+                    );
+                }
+
+                // (1c) Linear chain represented as tree vs linear muse_gqa_attention with identical splits > 1: 0-ULP!
+                let mut lin_anc = vec![0u8; rows * 16];
+                for r in 0..rows {
+                    for d in 0..=r {
+                        lin_anc[r * 16 + d] = d as u8;
+                    }
+                }
+                let d_lin_anc = gpu.buffer(lin_anc.len() as u64).unwrap();
+                gpu.write_buffer(&d_lin_anc, 0, &lin_anc).unwrap();
+                let d_out_lin_ref = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
+                let d_out_lin_tree = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
+                gpu.muse_gqa_attention(
+                    d_q.base(), d_kc.base(), d_vc.base(), cache_rows as u64, d_tpos.base(),
+                    0, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, kv_q8, Some(&attn_scratch), d_out_lin_ref.base(),
+                ).unwrap();
+                gpu.muse_gqa_attention_tree(
+                    d_q.base(), d_kc.base(), d_vc.base(), cache_rows as u64, d_tpos.base(), d_tpos.base(), d_lin_anc.base(),
+                    0, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, kv_q8, Some(&attn_scratch), d_out_lin_tree.base(),
+                ).unwrap();
+                let lin_ref = read_f32(&mut gpu, &d_out_lin_ref, rows * heads * dim);
+                let lin_tree = read_f32(&mut gpu, &d_out_lin_tree, rows * heads * dim);
+                assert_eq!(
+                    lin_tree.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    lin_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "P3 linear-chain tree vs linear splits>1 0-ULP mismatch (kv_q8={kv_q8} base={base_pos} rows={rows})"
+                );
+            }
+        }
+    }
+
+    // 2. `muse_gqa_reduce_kernel` (4-head/blk, zero-LDS __shfl weights, 4-way split prefetch):
+    //    Verify output AND exact `lora_t` `to_bits()` parity against host-reproduced 4-head/blk reduction order!
+    let seq_r = 2100usize; // > 64 tiles so splits = 64 / 32 runs full multi-split 4-way prefetch!
+    for &(r_heads, r_kvh) in &[(16usize, 1usize), (32, 2), (24, 3)] {
+        let all_k = det_vec(9400 + r_heads as u64, seq_r * r_kvh * dim, 0.45);
+        let all_v = det_vec(9410 + r_heads as u64, seq_r * r_kvh * dim, 0.45);
+        let all_pos: Vec<i32> = (0..seq_r as i32).collect();
+        let d_k = gpu.buffer((seq_r * r_kvh * dim * 2) as u64).unwrap();
+        let d_v = gpu.buffer((seq_r * r_kvh * dim * 2) as u64).unwrap();
+        let d_ak = upload_f32(&mut gpu, &all_k);
+        let d_av = upload_f32(&mut gpu, &all_v);
+        let d_ap = upload_i32(&mut gpu, &all_pos);
+        gpu.muse_kv_append(d_ak.base(), d_av.base(), d_ap.base(), seq_r as u64, r_kvh as u64, dim as u64, d_k.base(), d_v.base(), seq_r as u64, false).unwrap();
+
+        for &(rows, rank) in &[(1usize, 1usize), (4, 4), (12, 2)] {
+            let q = det_vec(9420 + r_heads as u64 + rows as u64, rows * r_heads * dim, 0.4);
+            let g = det_vec(9430 + r_heads as u64 + rows as u64, rows * r_heads * dim, 0.7);
+            let pos: Vec<i32> = (0..rows).map(|i| (seq_r - rows + i) as i32).collect();
+            let lora_a = det_vec(9440 + r_heads as u64 + rank as u64, rank * r_heads * dim, 0.15);
+            let d_q = upload_f32(&mut gpu, &q);
+            let d_g = upload_f32(&mut gpu, &g);
+            let d_p = upload_i32(&mut gpu, &pos);
+            let d_la = upload_f32(&mut gpu, &lora_a);
+
+            let d_out_no_lora = gpu.buffer((rows * r_heads * dim * 4) as u64).unwrap();
+            let d_out_lora = gpu.buffer((rows * r_heads * dim * 4) as u64).unwrap();
+            let d_t_got = gpu.buffer((rows * rank * 4) as u64).unwrap();
+
+            gpu.muse_gqa_attention(
+                d_q.base(), d_k.base(), d_v.base(), seq_r as u64, d_p.base(), 0, Some(d_g.base()),
+                rows as u64, r_heads as u64, r_kvh as u64, dim as u64, scale, false, Some(&attn_scratch), d_out_no_lora.base(),
+            ).unwrap();
+            gpu.muse_gqa_attention_lora(
+                d_q.base(), d_k.base(), d_v.base(), seq_r as u64, d_p.base(), 0, Some(d_g.base()),
+                rows as u64, r_heads as u64, r_kvh as u64, dim as u64, scale, false, Some(&attn_scratch), d_out_lora.base(),
+                d_la.base() as *const std::ffi::c_void, rank as u64, d_t_got.base(),
+            ).unwrap();
+
+            let out_nl = read_f32(&mut gpu, &d_out_no_lora, rows * r_heads * dim);
+            let out_l = read_f32(&mut gpu, &d_out_lora, rows * r_heads * dim);
+            let t_got = read_f32(&mut gpu, &d_t_got, rows * rank);
+            assert_eq!(
+                out_nl.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                out_l.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "P3 reduce output mismatch between non-LoRA and LoRA (heads={r_heads} rows={rows})"
+            );
+
+            let t_ref = old_4w_lora_ref(&out_l, &lora_a, rows, r_heads, rank);
+            #[cfg(feature = "hip")]
+            if gpu.muse_supports_batched_attn() {
+                assert_eq!(
+                    t_got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    t_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "P3 reduce_1w lora_t 0-ULP bit mismatch vs old 4-head/blk (heads={r_heads} rows={rows} rank={rank})"
+                );
+            }
+            let err_t = max_abs_diff(&t_got, &t_ref);
+            assert!(err_t < 1e-4, "P3 reduce lora_t err={err_t} (heads={r_heads} rows={rows} rank={rank})");
+        }
+    }
+
+    // 3. Mixed batched tree + linear slots (`muse_gqa_attention_batched` with `has_tree = true`,
+    //    slot 0 = branching tree `flags = 2` straddling 32-key boundary, slot 1 = linear `flags = 0`).
+    //    Verifies `USE_VT` + `ALIAS_P` handles `runtime_tree = true` and `runtime_tree = false` in the same launch 0-ULP!
+    for &kv_q8 in &[false, true] {
+        let kv_row_bytes = if kv_q8 { super::engine::KV_Q8_HEAD_BYTES } else { dim * 2 };
+        let base0 = 125usize; // straddles 32-key boundary
+        let rows0 = 4usize;
+        let base1 = 132usize;
+        let rows1 = 3usize;
+        let cap = 200usize;
+        let d_k0 = gpu.buffer((cap * kv_heads * kv_row_bytes) as u64).unwrap();
+        let d_v0 = gpu.buffer((cap * kv_heads * kv_row_bytes) as u64).unwrap();
+        let d_k1 = gpu.buffer((cap * kv_heads * kv_row_bytes) as u64).unwrap();
+        let d_v1 = gpu.buffer((cap * kv_heads * kv_row_bytes) as u64).unwrap();
+
+        for (base, dk, dv, seed) in [(base0, &d_k0, &d_v0, 9500u64), (base1, &d_k1, &d_v1, 9520u64)] {
+            let qz = vec![0.0f32; base * heads * dim];
+            let hk = det_vec(seed, base * kv_heads * dim, 0.4);
+            let hv = det_vec(seed + 1, base * kv_heads * dim, 0.4);
+            let hp: Vec<i32> = (0..base as i32).collect();
+            let d_qz = upload_f32(&mut gpu, &qz);
+            let d_hk = upload_f32(&mut gpu, &hk);
+            let d_hv = upload_f32(&mut gpu, &hv);
+            let d_hp = upload_i32(&mut gpu, &hp);
+            gpu.muse_qk_norm_rope_kv(
+                d_qz.base(), d_hk.base(), d_hv.base(), &d_qw, &d_kw, d_hp.base(), None,
+                base as u64, heads as u64, kv_heads as u64, dim as u64, 1e-5,
+                dk.base(), dv.base(), cap as u64, false, kv_q8,
+            ).unwrap();
+        }
+
+        let total_rows = rows0 + rows1;
+        let q_all = det_vec(9540 + u64::from(kv_q8), total_rows * heads * dim, 0.35);
+        let k_all = det_vec(9550 + u64::from(kv_q8), total_rows * kv_heads * dim, 0.35);
+        let v_all = det_vec(9560 + u64::from(kv_q8), total_rows * kv_heads * dim, 0.35);
+        let g_all = det_vec(9570 + u64::from(kv_q8), total_rows * heads * dim, 0.5);
+
+        let paths0: [&[u8]; 4] = [&[0], &[0, 1], &[0, 2], &[0, 2, 3]];
+        let mut pos_all = Vec::with_capacity(total_rows);
+        let mut rpos_all = Vec::with_capacity(total_rows);
+        let mut anc_all = vec![0u8; total_rows * 16];
+        for r in 0..rows0 {
+            pos_all.push((base0 + r) as i32);
+            rpos_all.push((base0 + paths0[r].len() - 1) as i32);
+            for (d, &node) in paths0[r].iter().enumerate() {
+                anc_all[r * 16 + d] = node;
+            }
+        }
+        for r in 0..rows1 {
+            pos_all.push((base1 + r) as i32);
+            rpos_all.push((base1 + r) as i32);
+        }
+
+        let d_q0 = upload_f32(&mut gpu, &q_all[..rows0 * heads * dim]);
+        let d_k0_new = upload_f32(&mut gpu, &k_all[..rows0 * kv_heads * dim]);
+        let d_v0_new = upload_f32(&mut gpu, &v_all[..rows0 * kv_heads * dim]);
+        let d_g0 = upload_f32(&mut gpu, &g_all[..rows0 * heads * dim]);
+        let d_p0 = upload_i32(&mut gpu, &pos_all[..rows0]);
+        let d_rp0 = upload_i32(&mut gpu, &rpos_all[..rows0]);
+        let d_anc0 = gpu.buffer((rows0 * 16) as u64).unwrap();
+        gpu.write_buffer(&d_anc0, 0, &anc_all[..rows0 * 16]).unwrap();
+        gpu.muse_qk_norm_rope_kv(
+            d_q0.base(), d_k0_new.base(), d_v0_new.base(), &d_qw, &d_kw, d_p0.base(), None,
+            rows0 as u64, heads as u64, kv_heads as u64, dim as u64, 1e-5,
+            d_k0.base(), d_v0.base(), cap as u64, false, kv_q8,
+        ).unwrap();
+
+        let d_q1 = upload_f32(&mut gpu, &q_all[rows0 * heads * dim..]);
+        let d_k1_new = upload_f32(&mut gpu, &k_all[rows0 * kv_heads * dim..]);
+        let d_v1_new = upload_f32(&mut gpu, &v_all[rows0 * kv_heads * dim..]);
+        let d_g1 = upload_f32(&mut gpu, &g_all[rows0 * heads * dim..]);
+        let d_p1 = upload_i32(&mut gpu, &pos_all[rows0..]);
+        gpu.muse_qk_norm_rope_kv(
+            d_q1.base(), d_k1_new.base(), d_v1_new.base(), &d_qw, &d_kw, d_p1.base(), None,
+            rows1 as u64, heads as u64, kv_heads as u64, dim as u64, 1e-5,
+            d_k1.base(), d_v1.base(), cap as u64, false, kv_q8,
+        ).unwrap();
+
+        let d_o0_ref = gpu.buffer((rows0 * heads * dim * 4) as u64).unwrap();
+        let d_o1_ref = gpu.buffer((rows1 * heads * dim * 4) as u64).unwrap();
+        gpu.muse_gqa_attention_tree(
+            d_q0.base(), d_k0.base(), d_v0.base(), cap as u64, d_p0.base(), d_rp0.base(), d_anc0.base(),
+            0, Some(d_g0.base()), rows0 as u64, heads as u64, kv_heads as u64, dim as u64, scale, kv_q8, Some(&attn_scratch), d_o0_ref.base(),
+        ).unwrap();
+        gpu.muse_gqa_attention(
+            d_q1.base(), d_k1.base(), d_v1.base(), cap as u64, d_p1.base(),
+            0, Some(d_g1.base()), rows1 as u64, heads as u64, kv_heads as u64, dim as u64, scale, kv_q8, Some(&attn_scratch), d_o1_ref.base(),
+        ).unwrap();
+        let o0_ref = read_f32(&mut gpu, &d_o0_ref, rows0 * heads * dim);
+        let o1_ref = read_f32(&mut gpu, &d_o1_ref, rows1 * heads * dim);
+
+        // Concatenate normed Q from d_q0 and d_q1 for batched launch.
+        let mut q_normed_all = read_f32(&mut gpu, &d_q0, rows0 * heads * dim);
+        q_normed_all.extend_from_slice(&read_f32(&mut gpu, &d_q1, rows1 * heads * dim));
+        let d_q_bat = upload_f32(&mut gpu, &q_normed_all);
+        let d_g_bat = upload_f32(&mut gpu, &g_all);
+        let d_p_bat = upload_i32(&mut gpu, &pos_all);
+        let d_rp_bat = upload_i32(&mut gpu, &rpos_all);
+        let d_anc_bat = gpu.buffer(anc_all.len() as u64).unwrap();
+        gpu.write_buffer(&d_anc_bat, 0, &anc_all).unwrap();
+        let hb = kv_row_bytes as u32;
+        let descs = [
+            straydog_gpu::ffi::sd_muse_slot_attn_desc {
+                k_cache: d_k0.base(),
+                v_cache: d_v0.base(),
+                page_table: std::ptr::null(),
+                cache_rows: cap as u64,
+                k_head_bytes: hb,
+                v_head_bytes: hb,
+                row_off: 0,
+                rows: rows0 as u32,
+                flags: 2, // tree slot
+                page_size: 0,
+                page_table_len: 0,
+                reserved: 0,
+            },
+            straydog_gpu::ffi::sd_muse_slot_attn_desc {
+                k_cache: d_k1.base(),
+                v_cache: d_v1.base(),
+                page_table: std::ptr::null(),
+                cache_rows: cap as u64,
+                k_head_bytes: hb,
+                v_head_bytes: hb,
+                row_off: rows0 as u32,
+                rows: rows1 as u32,
+                flags: 0, // linear slot
+                page_size: 0,
+                page_table_len: 0,
+                reserved: 0,
+            },
+        ];
+        let d_descs = gpu.buffer((2 * std::mem::size_of::<straydog_gpu::ffi::sd_muse_slot_attn_desc>()) as u64).unwrap();
+        gpu.write_buffer(&d_descs, 0, unsafe {
+            std::slice::from_raw_parts(
+                descs.as_ptr().cast::<u8>(),
+                2 * std::mem::size_of::<straydog_gpu::ffi::sd_muse_slot_attn_desc>(),
+            )
+        }).unwrap();
+        let d_o_bat = gpu.buffer((total_rows * heads * dim * 4) as u64).unwrap();
+        gpu.muse_gqa_attention_batched(
+            d_q_bat.base(), d_descs.base(), 2, d_p_bat.base(), d_rp_bat.base(), Some(d_anc_bat.base()),
+            0, Some(d_g_bat.base()), total_rows as u64, rows0.max(rows1) as u64, heads as u64, kv_heads as u64,
+            dim as u64, scale, kv_q8, true, Some(&attn_scratch), d_o_bat.base(),
+        ).unwrap();
+        let o_bat = read_f32(&mut gpu, &d_o_bat, total_rows * heads * dim);
+        assert_eq!(
+            o_bat[..rows0 * heads * dim].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            o0_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "P3 batched mixed tree slot 0 0-ULP mismatch (kv_q8={kv_q8})"
+        );
+        assert_eq!(
+            o_bat[rows0 * heads * dim..].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            o1_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "P3 batched mixed linear slot 1 0-ULP mismatch (kv_q8={kv_q8})"
+        );
+    }
+}

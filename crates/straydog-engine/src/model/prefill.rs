@@ -168,6 +168,9 @@ impl Model {
         let mut logits = std::mem::take(&mut self.logits_spare);
         let fused = self.with_operands(Model::head_operands, |group, operands| group.decode_head(operands, row, &mut logits))?;
         if !fused {
+            if self.head_lora.is_some() {
+                return Err("Straydog head LoRA requires fused GPU decode_head (output.weight and output_hc on the last device)".into());
+            }
             let mixed = self.with_operands(
                 |model| Ok(model.head_operands()?[..3].to_vec()),
                 |group, operands| group.hyperconnection("output_hc", row, operands[0].clone(), &operands[1..]),
@@ -607,7 +610,7 @@ impl Model {
     }
 
     pub(crate) fn draft_rows(&self) -> u64 {
-        if self.weights.shape.model == crate::shape::QWEN4.model { QWEN4_DRAFT_ROWS } else { DRAFT_ROWS }
+        draft_rows_for(self.weights.shape.model, self.group.backends.len())
     }
 
     /// Note the tokens past draft_rows() among `tokens` (entering the history) for the draft's vocabulary.
@@ -637,27 +640,51 @@ impl Model {
         Ok(())
     }
 
-    /// Initialize single-GPU CUDA reduced draft vocabulary seeded with Japanese kana/punctuation, all single-character
-    /// kanji, and the lowest-ID (most frequent BPE) multi-character CJK tokens from `tokenizer.json`.
+    /// Initialize reduced draft vocabulary seeded with Japanese kana/punctuation, single-character CJK
+    /// ideographs, and lowest-ID multi-character CJK tokens from `tokenizer.json` (used across both
+    /// Qwen4-35B-A3B and Qwen3.8-Flash-Next, MTP and DFlash2, HIP and CUDA, single-GPU and multi-GPU).
     /// Falls back cleanly to full-vocabulary drafting if VRAM budget cannot fit the extra buffer.
-    pub(super) fn init_single_cuda_draft_vocabulary(&mut self, head: &Operand, draft_rows: u64) -> Result<()> {
-        let seed = self.weights.resources.get("tokenizer.json")
-            .and_then(|json| crate::text::Text::new(json).ok())
-            .map(|text| select_draft_seed_tokens(&text.token_bytes(), draft_rows, DRAFT_SEED_LIMIT))
-            .unwrap_or_default();
-        match self.group.draft_vocabulary(head, draft_rows, &seed, true) {
+    pub(super) fn init_seeded_draft_vocabulary(&mut self, head: &Operand, draft_rows: u64, dflash2: bool) -> Result<()> {
+        if !self.group.supports_draft_vocabulary(dflash2)? {
+            self.draft_vocabulary = false;
+            return Ok(());
+        }
+        // Opt-in `STRAYDOG_PIPELINE_HEAD_SHARE=1` requires `extras == 0` on MTP head sharing.
+        let skip_seed = !dflash2 && self.pipeline.head_share();
+        let seed = if skip_seed {
+            Vec::new()
+        } else {
+            self.weights.resources.get("tokenizer.json")
+                .and_then(|json| crate::text::Text::new(json).ok())
+                .map(|text| select_draft_seed_tokens(&text.token_bytes(), draft_rows, DRAFT_SEED_LIMIT))
+                .unwrap_or_default()
+        };
+        let res = if dflash2 {
+            self.group.draft_vocabulary_dflash2(head, draft_rows, &seed, true)
+        } else {
+            self.group.draft_vocabulary(head, draft_rows, &seed, true)
+        };
+        match res {
             Ok(true) => {
-                self.group.enable_single_draft_vocab(self.pipeline.frozen_slots())?;
+                if !dflash2 && self.group.backends.len() == 1 && self.weights.shape.model == crate::bundle::QWEN4 {
+                    self.group.enable_single_draft_vocab(self.pipeline.frozen_slots())?;
+                }
                 self.draft_vocabulary = true;
                 self.draft_extras.clear();
                 self.draft_extras.extend(seed.iter().copied());
                 self.draft_seed = seed;
-                eprintln!("Straydog draft vocabulary: {draft_rows} base + {} seeded extras (cap {DRAFT_EXTRAS})", self.draft_seed.len());
+                if self.group.backends.len() == 1 && self.weights.shape.model == crate::bundle::QWEN4 && !self.draft_seed.is_empty() {
+                    eprintln!("Straydog draft vocabulary: {draft_rows} base + {} seeded extras (cap {DRAFT_EXTRAS})", self.draft_seed.len());
+                }
                 Ok(())
             }
-            Ok(false) => Ok(()),
+            Ok(false) => {
+                self.draft_vocabulary = false;
+                Ok(())
+            }
             Err(error) if error.contains("exceeds the VRAM budget") => {
                 eprintln!("Straydog draft vocabulary skipped ({error}); using full vocabulary");
+                self.draft_vocabulary = false;
                 Ok(())
             }
             Err(error) => Err(error),
@@ -672,26 +699,9 @@ impl Model {
         let rows = self.draft_rows();
         let reset = self.draft_extras.len() > DRAFT_EXTRAS;
         if reset {
-            self.draft_extras.clear();
-            self.draft_pending.clear();
-            for &token in &self.draft_seed {
-                if self.draft_extras.insert(token) {
-                    self.draft_pending.push(token);
-                    if self.draft_pending.len() == DRAFT_EXTRAS {
-                        break;
-                    }
-                }
-            }
-            if self.draft_pending.len() < DRAFT_EXTRAS {
-                for &token in self.history.iter().rev() {
-                    if u64::from(token) >= rows && (token as usize) < VOCABULARY && self.draft_extras.insert(token) {
-                        self.draft_pending.push(token);
-                        if self.draft_pending.len() == DRAFT_EXTRAS {
-                            break;
-                        }
-                    }
-                }
-            }
+            let (rebuilt, extras) = rebuild_draft_extras(&self.draft_seed, &self.history, rows, DRAFT_EXTRAS);
+            self.draft_extras = extras;
+            self.draft_pending = rebuilt;
         }
         Some((std::mem::take(&mut self.draft_pending), reset))
     }
@@ -1473,7 +1483,11 @@ impl Model {
         }
         // (the touches of the head's pages are done, or nearly: the upload's copies read pages that are in the working set)
         if let Some(touch) = self.head_touch.take() { let _ = touch.join(); }
-        let head = self.with_operands(Model::head_operands, Group::pin);
+        let head = self.with_operands(Model::head_operands, Group::pin).and_then(|()| {
+            let op = self.projection("output.weight")?;
+            let (key, kind) = (op.key.clone(), op.kind);
+            self.group.repack_head_q8_soa(&key, kind)
+        });
         let cache = self.end_long_prefill();
         self.metric_add("prefill_restore_seconds", restoring.elapsed().as_secs_f64());
         drop(trace_restore);
@@ -1909,7 +1923,19 @@ impl Model {
         // The plan's last checkpoint, where it stands a few rows before the end (a turn's, before the generation prompt), is taken inside the
         // batch that reaches it, not by ending a batch there: a second batch of those rows streamed their experts again (a partially resident
         // model, read serially; CAPTURE_TAIL).
-        let capture = plan.last().filter(|(at, _)| self.capture_possible(*at, position, tokens.len())).map(|(at, kinds)| (*at, kinds.clone()));
+        let capture = plan
+            .last()
+            .filter(|(at, _)| {
+                let seg_start = plan
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .map(|(p, _)| *p)
+                    .find(|&p| p > position)
+                    .unwrap_or(position);
+                self.capture_possible(*at, position, seg_start, tokens.len(), batch)
+            })
+            .map(|(at, kinds)| (*at, kinds.clone()));
         let stops: Vec<usize> = plan.iter().map(|(at, _)| *at).filter(|at| capture.as_ref().is_none_or(|(taken, _)| taken != at))
             .chain([tokens.len()]).collect();
         for stop in stops {
@@ -2025,12 +2051,33 @@ impl Model {
         layer_tail_capture_range(position, end, layer_end, plan, segment)
     }
 
-    /// Whether a read from `position` to `end` takes its checkpoint at `at` inside a batch ([`Model::prefill_batches`]): a partially resident
-    /// text prompt read serially, the checkpoint at most [`CAPTURE_TAIL`] rows before the end and after where the read begins, and a spare
-    /// checkpoint buffer on every device. STRAYDOG_CAPTURE=0 (development) ends a batch there as before.
-    pub(super) fn capture_possible(&self, at: usize, position: usize, end: usize) -> bool {
-        self.capture && self.partial && at > position && at < end && end - at <= CAPTURE_TAIL && self.images.is_empty() && !self.deferred
-            && !self.group.mtp_parts() && !self.overlap_possible() && self.warm_stop.is_none() && self.group.can_capture()
+    /// Whether a read from `position` (`seg_start` for the final segment) to `end` in batches of `batch` rows takes its last checkpoint
+    /// at `at` inside a batch ([`Model::prefill_batches`]): the actual batch containing `at` runs through `prefill_layers`
+    /// (`batch_end - batch_start > VERIFIED_PREFILL`), `at` stands at most [`CAPTURE_TAIL`] rows before `end`, every device has a spare
+    /// capture buffer, and on fully resident placements the read does not enter `pipelined_prefill` (keeping identical batch boundaries
+    /// across undrafted, MTP, and DFlash2 runs). STRAYDOG_CAPTURE=0 (development) ends a batch there as before.
+    pub(super) fn capture_possible(&self, at: usize, position: usize, seg_start: usize, end: usize, batch: usize) -> bool {
+        let could_pipeline = self.resident
+            && end.saturating_sub(position) > self.prefill_batch_size
+            && (self.group.backends.len() == 2
+                || (self.group.backends.len() == 1 && self.group.keeps_mtp_rows()));
+        if !(self.capture
+            && at > seg_start
+            && at < end
+            && end - at <= CAPTURE_TAIL
+            && batch > 0
+            && self.images.is_empty()
+            && !self.deferred
+            && !could_pipeline
+            && !self.overlap_possible()
+            && self.warm_stop.is_none()
+            && self.group.can_capture())
+        {
+            return false;
+        }
+        let batch_start = seg_start + ((at - 1 - seg_start) / batch) * batch;
+        let batch_end = (batch_start + batch).min(end);
+        batch_end - batch_start > VERIFIED_PREFILL
     }
 
     /// Whether a partially resident read may take both devices' layers at once (see [`Model::prefill_overlapped`]): two NVIDIA GPUs, a text prompt,
@@ -2281,9 +2328,70 @@ pub(super) fn select_draft_seed_tokens(token_bytes: &crate::constraint::TokenByt
     out
 }
 
+/// Base draft vocabulary rows by target model and device count.
+pub(super) fn draft_rows_for(model: &str, devices: usize) -> u64 {
+    if model == crate::shape::QWEN4.model {
+        if devices == 1 { QWEN4_SINGLE_DRAFT_ROWS } else { QWEN4_DRAFT_ROWS }
+    } else {
+        DRAFT_ROWS
+    }
+}
+
+/// Rebuild the draft vocabulary extras after overflow: restore all `seed` tokens first, then backfill
+/// the most recent dynamic tokens from `history` up to `cap - dynamic_headroom` (leaving half the
+/// non-seed dynamic capacity free so long multilingual contexts do not reset on every new token).
+pub(super) fn rebuild_draft_extras(seed: &[u32], history: &[u32], rows: u64, cap: usize) -> (Vec<u32>, HashSet<u32>) {
+    let mut extras = HashSet::with_capacity(cap);
+    let mut pending = Vec::with_capacity(cap);
+    for &token in seed {
+        if extras.insert(token) {
+            pending.push(token);
+            if pending.len() == cap {
+                break;
+            }
+        }
+    }
+    let dynamic_budget = cap.saturating_sub(pending.len());
+    let refill_target = pending.len() + dynamic_budget / 2;
+    if pending.len() < refill_target {
+        for &token in history.iter().rev() {
+            if u64::from(token) >= rows && (token as usize) < VOCABULARY && extras.insert(token) {
+                pending.push(token);
+                if pending.len() == refill_target {
+                    break;
+                }
+            }
+        }
+    }
+    (pending, extras)
+}
+
 #[cfg(test)]
 mod draft_seed_tests {
-    use super::select_draft_seed_tokens;
+    use super::{draft_rows_for, rebuild_draft_extras, select_draft_seed_tokens, DRAFT_ROWS, QWEN4_DRAFT_ROWS, QWEN4_SINGLE_DRAFT_ROWS};
+
+    #[test]
+    fn draft_rows_match_model_and_device_count() {
+        assert_eq!(draft_rows_for(crate::shape::QWEN4.model, 1), QWEN4_SINGLE_DRAFT_ROWS);
+        assert_eq!(draft_rows_for(crate::shape::QWEN4.model, 2), QWEN4_DRAFT_ROWS);
+        assert_eq!(draft_rows_for(crate::shape::QWEN38.model, 1), DRAFT_ROWS);
+        assert_eq!(draft_rows_for(crate::shape::QWEN38.model, 2), DRAFT_ROWS);
+    }
+
+    #[test]
+    fn draft_reset_preserves_seeds_and_leaves_dynamic_headroom() {
+        let seed = vec![100_000, 100_001, 100_002, 100_003];
+        let history: Vec<u32> = (110_000..110_020).collect();
+        // cap = 12, seed = 4 -> dynamic_budget = 8 -> refills 4 latest history tokens (total 8, leaving 4 free slots!).
+        let (pending, extras) = rebuild_draft_extras(&seed, &history, 65_536, 12);
+        assert_eq!(pending.len(), 8);
+        assert_eq!(extras.len(), 8);
+        for &s in &seed {
+            assert!(extras.contains(&s), "seed token {s} must survive reset");
+        }
+        // Most recent history tokens come first after seeds.
+        assert_eq!(&pending[4..], &[110_019, 110_018, 110_017, 110_016]);
+    }
 
     #[test]
     fn seed_tokens_prioritize_kana_then_single_kanji_then_low_id_multi_kanji() {
