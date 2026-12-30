@@ -1307,6 +1307,10 @@ pub enum StepBudget {
 pub enum StepOutcome {
     /// Paused cleanly at a safe pass boundary (`rewind` complete; `next` unchecked, unemitted, unfed).
     Yield { emitted_tokens: usize, phase: StepPhase },
+    /// Paused cleanly BEFORE executing the next prefill/decode pass because the `SharedPaged`
+    /// physical page pool is exhausted (`PagedWriteError::Exhausted`). Caller should preempt the
+    /// youngest ticket-holding non-Pinned victim to Host Park and retry.
+    NeedPagedPreempt,
     /// Generation completed normally (or was cancelled cleanly).
     Done,
 }
@@ -5983,7 +5987,7 @@ mod tests {
                 };
                 match task_a.step(&mut sess, budget, &|| false, &mut |_, _| {}, &mut |t| out_a.push(t), None).unwrap() {
                     StepOutcome::Yield { phase: StepPhase::Prefill, .. } => prefill_yields_a += 1,
-                    StepOutcome::Yield { .. } => {}
+                    StepOutcome::Yield { .. } | StepOutcome::NeedPagedPreempt => {}
                     StepOutcome::Done => done_a = true,
                 }
             }
@@ -5995,7 +5999,7 @@ mod tests {
                     StepBudget::Tokens(3)
                 };
                 match task_b.step(&mut sess, budget, &|| false, &mut |_, _| {}, &mut |t| out_b.push(t), None).unwrap() {
-                    StepOutcome::Yield { .. } => {}
+                    StepOutcome::Yield { .. } | StepOutcome::NeedPagedPreempt => {}
                     StepOutcome::Done => done_b = true,
                 }
                 if !done_a && task_a.phase() == Some(StepPhase::Prefill) {

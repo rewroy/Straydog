@@ -2418,7 +2418,7 @@ fn step_active_task<E: Engines>(
     }
 
     match step_res {
-        Ok(StepOutcome::Yield { .. }) => {
+        Ok(StepOutcome::Yield { .. } | StepOutcome::NeedPagedPreempt) => {
             if let Some((keep, period)) = task.found_loop.take() {
                 return handle_active_loop_retry(served, text, output, task, keep, period);
             }

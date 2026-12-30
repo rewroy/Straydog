@@ -57,6 +57,7 @@ pub use host_rows::{
 use host_rows::*;
 
 pub use ledger::{Held, Parts};
+pub use state::BackendParkedSlotMeta;
 pub use straydog_gpu::ffi::sd_batch_slot as BatchSlot;
 pub use straydog_gpu::ffi::sd_prefill_slot as PrefillSlot;
 pub use straydog_gpu::ffi::sd_verify_commit_slot as VerifyCommitSlot;

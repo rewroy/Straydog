@@ -2889,25 +2889,29 @@ impl Model {
                                     state: None,
                                 })
                                 .collect();
-                            // B2: Pass `host_park_budget_bytes = 0` until live Host Park preemption is
-                            // wired into the worker scheduler, preventing unsafe overcommit beyond
-                            // `total_pages` and deferring excess concurrent arrivals cleanly.
+                            // Phase D: Enable Host Park preemption budget (`(state_ram_bytes / 2).min(4 GiB)`
+                            // bounded by `available_bytes - (TEND_FLOOR_BYTES + 2 GiB)`).
+                            let host_park_budget = crate::paged_kv::default_host_park_budget_bytes(
+                                model.weights.host_memory_bytes,
+                                crate::host::available_bytes(),
+                            );
                             model.paged_kv = Some(crate::paged_kv::PagedKvAllocator::new(
                                 plan.total_pages,
                                 plan.seats,
                                 model.context,
                                 plan.page_bytes_per_gpu.saturating_mul(num_gpus),
                                 plan.fixed_slot_bytes_per_gpu.saturating_mul(num_gpus),
-                                0,
+                                host_park_budget,
                             ));
                             paged_ready = true;
                             eprintln!(
-                                "Straydog qwen4exp SharedPaged KV: {} seats, {} pages ({} tok pool, {:.2} GiB/GPU pool, {:.1} MiB/seat, min free {:.2} GiB)",
+                                "Straydog qwen4exp SharedPaged KV: {} seats, {} pages ({} tok pool, {:.2} GiB/GPU pool, {:.1} MiB/seat, host park budget {:.2} GiB, min free {:.2} GiB)",
                                 plan.seats,
                                 plan.total_pages,
                                 plan.total_pages * crate::paged_kv::PAGE_TOKENS,
                                 (plan.total_pages as u64 * plan.page_bytes_per_gpu) as f64 / (1u64 << 30) as f64,
                                 plan.fixed_slot_bytes_per_gpu as f64 / (1u64 << 20) as f64,
+                                host_park_budget as f64 / (1u64 << 30) as f64,
                                 min_free_after_slot0_fixed as f64 / (1u64 << 30) as f64,
                             );
                         }
@@ -3822,6 +3826,7 @@ mod prefill;
 pub mod ranking_qwen38;
 
 #[doc(hidden)]
+pub use checkpoint::ParkedSlotRecord;
 pub use generate::fail_next_e2_ple_for_test;
 pub use generate::{
     QwenBatchEntry, QwenBatchResult, QwenBatchTaskOutcome, QwenPrefillBatchEntry,

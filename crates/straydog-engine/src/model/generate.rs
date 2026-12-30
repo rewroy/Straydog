@@ -1,5 +1,12 @@
 use super::*;
 
+/// Outcome of [`Model::generate_speculative_with_state`].
+pub(super) enum SpeculativeStep {
+    Yield(pipeline::Hand),
+    NeedPagedPreempt(pipeline::Hand),
+    Done,
+}
+
 impl Model {
     /// The rows through every layer and the head: with `sampling`, each row's logits for the draw, or its `top` greatest
     /// when the draw can use those (Sampling::target_read_top / target_read_top_p: penalty or top_p candidates still need a
@@ -156,7 +163,7 @@ impl Model {
     pub(super) fn verify_chained(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         let mut clock = Instant::now();
         crate::progress::touch();
-        self.ensure_kv(self.history.len() + tokens.len())?;
+        self.ensure_kv((self.history.len() + tokens.len()).min(self.context))?;
         self.protect(self.history.len(), self.history.len() + tokens.len())?;
         let position = self.history.len() as u64;
         let ple_pre = Instant::now();
@@ -190,7 +197,7 @@ impl Model {
         // (every row verified is written, kept or not)
         let mut clock = Instant::now();
         crate::progress::touch();
-        self.ensure_kv(self.history.len() + tokens.len())?;
+        self.ensure_kv((self.history.len() + tokens.len()).min(self.context))?;
         self.protect(self.history.len(), self.history.len() + tokens.len())?;
         let position = self.history.len() as u64;
         let ple_pre = Instant::now();
@@ -508,10 +515,14 @@ impl Model {
                             resume: Option<pipeline::Hand>, stretch: Option<usize>) -> Result<Option<pipeline::Hand>> {
         let mut local_ngrams: Option<Ngrams> = None;
         let mut local_policy: Option<Policy> = None;
-        self.generate_speculative_with_state(
+        match self.generate_speculative_with_state(
             logits, max_new, sampling, rng, cancelled, started, emit, held.as_deref_mut(),
             resume, stretch, &mut local_ngrams, &mut local_policy, &|| false,
-        )
+        )? {
+            SpeculativeStep::Yield(hand) => Ok(Some(hand)),
+            SpeculativeStep::Done => Ok(None),
+            SpeculativeStep::NeedPagedPreempt(_) => Err(crate::paged_kv::PagedWriteError::Exhausted.to_string()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -519,7 +530,7 @@ impl Model {
                             cancelled: &dyn Fn() -> bool, started: Instant, emit: &mut dyn FnMut(u32), mut held: Option<&mut Constraint>,
                             resume: Option<pipeline::Hand>, stretch: Option<usize>,
                             task_ngrams: &mut Option<Ngrams>, task_policy: &mut Option<Policy>,
-                            should_yield_pass: &dyn Fn() -> bool) -> Result<Option<pipeline::Hand>> {
+                            should_yield_pass: &dyn Fn() -> bool) -> Result<SpeculativeStep> {
         let resumed = resume.is_some();
         let (mut generated, mut token, mut produced, mut mtp_hidden, mut mtp_tokens, mut mtp_position);
         if let Some(hand) = resume {
@@ -533,7 +544,7 @@ impl Model {
             }
             generated.insert(token);
             if END_TOKENS.contains(&token) {
-                return Ok(None);
+                return Ok(SpeculativeStep::Done);
             }
             self.last_metrics.insert("ttft_seconds".into(), json!(started.elapsed().as_secs_f64()));
             for (key, value) in [("generated_tokens", 1), ("speculative_passes", 0), ("drafted_tokens", 0), ("accepted_tokens", 0)] {
@@ -569,7 +580,32 @@ impl Model {
             }
             if stretch.is_some_and(|stop| produced >= stop) || (produced > start_produced && should_yield_pass()) {
                 // (handed back at a pass's end: the pairs the drafter has not caught up on go with it)
-                return Ok(Some(pipeline::Hand { generated, token, produced, mtp_hidden, mtp_tokens, mtp_position }));
+                return Ok(SpeculativeStep::Yield(pipeline::Hand { generated, token, produced, mtp_hidden, mtp_tokens, mtp_position }));
+            }
+            // Phase D: Pre-allocate / CoW all physical pages needed for this speculative pass
+            // BEFORE mutating `ngrams` or launching any GPU kernel. On `PagedWriteError::Exhausted`,
+            // pause cleanly with an untouched `Hand` so the worker preempts the youngest victim.
+            if self.paged_kv.is_some() {
+                let max_span = self
+                    .drafts
+                    .max(self.copy_drafts)
+                    .max(self.speculative)
+                    .min(max_new.saturating_sub(produced + 1));
+                let needed_end = (self.history.len() + 1 + max_span).min(self.context);
+                match self.ensure_paged_slot_writable(self.active_slot, self.history.len(), needed_end) {
+                    Ok(()) => {}
+                    Err(crate::paged_kv::PagedWriteError::Exhausted) => {
+                        return Ok(SpeculativeStep::NeedPagedPreempt(pipeline::Hand {
+                            generated,
+                            token,
+                            produced,
+                            mtp_hidden,
+                            mtp_tokens,
+                            mtp_position,
+                        }));
+                    }
+                    Err(crate::paged_kv::PagedWriteError::Invalid(msg)) => return Err(msg),
+                }
             }
             let pass_started = Instant::now();
             let ple_wait_before = self.ple_wait;
@@ -644,13 +680,13 @@ impl Model {
                     let at = (pass / forced.reject) % drafts.len();
                     drafts[at] = (drafts[at] + 1) % VOCABULARY as u32;
                 }
-                self.ensure_kv(self.history.len() + most + 1)?;
+                self.ensure_kv((self.history.len() + most + 1).min(self.context))?;
                 (drafts, Vec::new())
             } else if copied {
                 if !self.dflash2_active() {
                     self.draft(&mtp_hidden, &mtp_tokens, mtp_position, 0, sampling, rng, suppression)?;
                 }
-                self.ensure_kv(self.history.len() + 1 + width)?;
+                self.ensure_kv((self.history.len() + 1 + width).min(self.context))?;
                 self.protect(self.history.len(), self.history.len() + 1 + width)?;
                 (copy[..width].to_vec(), Vec::new())
             } else if self.dflash2_active() {
@@ -879,7 +915,7 @@ impl Model {
         if !self.dflash2_active() && !mtp_tokens.is_empty() && self.forced_rows.is_none() {
             self.draft(&mtp_hidden, &mtp_tokens, mtp_position, 0, sampling, rng, None)?;
         }
-        Ok(None)
+        Ok(SpeculativeStep::Done)
     }
 
     /// Generate without truncation or hidden retry, resuming from the longest prefix already
@@ -1314,7 +1350,7 @@ impl Model {
             return Err("Straydog token or context is out of range".into());
         }
         self.set_rope(start, 1)?;
-        self.ensure_kv(start + 1)?;
+        self.ensure_kv((start + 1).min(self.context))?;
         self.protect(start, start + 1)?;
         let position = start as u64;
         let record_logits = self.logits_digests.is_some() || self.logits_capture.is_some();
@@ -1673,6 +1709,11 @@ impl QwenTask {
         self.slot
     }
 
+    /// Rebind this task to `slot` after a Host Park restore onto a different physical VRAM slot.
+    pub fn set_slot(&mut self, slot: usize) {
+        self.slot = slot;
+    }
+
     /// Number of cached/reused prompt tokens already held before prefill begins on this task.
     pub fn prefill_cached(&self) -> usize {
         match &self.stage {
@@ -1901,6 +1942,38 @@ impl QwenTask {
                         self.stage = QwenTaskStage::Done;
                         return Ok(StepOutcome::Done);
                     }
+                    if model.paged_kv.is_some() && prefill.fed < prefill.tokens.len() {
+                        let next_stop = prefill
+                            .plan
+                            .iter()
+                            .map(|(at, _)| *at)
+                            .find(|&at| at > prefill.fed)
+                            .unwrap_or(prefill.tokens.len())
+                            .min(prefill.tokens.len());
+                        // Match `prefill_read` wide-batch sizing (MEDIUM-3) so pre-allocation covers
+                        // the full batch that `prefill_preemptible` is about to execute.
+                        let mut batch_cap = model.prefill_batch_size.max(1);
+                        if !model.images.is_empty() {
+                            batch_cap = batch_cap.max(2);
+                        }
+                        if model.wide_batch_size > batch_cap
+                            && prefill.tokens.len().saturating_sub(prefill.fed) >= wide_read_tokens()
+                            && model.images.is_empty()
+                            && model.warm_stop.is_none()
+                        {
+                            batch_cap = model.wide_batch_size;
+                        }
+                        let batch_take = (next_stop - prefill.fed).min(batch_cap);
+                        let needed_end = (prefill.fed + batch_take).min(model.context);
+                        match model.ensure_paged_slot_writable(self.slot, prefill.fed, needed_end) {
+                            Ok(()) => {}
+                            Err(crate::paged_kv::PagedWriteError::Exhausted) => {
+                                self.stage = QwenTaskStage::Prefill(prefill);
+                                return Ok(StepOutcome::NeedPagedPreempt);
+                            }
+                            Err(crate::paged_kv::PagedWriteError::Invalid(msg)) => return Err(msg),
+                        }
+                    }
                     let remaining = prefill.tokens.len().saturating_sub(prefill.fed);
                     let began = Instant::now();
                     if prefill.fed < prefill.tokens.len() {
@@ -2042,7 +2115,7 @@ impl QwenTask {
                                 should_yield_pass,
                             )?;
                             match next_hand {
-                                Some(hand) => {
+                                SpeculativeStep::Yield(hand) => {
                                     self.stage = QwenTaskStage::Decode(QwenDecodeInner::Speculative {
                                         logits: None,
                                         hand: Some(hand),
@@ -2054,7 +2127,16 @@ impl QwenTask {
                                         phase: StepPhase::Decode,
                                     });
                                 }
-                                None => {
+                                SpeculativeStep::NeedPagedPreempt(hand) => {
+                                    self.stage = QwenTaskStage::Decode(QwenDecodeInner::Speculative {
+                                        logits: None,
+                                        hand: Some(hand),
+                                        ngrams,
+                                        copy_policy,
+                                    });
+                                    return Ok(StepOutcome::NeedPagedPreempt);
+                                }
+                                SpeculativeStep::Done => {
                                     self.stage = QwenTaskStage::Done;
                                     return Ok(StepOutcome::Done);
                                 }
@@ -2110,6 +2192,19 @@ impl QwenTask {
                                     }
                                 }
                                 if st.produced < self.max_new {
+                                    if model.paged_kv.is_some() {
+                                        let needed_end = (model.history.len() + 1).min(model.context);
+                                        match model.ensure_paged_slot_writable(self.slot, model.history.len(), needed_end) {
+                                            Ok(()) => {}
+                                            Err(crate::paged_kv::PagedWriteError::Exhausted) => {
+                                                st.next_token = Some(token);
+                                                st.pending_emitted = true;
+                                                self.stage = QwenTaskStage::Decode(QwenDecodeInner::Plain(st));
+                                                return Ok(StepOutcome::NeedPagedPreempt);
+                                            }
+                                            Err(crate::paged_kv::PagedWriteError::Invalid(msg)) => return Err(msg),
+                                        }
+                                    }
                                     let decode_started = Instant::now();
                                     let assist_layers = if can_chain {
                                         let (picked, assist_layers) = model.decode_step_chained(token, &self.sampling, &mut st.generated, &mut self.rng)?;
@@ -2195,6 +2290,9 @@ pub struct QwenBatchResult {
     pub ran_batch: bool,
     /// Outcomes aligned 1:1 with the input `entries` slice.
     pub outcomes: Vec<QwenBatchTaskOutcome>,
+    /// True when `SharedPaged` physical pages were exhausted (`PagedWriteError::Exhausted`) and a
+    /// ticket-holding victim exists to preempt before retrying.
+    pub need_paged_preempt: bool,
 }
 
 /// Pure fair round-robin participant selector and row-cap allocator for E2.
@@ -2325,6 +2423,7 @@ impl QwenTask {
 pub struct QwenPrefillBatchOutcome {
     pub ran_batch: bool,
     pub failed_entries: Vec<(usize, String)>,
+    pub need_paged_preempt: bool,
 }
 
 /// One active prefill task entry passed to [`Model::step_prefill_batch_tasks`] (Phase 4C).
@@ -2480,7 +2579,7 @@ impl Model {
         active_decode_count: usize,
     ) -> Result<QwenPrefillBatchOutcome> {
         if !self.supports_prefill_batch() || entries.len() < 2 {
-            return Ok(QwenPrefillBatchOutcome { ran_batch: false, failed_entries: Vec::new() });
+            return Ok(QwenPrefillBatchOutcome { ran_batch: false, failed_entries: Vec::new(), need_paged_preempt: false });
         }
         if let Some(failure) = &self.recovery_failure {
             return Err(failure.clone());
@@ -2522,13 +2621,18 @@ impl Model {
             }
         }
         if raw_cands.len() < 2 {
-            return Ok(QwenPrefillBatchOutcome { ran_batch: false, failed_entries: Vec::new() });
+            return Ok(QwenPrefillBatchOutcome { ran_batch: false, failed_entries: Vec::new(), need_paged_preempt: false });
         }
 
+        let mut pre_failed_entries: Vec<(usize, String)> = Vec::new();
         let choices = loop {
             let planned = plan_prefill_batch_slices(&raw_cands, prefill_cap, dflash2, tap_cap);
             if planned.len() < 2 {
-                return Ok(QwenPrefillBatchOutcome { ran_batch: false, failed_entries: Vec::new() });
+                return Ok(QwenPrefillBatchOutcome {
+                    ran_batch: false,
+                    failed_entries: pre_failed_entries,
+                    need_paged_preempt: false,
+                });
             }
             if self.paged_kv.is_none() {
                 break planned;
@@ -2538,15 +2642,34 @@ impl Model {
                 let slot = entries[ch.entry_idx].task.slot;
                 let QwenTaskStage::Prefill(p) = &entries[ch.entry_idx].task.stage else { continue };
                 let needed_end = (p.fed + ch.take).min(self.context);
-                if self.ensure_paged_slot_writable(slot, p.fed, needed_end).is_err() {
-                    failed_entry = Some(ch.entry_idx);
-                    break;
+                match self.ensure_paged_slot_writable(slot, p.fed, needed_end) {
+                    Ok(()) => {}
+                    Err(crate::paged_kv::PagedWriteError::Exhausted) => {
+                        if self.choose_paged_preempt_victim().is_some() {
+                            return Ok(QwenPrefillBatchOutcome {
+                                ran_batch: false,
+                                failed_entries: pre_failed_entries,
+                                need_paged_preempt: true,
+                            });
+                        }
+                        failed_entry = Some(ch.entry_idx);
+                        break;
+                    }
+                    Err(crate::paged_kv::PagedWriteError::Invalid(msg)) => {
+                        pre_failed_entries.push((ch.entry_idx, msg));
+                        failed_entry = Some(ch.entry_idx);
+                        break;
+                    }
                 }
             }
             if let Some(drop_idx) = failed_entry {
                 raw_cands.retain(|&(eidx, _, _, _)| eidx != drop_idx);
                 if raw_cands.len() < 2 {
-                    return Ok(QwenPrefillBatchOutcome { ran_batch: false, failed_entries: Vec::new() });
+                    return Ok(QwenPrefillBatchOutcome {
+                        ran_batch: false,
+                        failed_entries: pre_failed_entries,
+                        need_paged_preempt: false,
+                    });
                 }
                 continue;
             }
@@ -2641,7 +2764,7 @@ impl Model {
         let elapsed_secs = began.elapsed().as_secs_f64();
 
         let mut out_idx = 0usize;
-        let mut failed_entries: Vec<(usize, String)> = Vec::new();
+        let mut failed_entries = pre_failed_entries;
         for ch in &choices {
             let entry = &mut entries[ch.entry_idx];
             let slot = entry.task.slot;
@@ -2759,7 +2882,7 @@ impl Model {
             }
         }
 
-        Ok(QwenPrefillBatchOutcome { ran_batch: true, failed_entries })
+        Ok(QwenPrefillBatchOutcome { ran_batch: true, failed_entries, need_paged_preempt: false })
     }
 
     /// Execute one E2 Continuous Slot Batching decode round across up to `VERIFY_ROWS` (= 8)
@@ -2857,7 +2980,7 @@ impl Model {
             .map(|_| QwenBatchTaskOutcome::Skipped)
             .collect();
         if !self.supports_e2_batch() || entries.len() < 2 {
-            return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
+            return Ok((QwenBatchResult { ran_batch: false, outcomes, need_paged_preempt: false }, Vec::new()));
         }
         if let Some(failure) = &self.recovery_failure {
             return Err(failure.clone());
@@ -2909,7 +3032,7 @@ impl Model {
             }
         }
         if eligible.len() < 2 {
-            return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
+            return Ok((QwenBatchResult { ran_batch: false, outcomes, need_paged_preempt: false }, Vec::new()));
         }
 
         let e2_max_rows = self.e2_verify_rows();
@@ -2955,15 +3078,15 @@ impl Model {
         }
         if surviving_indices.len() < 2 {
             // Any surviving Plain task keeps `pending_emitted = true` so E1 runs forward without re-emitting.
-            return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
+            return Ok((QwenBatchResult { ran_batch: false, outcomes, need_paged_preempt: false }, Vec::new()));
         }
         // Convergent per-slot Paged KV pre-check: dropping a slot can increase surviving slots'
         // `slot_cap` on re-selection, so loop until every selected participant's CoW & page
-        // allocation succeeds (never failing the whole E2 batch for one pressured slot).
+        // allocation succeeds. On `PagedWriteError::Exhausted`, request Host Park preemption.
         let selected = loop {
             let candidate = select_e2_participants(&surviving_indices, rr_cursor, e2_max_rows);
             if candidate.len() < 2 {
-                return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
+                return Ok((QwenBatchResult { ran_batch: false, outcomes, need_paged_preempt: false }, Vec::new()));
             }
             if self.paged_kv.is_none() {
                 break candidate;
@@ -2973,15 +3096,30 @@ impl Model {
                 let slot = entries[idx].task.slot;
                 let held_len = self.held_slot(slot).len();
                 let needed_end = held_len.saturating_add(slot_cap).min(self.context);
-                if self.ensure_paged_slot_writable(slot, held_len, needed_end).is_err() {
-                    failed_idx = Some(idx);
-                    break;
+                match self.ensure_paged_slot_writable(slot, held_len, needed_end) {
+                    Ok(()) => {}
+                    Err(crate::paged_kv::PagedWriteError::Exhausted) => {
+                        if self.choose_paged_preempt_victim().is_some() {
+                            return Ok((
+                                QwenBatchResult { ran_batch: false, outcomes, need_paged_preempt: true },
+                                Vec::new(),
+                            ));
+                        }
+                        failed_idx = Some(idx);
+                        break;
+                    }
+                    Err(crate::paged_kv::PagedWriteError::Invalid(msg)) => {
+                        entries[idx].task.stage = QwenTaskStage::Done;
+                        outcomes[idx] = QwenBatchTaskOutcome::Failed(msg);
+                        failed_idx = Some(idx);
+                        break;
+                    }
                 }
             }
             if let Some(drop_idx) = failed_idx {
                 surviving_indices.retain(|&i| i != drop_idx);
                 if surviving_indices.len() < 2 {
-                    return Ok((QwenBatchResult { ran_batch: false, outcomes }, Vec::new()));
+                    return Ok((QwenBatchResult { ran_batch: false, outcomes, need_paged_preempt: false }, Vec::new()));
                 }
                 continue;
             }
@@ -3121,7 +3259,7 @@ impl Model {
                                 block_ids.push(token);
                                 block_ids.resize(block_size, crate::dflash2::MASK_TOKEN_ID);
                                 let noise = self.token_embeddings(&block_ids)?;
-                                self.ensure_kv(self.history.len() + block_size)?;
+                                self.ensure_kv((self.history.len() + block_size).min(self.context))?;
                                 self.protect(self.history.len(), self.history.len() + block_size)?;
                                 return Ok(Stage1Outcome::DFlash2(DFlash2BatchReq {
                                     entry_idx: idx,
@@ -3484,7 +3622,7 @@ impl Model {
                     outcomes[p.entry_idx] = QwenBatchTaskOutcome::Failed(err.clone());
                 }
                 let participant_rows: Vec<(usize, usize)> = participants.iter().map(|p| (p.entry_idx, p.rows.len())).collect();
-                return Ok((QwenBatchResult { ran_batch: true, outcomes }, participant_rows));
+                return Ok((QwenBatchResult { ran_batch: true, outcomes, need_paged_preempt: false }, participant_rows));
             }
         };
         let batch_seconds = batch_started.elapsed().as_secs_f64();
@@ -3792,7 +3930,7 @@ impl Model {
                     entries[p.entry_idx].task.stage = QwenTaskStage::Done;
                     outcomes[p.entry_idx] = QwenBatchTaskOutcome::Failed(err.clone());
                 }
-                return Ok((QwenBatchResult { ran_batch: true, outcomes }, Vec::new()));
+                return Ok((QwenBatchResult { ran_batch: true, outcomes, need_paged_preempt: false }, Vec::new()));
             }
         }
 
@@ -3958,7 +4096,7 @@ impl Model {
             );
         }
 
-        Ok((QwenBatchResult { ran_batch: true, outcomes }, participant_rows))
+        Ok((QwenBatchResult { ran_batch: true, outcomes, need_paged_preempt: false }, participant_rows))
     }
 }
 

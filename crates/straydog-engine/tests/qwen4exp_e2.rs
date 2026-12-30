@@ -145,7 +145,7 @@ fn prefill_to_decode(model: &mut Model, task: &mut QwenTask, out: &mut Vec<u32>)
             .unwrap()
         {
             StepOutcome::Done => return false,
-            StepOutcome::Yield { .. } => {
+            StepOutcome::Yield { .. } | StepOutcome::NeedPagedPreempt => {
                 if task.e2_eligible(false, false) {
                     return true;
                 }
@@ -229,7 +229,7 @@ fn e2_speculative_parity_abort_ple_failure_and_rope_sync() {
                 .unwrap()
             {
                 StepOutcome::Done => a_done = true,
-                StepOutcome::Yield { .. } => {}
+                StepOutcome::Yield { .. } | StepOutcome::NeedPagedPreempt => {}
             }
         } else {
             match task_b
@@ -237,7 +237,7 @@ fn e2_speculative_parity_abort_ple_failure_and_rope_sync() {
                 .unwrap()
             {
                 StepOutcome::Done => b_done = true,
-                StepOutcome::Yield { .. } => {}
+                StepOutcome::Yield { .. } | StepOutcome::NeedPagedPreempt => {}
             }
         }
     }
@@ -537,7 +537,7 @@ fn e2_plain_parity_and_e2_to_e1_transition() {
                 .unwrap()
             {
                 StepOutcome::Done => a_done = true,
-                StepOutcome::Yield { .. } => {}
+                StepOutcome::Yield { .. } | StepOutcome::NeedPagedPreempt => {}
             }
         } else {
             match task_b
@@ -545,7 +545,7 @@ fn e2_plain_parity_and_e2_to_e1_transition() {
                 .unwrap()
             {
                 StepOutcome::Done => b_done = true,
-                StepOutcome::Yield { .. } => {}
+                StepOutcome::Yield { .. } | StepOutcome::NeedPagedPreempt => {}
             }
         }
     }
@@ -664,7 +664,7 @@ fn e2_64row_8slot_parity_and_same_bucket_seat_mutation() {
                 .unwrap()
             {
                 StepOutcome::Done => done[idx] = true,
-                StepOutcome::Yield { .. } => {}
+                StepOutcome::Yield { .. } | StepOutcome::NeedPagedPreempt => {}
             }
         }
     }
@@ -750,10 +750,278 @@ fn e2_64row_8slot_parity_and_same_bucket_seat_mutation() {
                 .unwrap()
             {
                 StepOutcome::Done => done[slot] = true,
-                StepOutcome::Yield { .. } => {}
+                StepOutcome::Yield { .. } | StepOutcome::NeedPagedPreempt => {}
             }
         }
         assert_eq!(outs[slot], solos[slot], "seat-mutation E2 slot {slot} must match Solo bit-for-bit");
     }
     eprintln!("PASS [6] Same-B_pad fixed-grid seat-mutation parity across 2->8->4->4->2 seats");
+}
+
+#[test]
+fn qwen4exp_host_park_preempt_and_restore_parity() {
+    let Some((mut model, text)) = open_qwen_e2_model_with_parallel(7, ParallelMode::Fixed(6)) else {
+        return;
+    };
+    assert!(model.vram_slots() >= 6, "expected >= 6 SharedPaged VRAM seats, got {}", model.vram_slots());
+
+    // Build 6 distinct ~230-token prompts (1 page each -> init_commit = 2/slot -> 6 slots fit in 16 pages!),
+    // with MAX_NEW = 280 so crossing 512 tokens during decode requires 6 * 3 = 18 pages > 16 pages,
+    // deterministically triggering real Host Park preemption (including via E2 `step_batch_tasks`),
+    // slot reuse, priority restore in `admit_seq` order, Pinned promotion, and 0-ULP Solo parity!
+    let base_topics = [
+        "Write a detailed technical essay explaining lock-free ring buffers, memory ordering, false sharing, wrap-around arithmetic, and batch producers. Include numbered sections and concrete code-level mechanics.",
+        "Write a detailed technical essay explaining PostgreSQL MVCC snapshots, visibility maps, HOT updates, autovacuum freeze horizons, and WAL crash recovery. Include numbered sections and concrete mechanics.",
+        "Write a detailed technical essay explaining transonic swept-wing aerodynamics, shock-induced separation, wave drag divergence, supercritical airfoils, and area ruling. Include numbered sections.",
+        "Write a detailed technical essay explaining lithium iron phosphate cathode intercalation, phase boundaries, SEI formation, and thermal stability. Include numbered sections and concrete chemistry.",
+        "Write a detailed technical essay explaining B-tree vs LSM-tree storage engines, write amplification, leveled compaction, bloom filters, and range scans. Include numbered sections.",
+        "Write a detailed technical essay explaining GPU warp scheduling, register file banking, shared memory bank conflicts, coalesced global loads, and occupancy. Include numbered sections.",
+    ];
+    let encoded: Vec<Vec<u32>> = base_topics
+        .iter()
+        .enumerate()
+        .map(|(i, topic)| {
+            let suffix = "\nWrite a comprehensive 1,000-word technical reference chapter covering every topic in extreme depth with code examples and proofs.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n";
+            let suffix_ids = text.encode(suffix).expect("encode suffix");
+            let mut body = String::from("<|im_start|>user\n");
+            for rep in 0..10 {
+                body.push_str(&format!("Context {i}.{rep}: {topic} "));
+            }
+            let mut ids = text.encode(&body).expect("encode body");
+            let keep = 250usize.saturating_sub(suffix_ids.len());
+            ids.truncate(keep);
+            ids.extend_from_slice(&suffix_ids);
+            assert!(
+                (244..=254).contains(&ids.len()),
+                "prompt {i} length {} must sit right below 1-page (256) boundary",
+                ids.len()
+            );
+            ids
+        })
+        .collect();
+    const MAX_NEW: usize = 520;
+
+    // 1. Collect Solo greedy ground truth for all 6 prompts.
+    let mut solos: Vec<Vec<u32>> = Vec::with_capacity(6);
+    for (i, prompt) in encoded.iter().enumerate() {
+        model.release_slot(0).unwrap();
+        let mut out = Vec::new();
+        let mut task = model
+            .start_task_on_slot(0, prompt, MAX_NEW, &Sampling::GREEDY, 0, true, false)
+            .unwrap();
+        loop {
+            match task
+                .step(&mut model, StepBudget::Tokens(64), &|| false, &|| false, &mut |_, _| {}, &mut |t| out.push(t), None)
+                .unwrap()
+            {
+                StepOutcome::Done => break,
+                StepOutcome::Yield { .. } | StepOutcome::NeedPagedPreempt => {}
+            }
+        }
+        assert!(out.len() >= 450, "solo prompt {i} stopped too early ({} tokens < 450)", out.len());
+        solos.push(out);
+    }
+
+    // 2. Shrink pool to 14 pages with 3 GiB Host Park budget: all 6 prompts (~250 tok = 1 page,
+    // init_commit = 2 -> 6 * 2 = 12 <= 14, worst_pages = 5 -> 6 * 5 = 30 > 14) admit immediately,
+    // slots 3..5 mint ParkTickets, and crossing 512 tokens during E2 batched decode (15+ > 14 pages)
+    // guarantees real Host Park preemption + restore + 0-ULP Solo parity!
+    model.shrink_paged_kv_pool_for_test(14, 3u64 << 30).unwrap();
+
+    struct LiveEntry {
+        req_idx: usize,
+        slot: usize,
+        admit_seq: u64,
+        slab: Option<Box<[u32]>>,
+        task: QwenTask,
+    }
+    struct ParkedEntry {
+        live: LiveEntry,
+        record: straydog_engine::model::ParkedSlotRecord,
+    }
+
+    let mut active: Vec<LiveEntry> = Vec::new();
+    let mut parked: Vec<ParkedEntry> = Vec::new();
+    let mut pending_reqs: std::collections::VecDeque<usize> = (0..6).collect();
+    let mut outs: Vec<Vec<u32>> = vec![Vec::new(); 6];
+    let mut preempt_count = 0usize;
+    let mut e2_preempt_count = 0usize;
+    let mut restore_count = 0usize;
+    let mut ticket_count = 0usize;
+    let mut defer_restore_until_release = false;
+
+    let mut guard_iters = 0usize;
+    while !pending_reqs.is_empty() || !active.is_empty() || !parked.is_empty() {
+        guard_iters += 1;
+        assert!(guard_iters < 3000, "Host Park parity loop exceeded 3000 iterations");
+        if active.is_empty() {
+            defer_restore_until_release = false;
+        }
+
+        // Priority-restore parked tasks in admit_seq ascending order once survivors release pages.
+        parked.sort_by_key(|p| p.live.admit_seq);
+        if !defer_restore_until_release {
+            while !parked.is_empty() {
+                let restored_slot = {
+                    let ParkedEntry { live, record } = &mut parked[0];
+                    let slab = live.slab.as_deref_mut().expect("parked task must own slab");
+                    model.restore_parked_slot(record, slab).unwrap()
+                };
+                match restored_slot {
+                    Some(new_slot) => {
+                        let mut p = parked.remove(0);
+                        p.live.slot = new_slot;
+                        p.live.task.set_slot(new_slot);
+                        active.push(p.live);
+                        restore_count += 1;
+                    }
+                    None => break,
+                }
+            }
+        }
+
+        // Admit new pending requests via `acquire_slot` -> `start_task_on_slot`.
+        if !defer_restore_until_release {
+            while let Some(&req_idx) = pending_reqs.front() {
+                let prompt = &encoded[req_idx];
+                let slab_bytes = model.required_park_slab_bytes(prompt.len(), MAX_NEW);
+                let slab = if slab_bytes > 0 {
+                    Some(vec![0u32; (slab_bytes as usize).div_ceil(4)].into_boxed_slice())
+                } else {
+                    None
+                };
+                let Some(slot) = model.acquire_slot(prompt, MAX_NEW).unwrap() else {
+                    break;
+                };
+                pending_reqs.pop_front();
+                model.switch_slot(slot).unwrap();
+                let task = model
+                    .start_task_on_slot(slot, prompt, MAX_NEW, &Sampling::GREEDY, 0, true, false)
+                    .unwrap();
+                let (admit_seq, ticket) = model.slot_admit_info(slot);
+                if ticket.is_some() {
+                    ticket_count += 1;
+                }
+                active.push(LiveEntry {
+                    req_idx,
+                    slot,
+                    admit_seq,
+                    slab: if ticket.is_some() { slab } else { None },
+                    task,
+                });
+            }
+        }
+
+        assert!(!active.is_empty(), "deadlock: active empty while parked/pending non-empty");
+
+        // Advance any task still in Prefill / first-token flush first so all admitted tasks join
+        // the concurrent E2 decode pool together (matching `serve_qwen_multi` round-robin fairness).
+        let needs_non_e2 = active.iter().position(|e| !e.task.e2_eligible(false, false));
+
+        // Exercise E2 batched decode once all active tasks are E2-ready (testing batch preemption!).
+        let e2_ready = active.iter().filter(|e| e.task.e2_eligible(false, false)).count();
+        if needs_non_e2.is_none() && e2_ready >= 2 {
+            let mut active_outs: Vec<Vec<u32>> = vec![Vec::new(); active.len()];
+            let res = {
+                let mut cbs: Vec<Box<dyn FnMut(u32) + '_>> = active_outs
+                    .iter_mut()
+                    .map(|buf| Box::new(move |tok| buf.push(tok)) as Box<dyn FnMut(u32) + '_>)
+                    .collect();
+                let mut entries: Vec<QwenBatchEntry<'_>> = active
+                    .iter_mut()
+                    .zip(cbs.iter_mut())
+                    .map(|(live, cb)| QwenBatchEntry {
+                        task: &mut live.task,
+                        constraint: None,
+                        cancelled: &|| false,
+                        on_token: cb.as_mut(),
+                    })
+                    .collect();
+                let rr = guard_iters % entries.len();
+                model.step_batch_tasks(&mut entries, rr).unwrap()
+            };
+            for (i, buf) in active_outs.into_iter().enumerate() {
+                outs[active[i].req_idx].extend_from_slice(&buf);
+            }
+            for i in (0..active.len()).rev() {
+                assert!(!matches!(res.outcomes[i], QwenBatchTaskOutcome::Failed(_)), "E2 failed: {:?}", res.outcomes[i]);
+                if matches!(res.outcomes[i], QwenBatchTaskOutcome::Done) {
+                    let finished = active.remove(i);
+                    model.finish_slot(finished.slot, true).unwrap();
+                    defer_restore_until_release = false;
+                }
+            }
+            if res.need_paged_preempt {
+                let victim_slot = model
+                    .choose_paged_preempt_victim()
+                    .expect("E2 NeedPagedPreempt must have a ticket-holding victim");
+                let v_pos = active.iter().position(|e| e.slot == victim_slot).unwrap();
+                let mut victim = active.remove(v_pos);
+                let slab = victim.slab.as_deref_mut().expect("victim must own Host Park slab");
+                let record = model.park_slot_to_host(victim_slot, slab).unwrap();
+                parked.push(ParkedEntry { live: victim, record });
+                preempt_count += 1;
+                e2_preempt_count += 1;
+                defer_restore_until_release = true;
+                continue;
+            }
+            if res.ran_batch {
+                continue;
+            }
+        }
+
+        // Otherwise step one task (prefill / first-token flush / solo decode).
+        let idx = active
+            .iter()
+            .position(|e| !e.task.e2_eligible(false, false))
+            .unwrap_or(0);
+        let slot = active[idx].slot;
+        let req_idx = active[idx].req_idx;
+        model.switch_slot(slot).unwrap();
+        let budget = if active[idx].task.phase() == Some(straydog_engine::arch::served::StepPhase::Prefill) {
+            StepBudget::Slice { prefill_passes: 1, decode_tokens: 1 }
+        } else {
+            StepBudget::Tokens(8)
+        };
+        let outcome = active[idx]
+            .task
+            .step(&mut model, budget, &|| false, &|| false, &mut |_, _| {}, &mut |t| outs[req_idx].push(t), None)
+            .unwrap();
+        match outcome {
+            StepOutcome::Done => {
+                let finished = active.remove(idx);
+                model.finish_slot(finished.slot, true).unwrap();
+                defer_restore_until_release = false;
+            }
+            StepOutcome::Yield { .. } => {}
+            StepOutcome::NeedPagedPreempt => {
+                let victim_slot = model
+                    .choose_paged_preempt_victim()
+                    .expect("PagedWriteError::Exhausted must have a ticket-holding victim");
+                let v_pos = active.iter().position(|e| e.slot == victim_slot).unwrap();
+                let mut victim = active.remove(v_pos);
+                let slab = victim.slab.as_deref_mut().expect("victim must own Host Park slab");
+                let record = model.park_slot_to_host(victim_slot, slab).unwrap();
+                parked.push(ParkedEntry { live: victim, record });
+                preempt_count += 1;
+                defer_restore_until_release = true;
+            }
+        }
+    }
+
+    assert!(ticket_count >= 2, "expected >= 2 overcommit ParkTickets, got {ticket_count}");
+    assert!(preempt_count >= 2, "expected >= 2 real GPU Host Park preemptions on 16-page pool, got {preempt_count}");
+    assert!(e2_preempt_count >= 1, "expected at least 1 preemption triggered from E2 batch decode");
+    assert_eq!(restore_count, preempt_count, "every parked task must be restored cleanly");
+    assert_eq!(model.paged_kv_oob_check().unwrap(), 0, "Paged KV OOB sentinel must remain 0");
+    assert_eq!(model.paged_kv_host_park_used_bytes(), 0, "all Host Park tickets must be released after completion");
+    for i in 0..6 {
+        assert_eq!(
+            outs[i], solos[i],
+            "Host-Parked/restored request {i} must match Solo bit-for-bit (0-ULP parity)"
+        );
+    }
+    eprintln!(
+        "PASS [7] Real GPU Host Park preemption ({preempt_count} preempts [{e2_preempt_count} via E2 batch], {restore_count} restores, {ticket_count} tickets) 0-ULP parity across 6 concurrent requests"
+    );
 }

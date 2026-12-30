@@ -1007,6 +1007,52 @@ impl Group {
         Ok(flag)
     }
 
+    /// Park an active `SharedPaged` VRAM slot across all GPUs into a caller-owned Host Park slab.
+    pub fn paged_kv_park_slot(
+        &mut self,
+        slot: usize,
+        phys_pages: &[i32],
+        slab_words: &mut [u32],
+    ) -> Result<Vec<crate::gpu::BackendParkedSlotMeta>> {
+        let mut metas = Vec::with_capacity(self.backends.len());
+        let mut offset = 0usize;
+        for backend in &mut self.backends {
+            let meta = backend.paged_kv_park_slot(slot, phys_pages, &mut slab_words[offset..])?;
+            offset = offset.saturating_add(meta.used_words);
+            metas.push(meta);
+        }
+        Ok(metas)
+    }
+
+    /// Restore a Host-Parked `SharedPaged` VRAM slot across all GPUs onto `slot` with `phys_pages`.
+    pub fn paged_kv_unpark_slot(
+        &mut self,
+        slot: usize,
+        phys_pages: &[i32],
+        metas: &[crate::gpu::BackendParkedSlotMeta],
+        slab_words: &mut [u32],
+    ) -> Result<()> {
+        if metas.len() != self.backends.len() {
+            return Err(format!(
+                "Straydog Host Park GPU count mismatch (metas {}, backends {})",
+                metas.len(),
+                self.backends.len()
+            ));
+        }
+        let mut offset = 0usize;
+        for (backend, meta) in self.backends.iter_mut().zip(metas.iter()) {
+            let end = offset
+                .checked_add(meta.used_words)
+                .ok_or("Straydog Host Park slab offset overflow")?;
+            if end > slab_words.len() {
+                return Err("Straydog Host Park slab truncated on restore".into());
+            }
+            backend.paged_kv_unpark_slot(slot, phys_pages, meta, &mut slab_words[offset..end])?;
+            offset = end;
+        }
+        Ok(())
+    }
+
     /// Whether all GPUs have an active shared Paged KV pool.
     pub fn paged_kv_active(&self) -> bool {
         !self.backends.is_empty() && self.backends.iter().all(|b| b.paged_kv.is_some())
