@@ -3717,4 +3717,174 @@ mod head_lora_gpu_tests {
             );
         }
     }
+
+    #[test]
+    fn phase1_kquant_and_iq4_moe_gemm_parity_and_extreme_scale_non_nan() {
+        let _lock = gpu_test_lock();
+        crate::gpu::load_iq_tables().unwrap();
+        let dev = straydog_gpu::Device::new(0, 2 << 30).unwrap();
+        const HIDDEN: usize = 512;
+        const FFN: usize = 256;
+        const BANK: usize = 4;
+        const TOP_K: usize = 2;
+        const STEPS: usize = 16;
+
+        let mut seed = 0x2027_0101_cafe_babe_u64;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let make_blocks = |kind: u32, rows: usize, cols: usize, extreme: bool| -> Vec<u8> {
+            let (blk_elems, blk_bytes): (usize, usize) = match kind {
+                12 => (256, 144),
+                13 => (256, 176),
+                14 => (256, 210),
+                20 => (32, 18),
+                23 => (256, 136),
+                _ => unreachable!(),
+            };
+            let n_blocks = BANK * rows * (cols / blk_elems);
+            let mut buf = vec![0u8; n_blocks * blk_bytes];
+            for (bi, blk) in buf.chunks_exact_mut(blk_bytes).enumerate() {
+                for (i, b) in blk.iter_mut().enumerate() {
+                    *b = if kind == 20 || kind == 23 {
+                        // Exercise all 16 nibble values systematically across bytes.
+                        let lo = ((bi + i) & 15) as u8;
+                        let hi = ((bi + i + 7) & 15) as u8;
+                        lo | (hi << 4)
+                    } else {
+                        (next() >> 56) as u8
+                    };
+                }
+                match kind {
+                    12 | 13 => {
+                        let d_bits: u16 = if extreme { 0x6c00 } else { 0x2c00 }; // 16384.0 or 0.0625
+                        let dm_bits: u16 = if extreme { 0x6c00 } else { 0x2800 };
+                        blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                        blk[2..4].copy_from_slice(&dm_bits.to_le_bytes());
+                        if extreme {
+                            for s in &mut blk[4..16] {
+                                *s = 0x3f;
+                            }
+                            if kind == 12 {
+                                blk[16] = 0x00; // code = 0 exercises 0 * inf hazard
+                            } else {
+                                blk[16] = 0x00;
+                                blk[48] = 0x00;
+                            }
+                        }
+                    }
+                    14 => {
+                        let d_bits: u16 = if extreme { 0x5c00 } else { 0x2c00 }; // 256.0 -> ds64 = 256*127*64 > 65504
+                        blk[208..210].copy_from_slice(&d_bits.to_le_bytes());
+                        if extreme {
+                            for s in &mut blk[192..208] {
+                                *s = 127u8;
+                            }
+                            // Force q = 32 (lo = 0, hi = 2) to exercise inf * 0 = NaN hazard.
+                            blk[0] = 0x00;
+                            blk[128] = 0xaa;
+                        }
+                    }
+                    20 => {
+                        let d_bits: u16 = 0x2c00;
+                        blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                    }
+                    23 => {
+                        let d_bits: u16 = 0x2c00;
+                        blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            buf
+        };
+
+        let input: Vec<f32> = (0..STEPS * HIDDEN)
+            .map(|_| (((next() >> 40) as f32 / (1u64 << 24) as f32) - 0.5) * 0.5)
+            .collect();
+        let selected: Vec<i32> = (0..STEPS)
+            .flat_map(|s| [(s % BANK) as i32, ((s + 1) % BANK) as i32])
+            .collect();
+
+        for (label, kinds, extreme) in [
+            ("Q4_K/Q5_K", [12i32, 12, 13], false),
+            ("Q5_K/Q6_K", [13i32, 13, 14], false),
+            ("Q4_K/Q5_K extreme", [12i32, 12, 13], true),
+            ("Q5_K/Q6_K extreme", [13i32, 13, 14], true),
+            ("IQ4_NL/IQ4_XS", [20i32, 20, 23], false),
+        ] {
+            let b_gate = make_blocks(kinds[0] as u32, FFN, HIDDEN, extreme);
+            let b_up = make_blocks(kinds[1] as u32, FFN, HIDDEN, extreme);
+            let b_down = make_blocks(kinds[2] as u32, HIDDEN, FFN, extreme);
+            let a_gate = dev.upload(&b_gate).unwrap();
+            let a_up = dev.upload(&b_up).unwrap();
+            let a_down = dev.upload(&b_down).unwrap();
+            let ptrs = [a_gate.pointer(), a_up.pointer(), a_down.pointer()];
+
+            let mut out_gemm = vec![0f32; STEPS * TOP_K * HIDDEN];
+            let mut timings = [0f64; 2];
+            let rc = unsafe {
+                straydog_gpu::ffi::sd_expert_rows(
+                    dev.handle(),
+                    ptrs.as_ptr(),
+                    kinds.as_ptr(),
+                    BANK as u64,
+                    HIDDEN as u64,
+                    FFN as u64,
+                    STEPS as u64,
+                    TOP_K as u64,
+                    selected.as_ptr(),
+                    1,
+                    input.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    out_gemm.as_mut_ptr(),
+                    timings.as_mut_ptr(),
+                )
+            };
+            assert_eq!(rc, 0, "{label} path=1 failed: {}", straydog_gpu::last_error().0);
+            for (i, &v) in out_gemm.iter().enumerate() {
+                assert!(v.is_finite(), "{label} path=1 produced non-finite value {v} at {i}");
+            }
+
+            if !extreme {
+                let mut out_ref = vec![0f32; STEPS * TOP_K * HIDDEN];
+                let rc0 = unsafe {
+                    straydog_gpu::ffi::sd_expert_rows(
+                        dev.handle(),
+                        ptrs.as_ptr(),
+                        kinds.as_ptr(),
+                        BANK as u64,
+                        HIDDEN as u64,
+                        FFN as u64,
+                        STEPS as u64,
+                        TOP_K as u64,
+                        selected.as_ptr(),
+                        0,
+                        input.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        out_ref.as_mut_ptr(),
+                        timings.as_mut_ptr(),
+                    )
+                };
+                assert_eq!(rc0, 0, "{label} path=0 failed: {}", straydog_gpu::last_error().0);
+                let (mut sq_err, mut sq_ref) = (0.0f64, 0.0f64);
+                for (&a, &b) in out_gemm.iter().zip(&out_ref) {
+                    assert!(b.is_finite());
+                    sq_err += f64::from(a - b).powi(2);
+                    sq_ref += f64::from(b).powi(2);
+                }
+                let rel_rms = (sq_err / sq_ref.max(1e-12)).sqrt();
+                eprintln!("phase1 {label}: rel_rms={rel_rms:.4e}");
+                assert!(rel_rms < 5e-3, "phase1 {label}: rel_rms={rel_rms:.4e} exceeded tolerance");
+            }
+        }
+    }
 }

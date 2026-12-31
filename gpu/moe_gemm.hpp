@@ -19,9 +19,28 @@ __device__ __forceinline__ uint32_t moe_u16(const uint8_t* p) { return *reinterp
 __device__ __forceinline__ uint32_t moe_u32(const uint8_t* p) { return *reinterpret_cast<const moe_word_u*>(p); }
 __device__ __forceinline__ uint2 moe_u64(const uint8_t* p) { return *reinterpret_cast<const moe_word2_u*>(p); }
 __device__ __forceinline__ moe_word4 moe_u128(const uint8_t* p) { return *reinterpret_cast<const moe_word4_u*>(p); }
+__device__ __forceinline__ uint32_t moe_hmul(uint32_t a, uint32_t b) {
+    return __builtin_bit_cast(uint32_t, __builtin_bit_cast(moe_half2, a) * __builtin_bit_cast(moe_half2, b));
+}
+__device__ __forceinline__ uint32_t moe_hadd(uint32_t a, uint32_t b) {
+    return __builtin_bit_cast(uint32_t, __builtin_bit_cast(moe_half2, a) + __builtin_bit_cast(moe_half2, b));
+}
+__device__ __forceinline__ uint32_t moe_hfma(uint32_t a, uint32_t b, uint32_t c) {
+    return __builtin_bit_cast(uint32_t, __builtin_bit_cast(moe_half2, a) * __builtin_bit_cast(moe_half2, b) + __builtin_bit_cast(moe_half2, c));
+}
+__device__ __forceinline__ uint32_t moe_byte_pair(uint32_t bytes, int high) {
+    return __builtin_amdgcn_perm(0x64646464u, bytes, high ? 0x04030402u : 0x04010400u);
+}
+__device__ __forceinline__ uint32_t moe_byte_pair_4c(uint32_t bytes, int high) {
+    return __builtin_amdgcn_perm(0x4C4C4C4Cu, bytes, high ? 0x04030402u : 0x04010400u);
+}
 __device__ __forceinline__ void moe_store8(const float (&v)[8], uint32_t (&out)[4]) {
     #pragma unroll
     for (int i = 0; i < 4; ++i) out[i] = moe_pack(v[2 * i], v[2 * i + 1]);
+}
+__device__ __forceinline__ void moe_store8_sat(const float (&v)[8], uint32_t (&out)[4]) {
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) out[i] = moe_pack(clamp_half_finite(v[2 * i]), clamp_half_finite(v[2 * i + 1]));
 }
 // Eight IQ4_XS values (nibbles at bit 4 * shift of two words) times d * scale in F32, as weight<23> forms
 // them (a zero scale giving +0, as it compiles).
@@ -548,15 +567,28 @@ template<> struct MoeUnit<12> {   // Q4_K: a half is 64 code bytes, with d, dmin
     }
     __device__ void decode(int p, const uint32_t*, uint32_t (&out)[4]) const {
         const int w = 8 * (p / 8) + 2 * (p % 4);
-        const float ds = gemv_half(d) * float((scales >> (8 * (p / 4))) & 255);
-        const float dm = gemv_half(d >> 16) * float((minimums >> (8 * (p / 4))) & 255);
+        const unsigned shift = 4u * unsigned((p / 4) % 2);
+        const float ds = gemv_half(d) * float((scales >> (8 * (p / 4))) & 255u);
+        const float dm = gemv_half(d >> 16) * float((minimums >> (8 * (p / 4))) & 255u);
+        if (15.0f * fabsf(ds) + fabsf(dm) < 65504.0f) {
+            const uint32_t ds2 = moe_pack(ds, ds);
+            const uint32_t ndm2 = moe_pack(-dm, -dm);
+            constexpr uint32_t bias = 0xE400E400u; // {-1024.0h, -1024.0h}
+            #pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const uint32_t q = (qs[w + k] >> shift) & 0x0f0f0f0fu;
+                out[2 * k] = moe_hfma(moe_hadd(moe_byte_pair(q, 0), bias), ds2, ndm2);
+                out[2 * k + 1] = moe_hfma(moe_hadd(moe_byte_pair(q, 1), bias), ds2, ndm2);
+            }
+            return;
+        }
         float v[8];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const unsigned code = (qs[w + j / 4] >> (8 * (j % 4) + 4 * ((p / 4) % 2))) & 15;
-            v[j] = ds * float(code) - dm;
+            const unsigned code = (qs[w + j / 4] >> (8 * (j % 4) + int(shift))) & 15u;
+            v[j] = fmaf(ds, float(code), -dm);
         }
-        moe_store8(v, out);
+        moe_store8_sat(v, out);
     }
 };
 template<> struct MoeUnit<13> {   // Q5_K: Q4_K's half and its fifth bits, the half's four of each of the 32 high bytes
@@ -583,16 +615,32 @@ template<> struct MoeUnit<13> {   // Q5_K: Q4_K's half and its fifth bits, the h
     }
     __device__ void decode(int p, const uint32_t*, uint32_t (&out)[4]) const {
         const int w = 8 * (p / 8) + 2 * (p % 4);
-        const float ds = gemv_half(d) * float((scales >> (8 * (p / 4))) & 255);
-        const float dm = gemv_half(d >> 16) * float((minimums >> (8 * (p / 4))) & 255);
+        const unsigned shift = 4u * unsigned((p / 4) % 2);
+        const unsigned grp = unsigned(p / 4);
+        const float ds = gemv_half(d) * float((scales >> (8 * grp)) & 255u);
+        const float dm = gemv_half(d >> 16) * float((minimums >> (8 * grp)) & 255u);
+        const uint32_t hword = high[p % 4];
+        if (31.0f * fabsf(ds) + fabsf(dm) < 65504.0f) {
+            const uint32_t ds2 = moe_pack(ds, ds);
+            const uint32_t ndm2 = moe_pack(-dm, -dm);
+            constexpr uint32_t bias = 0xE400E400u; // {-1024.0h, -1024.0h}
+            #pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const uint32_t hi_bits = ((hword >> (grp + 4u * unsigned(k))) & 0x01010101u) << 4;
+                const uint32_t q = ((qs[w + k] >> shift) & 0x0f0f0f0fu) | hi_bits;
+                out[2 * k] = moe_hfma(moe_hadd(moe_byte_pair(q, 0), bias), ds2, ndm2);
+                out[2 * k + 1] = moe_hfma(moe_hadd(moe_byte_pair(q, 1), bias), ds2, ndm2);
+            }
+            return;
+        }
         float v[8];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            unsigned code = (qs[w + j / 4] >> (8 * (j % 4) + 4 * ((p / 4) % 2))) & 15;
-            code |= ((high[p % 4] >> (8 * (j % 4) + 4 * (j / 4) + p / 4)) & 1) << 4;
-            v[j] = ds * float(code) - dm;
+            unsigned code = (qs[w + j / 4] >> (8 * (j % 4) + int(shift))) & 15u;
+            code |= ((hword >> (8 * (j % 4) + 4 * (j / 4) + int(grp))) & 1u) << 4;
+            v[j] = fmaf(ds, float(code), -dm);
         }
-        moe_store8(v, out);
+        moe_store8_sat(v, out);
     }
 };
 template<> struct MoeUnit<14> {   // Q6_K: a half is 64 low and 32 high code bytes and eight signed scales
@@ -615,16 +663,34 @@ template<> struct MoeUnit<14> {   // Q6_K: a half is 64 low and 32 high code byt
         scales[0] = s.x; scales[1] = s.y; d = moe_u16(b + 208);
     }
     __device__ void decode(int p, const uint32_t*, uint32_t (&out)[4]) const {
-        const int scale = int8_t((scales[p < 8 ? 0 : 1] >> (8 * ((p / 2) % 4))) & 255);
+        const int scale = int8_t((scales[p < 8 ? 0 : 1] >> (8 * ((p / 2) % 4))) & 255u);
         const float dd = gemv_half(d);
+        const float ds64 = dd * float(scale) * 64.0f;
+        const unsigned lsh = 4u * unsigned(p / 8);
+        const unsigned hsh = 2u * unsigned((p / 4) % 4);
+        const int lo_idx = 2 * (p % 8);
+        const int hi_idx = 2 * (p % 4);
+        if (fabsf(ds64) < 65504.0f) {
+            const uint32_t ds64_2 = moe_pack(ds64, ds64);
+            constexpr uint32_t bias = 0xCC20CC20u; // {-16.5h, -16.5h} -> exact (q - 32) / 64.0h
+            #pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const uint32_t lo4 = (low[lo_idx + k] >> lsh) & 0x0f0f0f0fu;
+                const uint32_t hi4 = ((high[hi_idx + k] >> hsh) & 0x03030303u) << 4;
+                const uint32_t q4 = lo4 | hi4;
+                out[2 * k] = moe_hmul(moe_hadd(moe_byte_pair_4c(q4, 0), bias), ds64_2);
+                out[2 * k + 1] = moe_hmul(moe_hadd(moe_byte_pair_4c(q4, 1), bias), ds64_2);
+            }
+            return;
+        }
         float v[8];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const unsigned l = (low[2 * (p % 8) + j / 4] >> (8 * (j % 4) + 4 * (p / 8))) & 15;
-            const unsigned hb = (high[2 * (p % 4) + j / 4] >> (8 * (j % 4) + 2 * (p / 4 % 4))) & 3;
-            v[j] = dd * float(scale * (int(l | (hb << 4)) - 32)) + 0.0f;   // exact; zero is +0 as weight<14> compiles
+            const unsigned l = (low[lo_idx + j / 4] >> (8 * (j % 4) + int(lsh))) & 15u;
+            const unsigned hb = (high[hi_idx + j / 4] >> (8 * (j % 4) + int(hsh))) & 3u;
+            v[j] = dd * float(scale * (int(l | (hb << 4)) - 32)) + 0.0f;
         }
-        moe_store8(v, out);
+        moe_store8_sat(v, out);
     }
 };
 

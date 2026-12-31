@@ -309,22 +309,11 @@ __device__ __forceinline__ void moe_q8_decode(const MoeQ8Raw<Kind>& r, bool soa,
             for (int i = 0; i < 4; ++i) codes[i] = r.h[3 + 2 * i] | (r.h[4 + 2 * i] << 16);
             factor = gemv_half(r.h[0]) * float(scale);
         }
-        // (the nonlinear table's sixteen levels by byte permutes, as moe_values16_of reads them: bytes 0-15 hold values 0-15 in their low
-        // nibbles and values 16-31 in their high ones)
-        constexpr uint32_t low0 = 0xBFAD9881u, low1 = 0xF6EADDCFu, high0 = 0x26190D01u, high1 = 0x71594535u;
+        // Branchless 4-byte vectorized nonlinear LUT via gemv_iq4() ^ 0x80808080u (0-ULP bit-identical to the 16-entry signed table).
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            uint32_t lo = 0, hi = 0;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const unsigned a = (codes[i] >> (8 * j)) & 15, b = (codes[i] >> (8 * j + 4)) & 15;
-                const uint32_t va = a < 8 ? __byte_perm(low0, low1, a) : __byte_perm(high0, high1, a - 8);
-                const uint32_t vb = b < 8 ? __byte_perm(low0, low1, b) : __byte_perm(high0, high1, b - 8);
-                lo |= (va & 0xffu) << (8 * j);
-                hi |= (vb & 0xffu) << (8 * j);
-            }
-            words[i] = lo;
-            words[4 + i] = hi;
+            words[i]     = gemv_iq4(codes[i] & 0x0F0F0F0Fu) ^ 0x80808080u;
+            words[4 + i] = gemv_iq4((codes[i] >> 4) & 0x0F0F0F0Fu) ^ 0x80808080u;
         }
         low = high = factor;
     } else {
