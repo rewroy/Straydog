@@ -3949,13 +3949,13 @@ mod head_lora_gpu_tests {
         let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
         let w_qkv = make_q8(&mut seed, shape.delta_channels() * h);
         let w_gate = make_q8(&mut seed, (shape.delta_value_heads * 128) * h);
-        let w_beta = bytemuck_bytes(&vec![0.02f32; shape.delta_value_heads * h]).to_vec();
-        let w_alpha = bytemuck_bytes(&vec![0.02f32; shape.delta_value_heads * h]).to_vec();
-        let conv_w = bytemuck_bytes(&vec![0.1f32; 4 * shape.delta_channels()]).to_vec();
+        let w_beta = vec![0u8; shape.delta_value_heads * h * 2];
+        let w_alpha = vec![0u8; shape.delta_value_heads * h * 2];
+        let w_out = make_q8(&mut seed, h * (shape.delta_value_heads * 128));
+        let conv_w = bytemuck_bytes(&vec![0.1f32; shape.delta_channels() * 4]).to_vec();
         let a_log = bytemuck_bytes(&vec![-1.0f32; shape.delta_value_heads]).to_vec();
         let dt_bias = bytemuck_bytes(&vec![0.0f32; shape.delta_value_heads]).to_vec();
         let d_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
-        let w_out = make_q8(&mut seed, h * (shape.delta_value_heads * 128));
         let layer_ops = [
             Operand::bytes("p1iq4.hc_norm0", &ones_s, 0, 1, s as u64),
             Operand::bytes("p1iq4.hc_down0", &hc_down_q, 8, r as u64, s as u64),
@@ -3963,26 +3963,48 @@ mod head_lora_gpu_tests {
             Operand::bytes("p1iq4.hc_bias0", &hc_bias, 0, 4, s as u64),
             Operand::bytes("p1iq4.qkv", &w_qkv, 8, shape.delta_channels() as u64, h as u64),
             Operand::bytes("p1iq4.gate", &w_gate, 8, (shape.delta_value_heads * 128) as u64, h as u64),
-            Operand::bytes("p1iq4.beta", &w_beta, 0, shape.delta_value_heads as u64, h as u64),
-            Operand::bytes("p1iq4.alpha", &w_alpha, 0, shape.delta_value_heads as u64, h as u64),
-            Operand::bytes("p1iq4.conv", &conv_w, 0, 4, shape.delta_channels() as u64),
+            Operand::bytes("p1iq4.beta", &w_beta, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("p1iq4.alpha", &w_alpha, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("p1iq4.out", &w_out, 8, h as u64, (shape.delta_value_heads * 128) as u64),
+            Operand::bytes("p1iq4.conv", &conv_w, 0, shape.delta_channels() as u64, 4),
             Operand::bytes("p1iq4.alog", &a_log, 0, 1, shape.delta_value_heads as u64),
             Operand::bytes("p1iq4.dtbias", &dt_bias, 0, 1, shape.delta_value_heads as u64),
             Operand::bytes("p1iq4.dnorm", &d_norm, 0, 1, 128),
-            Operand::bytes("p1iq4.out", &w_out, 8, h as u64, (shape.delta_value_heads * 128) as u64),
             Operand::bytes("p1iq4.hc_norm1", &ones_s, 0, 1, s as u64),
             Operand::bytes("p1iq4.hc_down1", &hc_down_q, 8, r as u64, s as u64),
             Operand::bytes("p1iq4.hc_up1", &hc_up_q, 8, s as u64, r as u64),
             Operand::bytes("p1iq4.hc_bias1", &hc_bias, 0, 4, s as u64),
         ];
 
+        let make_q4k = |seed: &mut u64, rows: usize, cols: usize| -> Vec<u8> {
+            let n_blocks = rows * (cols / 256);
+            let mut buf = vec![0u8; n_blocks * 144];
+            for blk in buf.chunks_exact_mut(144) {
+                for b in blk.iter_mut() {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *b = (*seed >> 56) as u8;
+                }
+                blk[0..2].copy_from_slice(&0x1c00u16.to_le_bytes());
+                blk[2..4].copy_from_slice(&0x1800u16.to_le_bytes());
+            }
+            buf
+        };
+
         let rows_in: Vec<f32> = (0..steps * s)
             .map(|i| (((i.wrapping_mul(37) ^ (i >> 3)) % 29) as f32 - 14.0) * 0.02)
             .collect();
 
-        for (label, gate_kind, down_kind) in [("IQ4_NL/IQ4_XS", 20u32, 23u32), ("IQ4_XS/IQ4_NL", 23u32, 20u32)] {
-            let bank_gate = make_iq4(gate_kind, experts * w, h);
-            let bank_up = make_iq4(gate_kind, experts * w, h);
+        // Cover BOTH CUDA IQ4 paths:
+        // - gate_kind=20/23 exercises moe_gemm_cuda.hpp (moe_values16_of<20/23>)
+        // - gate_kind=12 + down_kind=20/23 exercises moe_gemm_cuda_q8.hpp (INT8 mma.sync IQ4_NL/IQ4_XS)
+        for (label, gate_kind, down_kind) in [
+            ("IQ4_NL/IQ4_XS (fp16)", 20u32, 23u32),
+            ("IQ4_XS/IQ4_NL (fp16)", 23u32, 20u32),
+            ("Q4_K/IQ4_NL (q8)", 12u32, 20u32),
+            ("Q4_K/IQ4_XS (q8)", 12u32, 23u32),
+        ] {
+            let bank_gate = if gate_kind == 12 { make_q4k(&mut seed, experts * w, h) } else { make_iq4(gate_kind, experts * w, h) };
+            let bank_up = if gate_kind == 12 { make_q4k(&mut seed, experts * w, h) } else { make_iq4(gate_kind, experts * w, h) };
             let bank_down = make_iq4(down_kind, experts * h, w);
             let moe_ops = [
                 Operand::bytes("p1iq4.bg", &bank_gate, gate_kind, (experts * w) as u64, h as u64),

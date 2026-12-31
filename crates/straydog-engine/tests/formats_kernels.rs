@@ -705,12 +705,24 @@ fn check_banks(device: &Device, banks: &Banks) {
                 continue;
             }
         };
-        let is_packed_kquant = |role: usize| path == 1 && matches!(banks.kinds[role], 12 | 13 | 14);
+        let is_packed_kquant = |role: usize| cfg!(feature = "hip") && path == 1 && matches!(banks.kinds[role], 12 | 13 | 14);
         let mut wmma_decoded: Vec<[Vec<f32>; 3]> = vec![[Vec::new(), Vec::new(), Vec::new()]; experts];
+        let mut block_max: Vec<[Vec<f32>; 3]> = vec![[Vec::new(), Vec::new(), Vec::new()]; experts];
         for e in 0..experts {
             for role in 0..3 {
                 if is_packed_kquant(role) {
                     wmma_decoded[e][role] = vec![0.0f32; decoded[e][role].len()];
+                    let (rows_n, cols_n) = if role < 2 { (FFN, HIDDEN) } else { (HIDDEN, FFN) };
+                    let mut bmax = vec![0.0f32; rows_n * (cols_n / 32)];
+                    for r in 0..rows_n {
+                        for g in 0..(cols_n / 32) {
+                            let m = decoded[e][role][r * cols_n + g * 32..][..32]
+                                .iter()
+                                .fold(0.0f32, |acc, &v| acc.max(v.abs()));
+                            bmax[r * (cols_n / 32) + g] = m;
+                        }
+                    }
+                    block_max[e][role] = bmax;
                 }
             }
         }
@@ -723,10 +735,11 @@ fn check_banks(device: &Device, banks: &Banks) {
                         let wanted = exact(decoded[*expert as usize][role][row * HIDDEN + token]);
                         if is_packed_kquant(role) {
                             assert!(got.is_finite(), "{name}: non-finite weight at expert {expert} role {role} row {row} col {token}");
-                            // Packed FP16x2 rounds ds/dm to FP16 before v_pk_fma_f16 (Tier 1 bound).
-                            let tol = 4e-3 * wanted.abs() + 2e-3;
+                            // Packed FP16x2 rounds ds/dm to FP16 before v_pk_fma_f16: error bounded by ~2^-10 of group max + FP16 subnormal floor.
+                            let gmax = block_max[*expert as usize][role][row * (HIDDEN / 32) + token / 32];
+                            let tol = 2f32.powi(-9) * gmax + 2f32.powi(-14);
                             assert!((got - wanted).abs() <= tol,
-                                    "{name}: expert {expert} role {role} row {row} col {token}: got {got} vs wanted {wanted} (tol {tol})");
+                                    "{name}: expert {expert} role {role} row {row} col {token}: got {got} vs wanted {wanted} (tol {tol}, gmax {gmax})");
                             wmma_decoded[*expert as usize][role][row * HIDDEN + token] = got;
                         } else {
                             assert_eq!(got, wanted, "{name}: expert {expert} role {role} row {row} col {token}");
@@ -747,9 +760,10 @@ fn check_banks(device: &Device, banks: &Banks) {
                     let wanted = exact(decoded[*expert as usize][2][row * FFN + token]);
                     if is_packed_kquant(2) {
                         assert!(got.is_finite(), "{name}: non-finite down weight at expert {expert} row {row} col {token}");
-                        let tol = 4e-3 * wanted.abs() + 2e-3;
+                        let gmax = block_max[*expert as usize][2][row * (FFN / 32) + token / 32];
+                        let tol = 2f32.powi(-9) * gmax + 2f32.powi(-14);
                         assert!((got - wanted).abs() <= tol,
-                                "{name}: expert {expert} down row {row} col {token}: got {got} vs wanted {wanted} (tol {tol})");
+                                "{name}: expert {expert} down row {row} col {token}: got {got} vs wanted {wanted} (tol {tol}, gmax {gmax})");
                         wmma_decoded[*expert as usize][2][row * FFN + token] = got;
                     } else {
                         assert_eq!(got, wanted, "{name}: expert {expert} down row {row} col {token}");
@@ -805,7 +819,11 @@ fn check_banks(device: &Device, banks: &Banks) {
                            &rows.product[route * FFN..][..FFN], factor);
             }
         }
-        eprintln!("{name}: every weight exact, sums within bounds");
+        let any_packed = is_packed_kquant(0) || is_packed_kquant(1) || is_packed_kquant(2);
+        eprintln!(
+            "{name}: every weight {}, sums within bounds",
+            if any_packed { "within packed FP16 bounds" } else { "exact" }
+        );
     }
 }
 
