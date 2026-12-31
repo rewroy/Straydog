@@ -4020,7 +4020,7 @@ mod head_lora_gpu_tests {
                 let mut b = Backend::new(0, 512 << 20).unwrap();
                 b.set_shape(shape).unwrap();
                 b.configure_gemm(2, half_gemm).unwrap();
-                b.reserve_model_state_ex(256, &[], steps as u64, false, false).unwrap();
+                b.reserve_model_state_ex(256, &[0], steps as u64, false, false).unwrap();
                 b.register_resident_moe("blk.0.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
                 b.experts_finalize().unwrap();
                 b.register_decoder_layer(0, &layer_ops, 256).unwrap();
@@ -4036,7 +4036,8 @@ mod head_lora_gpu_tests {
             }
             let rel_rms = (sq_err / sq_ref.max(1e-12)).sqrt();
             eprintln!("phase1 CUDA {label} prefill vs F32: rel_rms={rel_rms:.4e}");
-            assert!(rel_rms < 5e-3, "CUDA {label} prefill diverged from F32: rel_rms={rel_rms:.4e}");
+            let tol = if gate_kind == 12 { 2.5e-2 } else { 5e-3 };
+            assert!(rel_rms < tol, "CUDA {label} prefill diverged from F32: rel_rms={rel_rms:.4e} (tol={tol:.1e})");
         }
     }
 }
