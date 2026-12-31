@@ -707,7 +707,7 @@ __global__ void __launch_bounds__(256) moe_down_mma(const MoeGroup* groups, cons
             moe_copy8(&lds.in.x[arow * L + chunk + acol], source ? source + k + chunk : nullptr, product);
             #pragma unroll
             for (int row = brow; row < 128; row += 256 / (LOAD_K / 16))
-                moe_store16<Mode>(down, n0 + row, k + chunk + bunit * 16, &lds.in.w[row * L + chunk + bunit * 16]);
+                moe_store16<Mode, true>(down, n0 + row, k + chunk + bunit * 16, &lds.in.w[row * L + chunk + bunit * 16]);
         }
         moe_copy_wait();
         __syncthreads();
@@ -863,7 +863,7 @@ __global__ void __launch_bounds__(256) moe_down_pipe(const MoeGroup* groups, con
     const int arow = t / 4, acol = (t % 4) * 8, brow = t / 2, bunit = t % 2;
     const __half* source = tile.first + arow < count ? product + (first + tile.first + arow) * Q::ffn + acol : nullptr;
     auto copy = [&](size_t k, int b) { moe_copy8(&lds.in.x[b][arow * L + acol], source ? source + k : nullptr, product); };
-    auto decode = [&](size_t k, int b) { moe_store16<Mode>(down, n0 + brow, k + bunit * 16, &lds.in.w[b][brow * L + bunit * 16]); };
+    auto decode = [&](size_t k, int b) { moe_store16<Mode, true>(down, n0 + brow, k + bunit * 16, &lds.in.w[b][brow * L + bunit * 16]); };
     float sum[8][4] = {};
     const bool rows = tile.first + size_t(wm) * 16 < count;
     copy(0, 0);

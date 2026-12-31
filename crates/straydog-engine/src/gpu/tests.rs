@@ -4444,4 +4444,358 @@ mod head_lora_gpu_tests {
         }
         eprintln!("phase2_1_kquant_marlin_k16_repack_expand_zero_ulp_and_fail_closed_guards: Q4_K, Q5_K, Q6_K all PASS (0-ULP + dense/MoE/draft/double-repack guards)");
     }
+
+    #[test]
+    fn phase2_2_moe_marlin_k16_decode_e2_prefill_and_fallbacks() {
+        // Exercises Phase 2-2 MoE Marlin-K16 (MatrixLayout::KQuantK16 = 3) across:
+        // - Q4_K/Q6_K, Q5_K/Q5_K, and mixed (Q4_K K16 gate/up + ineligible Q4_K native down)
+        // - Decode V=1, Verify V=4, Grouped E2 V=20 (HIP, experts=256 -> Tier 0 0-ULP V=1 == V=20)
+        // - Prefill steps=16 (RDNA4 MoeUnitK16 FP16 WMMA / CUDA INT8 MMA K16 + CUDA FP16 fallback)
+        // - Fallback resident_kquant_k16_launch: steps=1 prefill & STRAYDOG_EXPERT_Q8=0 / STRAYDOG_MOE_DOWN_Q8=0
+        // - Extreme-scale (>= 65408) non-NaN verification & --gemm f32 native preservation
+        crate::gpu::load_iq_tables().unwrap();
+        let shape = crate::shape::QWEN4;
+        let h = shape.hidden;
+        let s = 4 * h;
+        let r = shape.hc_rank;
+        let w = shape.expert_width;
+        #[cfg(feature = "hip")]
+        let (experts, budget): (usize, u64) = (256, 2 << 30);
+        #[cfg(not(feature = "hip"))]
+        let (experts, budget): (usize, u64) = (16, 512 << 20);
+
+        let make_kquant = |seed: &mut u64, kind: u32, rows: usize, cols: usize, extreme: bool| -> Vec<u8> {
+            let blk_bytes: usize = match kind {
+                12 => 144,
+                13 => 176,
+                14 => 210,
+                _ => unreachable!(),
+            };
+            let n_blocks = rows * (cols / 256);
+            let mut buf = vec![0u8; n_blocks * blk_bytes];
+            for blk in buf.chunks_exact_mut(blk_bytes) {
+                for b in blk.iter_mut() {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    *b = (*seed >> 56) as u8;
+                }
+                match kind {
+                    12 | 13 => {
+                        let d_bits: u16 = if extreme { 0x6c00 } else { 0x1c00 }; // 4096.0 or 2^-8
+                        let dm_bits: u16 = if extreme { 0x6c00 } else { 0x1800 };
+                        blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                        blk[2..4].copy_from_slice(&dm_bits.to_le_bytes());
+                        if extreme {
+                            for sc in &mut blk[4..16] {
+                                *sc = 0x3f;
+                            }
+                            blk[16] = 0x00;
+                            if kind == 13 {
+                                blk[48] = 0x00;
+                            }
+                        }
+                    }
+                    14 => {
+                        let d_bits: u16 = if extreme { 0x5c00 } else { 0x1c00 }; // 256.0 -> ds64 > 65408
+                        blk[208..210].copy_from_slice(&d_bits.to_le_bytes());
+                        if extreme {
+                            for sc in &mut blk[192..208] {
+                                *sc = 127u8;
+                            }
+                            blk[0] = 0x00;
+                            blk[128] = 0xaa;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            buf
+        };
+
+        let make_q8 = |seed: &mut u64, values: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; (values / 32) * 34];
+            for blk in buf.chunks_exact_mut(34) {
+                blk[0..2].copy_from_slice(&0x1c00u16.to_le_bytes());
+                for b in &mut blk[2..34] {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *b = (*seed >> 56) as u8;
+                }
+            }
+            buf
+        };
+
+        // RAII env-var guard updating both OS env and Windows UCRT environ (so C++ std::getenv sees changes).
+        #[cfg(windows)]
+        unsafe extern "C" {
+            fn _putenv_s(name: *const std::ffi::c_char, val: *const std::ffi::c_char) -> i32;
+        }
+        let set_env = |k: &str, v: Option<&str>| {
+            match v {
+                Some(val) => unsafe { std::env::set_var(k, val) },
+                None => unsafe { std::env::remove_var(k) },
+            }
+            #[cfg(windows)]
+            {
+                let ck = std::ffi::CString::new(k).unwrap();
+                let cv = std::ffi::CString::new(v.unwrap_or("")).unwrap();
+                unsafe { _putenv_s(ck.as_ptr(), cv.as_ptr()) };
+            }
+        };
+        struct EnvGuard(&'static str, Option<String>);
+        impl EnvGuard {
+            fn set(k: &'static str, v: &str) -> Self {
+                let prev = std::env::var(k).ok();
+                unsafe { std::env::set_var(k, v) };
+                #[cfg(windows)]
+                {
+                    let ck = std::ffi::CString::new(k).unwrap();
+                    let cv = std::ffi::CString::new(v).unwrap();
+                    unsafe { _putenv_s(ck.as_ptr(), cv.as_ptr()) };
+                }
+                Self(k, prev)
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(v) => unsafe { std::env::set_var(self.0, v) },
+                    None => unsafe { std::env::remove_var(self.0) },
+                }
+                #[cfg(windows)]
+                {
+                    let ck = std::ffi::CString::new(self.0).unwrap();
+                    let cv = std::ffi::CString::new(self.1.as_deref().unwrap_or("")).unwrap();
+                    unsafe { _putenv_s(ck.as_ptr(), cv.as_ptr()) };
+                }
+            }
+        }
+        let _ = set_env;
+
+        let rel_rms = |a: &[f32], b: &[f32], what: &str| -> f64 {
+            assert_eq!(a.len(), b.len(), "{what}: length mismatch");
+            let (mut sq_err, mut sq_ref) = (0.0f64, 0.0f64);
+            for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                assert!(x.is_finite() && y.is_finite(), "{what}: non-finite at {i}: x={x} y={y}");
+                let d = f64::from(x) - f64::from(y);
+                sq_err += d * d;
+                sq_ref += f64::from(y) * f64::from(y);
+            }
+            (sq_err / sq_ref.max(1e-12)).sqrt()
+        };
+
+        let mut seed = 0x2027_0222_a1b2_c3d4u64;
+        let sh_gu = make_q8(&mut seed, w * h);
+        let sh_dn = make_q8(&mut seed, h * w);
+        let router_f32: Vec<f32> = (0..experts * h)
+            .map(|i| {
+                let e = i / h;
+                let col = i % h;
+                (((col * 29 + e * 7 + 3) % 17) as f32 - 8.0) * 0.015625 + ((e % 16) as f32 - 7.5) * 0.03125
+            })
+            .collect();
+        let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "p22.router").unwrap();
+        let mix_f32 = vec![0.25f32; h];
+        let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "p22.mix").unwrap();
+        let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+        let hc_down_q = make_q8(&mut seed, r * s);
+        let hc_up_q = make_q8(&mut seed, s * r);
+        let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
+        let w_qkv = make_q8(&mut seed, shape.delta_channels() * h);
+        let w_gate = make_q8(&mut seed, (shape.delta_value_heads * 128) * h);
+        let w_beta = vec![0u8; shape.delta_value_heads * h * 2];
+        let w_alpha = vec![0u8; shape.delta_value_heads * h * 2];
+        let w_out = make_q8(&mut seed, h * (shape.delta_value_heads * 128));
+        let conv_w = bytemuck_bytes(&vec![0.1f32; shape.delta_channels() * 4]).to_vec();
+        let a_log = bytemuck_bytes(&vec![-1.0f32; shape.delta_value_heads]).to_vec();
+        let dt_bias = bytemuck_bytes(&vec![0.0f32; shape.delta_value_heads]).to_vec();
+        let d_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+        let layer_ops = [
+            Operand::bytes("p22.hc_norm0", &ones_s, 0, 1, s as u64),
+            Operand::bytes("p22.hc_down0", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("p22.hc_up0", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("p22.hc_bias0", &hc_bias, 0, 4, s as u64),
+            Operand::bytes("p22.qkv", &w_qkv, 8, shape.delta_channels() as u64, h as u64),
+            Operand::bytes("p22.gate", &w_gate, 8, (shape.delta_value_heads * 128) as u64, h as u64),
+            Operand::bytes("p22.beta", &w_beta, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("p22.alpha", &w_alpha, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("p22.out", &w_out, 8, h as u64, (shape.delta_value_heads * 128) as u64),
+            Operand::bytes("p22.conv", &conv_w, 0, shape.delta_channels() as u64, 4),
+            Operand::bytes("p22.alog", &a_log, 0, 1, shape.delta_value_heads as u64),
+            Operand::bytes("p22.dtbias", &dt_bias, 0, 1, shape.delta_value_heads as u64),
+            Operand::bytes("p22.dnorm", &d_norm, 0, 1, 128),
+            Operand::bytes("p22.hc_norm1", &ones_s, 0, 1, s as u64),
+            Operand::bytes("p22.hc_down1", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("p22.hc_up1", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("p22.hc_bias1", &hc_bias, 0, 4, s as u64),
+        ];
+
+        let rows_in: Vec<f32> = (0..20 * s)
+            .map(|i| (((i.wrapping_mul(37) ^ (i >> 3)) % 29) as f32 - 14.0) * 0.02)
+            .collect();
+
+        for &(label, gu_kind, dn_kind) in &[
+            ("Q4_K/Q6_K", 12u32, 14u32),
+            ("Q5_K/Q5_K", 13u32, 13u32),
+            ("Q4_K/Q4_K(mixed K16+native)", 12u32, 12u32),
+        ] {
+            let bank_gate = make_kquant(&mut seed, gu_kind, experts * w, h, false);
+            let bank_up = make_kquant(&mut seed, gu_kind, experts * w, h, false);
+            let bank_down = make_kquant(&mut seed, dn_kind, experts * h, w, false);
+            let moe_ops = [
+                Operand::bytes("p22.bg", &bank_gate, gu_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("p22.bu", &bank_up, gu_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("p22.bd", &bank_down, dn_kind, (experts * h) as u64, w as u64),
+                Operand::bytes("p22.sg", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p22.su", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p22.sd", &sh_dn, 8, h as u64, w as u64),
+                Operand::bytes("p22.rt", &router_bf16, 30, experts as u64, h as u64),
+                Operand::bytes("p22.mx", &mix_bf16, 30, 1, h as u64),
+            ];
+
+            let make_backend = |half_gemm: bool, k16_on: bool| -> Backend {
+                let _g = EnvGuard::set("STRAYDOG_EXPERT_K16", if k16_on { "1" } else { "0" });
+                let mut b = Backend::new(0, budget).unwrap();
+                b.set_shape(shape).unwrap();
+                b.wide_q8_decode().unwrap();
+                b.configure_gemm(2, half_gemm).unwrap();
+                b.reserve_model_state_ex(256, &[0], 24, false, false).unwrap();
+                b.register_resident_moe("blk.0.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+                if k16_on {
+                    b.experts_finalize().unwrap();
+                }
+                b.register_decoder_layer(0, &layer_ops, 256).unwrap();
+                b.verify_reserve().unwrap();
+                b
+            };
+
+            let run_step1 = |b: &mut Backend| -> Vec<f32> {
+                let mut out = vec![0f32; s];
+                let rc = unsafe {
+                    ffi::sd_prefill_span(b.handle(), 0, 1, 0, 1, rows_in.as_ptr(), out.as_mut_ptr(), 1, std::ptr::null_mut())
+                };
+                assert_eq!(rc, 0, "{label}: sd_prefill_span(steps=1) failed: {}", straydog_gpu::last_error());
+                out
+            };
+
+            // 1) Decode V=1 & Verify V=4: K16 vs Native parity.
+            let (k16_v1, k16_v4, k16_step1, k16_prefill16) = {
+                let mut b = make_backend(true, true);
+                let v1 = b.verify_span(0, 1, &rows_in[..s], 0).unwrap();
+                let v4 = b.verify_span(0, 1, &rows_in[..4 * s], 0).unwrap();
+                let p1 = run_step1(&mut b);
+                let p16 = b.prefill_layers(0, 1, Some(&rows_in[..16 * s]), 0, 16, 16).unwrap();
+                (v1, v4, p1, p16)
+            };
+            let (nat_v1, nat_v4, nat_step1, nat_prefill16) = {
+                let mut b = make_backend(true, false);
+                let v1 = b.verify_span(0, 1, &rows_in[..s], 0).unwrap();
+                let v4 = b.verify_span(0, 1, &rows_in[..4 * s], 0).unwrap();
+                let p1 = run_step1(&mut b);
+                let p16 = b.prefill_layers(0, 1, Some(&rows_in[..16 * s]), 0, 16, 16).unwrap();
+                (v1, v4, p1, p16)
+            };
+
+            let err_v1 = rel_rms(&k16_v1, &nat_v1, &format!("{label} V=1"));
+            let err_v4 = rel_rms(&k16_v4, &nat_v4, &format!("{label} V=4"));
+            let err_p1 = rel_rms(&k16_step1, &nat_step1, &format!("{label} prefill steps=1"));
+            let err_p16 = rel_rms(&k16_prefill16, &nat_prefill16, &format!("{label} prefill steps=16"));
+            eprintln!(
+                "phase2_2 {label}: V=1 rel_rms={err_v1:.4e}, V=4 rel_rms={err_v4:.4e}, steps=1 rel_rms={err_p1:.4e}, prefill16 rel_rms={err_p16:.4e}"
+            );
+            assert!(err_v1 < 1e-4, "{label} V=1 K16 vs native drift: {err_v1:.4e}");
+            assert!(err_v4 < 1e-4, "{label} V=4 K16 vs native drift: {err_v4:.4e}");
+            assert!(err_p1 < 1e-5, "{label} steps=1 K16 fallback vs native drift: {err_p1:.4e}");
+            assert!(err_p16 < 2e-3, "{label} prefill16 K16 vs native drift: {err_p16:.4e}");
+
+            // 2) Fallback paths: STRAYDOG_EXPERT_Q8=0 & STRAYDOG_MOE_DOWN_Q8=0 -> resident_kquant_k16_launch.
+            {
+                let _g1 = EnvGuard::set("STRAYDOG_EXPERT_Q8", "0");
+                let _g2 = EnvGuard::set("STRAYDOG_MOE_DOWN_Q8", "0");
+                let k16_fb = {
+                    let mut b = make_backend(true, true);
+                    b.verify_span(0, 1, &rows_in[..2 * s], 0).unwrap()
+                };
+                let nat_fb = {
+                    let mut b = make_backend(true, false);
+                    b.verify_span(0, 1, &rows_in[..2 * s], 0).unwrap()
+                };
+                let err_fb = rel_rms(&k16_fb, &nat_fb, &format!("{label} Q8=0 fallback"));
+                eprintln!("phase2_2 {label}: Q8=0 fallback V=2 rel_rms={err_fb:.4e}");
+                assert!(err_fb < 1e-5, "{label} Q8=0 fallback K16 vs native drift: {err_fb:.4e}");
+            }
+
+            // 3) HIP Grouped E2 (V=20 >= 17): Tier 0 strict 0-ULP V=1 == V=20 on token 0, plus K16 vs native parity on all 20 rows.
+            #[cfg(feature = "hip")]
+            if dn_kind != 12 {
+                let k16_v20 = {
+                    let mut b = make_backend(true, true);
+                    b.verify_span(0, 1, &rows_in[..20 * s], 0).unwrap()
+                };
+                let nat_v20 = {
+                    let mut b = make_backend(true, false);
+                    b.verify_span(0, 1, &rows_in[..20 * s], 0).unwrap()
+                };
+                let err_v20 = rel_rms(&k16_v20, &nat_v20, &format!("{label} grouped V=20"));
+                eprintln!("phase2_2 {label}: HIP grouped V=20 rel_rms={err_v20:.4e}");
+                assert!(err_v20 < 1e-4, "{label} grouped V=20 K16 vs native drift: {err_v20:.4e}");
+                assert_eq!(
+                    k16_v20[..s].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    k16_v1[..s].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{label}: HIP Marlin-K16 grouped E2 V=20 token 0 must be Tier 0 0-ULP identical to V=1"
+                );
+            }
+
+            // 4) CUDA FP16 prefill fallback (STRAYDOG_PROMPT_Q8=0 -> moe_gate_up_pipe / moe_down_pipe moe_store16<Mode, true>).
+            #[cfg(feature = "cuda")]
+            {
+                let _gp = EnvGuard::set("STRAYDOG_PROMPT_Q8", "0");
+                let k16_fp16 = {
+                    let mut b = make_backend(true, true);
+                    b.prefill_layers(0, 1, Some(&rows_in[..16 * s]), 0, 16, 16).unwrap()
+                };
+                let nat_fp16 = {
+                    let mut b = make_backend(true, false);
+                    b.prefill_layers(0, 1, Some(&rows_in[..16 * s]), 0, 16, 16).unwrap()
+                };
+                let err_fp16 = rel_rms(&k16_fp16, &nat_fp16, &format!("{label} CUDA FP16 prefill"));
+                eprintln!("phase2_2 {label}: CUDA FP16 prefill fallback rel_rms={err_fp16:.4e}");
+                assert!(err_fp16 < 1e-5, "{label} CUDA FP16 prefill K16 vs native drift: {err_fp16:.4e}");
+            }
+
+            // 5) --gemm f32 native-only mode leaves banks native and succeeds.
+            if gu_kind == 12 && dn_kind == 14 {
+                let mut b = make_backend(false, true);
+                let out_f32 = b.prefill_layers(0, 1, Some(&rows_in[..4 * s]), 0, 4, 4).unwrap();
+                assert!(out_f32.iter().all(|v| v.is_finite()), "{label} --gemm f32 non-finite");
+            }
+        }
+
+        // 6) Extreme-scale (>= 65408) non-NaN verification on K16 prefill (exercises MoeUnitK16<12/13/14> saturated F32 fallback).
+        for &(label, gu_kind, dn_kind) in &[("Q4_K/Q6_K extreme", 12u32, 14u32), ("Q5_K/Q5_K extreme", 13u32, 13u32)] {
+            let bank_gate = make_kquant(&mut seed, gu_kind, experts * w, h, true);
+            let bank_up = make_kquant(&mut seed, gu_kind, experts * w, h, true);
+            let bank_down = make_kquant(&mut seed, dn_kind, experts * h, w, true);
+            let moe_ops = [
+                Operand::bytes("p22e.bg", &bank_gate, gu_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("p22e.bu", &bank_up, gu_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("p22e.bd", &bank_down, dn_kind, (experts * h) as u64, w as u64),
+                Operand::bytes("p22e.sg", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p22e.su", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p22e.sd", &sh_dn, 8, h as u64, w as u64),
+                Operand::bytes("p22e.rt", &router_bf16, 30, experts as u64, h as u64),
+                Operand::bytes("p22e.mx", &mix_bf16, 30, 1, h as u64),
+            ];
+            let _g = EnvGuard::set("STRAYDOG_EXPERT_K16", "1");
+            let mut b = Backend::new(0, budget).unwrap();
+            b.set_shape(shape).unwrap();
+            b.wide_q8_decode().unwrap();
+            b.configure_gemm(2, true).unwrap();
+            b.reserve_model_state_ex(256, &[0], 16, false, false).unwrap();
+            b.register_resident_moe("blk.0.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+            b.experts_finalize().unwrap();
+            b.register_decoder_layer(0, &layer_ops, 256).unwrap();
+            let out = b.prefill_layers(0, 1, Some(&rows_in[..16 * s]), 0, 16, 16).unwrap();
+            assert!(out.iter().all(|v| v.is_finite()), "{label}: K16 prefill produced NaN/Inf on extreme scales");
+        }
+        eprintln!("phase2_2_moe_marlin_k16_decode_e2_prefill_and_fallbacks: ALL PASS");
+    }
 }

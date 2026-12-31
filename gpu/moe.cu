@@ -317,16 +317,48 @@ int sd_test_kquant_k16_moe_guards(void* handle, const void* k16_weights, int kin
         resident_gate_up_q8_launch<Qwen4>(value, plan, nullptr, nullptr, ExpertGemv{}, aligned_dummy_in, nullptr, 1, Qwen4::hidden, 0);
     }, "resident_gate_up_q8_launch");
 #if !defined(__HIPCC__)
-    if (resident_expert_kq8_fused_takes<Qwen4>(value, plan, aligned_dummy_in, 1, Qwen4::hidden, false, nullptr, 0, 0))
-        throw std::runtime_error("resident_expert_kq8_fused_takes must return false on layout=3");
+    // Phase 2-2: CUDA fused K-quant kernels accept eligible routed K16 (gate/up: 12/13, down: 13/14),
+    // and must fail closed on ineligible kinds (Q6_K gate/up, Q4_K down), shared K16, and mixed layouts.
+    if (!expert_kquant_k16_eligible(kind, 0, Qwen4::ffn, Qwen4::hidden)) {
+        if (resident_expert_kq8_fused_takes<Qwen4>(value, plan, aligned_dummy_in, 1, Qwen4::hidden, false, nullptr, 0, 0))
+            throw std::runtime_error("resident_expert_kq8_fused_takes must reject ineligible K16 gate/up kind");
+        expect_throw([&]() {
+            resident_expert_kq8_fused_launch<Qwen4>(value, plan, nullptr, nullptr, aligned_dummy_in, nullptr, 1, Qwen4::hidden, 0, false, nullptr, 0, nullptr, 0);
+        }, "resident_expert_kq8_fused_launch(ineligible kind)");
+    }
+    if (!expert_kquant_k16_eligible(kind, 2, Qwen4::hidden, Qwen4::ffn)) {
+        if (resident_expert_down_kq8_takes<Qwen4>(value, plan, aligned_dummy_in, 1, (Qwen4::top_k + 1) * Qwen4::ffn, nullptr, 0, 0))
+            throw std::runtime_error("resident_expert_down_kq8_takes must reject ineligible K16 down kind");
+        expect_throw([&]() {
+            resident_expert_down_kq8_launch<Qwen4>(value, plan, nullptr, nullptr, aligned_dummy_in, nullptr, 1, (Qwen4::top_k + 1) * Qwen4::ffn, 0, nullptr, 0, nullptr, 0);
+        }, "resident_expert_down_kq8_launch(ineligible kind)");
+    }
+    // Shared expert K16 must always be rejected on both gate/up and down.
+    ResidentMoe shared_k16_plan = plan;
+    shared_k16_plan.shared = true;
+    shared_k16_plan.weights.resize(6);
+    shared_k16_plan.weights[0].layout = MATRIX_LAYOUT_NATIVE;
+    shared_k16_plan.weights[1].layout = MATRIX_LAYOUT_NATIVE;
+    shared_k16_plan.weights[2].layout = MATRIX_LAYOUT_NATIVE;
+    shared_k16_plan.weights[3] = plan.weights[0];
+    shared_k16_plan.weights[4] = plan.weights[1];
+    shared_k16_plan.weights[5] = plan.weights[2];
+    if (resident_expert_kq8_fused_takes<Qwen4>(value, shared_k16_plan, aligned_dummy_in, 1, Qwen4::hidden, false, nullptr, 0, 0))
+        throw std::runtime_error("resident_expert_kq8_fused_takes must reject shared K16");
     expect_throw([&]() {
-        resident_expert_kq8_fused_launch<Qwen4>(value, plan, nullptr, nullptr, aligned_dummy_in, nullptr, 1, Qwen4::hidden, 0, false, nullptr, 0, nullptr, 0);
-    }, "resident_expert_kq8_fused_launch");
-    if (resident_expert_down_kq8_takes<Qwen4>(value, plan, aligned_dummy_in, 1, (Qwen4::top_k + 1) * Qwen4::ffn, nullptr, 0, 0))
-        throw std::runtime_error("resident_expert_down_kq8_takes must return false on layout=3");
+        resident_expert_kq8_fused_launch<Qwen4>(value, shared_k16_plan, nullptr, nullptr, aligned_dummy_in, nullptr, 1, Qwen4::hidden, 0, false, nullptr, 0, nullptr, 0);
+    }, "resident_expert_kq8_fused_launch(shared K16)");
+    if (resident_expert_down_kq8_takes<Qwen4>(value, shared_k16_plan, aligned_dummy_in, 1, (Qwen4::top_k + 1) * Qwen4::ffn, nullptr, 0, 0))
+        throw std::runtime_error("resident_expert_down_kq8_takes must reject shared K16");
     expect_throw([&]() {
-        resident_expert_down_kq8_launch<Qwen4>(value, plan, nullptr, nullptr, aligned_dummy_in, nullptr, 1, (Qwen4::top_k + 1) * Qwen4::ffn, 0, nullptr, 0, nullptr, 0);
-    }, "resident_expert_down_kq8_launch");
+        resident_expert_down_kq8_launch<Qwen4>(value, shared_k16_plan, nullptr, nullptr, aligned_dummy_in, nullptr, 1, (Qwen4::top_k + 1) * Qwen4::ffn, 0, nullptr, 0, nullptr, 0);
+    }, "resident_expert_down_kq8_launch(shared K16)");
+    // Mixed gate (K16) + up (native) must fail closed.
+    ResidentMoe mixed_plan = plan;
+    mixed_plan.weights[1].layout = MATRIX_LAYOUT_NATIVE;
+    expect_throw([&]() {
+        resident_expert_kq8_fused_launch<Qwen4>(value, mixed_plan, nullptr, nullptr, aligned_dummy_in, nullptr, 1, Qwen4::hidden, 0, false, nullptr, 0, nullptr, 0);
+    }, "resident_expert_kq8_fused_launch(mixed K16/native)");
 #endif
 
     // Verify expert_soa_weight(layout=3) -> kquant_k16_weight_dyn (and CUDA moe_store16<0, true> into separate output) on GPU.

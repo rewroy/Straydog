@@ -81,3 +81,4 @@ __device__ void resident_wave(const Matrix& m,size_t local_wave,unsigned lanes,c
 
 // resident_soa.hpp: a bank's layout, once, after its verified load.
 void resident_pack_bank(Device& d,Matrix& matrix,size_t count,void* workspace,bool enabled);
+void resident_pack_kquant_bank(Device& d,Matrix& matrix,size_t role,size_t count,void* workspace,bool enabled);
