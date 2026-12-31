@@ -749,6 +749,7 @@ mod wave4_gpu_tests {
             18 => (256, 98),
             20 => (32, 18),
             22 => (256, 82),
+            42 => (64, 18),
             _ => panic!("unsupported test block kind {kind}"),
         };
         let mut out: Vec<u8> = (0..(values / per) * bytes).map(|_| next() as u8).collect();
@@ -3303,11 +3304,10 @@ mod head_lora_gpu_tests {
     }
 
     #[cfg(feature = "hip")]
-    #[test]
-    fn qwen38_tp2_down_q8_8_16_32_64_rows_parity() {
+    fn qwen38_tp2_down_q8_parity_for_kind(down_kind: u32) {
         use super::wave4_gpu_tests::random_blocks;
         if straydog_gpu::device_count().unwrap_or(0) < 2 {
-            eprintln!("SKIPPED: qwen38_tp2_down_q8_8_16_32_64_rows_parity requires >= 2 GPUs");
+            eprintln!("SKIPPED: qwen38_tp2_down_q8_parity (kind={down_kind}) requires >= 2 GPUs");
             return;
         }
         let shape = crate::shape::QWEN38;
@@ -3326,12 +3326,12 @@ mod head_lora_gpu_tests {
         let prefill_cap = 256u64;
         let experts = 16usize;
 
-        let mut seed = 0x38d8_2026_1231_9999u64;
+        let mut seed = 0x38d8_2026_1231_9999u64 ^ (down_kind as u64);
         let bank_gate = random_blocks(&mut seed, 8, experts * w * h);
         let bank_up = random_blocks(&mut seed, 8, experts * w * h);
-        // IQ4_NL (`kind = 20`) routed down + Q8_0 (`kind = 8`) shared down exercises `down_q8` on RDNA4 TP=2
-        // across the `8` vs `9+` (`16/32/64`) `down_q8_max` boundary for Qwen3.8 (`ffn = 640`).
-        let bank_down = random_blocks(&mut seed, 20, experts * h * w);
+        // `down_kind` = 20 (IQ4_NL) or 42 (Q2_0) + Q8_0 (`kind = 8`) shared down exercises `down_q8`
+        // on RDNA4 TP=2 across all E2 buckets `{8, 16, 24, 32, 48, 64}` for Qwen3.8 (`ffn = 640`).
+        let bank_down = random_blocks(&mut seed, down_kind, experts * h * w);
         let sh_gate = random_blocks(&mut seed, 8, w * h);
         let sh_up = random_blocks(&mut seed, 8, w * h);
         let sh_down = random_blocks(&mut seed, 8, h * w);
@@ -3372,7 +3372,7 @@ mod head_lora_gpu_tests {
         let moe_ops = [
             Operand::bytes("q38tp2.gate", &bank_gate, 8, (experts * w) as u64, h as u64),
             Operand::bytes("q38tp2.up", &bank_up, 8, (experts * w) as u64, h as u64),
-            Operand::bytes("q38tp2.down", &bank_down, 20, (experts * h) as u64, w as u64),
+            Operand::bytes("q38tp2.down", &bank_down, down_kind, (experts * h) as u64, w as u64),
             Operand::bytes("q38tp2.sh_gate", &sh_gate, 8, w as u64, h as u64),
             Operand::bytes("q38tp2.sh_up", &sh_up, 8, w as u64, h as u64),
             Operand::bytes("q38tp2.sh_down", &sh_down, 8, h as u64, w as u64),
@@ -3461,6 +3461,16 @@ mod head_lora_gpu_tests {
                 .collect()
         };
 
+        // Covers all 6 E2 buckets `{8, 16, 24, 32, 48, 64}` including uneven per-slot row distributions.
+        let rounds: [[usize; 8]; 6] = [
+            [1, 1, 1, 1, 1, 1, 1, 1], // 8
+            [2, 2, 2, 2, 2, 2, 2, 2], // 16
+            [4, 3, 3, 3, 3, 3, 3, 2], // 24 (uneven)
+            [4, 4, 4, 4, 4, 4, 4, 4], // 32
+            [8, 7, 6, 6, 6, 5, 5, 5], // 48 (uneven)
+            [8, 8, 8, 8, 8, 8, 8, 8], // 64
+        ];
+
         // Run single-slot reference first, then drop `g_single` before allocating `g_batch` to stay well within VRAM.
         let mut ref_rounds: Vec<Vec<u32>> = Vec::new();
         {
@@ -3471,9 +3481,10 @@ mod head_lora_gpu_tests {
                 let rows = make_rows(slot, 0, slot_pos[slot]);
                 g_single.prefill_layers(0, 4, Some(&rows), 0, slot_pos[slot] as u64, 1).unwrap();
             }
-            for rows_per_slot in [1usize, 2, 4, 8] {
+            for &per_slot in &rounds {
                 let mut single_out = Vec::new();
                 for slot in 0..total_slots {
+                    let rows_per_slot = per_slot[slot];
                     let pos = slot_pos[slot];
                     let rows = make_rows(slot, pos, rows_per_slot);
                     let kept = (rows_per_slot.saturating_sub(slot % 2)).max(1);
@@ -3494,11 +3505,12 @@ mod head_lora_gpu_tests {
             let rows = make_rows(slot, 0, slot_pos[slot]);
             g_batch.prefill_layers(0, 4, Some(&rows), 0, slot_pos[slot] as u64, 1).unwrap();
         }
-        for (round_idx, rows_per_slot) in [1usize, 2, 4, 8].into_iter().enumerate() {
+        for (round_idx, &per_slot) in rounds.iter().enumerate() {
             let mut batch_slots = Vec::with_capacity(total_slots);
             let mut batch_in = Vec::new();
             let mut row_off = 0usize;
             for slot in 0..total_slots {
+                let rows_per_slot = per_slot[slot];
                 let pos = slot_pos[slot];
                 let rows = make_rows(slot, pos, rows_per_slot);
                 batch_slots.push(BatchSlot {
@@ -3516,6 +3528,7 @@ mod head_lora_gpu_tests {
                 .output_head_rows(&head_ops, Rows::Layer(3), row_off, false, 0, false, None, None, None)
                 .unwrap();
             for (slot, bs) in batch_slots.iter().enumerate() {
+                let rows_per_slot = per_slot[slot];
                 let kept = (rows_per_slot.saturating_sub(slot % 2)).max(1);
                 g_batch.verify_batch_commit(0, 4, slot, bs.row_off as usize, rows_per_slot, kept).unwrap();
                 slot_pos[slot] += kept;
@@ -3523,9 +3536,16 @@ mod head_lora_gpu_tests {
             assert_eq!(
                 batch_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 ref_rounds[round_idx],
-                "Qwen3.8 TP=2 down_q8 (IQ4_NL kind=20) E2 verify ({row_off} total rows = 8x{rows_per_slot}) must match single-slot verify_span bit-for-bit (0-ULP)"
+                "Qwen3.8 TP=2 down_q8 (kind={down_kind}) E2 verify ({row_off} total rows = {per_slot:?}) must match single-slot verify_span bit-for-bit (0-ULP)"
             );
         }
         assert_eq!(g_batch.paged_kv_oob_check().unwrap(), 0);
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn qwen38_tp2_down_q8_8_16_32_64_rows_parity() {
+        qwen38_tp2_down_q8_parity_for_kind(20); // IQ4_NL
+        qwen38_tp2_down_q8_parity_for_kind(42); // Q2_0
     }
 }

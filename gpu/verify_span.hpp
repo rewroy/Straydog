@@ -46,12 +46,10 @@ constexpr size_t qwen_verify_extent = qwen_verify_front + qwen_verify_max * (614
 template<class M> constexpr size_t verify_extent_for() { return qwen_verify_extent; }
 // The rows of a model's verification in a decoder workspace: hidden rows of 4 x hidden, mixed rows of hidden + 4, branch rows of hidden;
 // from qwen_verify_front on, the DeltaNet outputs, the attention projections and the attended rows.
-template<class M>
+template<class M, size_t VMAX = verify_max_for<M>(), size_t FRONT = qwen_verify_front>
 VerifyLayout verify_layout(float* workspace) {
     using L = QwenLayer<M>;
     constexpr size_t H = M::hidden;
-    constexpr size_t VMAX = verify_max_for<M>();
-    constexpr size_t FRONT = qwen_verify_front;
     VerifyLayout v{};
     v.hidden = workspace; v.mixed = v.hidden + VMAX * 4 * H; v.branch = v.mixed + VMAX * (H + 4);
     v.positions = reinterpret_cast<uint32_t*>(v.branch + VMAX * H);
@@ -314,7 +312,7 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
         workspace = found->second.workspace;
         if (decoder_linear<M>(layer)) verify_buffers<M>(d, found->second);
     }
-    if (d.allocations.find(workspace)->second / 4 < verify_extent_for<M>())
+    if (d.allocations.find(workspace)->second / 4 < verify_extent)
         throw std::runtime_error("speculative verification needs a larger decoder workspace");
 #if !defined(__HIPCC__)
     if (d.aborted()) throw SpanAborted();
@@ -323,11 +321,11 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
     if (epoch && (d.front_position[d.window]!=position || d.front_rows[d.window]!=steps))
         throw std::runtime_error("verification front differs from its generation");
     kv_prepare_span(d, begin, end, position, steps);
-    const VerifyLayout v = verify_layout<M>(workspace);
+    const VerifyLayout v = verify_layout<M, verify_max, verify_front>(workspace);
     if (input) upload(d, v.hidden, input, steps * S * 4);
     else if (source != v.hidden) check(hipMemcpyAsync(v.hidden, source, steps * S * 4, hipMemcpyDeviceToDevice, d.stream));
-    constexpr size_t VMAX = verify_max_for<M>();
-    constexpr size_t VROPES = verify_ropes_for<M>();
+    constexpr size_t VMAX = verify_max;
+    constexpr size_t VROPES = verify_ropes;
     uint32_t positions[VMAX + VROPES]{};
     for (size_t b = 0; b < steps; ++b) {
         positions[b] = uint32_t(position + b);

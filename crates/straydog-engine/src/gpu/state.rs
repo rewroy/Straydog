@@ -74,8 +74,8 @@ impl Backend {
     }
 
     /// Exact per-GPU VRAM bytes that `sd_verify_reserve` will allocate for slot 0's DeltaNet layers
-    /// (snapshots + 64-row verify projection buffers on Qwen4), used when measuring post-slot0-fixed
-    /// free VRAM before creating the `SharedPaged` KV pool.
+    /// (snapshots + 64-row verify projection buffers for Qwen4 / Qwen3.8), used when measuring
+    /// post-slot0-fixed free VRAM before creating the `SharedPaged` KV pool.
     pub fn slot0_verify_reserve_bytes(&self, layers: &[usize]) -> u64 {
         let denom = self.parts.max(1);
         let proj_floats = (self.shape.delta_channels() as u64

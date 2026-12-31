@@ -331,15 +331,15 @@ __global__ void __launch_bounds__(256) qsa_decode_parts_staged(
 // (gates: each value times the sigmoid of its query head's gate, qgate rows `gate_stride` apart, as qsa_gate did after it)
 template<class H>
 __global__ void qsa_decode_merge(const float* partial,size_t chunks,size_t selected,const float* input,float* output,
-                                 size_t steps=1,const float* gates=nullptr,size_t gate_stride=0) { SD_KERNEL_ACQUIRE;
-    const size_t head=blockIdx.x,row=blockIdx.y,column=threadIdx.x;
+                                 size_t steps=1,const float* gates=nullptr,size_t gate_stride=0,size_t row_base=0) { SD_KERNEL_ACQUIRE;
+    const size_t head=blockIdx.x,local_row=blockIdx.y,row=row_base+local_row,column=threadIdx.x;
     const size_t count=size_t(input[steps*H::packed+steps*selected+row]);
     const size_t used=std::min<size_t>((count+qsa_decode_chunk-1)/qsa_decode_chunk,chunks);
     if (used==0) {
         output[(row*H::query+head)*256+column]=0.0f;
         return;
     }
-    const float* source=partial+(row*H::query+head)*chunks*258;
+    const float* source=partial+(local_row*H::query+head)*chunks*258;
     __shared__ float scale[256],reduce[8];
     const float own=column<used ? source[column*258+256] : -INFINITY;
     float maximum=own;
@@ -868,10 +868,10 @@ void qsa_attention_rows(Device& d,void* kv,size_t context,size_t steps,size_t se
 template<class H>
 __global__ void qsa_decode_parts_batch(unsigned kv_row,const kv_t* state,size_t context,size_t selected,size_t chunks,
                                        const float* input,float* partial,const E2BatchMeta* __restrict__ meta,
-                                       size_t steps,PagedKvDesc paged_base) { SD_KERNEL_ACQUIRE;
+                                       size_t steps,PagedKvDesc paged_base,size_t row_base=0) { SD_KERNEL_ACQUIRE;
     constexpr size_t G=qsa_group_heads<H>;
     static_assert(G<=16,"eight waves take the heads' statistics in at most two rounds");
-    const size_t chunk=blockIdx.x,kv=blockIdx.y,row=blockIdx.z,t=threadIdx.x,lane=t%32,wave=t/32;
+    const size_t chunk=blockIdx.x,kv=blockIdx.y,local_row=blockIdx.z,row=row_base+local_row,t=threadIdx.x,lane=t%32,wave=t/32;
     if (row>=size_t(meta->total_steps)) return;
     const size_t index_start=steps*H::packed;
     const size_t count=size_t(input[index_start+steps*selected+row]);
@@ -880,7 +880,7 @@ __global__ void qsa_decode_parts_batch(unsigned kv_row,const kv_t* state,size_t 
     const size_t limit=size_t(meta->positions[row]);
     const uint32_t slot_id=meta->row_to_slot[row];
     const int32_t* pt=paged_base.page_table+size_t(slot_id)*size_t(paged_base.max_pages);
-    partial+=row*H::query*chunks*258;
+    partial+=local_row*H::query*chunks*258;
     __shared__ float query[G*256],sums[8*G*32],probabilities[G*32];
     __shared__ const kv_t* k_ptrs[qsa_decode_chunk];
     __shared__ const kv_t* v_ptrs[qsa_decode_chunk];
@@ -967,14 +967,14 @@ template<bool Q8,class H>
 __global__ void __launch_bounds__(256) qsa_decode_parts_staged_batch(
     const kv_t* state,size_t context,size_t selected,size_t chunks,
     const float* input,float* partial,const E2BatchMeta* __restrict__ meta,
-    size_t steps,PagedKvDesc paged_base) { SD_KERNEL_ACQUIRE;
+    size_t steps,PagedKvDesc paged_base,size_t row_base=0) { SD_KERNEL_ACQUIRE;
     constexpr size_t G=qsa_group_heads<H>;
     constexpr unsigned kv_row=Q8 ? kv_row_q8 : kv_row_f16;
     constexpr unsigned pieces=kv_row/16;
     constexpr unsigned total_pieces=qsa_decode_chunk*pieces;
     constexpr unsigned per_thread=(total_pieces+255)/256;
     static_assert(G<=16,"eight waves take the heads' statistics in at most two rounds");
-    const size_t row=blockIdx.x,kv=blockIdx.y,chunk=blockIdx.z,t=threadIdx.x,lane=t%32,wave=t/32;
+    const size_t local_row=blockIdx.x,row=row_base+local_row,kv=blockIdx.y,chunk=blockIdx.z,t=threadIdx.x,lane=t%32,wave=t/32;
     if (row>=size_t(meta->total_steps)) return;
     const size_t index_start=steps*H::packed;
     const size_t count=size_t(input[index_start+steps*selected+row]);
@@ -983,7 +983,7 @@ __global__ void __launch_bounds__(256) qsa_decode_parts_staged_batch(
     const size_t limit=size_t(meta->positions[row]);
     const uint32_t slot_id=meta->row_to_slot[row];
     const int32_t* pt=paged_base.page_table+size_t(slot_id)*size_t(paged_base.max_pages);
-    partial+=row*H::query*chunks*258;
+    partial+=local_row*H::query*chunks*258;
     __shared__ SD_ALIGN(16) float query[G*256];
     __shared__ SD_ALIGN(16) uint4 kv_stage[total_pieces];
     __shared__ SD_ALIGN(16) float sums[8*G*32];
@@ -1102,21 +1102,26 @@ void qsa_attention_rows_batch(Device& d,void* kv,size_t context,size_t steps,siz
                               const float* input,float* output,const E2BatchMeta* meta,
                               const float* gates,size_t gate_stride,PagedKvDesc paged_base) {
     const size_t chunks=(selected+qsa_decode_chunk-1)/qsa_decode_chunk;
-    if (chunks>256 || steps*H::query*chunks*258*4>attention_score_bytes)
+    const size_t row_bytes=H::query*chunks*258*4;
+    const size_t max_rows=row_bytes ? attention_score_bytes/row_bytes : steps;
+    if (chunks>256 || max_rows==0)
         throw std::runtime_error("QSA decode selection exceeds the merge capacity");
+    for (size_t row_base=0;row_base<steps;row_base+=max_rows) {
+        const size_t chunk_rows=std::min(max_rows,steps-row_base);
 #if !defined(__HIPCC__)
-    if (d.kv_row==kv_row_q8)
-        qsa_decode_parts_staged_batch<true,H><<<dim3(unsigned(steps),unsigned(H::kv),unsigned(chunks)),256,0,d.stream>>>(
-            static_cast<const kv_t*>(kv),context,selected,chunks,input,d.attention_scores,meta,steps,paged_base);
-    else if (d.kv_row==kv_row_f16)
-        qsa_decode_parts_staged_batch<false,H><<<dim3(unsigned(steps),unsigned(H::kv),unsigned(chunks)),256,0,d.stream>>>(
-            static_cast<const kv_t*>(kv),context,selected,chunks,input,d.attention_scores,meta,steps,paged_base);
-    else
+        if (d.kv_row==kv_row_q8)
+            qsa_decode_parts_staged_batch<true,H><<<dim3(unsigned(chunk_rows),unsigned(H::kv),unsigned(chunks)),256,0,d.stream>>>(
+                static_cast<const kv_t*>(kv),context,selected,chunks,input,d.attention_scores,meta,steps,paged_base,row_base);
+        else if (d.kv_row==kv_row_f16)
+            qsa_decode_parts_staged_batch<false,H><<<dim3(unsigned(chunk_rows),unsigned(H::kv),unsigned(chunks)),256,0,d.stream>>>(
+                static_cast<const kv_t*>(kv),context,selected,chunks,input,d.attention_scores,meta,steps,paged_base,row_base);
+        else
 #endif
-    qsa_decode_parts_batch<H><<<dim3(unsigned(chunks),unsigned(H::kv),unsigned(steps)),256,0,d.stream>>>(
-        d.kv_row,static_cast<const kv_t*>(kv),context,selected,chunks,input,d.attention_scores,meta,steps,paged_base);
-    qsa_decode_merge<H><<<dim3(unsigned(H::query),unsigned(steps)),256,0,d.stream>>>(d.attention_scores,chunks,selected,input,output,steps,
-                                                                                   gates,gate_stride);
+        qsa_decode_parts_batch<H><<<dim3(unsigned(chunks),unsigned(H::kv),unsigned(chunk_rows)),256,0,d.stream>>>(
+            d.kv_row,static_cast<const kv_t*>(kv),context,selected,chunks,input,d.attention_scores,meta,steps,paged_base,row_base);
+        qsa_decode_merge<H><<<dim3(unsigned(H::query),unsigned(chunk_rows)),256,0,d.stream>>>(
+            d.attention_scores,chunks,selected,input,output,steps,gates,gate_stride,row_base);
+    }
 }
 
 // Exclusive prefix sum over a block of `waves` waves of 32 lanes; `total` receives the sum.

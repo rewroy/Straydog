@@ -26,6 +26,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use budget::moe_workspace_floats;
 pub use budget::{
     kv_cache_retention_requested, kv_q8_row, kv_q8_values, kv_row_floats, partial_state_bytes,
     decoder_workspace_bytes, KvFormat, MemoryAccounting, ALLOCATION_TAIL, KV_CACHE_RETAIN_COUNTERS,

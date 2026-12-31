@@ -2262,6 +2262,37 @@ pub struct ForcedRows {
     pub reject: usize,
 }
 
+/// Compute the maximum total rows in one E2 batched verification/DFlash2 pass for `(shape, prefill_batch_size, partial, parts)`.
+///
+/// Under TP=2 (`parts == true`), every bucket `b` in `{64, 48, 32, 24, 16, 8}` must also satisfy
+/// `moe_tokens_experts`'s `together` workspace condition (`scores + room*(K+1)*2*F <= moe_workspace_floats`)
+/// so E2 never silently disables `together` / `down_q8` relative to solo `<= 8`-row decode (preserving 0-ULP parity).
+pub(crate) fn e2_verify_rows_for(shape: Shape, prefill_batch_size: usize, partial: bool, parts: bool) -> usize {
+    if partial {
+        return VERIFY_ROWS;
+    }
+    let cap = prefill_batch_size.min(shape.verify_max_rows());
+    let ws_floats = crate::gpu::moe_workspace_floats(prefill_batch_size as u64, parts);
+    let k = shape.routes as u64;
+    let f = shape.expert_width as u64;
+    let h = shape.hidden as u64;
+    for &bucket in &[64usize, 48, 32, 24, 16, 8] {
+        if bucket > cap {
+            continue;
+        }
+        if parts && bucket > VERIFY_ROWS {
+            let room: u64 = if bucket <= 16 { 16 } else if bucket <= 32 { 32 } else { 64 };
+            let pad: u64 = if room > 16 { 2048 } else { 512 };
+            let together_needed = room * (k + 1) * (5 * f + h) + pad;
+            if together_needed > ws_floats {
+                continue;
+            }
+        }
+        return bucket;
+    }
+    VERIFY_ROWS
+}
+
 impl Model {
     /// The model's sizes.
     pub fn shape(&self) -> Shape {
@@ -2270,20 +2301,11 @@ impl Model {
 
     /// Maximum total rows in one E2 batched verification/DFlash2 pass: up to `shape.verify_max_rows()`
     /// (64) for full-resident Qwen4 / Qwen3.8, clamped to the largest E2 fixed-grid bucket
-    /// `{8, 16, 24, 32, 48, 64}` that fits `self.prefill_batch_size` (so small `--batch-size < 64`
-    /// never exceeds MoE plan capacity), and `VERIFY_ROWS` (8) when partially resident.
+    /// `{8, 16, 24, 32, 48, 64}` that fits both `self.prefill_batch_size` and (under TP=2 `parts`)
+    /// the MoE `together` workspace requirement (`scores + room*(K+1)*2*F <= moe_workspace_floats`)
+    /// so E2 never silently disables `down_q8` / `together` relative to solo decode.
     pub(super) fn e2_verify_rows(&self) -> usize {
-        if !self.partial {
-            let cap = self.prefill_batch_size.min(self.weights.shape.verify_max_rows());
-            for &bucket in &[64usize, 48, 32, 24, 16, 8] {
-                if bucket <= cap {
-                    return bucket;
-                }
-            }
-            VERIFY_ROWS
-        } else {
-            VERIFY_ROWS
-        }
+        e2_verify_rows_for(self.weights.shape, self.prefill_batch_size, self.partial, self.group.parts())
     }
 
     pub fn vram_slots(&self) -> usize {

@@ -4248,6 +4248,23 @@ mod e2_unit_tests {
                 assert!(res.iter().map(|&(_, rows)| rows).sum::<usize>() <= max_rows);
             }
         }
+
+        // `e2_verify_rows_for` workspace-fit boundary checks (prevents silent `together=false` / `down_q8` drop on TP=2).
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 16, false, true), 8);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 19, false, true), 8);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 20, false, true), 16);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 39, false, true), 16);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 40, false, true), 32);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 64, false, true), 32);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 121, false, true), 32);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 122, false, true), 64);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 256, false, true), 64);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 64, false, false), 64);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 256, true, true), 8);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN4, 16, false, true), 16);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN4, 24, false, true), 16);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN4, 32, false, true), 32);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN4, 64, false, true), 64);
     }
 
     #[test]
