@@ -2,8 +2,9 @@
 // grouped by expert on the device and the grids cover every 64-row tile there can be.
 // Shapes are parameters (MoeShape): any hidden and expert width that are multiples of
 // the tiles and of each format's unit.
-// Each lane decodes its packed weights straight into FP16 WMMA fragments, every value
-// as the F32 decoders round it (Q2_0 values scale*(code-1) are exact in FP16);
+// Each lane decodes its packed weights straight into FP16 WMMA fragments (K-quant
+// MoeUnit<12/13/14> use RDNA4 packed FP16x2 arithmetic matching DenseUnit<12/13/14>
+// with finite-range F32 saturated fallback; Q2_0 and lattice IQ formats round exact);
 // activations are rounded to FP16 and products accumulate in F32, as in the explicit
 // FP16 GEMM mode. Gate and up share each tile so SiLU(gate)*up is formed before
 // leaving the block.
@@ -537,9 +538,9 @@ template<> struct MoeUnit<-1> {
     }
 };
 
-// The K-quants a launch's matrices all share (a Q4_K, Q5_K or Q6_K gate and up, or down): MoeUnit<-1>'s values, the same arithmetic,
-// from the half's code bytes loaded with the unit (a unit ahead of its WMMA, as the other formats are) instead of 8 bytes for each eight
-// values inside the WMMA loop. Qwen4-35B-A3B UD-Q4_K_XL's experts are these: 24% of an R9700's 16K prefill was MoeUnit<-1>'s GEMMs.
+// The K-quants a launch's matrices all share (a Q4_K, Q5_K or Q6_K gate and up, or down): RDNA4 packed FP16x2
+// decoding (matching DenseUnit<12/13/14>, with finite-range F32 saturated fallback on extreme scales) from the
+// half's code bytes loaded a unit ahead of its WMMA instead of 8 bytes per panel.
 template<> struct MoeUnit<12> {   // Q4_K: a half is 64 code bytes, with d, dmin and the half's four scales and minimums
     static constexpr int span = 256, table_words = 0;
     uint32_t qs[16], d, scales, minimums;

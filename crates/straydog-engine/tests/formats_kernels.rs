@@ -705,13 +705,32 @@ fn check_banks(device: &Device, banks: &Banks) {
                 continue;
             }
         };
+        let is_packed_kquant = |role: usize| path == 1 && matches!(banks.kinds[role], 12 | 13 | 14);
+        let mut wmma_decoded: Vec<[Vec<f32>; 3]> = vec![[Vec::new(), Vec::new(), Vec::new()]; experts];
+        for e in 0..experts {
+            for role in 0..3 {
+                if is_packed_kquant(role) {
+                    wmma_decoded[e][role] = vec![0.0f32; decoded[e][role].len()];
+                }
+            }
+        }
         for token in 0..HIDDEN {
             for (k, expert) in all.iter().enumerate() {
                 let route = &rows.gate_up[(token * experts + k) * 2 * FFN..][..2 * FFN];
                 for role in 0..2 {
                     for row in 0..FFN {
+                        let got = route[role * FFN + row];
                         let wanted = exact(decoded[*expert as usize][role][row * HIDDEN + token]);
-                        assert_eq!(route[role * FFN + row], wanted, "{name}: expert {expert} role {role} row {row} col {token}");
+                        if is_packed_kquant(role) {
+                            assert!(got.is_finite(), "{name}: non-finite weight at expert {expert} role {role} row {row} col {token}");
+                            // Packed FP16x2 rounds ds/dm to FP16 before v_pk_fma_f16 (Tier 1 bound).
+                            let tol = 4e-3 * wanted.abs() + 2e-3;
+                            assert!((got - wanted).abs() <= tol,
+                                    "{name}: expert {expert} role {role} row {row} col {token}: got {got} vs wanted {wanted} (tol {tol})");
+                            wmma_decoded[*expert as usize][role][row * HIDDEN + token] = got;
+                        } else {
+                            assert_eq!(got, wanted, "{name}: expert {expert} role {role} row {row} col {token}");
+                        }
                     }
                 }
             }
@@ -724,8 +743,17 @@ fn check_banks(device: &Device, banks: &Banks) {
             for (k, expert) in all.iter().enumerate() {
                 let route = &rows.output[(token * experts + k) * HIDDEN..][..HIDDEN];
                 for row in 0..HIDDEN {
+                    let got = route[row];
                     let wanted = exact(decoded[*expert as usize][2][row * FFN + token]);
-                    assert_eq!(route[row], wanted, "{name}: expert {expert} down row {row} col {token}");
+                    if is_packed_kquant(2) {
+                        assert!(got.is_finite(), "{name}: non-finite down weight at expert {expert} row {row} col {token}");
+                        let tol = 4e-3 * wanted.abs() + 2e-3;
+                        assert!((got - wanted).abs() <= tol,
+                                "{name}: expert {expert} down row {row} col {token}: got {got} vs wanted {wanted} (tol {tol})");
+                        wmma_decoded[*expert as usize][2][row * FFN + token] = got;
+                    } else {
+                        assert_eq!(got, wanted, "{name}: expert {expert} down row {row} col {token}");
+                    }
                 }
             }
         }
@@ -752,7 +780,11 @@ fn check_banks(device: &Device, banks: &Banks) {
                 let route = token * top_k + k;
                 let expert = selected[route] as usize;
                 for (role, matrix) in decoded[expert][..2].iter().enumerate() {
-                    let weights: Vec<f32> = matrix.iter().map(|w| operand(*w)).collect();
+                    let weights: Vec<f32> = if is_packed_kquant(role) {
+                        wmma_decoded[expert][role].clone()
+                    } else {
+                        matrix.iter().map(|w| operand(*w)).collect()
+                    };
                     check_sums(&format!("{name} route {route} role {role}"), &rows.gate_up[(2 * route + role) * FFN..][..FFN],
                                &weights, HIDDEN, &x, factor);
                 }
@@ -764,7 +796,11 @@ fn check_banks(device: &Device, banks: &Banks) {
                     assert!((got - wanted).abs() <= relative * wanted.abs() + 2f64.powi(-25),
                             "{name} route {route} product {j}: {got} vs {wanted}");
                 }
-                let down: Vec<f32> = decoded[expert][2].iter().map(|w| operand(*w)).collect();
+                let down: Vec<f32> = if is_packed_kquant(2) {
+                    wmma_decoded[expert][2].clone()
+                } else {
+                    decoded[expert][2].iter().map(|w| operand(*w)).collect()
+                };
                 check_sums(&format!("{name} route {route} down"), &rows.output[route * HIDDEN..][..HIDDEN], &down, FFN,
                            &rows.product[route * FFN..][..FFN], factor);
             }
