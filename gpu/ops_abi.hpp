@@ -386,7 +386,8 @@ int sd_op_linears(void* handle, const sd_linear* items, uint64_t count, uint64_t
         for (size_t i = 0; i < count; ++i) {
             all_q8_wide &= gemv_q8_wide_kind(items[i].kind);
             if ((matrices[i].kind == 12 && q4k_is_soa_range(value, matrices[i].data, matrices[i].rows, matrices[i].cols)) ||
-                (kquant_k16_kind(matrices[i].kind) && kquant_k16_is_soa_range(value, matrices[i].kind, matrices[i].data, matrices[i].rows, matrices[i].cols)) ||
+                (kquant_k16_kind(matrices[i].kind) && !(value.q8_decode || value.q8_wide) &&
+                 kquant_k16_is_soa_range(value, matrices[i].kind, matrices[i].data, matrices[i].rows, matrices[i].cols)) ||
                 (matrices[i].kind == 8 && !(value.q8_decode || value.q8_wide) && q8_is_soa_range(value, matrices[i].data, matrices[i].rows, matrices[i].cols))) {
                 any_soa_no_gemv = true;
             }

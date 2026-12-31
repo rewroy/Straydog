@@ -321,7 +321,7 @@ void op_linear(Device& d, const uint8_t* weights, int kind, size_t rows, size_t 
         throw std::runtime_error("Q8_0 SoA matrix slice misaligned for op_linear");
     if (!is_k16_soa && kquant_k16_kind(kind) && kquant_k16_ptr_in_soa(d, kind, matrix.data))
         throw std::runtime_error("Marlin-K16 SoA matrix slice misaligned for op_linear");
-    const bool skip_gemv = is_q4k_soa || is_k16_soa || (is_q8_soa && !(d.q8_decode || d.q8_wide));
+    const bool skip_gemv = is_q4k_soa || ((is_k16_soa || is_q8_soa) && !(d.q8_decode || d.q8_wide));
     const bool use_half = precision < 0 ? d.half_gemm : precision != 0;
     const bool q8_fast = d.q8_wide && gemv_q8_wide_kind(kind);
     const size_t gemv_limit = q8_fast ? size_t(gemv_wide_vectors) : size_t(gemv_verify_vectors);

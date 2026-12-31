@@ -4201,20 +4201,22 @@ mod head_lora_gpu_tests {
                 straydog_gpu::last_error()
             );
 
-            // (e) Row-major GEMV via sd_matvec and sd_op_norm_linears (both aligned & misaligned) must fail closed in Phase 2-1.
-            let mut mv_out = vec![0f32; rows as usize];
+            // (e) Misaligned Marlin-K16 slices must ALWAYS fail closed in sd_matvec and sd_op_norm_linears
+            //     (both HIP and CUDA). Aligned sd_op_norm_linears succeeds when Q8 decode is active (bypassing
+            //     the row-major prologue cleanly) and fails closed when Q8 decode is off.
+            let mut mv_out = vec![0f32; (rows - 1) as usize];
             let rc_mv = unsafe {
                 ffi::sd_matvec(
                     gpu.handle(),
                     w_buf.base(),
                     kind as i32,
-                    rows,
+                    rows - 1, // non-16-row-multiple shape on repacked K16 buffer -> must fail closed
                     cols,
                     x_host.as_ptr(),
                     mv_out.as_mut_ptr(),
                 )
             };
-            assert!(rc_mv < 0, "{label}: sd_matvec must fail closed on Marlin-K16 matrix in Phase 2-1");
+            assert!(rc_mv < 0, "{label}: sd_matvec with non-16-row shape must fail closed on Marlin-K16 matrix");
             assert!(
                 straydog_gpu::last_error().to_string().contains("Marlin-K16 SoA matrix cannot fall back"),
                 "{label}: unexpected sd_matvec error: {}",
@@ -4243,18 +4245,29 @@ mod head_lora_gpu_tests {
                         1,
                     )
                 };
-                assert!(rc_nl < 0, "{label}: sd_op_norm_linears(first_row={first_row}) must fail closed");
-                let msg = straydog_gpu::last_error().to_string();
                 if first_row == 1 {
+                    assert!(rc_nl < 0, "{label}: sd_op_norm_linears(first_row=1) must fail closed");
+                    let msg = straydog_gpu::last_error().to_string();
                     assert!(
                         msg.contains("misaligned or mismatched Marlin-K16"),
                         "{label}: unexpected misaligned norm_linears error: {msg}"
                     );
                 } else {
-                    assert!(
-                        msg.contains("Marlin-K16 SoA matrix cannot fall back"),
-                        "{label}: unexpected aligned norm_linears error: {msg}"
-                    );
+                    #[cfg(feature = "cuda")]
+                    {
+                        // CUDA Backend::new() does not enable q8_decode/q8_wide -> must fail closed on K16.
+                        assert!(rc_nl < 0, "{label}: CUDA sd_op_norm_linears(first_row=0) without Q8 decode must fail closed");
+                        let msg = straydog_gpu::last_error().to_string();
+                        assert!(
+                            msg.contains("Marlin-K16 SoA matrix cannot fall back"),
+                            "{label}: unexpected CUDA aligned norm_linears error: {msg}"
+                        );
+                    }
+                    #[cfg(feature = "hip")]
+                    {
+                        // RDNA4 HIP Backend::new() enables q8_decode -> aligned K16 bypasses prologue & succeeds.
+                        assert_eq!(rc_nl, 0, "{label}: RDNA4 aligned norm_linears on K16 failed: {}", straydog_gpu::last_error());
+                    }
                 }
             }
 
@@ -5301,6 +5314,92 @@ mod head_lora_gpu_tests {
             eprintln!("phase2_3 Q8_0 16-row SoA (V=1..64 + linear_relu2): PASS");
             gpu.release_buffer(x_buf).unwrap();
             gpu.release_buffer(scratch).unwrap();
+        }
+
+        // 4) Qwen4 E2 decoder_span auto-repack + gemv_qwen M_TILES=2..4 (V=1, 4, 20, 64) 0-ULP parity
+        //    across Q4_K / Q5_K / Q6_K dense projections (exercises decoder_span.hpp auto-repack & gemv_q8_wide_try V>16).
+        {
+            let shape = crate::shape::QWEN4;
+            let h = shape.hidden;
+            let s = 4 * h;
+            let r = shape.hc_rank;
+            let w = shape.expert_width;
+            let experts = 16usize;
+            let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+            let hc_down_q = make_dense(&mut seed, 8, r, s);
+            let hc_up_q = make_dense(&mut seed, 8, s, r);
+            let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
+            let w_beta = vec![0u8; shape.delta_value_heads * h * 2];
+            let w_alpha = vec![0u8; shape.delta_value_heads * h * 2];
+            let conv_w = bytemuck_bytes(&vec![0.1f32; shape.delta_channels() * 4]).to_vec();
+            let a_log = bytemuck_bytes(&vec![-1.0f32; shape.delta_value_heads]).to_vec();
+            let dt_bias = bytemuck_bytes(&vec![0.0f32; shape.delta_value_heads]).to_vec();
+            let d_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+            let bank_gu = make_dense(&mut seed, 8, experts * w, h);
+            let bank_dn = make_dense(&mut seed, 8, experts * h, w);
+            let sh_gu = make_dense(&mut seed, 8, w, h);
+            let sh_dn = make_dense(&mut seed, 8, h, w);
+            let router_f32: Vec<f32> = (0..experts * h).map(|i| (((i * 29 + 3) % 17) as f32 - 8.0) * 0.015625).collect();
+            let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "p23e2.rt").unwrap();
+            let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&vec![0.25f32; h]), "p23e2.mx").unwrap();
+            let moe_ops = [
+                Operand::bytes("p23e2.bg", &bank_gu, 8, (experts * w) as u64, h as u64),
+                Operand::bytes("p23e2.bu", &bank_gu, 8, (experts * w) as u64, h as u64),
+                Operand::bytes("p23e2.bd", &bank_dn, 8, (experts * h) as u64, w as u64),
+                Operand::bytes("p23e2.sg", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p23e2.su", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p23e2.sd", &sh_dn, 8, h as u64, w as u64),
+                Operand::bytes("p23e2.rt", &router_bf16, 30, experts as u64, h as u64),
+                Operand::bytes("p23e2.mx", &mix_bf16, 30, 1, h as u64),
+            ];
+            let rows_e2: Vec<f32> = (0..64 * s).map(|i| (((i.wrapping_mul(37) ^ (i >> 3)) % 29) as f32 - 14.0) * 0.01).collect();
+
+            for &(label, kind) in &[("Q4_K", 12u32), ("Q5_K", 13u32), ("Q6_K", 14u32)] {
+                let w_qkv = make_dense(&mut seed, kind, shape.delta_channels(), h);
+                let w_gate = make_dense(&mut seed, kind, shape.delta_value_heads * 128, h);
+                let w_out = make_dense(&mut seed, kind, h, shape.delta_value_heads * 128);
+                let layer_ops = [
+                    Operand::bytes("p23e2.hc_norm0", &ones_s, 0, 1, s as u64),
+                    Operand::bytes("p23e2.hc_down0", &hc_down_q, 8, r as u64, s as u64),
+                    Operand::bytes("p23e2.hc_up0", &hc_up_q, 8, s as u64, r as u64),
+                    Operand::bytes("p23e2.hc_bias0", &hc_bias, 0, 4, s as u64),
+                    Operand::bytes("p23e2.qkv", &w_qkv, kind, shape.delta_channels() as u64, h as u64),
+                    Operand::bytes("p23e2.gate", &w_gate, kind, (shape.delta_value_heads * 128) as u64, h as u64),
+                    Operand::bytes("p23e2.beta", &w_beta, 30, shape.delta_value_heads as u64, h as u64),
+                    Operand::bytes("p23e2.alpha", &w_alpha, 30, shape.delta_value_heads as u64, h as u64),
+                    Operand::bytes("p23e2.out", &w_out, kind, h as u64, (shape.delta_value_heads * 128) as u64),
+                    Operand::bytes("p23e2.conv", &conv_w, 0, shape.delta_channels() as u64, 4),
+                    Operand::bytes("p23e2.alog", &a_log, 0, 1, shape.delta_value_heads as u64),
+                    Operand::bytes("p23e2.dtbias", &dt_bias, 0, 1, shape.delta_value_heads as u64),
+                    Operand::bytes("p23e2.dnorm", &d_norm, 0, 1, 128),
+                    Operand::bytes("p23e2.hc_norm1", &ones_s, 0, 1, s as u64),
+                    Operand::bytes("p23e2.hc_down1", &hc_down_q, 8, r as u64, s as u64),
+                    Operand::bytes("p23e2.hc_up1", &hc_up_q, 8, s as u64, r as u64),
+                    Operand::bytes("p23e2.hc_bias1", &hc_bias, 0, 4, s as u64),
+                ];
+                let run_e2 = |k16_on: bool| -> Vec<Vec<f32>> {
+                    let _g = EnvGuard::set("STRAYDOG_DENSE_K16", if k16_on { "1" } else { "0" });
+                    let mut b = Backend::new(0, 512 << 20).unwrap();
+                    b.set_shape(shape).unwrap();
+                    b.wide_q8_decode().unwrap();
+                    b.configure_gemm(2, true).unwrap();
+                    b.reserve_model_state_ex(256, &[0], 64, false, false).unwrap();
+                    b.register_resident_moe("blk.0.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+                    b.register_decoder_layer(0, &layer_ops, 256).unwrap();
+                    b.verify_reserve().unwrap();
+                    let mut outs = Vec::new();
+                    for &v in &[1usize, 4, 20, 64] {
+                        outs.push(b.verify_span(0, 1, &rows_e2[..v * s], 0).unwrap());
+                    }
+                    outs
+                };
+                let outs_k16 = run_e2(true);
+                let outs_nat = run_e2(false);
+                for (idx, &v) in [1usize, 4, 20, 64].iter().enumerate() {
+                    assert_zero_ulp(&outs_k16[idx], &outs_nat[idx], &format!("Qwen4 E2 decoder_span {label} V={v} K16 vs AoS"));
+                }
+                eprintln!("phase2_3 Qwen4 E2 decoder_span {label} V=1,4,20,64 (M_TILES=2,4) 0-ULP: PASS");
+            }
         }
         eprintln!("phase2_3_dense_marlin_k16_and_cuda_q8_soa_zero_ulp: ALL PASS");
     }
