@@ -4073,4 +4073,12 @@ impl Backend {
             )
         })
     }
+
+    /// Host-blocking synchronization of this device's primary stream (`hipStreamSynchronize` /
+    /// `cudaStreamSynchronize`), guaranteeing every previously queued kernel or D2D copy on this
+    /// backend has finished executing on GPU before returning.
+    pub fn stream_synchronize(&mut self) -> Result<()> {
+        // SAFETY: empty transfer batch with `sync = true` performs only `hipStreamSynchronize(d.stream)`.
+        unsafe { self.muse_kv_transfer_batch(&[], &[], &[], true, true) }
+    }
 }

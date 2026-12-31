@@ -22,6 +22,9 @@
 //!   reuses them with zero allocation.
 //! - **DMA coalescing**: Groups contiguous physical page runs for snapshot D2H / restore H2D.
 
+pub use crate::paged_kv_pool::PhysicalRun;
+use crate::paged_kv_pool::{coalesce_physical_runs, PhysicalPagePool};
+
 pub const MUSE_KV_PAGE_SIZE: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,33 +63,17 @@ impl CowWritePlan {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PhysicalRun {
-    pub phys_row_start: usize,
-    pub logical_row_start: usize,
-    pub rows: usize,
-}
-
 #[derive(Clone, Debug)]
 pub struct PagedKvPool {
-    total_pages: usize,
+    phys: PhysicalPagePool,
     max_logical_pages: usize,
     page_size: usize,
-    free_list: Vec<u32>,
-    refcounts: Vec<u32>,
-    deferred_free: Vec<(u64, u32)>,
-    current_epoch: u64,
-    completed_epoch: u64,
     next_admit_seq: u64,
     slot_pages: Vec<Vec<u32>>,
     slot_reservations: Vec<SlotReservation>,
     slot_table_dirty: Vec<bool>,
-    /// Exact count of physical pages with `refcounts[p] > 0`.
-    unique_materialized: usize,
     /// Exact sum of `slot_reservations[s].future_pages` across all slots.
     total_future_pages: usize,
-    /// Physical pages currently popped by an uncommitted [`CowWritePlan`].
-    in_flight_dst_pages: usize,
 }
 
 impl PagedKvPool {
@@ -103,36 +90,25 @@ impl PagedKvPool {
                 "PagedKvPool total_pages={total_pages} < max_logical_pages={max_logical_pages} for context={context}"
             ));
         }
-        if total_pages > i32::MAX as usize {
-            return Err(format!("PagedKvPool total_pages={total_pages} overflows i32"));
-        }
-        // Push in reverse so `pop()` hands out pages 0, 1, 2, ... sequentially (maximizes DMA coalescing!).
-        let free_list: Vec<u32> = (0..total_pages as u32).rev().collect();
+        let phys = PhysicalPagePool::new(total_pages)?;
         Ok(Self {
-            total_pages,
+            phys,
             max_logical_pages,
             page_size,
-            free_list,
-            refcounts: vec![0; total_pages],
-            deferred_free: Vec::new(),
-            current_epoch: 1,
-            completed_epoch: 0,
             next_admit_seq: 1,
             slot_pages: vec![Vec::new(); total_slots],
             slot_reservations: vec![SlotReservation::default(); total_slots],
             slot_table_dirty: vec![false; total_slots],
-            unique_materialized: 0,
             total_future_pages: 0,
-            in_flight_dst_pages: 0,
         })
     }
 
     pub fn total_pages(&self) -> usize {
-        self.total_pages
+        self.phys.total_pages()
     }
 
     pub fn total_rows(&self) -> usize {
-        self.total_pages * self.page_size
+        self.phys.total_pages() * self.page_size
     }
 
     pub fn max_logical_pages(&self) -> usize {
@@ -144,22 +120,22 @@ impl PagedKvPool {
     }
 
     pub fn free_pages_now(&self) -> usize {
-        self.free_list.len()
+        self.phys.free_len()
     }
 
     pub fn deferred_pages_count(&self) -> usize {
-        self.deferred_free.len()
+        self.phys.deferred_len()
     }
 
     pub fn unique_materialized_pages(&self) -> usize {
-        self.unique_materialized
+        self.phys.unique_materialized()
     }
 
     /// Total physical pages currently committed across all slots:
     /// `unique_materialized_pages + sum(slot.future_pages)`.
     /// Equals `sum(slot.reserved_pages)` whenever no physical pages are shared.
     pub fn committed_physical_pages(&self) -> usize {
-        self.unique_materialized + self.total_future_pages
+        self.phys.unique_materialized() + self.total_future_pages
     }
 
     /// Alias preserved for stats callers: returns committed unique physical pages.
@@ -168,7 +144,7 @@ impl PagedKvPool {
     }
 
     pub fn in_flight_dst_pages(&self) -> usize {
-        self.in_flight_dst_pages
+        self.phys.in_flight()
     }
 
     pub fn slot_materialized_pages(&self, slot: usize) -> usize {
@@ -178,13 +154,13 @@ impl PagedKvPool {
     pub fn slot_private_pages(&self, slot: usize) -> usize {
         self.slot_pages
             .get(slot)
-            .map_or(0, |pages| pages.iter().filter(|&&p| self.refcounts[p as usize] == 1).count())
+            .map_or(0, |pages| pages.iter().filter(|&&p| self.phys.refcount(p) == 1).count())
     }
 
     pub fn slot_has_shared_pages(&self, slot: usize) -> bool {
         self.slot_pages
             .get(slot)
-            .is_some_and(|pages| pages.iter().any(|&p| self.refcounts[p as usize] > 1))
+            .is_some_and(|pages| pages.iter().any(|&p| self.phys.refcount(p) > 1))
     }
 
     pub fn slot_reservation(&self, slot: usize) -> SlotReservation {
@@ -192,7 +168,7 @@ impl PagedKvPool {
     }
 
     pub fn page_refcount(&self, phys: u32) -> u32 {
-        self.refcounts.get(phys as usize).copied().unwrap_or(0)
+        self.phys.refcount(phys)
     }
 
     pub fn is_table_dirty(&self, slot: usize) -> bool {
@@ -225,37 +201,22 @@ impl PagedKvPool {
     }
 
     pub fn bump_epoch(&mut self) -> u64 {
-        self.current_epoch = self.current_epoch.wrapping_add(1).max(1);
-        self.current_epoch
+        self.phys.bump_epoch()
     }
 
     /// Reclaim deferred-free pages whose GPU fence epoch `<= completed_epoch`.
     pub fn reclaim_up_to(&mut self, completed_epoch: u64) -> usize {
-        self.completed_epoch = self.completed_epoch.max(completed_epoch);
-        let mut reclaimed = 0usize;
-        let mut i = 0usize;
-        while i < self.deferred_free.len() {
-            if self.deferred_free[i].0 <= self.completed_epoch {
-                let (_, phys) = self.deferred_free.swap_remove(i);
-                debug_assert_eq!(self.refcounts[phys as usize], 0);
-                self.free_list.push(phys);
-                reclaimed += 1;
-            } else {
-                i += 1;
-            }
-        }
-        reclaimed
+        self.phys.reclaim_up_to(completed_epoch)
     }
 
     /// Reclaim all deferred-free pages after an explicit GPU stream synchronization (`devices_settle`).
     pub fn reclaim_all_synced(&mut self) -> usize {
-        let ep = self.current_epoch;
-        self.reclaim_up_to(ep)
+        self.phys.reclaim_all_synced()
     }
 
     /// Count distinct physical pages referenced by at least one slot in `slots`.
     fn unique_pages_of_slots(&self, slots: &[usize], extra_slot: Option<usize>) -> usize {
-        let mut seen = vec![false; self.total_pages];
+        let mut seen = vec![false; self.total_pages()];
         let mut count = 0usize;
         for &s in slots.iter().chain(extra_slot.iter()) {
             if let Some(pages) = self.slot_pages.get(s) {
@@ -285,7 +246,7 @@ impl PagedKvPool {
         active_unique
             .saturating_add(active_future)
             .saturating_add(req_pages)
-            <= self.total_pages
+            <= self.total_pages()
     }
 
     /// Check whether `required_tokens` could be reserved while pinning `src_slot` and zero-copy
@@ -323,7 +284,7 @@ impl PagedKvPool {
         kept_unique
             .saturating_add(kept_future)
             .saturating_add(delta_pages)
-            <= self.total_pages
+            <= self.total_pages()
     }
 
     /// Check whether `required_tokens` could be reserved on `slot` while keeping `keep_intact_pages`
@@ -344,7 +305,7 @@ impl PagedKvPool {
             return self.can_reserve_with_active(required_tokens, active_slots);
         }
         let req_pages = required_tokens.div_ceil(self.page_size).min(self.max_logical_pages);
-        let mut active_seen = vec![false; self.total_pages];
+        let mut active_seen = vec![false; self.total_pages()];
         let mut active_unique = 0usize;
         for &s in active_slots {
             if s == slot {
@@ -363,7 +324,7 @@ impl PagedKvPool {
         // Any distinct physical page in `slot`'s intact prefix `[0..keep)` that is already referenced
         // by `active_slots` requires 0 additional physical pages beyond `active_unique`.
         let mut shared_with_active = 0usize;
-        let mut counted_slot = vec![false; self.total_pages];
+        let mut counted_slot = vec![false; self.total_pages()];
         for &p in &slot_pages[..keep] {
             let idx = p as usize;
             if active_seen[idx] && !counted_slot[idx] {
@@ -382,7 +343,7 @@ impl PagedKvPool {
         active_unique
             .saturating_add(active_future)
             .saturating_add(needed_new_unique)
-            <= self.total_pages
+            <= self.total_pages()
     }
 
     /// Reserve logical page budget for `slot` when `slot` is keeping `keep_intact_pages` of its own
@@ -405,7 +366,7 @@ impl PagedKvPool {
         let keep = keep_intact_pages.min(pages.len());
         let trailing_private = pages[keep..]
             .iter()
-            .filter(|&&p| self.refcounts[p as usize] == 1)
+            .filter(|&&p| self.phys.refcount(p) == 1)
             .count();
         let discount = keep + trailing_private;
         let target_future = req_pages.saturating_sub(discount);
@@ -414,7 +375,7 @@ impl PagedKvPool {
             .committed_physical_pages()
             .saturating_sub(old_future)
             .saturating_add(target_future);
-        if next_committed > self.total_pages {
+        if next_committed > self.total_pages() {
             return Ok(false);
         }
         self.set_slot_future_pages(slot, target_future);
@@ -456,7 +417,7 @@ impl PagedKvPool {
             .committed_physical_pages()
             .saturating_sub(old_future)
             .saturating_add(target_future);
-        if next_committed > self.total_pages {
+        if next_committed > self.total_pages() {
             return Ok(false);
         }
         self.set_slot_future_pages(slot, target_future);
@@ -500,7 +461,7 @@ impl PagedKvPool {
             .committed_physical_pages()
             .saturating_sub(old_future)
             .saturating_add(target_future);
-        if next_committed > self.total_pages {
+        if next_committed > self.total_pages() {
             return Ok(false);
         }
         self.set_slot_future_pages(slot, target_future);
@@ -572,15 +533,10 @@ impl PagedKvPool {
         }
         let had_pages = !self.slot_pages[slot].is_empty();
         if had_pages {
-            let epoch = self.bump_epoch();
+            let epoch = self.phys.bump_epoch();
             let mut freed_private = 0usize;
             for phys in self.slot_pages[slot].drain(..) {
-                let rc = &mut self.refcounts[phys as usize];
-                debug_assert!(*rc > 0);
-                *rc -= 1;
-                if *rc == 0 {
-                    self.unique_materialized -= 1;
-                    self.deferred_free.push((epoch, phys));
+                if self.phys.dec_ref_deferred(phys, epoch) {
                     freed_private += 1;
                 }
             }
@@ -615,15 +571,10 @@ impl PagedKvPool {
         if self.slot_pages[slot].len() <= keep_pages {
             return false;
         }
-        let epoch = self.bump_epoch();
+        let epoch = self.phys.bump_epoch();
         let mut freed_private = 0usize;
         for phys in self.slot_pages[slot].drain(keep_pages..) {
-            let rc = &mut self.refcounts[phys as usize];
-            debug_assert!(*rc > 0);
-            *rc -= 1;
-            if *rc == 0 {
-                self.unique_materialized -= 1;
-                self.deferred_free.push((epoch, phys));
+            if self.phys.dec_ref_deferred(phys, epoch) {
                 freed_private += 1;
             }
         }
@@ -655,8 +606,7 @@ impl PagedKvPool {
         }
         let pages: Vec<u32> = self.slot_pages[src_slot][..shared_pages].to_vec();
         for &p in &pages {
-            debug_assert!(self.refcounts[p as usize] > 0);
-            self.refcounts[p as usize] += 1;
+            self.phys.inc_ref_live(p);
         }
         self.slot_pages[dst_slot] = pages;
         self.sync_slot_reserved_pages(dst_slot);
@@ -707,7 +657,7 @@ impl PagedKvPool {
         if cur_len > 0 {
             for lp in first_lp..=last_lp.min(cur_len - 1) {
                 let p = self.slot_pages[slot][lp];
-                if self.refcounts[p as usize] > 1 {
+                if self.phys.refcount(p) > 1 {
                     cow_lps.push((lp, p));
                 }
             }
@@ -734,36 +684,28 @@ impl PagedKvPool {
         let avail_future = self.slot_reservations[slot].future_pages;
         let consumed_future_pages = total_needed.min(avail_future);
         let committed_delta = total_needed - consumed_future_pages;
-        if committed_delta > 0 && self.committed_physical_pages().saturating_add(committed_delta) > self.total_pages {
+        if committed_delta > 0 && self.committed_physical_pages().saturating_add(committed_delta) > self.total_pages() {
             return Err(format!(
                 "PagedKvPool reservation limit exceeded: slot {slot} needs +{committed_delta} physical pages \
                  (new={need_new}, cow={need_cow}, avail_future={avail_future}, committed={}/{})",
                 self.committed_physical_pages(),
-                self.total_pages
+                self.total_pages()
             ));
         }
-        if self.free_list.len() < total_needed {
+        let Some(reserved) = self.phys.reserve_in_flight(total_needed) else {
             return Err(format!(
                 "PagedKvPool exhausted: need {total_needed} physical pages (free={}, deferred={})",
-                self.free_list.len(),
-                self.deferred_free.len()
+                self.phys.free_len(),
+                self.phys.deferred_len()
             ));
-        }
+        };
 
         // Pop ONLY destination physical pages; keep `refcounts`, `slot_pages`, `slot_reservations` untouched!
-        let mut new_pages = Vec::with_capacity(need_new);
-        for _ in 0..need_new {
-            let phys = self.free_list.pop().unwrap();
-            debug_assert_eq!(self.refcounts[phys as usize], 0);
-            new_pages.push(phys);
-        }
+        let new_pages = reserved[..need_new].to_vec();
         let mut cow_copies = Vec::with_capacity(need_cow);
-        for (lp, src_p) in cow_lps {
-            let dst_p = self.free_list.pop().unwrap();
-            debug_assert_eq!(self.refcounts[dst_p as usize], 0);
+        for ((lp, src_p), &dst_p) in cow_lps.into_iter().zip(&reserved[need_new..]) {
             cow_copies.push((lp, src_p, dst_p));
         }
-        self.in_flight_dst_pages += total_needed;
 
         // Build provisional GPU page table directly from current `slot_pages[slot]` + this plan.
         let mut provisional_table = self.build_host_page_table(slot);
@@ -788,32 +730,21 @@ impl PagedKvPool {
     /// have succeeded on every shard.
     pub fn commit_cow_plan(&mut self, plan: CowWritePlan) {
         let slot = plan.slot;
-        let alloc_count = plan.new_pages.len() + plan.cow_copies.len();
-        debug_assert!(self.in_flight_dst_pages >= alloc_count);
-        self.in_flight_dst_pages -= alloc_count;
-
-        for phys in plan.new_pages {
-            debug_assert_eq!(self.refcounts[phys as usize], 0);
-            self.refcounts[phys as usize] = 1;
-            self.unique_materialized += 1;
-            self.slot_pages[slot].push(phys);
+        if !plan.new_pages.is_empty() {
+            self.phys.commit_in_flight_new(&plan.new_pages);
+            self.slot_pages[slot].extend_from_slice(&plan.new_pages);
         }
 
         if !plan.cow_copies.is_empty() {
-            let epoch = self.bump_epoch();
-            for (lp, src_p, dst_p) in plan.cow_copies {
+            let epoch = self.phys.bump_epoch();
+            let mut pairs = Vec::with_capacity(plan.cow_copies.len());
+            for &(lp, src_p, dst_p) in &plan.cow_copies {
                 debug_assert_eq!(self.slot_pages[slot][lp], src_p);
-                debug_assert!(self.refcounts[src_p as usize] > 1);
-                debug_assert_eq!(self.refcounts[dst_p as usize], 0);
-                self.refcounts[src_p as usize] -= 1;
-                if self.refcounts[src_p as usize] == 0 {
-                    self.unique_materialized -= 1;
-                    self.deferred_free.push((epoch, src_p));
-                }
-                self.refcounts[dst_p as usize] = 1;
-                self.unique_materialized += 1;
+                debug_assert!(self.phys.refcount(src_p) > 1);
+                pairs.push((src_p, dst_p));
                 self.slot_pages[slot][lp] = dst_p;
             }
+            self.phys.commit_in_flight_cow(&pairs, epoch);
         }
 
         if plan.consumed_future_pages > 0 {
@@ -841,19 +772,14 @@ impl PagedKvPool {
     pub fn abort_cow_plan(&mut self, plan: CowWritePlan) {
         let slot = plan.slot;
         let alloc_count = plan.new_pages.len() + plan.cow_copies.len();
-        debug_assert!(self.in_flight_dst_pages >= alloc_count);
-        self.in_flight_dst_pages -= alloc_count;
-
         if alloc_count > 0 {
-            let epoch = self.bump_epoch();
-            for phys in plan.new_pages {
-                debug_assert_eq!(self.refcounts[phys as usize], 0);
-                self.deferred_free.push((epoch, phys));
-            }
+            let epoch = self.phys.bump_epoch();
+            let mut aborted = Vec::with_capacity(alloc_count);
+            aborted.extend_from_slice(&plan.new_pages);
             for (_lp, _src, dst_p) in plan.cow_copies {
-                debug_assert_eq!(self.refcounts[dst_p as usize], 0);
-                self.deferred_free.push((epoch, dst_p));
+                aborted.push(dst_p);
             }
+            self.phys.abort_in_flight(&aborted, epoch);
         }
         if slot < self.slot_table_dirty.len() {
             self.slot_table_dirty[slot] = true;
@@ -875,49 +801,24 @@ impl PagedKvPool {
     /// Group `[start_row, end_row)` on `slot` into minimal contiguous physical-row runs for coalesced
     /// snapshot D2H / restore H2D DMA transfers.
     pub fn coalesced_runs(&self, slot: usize, start_row: usize, end_row: usize) -> Result<Vec<PhysicalRun>, String> {
-        if slot >= self.slot_pages.len() {
-            return Err(format!("PagedKvPool::coalesced_runs invalid slot {slot}"));
-        }
-        if end_row <= start_row {
-            return Ok(Vec::new());
-        }
-        let mut runs: Vec<PhysicalRun> = Vec::new();
-        let mut cur = start_row;
-        while cur < end_row {
-            let lp = cur / self.page_size;
-            let off = cur % self.page_size;
-            let chunk = (self.page_size - off).min(end_row - cur);
-            let pp = *self.slot_pages[slot].get(lp).ok_or_else(|| {
-                format!("PagedKvPool::coalesced_runs unmapped logical page {lp} on slot {slot}")
-            })? as usize;
-            let phys_start = pp * self.page_size + off;
-            if let Some(last) = runs.last_mut() {
-                if last.phys_row_start + last.rows == phys_start {
-                    last.rows += chunk;
-                    cur += chunk;
-                    continue;
-                }
-            }
-            runs.push(PhysicalRun {
-                phys_row_start: phys_start,
-                logical_row_start: cur,
-                rows: chunk,
-            });
-            cur += chunk;
-        }
-        Ok(runs)
+        let pages = self
+            .slot_pages
+            .get(slot)
+            .ok_or_else(|| format!("PagedKvPool::coalesced_runs invalid slot {slot}"))?;
+        coalesce_physical_runs(pages, self.page_size, start_row, end_row)
     }
 
     /// Full structural invariant check (used by unit and randomized property tests).
     #[cfg(test)]
     pub fn verify_invariants(&self) -> Result<(), String> {
-        let mut expected_rc = vec![0u32; self.total_pages];
+        let total = self.total_pages();
+        let mut expected_rc = vec![0u32; total];
         for (s, pages) in self.slot_pages.iter().enumerate() {
             if pages.len() > self.max_logical_pages {
                 return Err(format!("slot {s} pages {} > max {}", pages.len(), self.max_logical_pages));
             }
             for &p in pages {
-                if (p as usize) >= self.total_pages {
+                if (p as usize) >= total {
                     return Err(format!("slot {s} invalid phys page {p}"));
                 }
                 expected_rc[p as usize] += 1;
@@ -932,15 +833,8 @@ impl PagedKvPool {
                 ));
             }
         }
-        if expected_rc != self.refcounts {
+        if expected_rc.as_slice() != self.phys.refcounts() {
             return Err("refcounts mismatch slot_pages".into());
-        }
-        let actual_unique = self.refcounts.iter().filter(|&&c| c > 0).count();
-        if actual_unique != self.unique_materialized {
-            return Err(format!(
-                "unique_materialized {} != actual {actual_unique}",
-                self.unique_materialized
-            ));
         }
         let actual_future: usize = self.slot_reservations.iter().map(|r| r.future_pages).sum();
         if actual_future != self.total_future_pages {
@@ -949,46 +843,13 @@ impl PagedKvPool {
                 self.total_future_pages
             ));
         }
-        if self.committed_physical_pages() > self.total_pages {
+        if self.committed_physical_pages() > total {
             return Err(format!(
-                "committed {} > total_pages {}",
+                "committed {} > total_pages {total}",
                 self.committed_physical_pages(),
-                self.total_pages
             ));
         }
-        let accounted =
-            self.unique_materialized + self.free_list.len() + self.deferred_free.len() + self.in_flight_dst_pages;
-        if accounted != self.total_pages {
-            return Err(format!(
-                "page conservation broken: unique({}) + free({}) + deferred({}) + in_flight({}) = {} != total({})",
-                self.unique_materialized,
-                self.free_list.len(),
-                self.deferred_free.len(),
-                self.in_flight_dst_pages,
-                accounted,
-                self.total_pages
-            ));
-        }
-        // Check no duplicate physical pages across free_list and deferred_free, and all have rc == 0.
-        let mut seen = vec![false; self.total_pages];
-        for (p, &rc) in self.refcounts.iter().enumerate() {
-            if rc > 0 {
-                seen[p] = true;
-            }
-        }
-        for &p in &self.free_list {
-            if self.refcounts[p as usize] != 0 || seen[p as usize] {
-                return Err(format!("duplicate/live page {p} in free_list"));
-            }
-            seen[p as usize] = true;
-        }
-        for &(_, p) in &self.deferred_free {
-            if self.refcounts[p as usize] != 0 || seen[p as usize] {
-                return Err(format!("duplicate/live page {p} in deferred_free"));
-            }
-            seen[p as usize] = true;
-        }
-        Ok(())
+        self.phys.verify_conservation()
     }
 }
 

@@ -739,7 +739,9 @@ impl Model {
             };
             if let Some(patch) = patch {
                 if let Err(err) = self.group.paged_kv_apply_patch(&patch, &prev_table) {
-                    self.paged_kv.as_mut().unwrap().rollback(snap);
+                    let alloc = self.paged_kv.as_mut().unwrap();
+                    alloc.rollback(snap);
+                    alloc.mark_slot_table_dirty(active);
                     return Err(err);
                 }
             }
