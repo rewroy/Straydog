@@ -2738,15 +2738,25 @@ void finalize_resident_experts(Device& d) {
                 const auto bank=banks.find(ptr);
                 if (bank!=banks.end()) bank->second.blocked=true;
             }
+            const Matrix& wm = plan.weights[index];
             const bool is_shared_or_other = plan.hybrid || index>=plan.experts*3;
             const size_t expected_rg = (index%3==2) ? 1u : 0u;
-            const size_t wbytes = plan.weights[index].rows * plan.weights[index].row_bytes;
+            const size_t wbytes = wm.rows * wm.row_bytes;
             const uintptr_t p0 = reinterpret_cast<uintptr_t>(ptr), p1 = p0 + wbytes;
             for (auto& kv : k16_banks) {
+                const size_t kb_mat_bytes = kv.second.matrix.rows * kv.second.matrix.row_bytes;
                 const uintptr_t b0 = reinterpret_cast<uintptr_t>(kv.first);
-                const uintptr_t b1 = b0 + kv.second.count * kv.second.matrix.rows * kv.second.matrix.row_bytes;
+                const uintptr_t b1 = b0 + kv.second.count * kb_mat_bytes;
                 if (p0 < b1 && b0 < p1) {
-                    if (is_shared_or_other || kv.second.role_group != expected_rg) {
+                    const bool compatible_slice =
+                        !is_shared_or_other &&
+                        kv.second.role_group == expected_rg &&
+                        wm.kind == kv.second.matrix.kind &&
+                        wm.rows == kv.second.matrix.rows &&
+                        wm.cols == kv.second.matrix.cols &&
+                        wm.row_bytes == kv.second.matrix.row_bytes &&
+                        p0 >= b0 && p1 <= b1 && ((p0 - b0) % kb_mat_bytes) == 0;
+                    if (!compatible_slice) {
                         kv.second.blocked = true;
                     }
                 }
@@ -2766,12 +2776,17 @@ void finalize_resident_experts(Device& d) {
             }
         }
     }
-    // Cross-layout collision between lattice IQ and K16 blocks both.
+    // Cross-layout collision (exact pointer or overlapping range) between lattice IQ and K16 blocks both.
     for (auto& kv : k16_banks) {
-        auto bi = banks.find(kv.first);
-        if (bi != banks.end() && !bi->second.blocked) {
-            bi->second.blocked = true;
-            kv.second.blocked = true;
+        const uintptr_t k0 = reinterpret_cast<uintptr_t>(kv.first);
+        const uintptr_t k1 = k0 + kv.second.count * kv.second.matrix.rows * kv.second.matrix.row_bytes;
+        for (auto& bv : banks) {
+            const uintptr_t b0 = reinterpret_cast<uintptr_t>(bv.first);
+            const uintptr_t b1 = b0 + bv.second.count * bv.second.matrix.rows * bv.second.matrix.row_bytes;
+            if (k0 < b1 && b0 < k1) {
+                bv.second.blocked = true;
+                kv.second.blocked = true;
+            }
         }
     }
     // Atomic gate+up pair blocking (transitive across plans sharing a gate/up bank).
@@ -2794,7 +2809,6 @@ void finalize_resident_experts(Device& d) {
     // An incompatible or native-only alias prevents conversion, independent of plan order.
     for (const auto& item:banks) if (item.second.blocked) {
         const Bank& bank=item.second;
-        if (k16_banks.find(item.first) != k16_banks.end()) continue;
         const auto old=d.expert_layouts.find(item.first);
         if (old!=d.expert_layouts.end() && (old->second.layout || old->second.packing))
             throw std::runtime_error("an already converted expert bank has a native-only alias");

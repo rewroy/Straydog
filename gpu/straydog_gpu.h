@@ -95,6 +95,12 @@ int sd_test_expand(void* handle, const void* weights, int kind, uint64_t rows, u
 int sd_test_repack_kquant_k16(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols);
 /* Tests: verify MoE layout==3 fail-closed guards and decode k16_weights via expert_soa_weight (and CUDA moe_store16) into FP16 outputs. */
 int sd_test_kquant_k16_moe_guards(void* handle, const void* k16_weights, int kind, uint64_t rows, uint64_t cols, void* out_soa_f16, void* out_store16_f16);
+/* Tests: return cumulative expert bank repack bytes on `handle` (to assert repacking occurred or was blocked). */
+int sd_expert_repack_bytes(void* handle, uint64_t* bytes_out);
+/* Tests: run resident_moe_tokens directly on a ResidentMoe plan (isolated from upstream DeltaNet/QSA layers). */
+int sd_test_resident_moe_tokens(void* handle, void* plan, uint64_t tokens, const float* input_dev, uint64_t input_stride, float* hidden_dev);
+/* Tests: run resident_moe (host I/O, capturing/replaying resident-moe graph at steps==1) on a ResidentMoe plan. */
+int sd_test_resident_moe_step(void* handle, void* plan, uint64_t steps, const float* input_host, float* output_host);
 /* Tests: a matrix (Q8_0, Q4_K, Q5_K or Q6_K) expanded to FP16 as a prompt batch's expert GEMMs decode it (CUDA); waited for. */
 int sd_test_expert_expand(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, void* output);
 /* Tests: `steps` rows of `pool` block scores (positions base..) selected by the one-workgroup decode selection and by the two launches

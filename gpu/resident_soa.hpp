@@ -29,6 +29,7 @@ void resident_pack_bank(Device& d,Matrix& matrix,size_t count,void* workspace,bo
     check(hipStreamSynchronize(d.stream));
     layout.packing=false;
     layout.layout=matrix.layout=MATRIX_LAYOUT_LATTICE_SOA;
+    soa_invalidate_graphs(d);
     const uint64_t elapsed=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-began).count());
     d.expert_repack_ns+=elapsed; d.expert_repack_bytes+=count*bytes;
     std::fprintf(stderr,"Straydog expert layout: %zu kind %d matrices, %zu bytes, repacked in %.6f s\n",count,matrix.kind,count*bytes,double(elapsed)*1e-9);
@@ -61,6 +62,7 @@ void resident_pack_kquant_bank(Device& d,Matrix& matrix,size_t role,size_t count
     check(hipStreamSynchronize(d.stream));
     layout.packing=false;
     layout.layout=matrix.layout=MATRIX_LAYOUT_KQUANT_K16;
+    soa_invalidate_graphs(d);
     const uint64_t elapsed=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-began).count());
     d.expert_repack_ns+=elapsed; d.expert_repack_bytes+=count*bytes;
     std::fprintf(stderr,"Straydog expert K16 layout: %zu kind %d role %zu matrices, %zu bytes, repacked in %.6f s\n",

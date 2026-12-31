@@ -689,6 +689,8 @@ template<> struct MoeUnit<14> {   // Q6_K: a half is 64 low and 32 high code byt
 // Marlin-K16 16-row SoA units (layout == 3) for Q4_K (12), Q5_K (13), Q6_K (14):
 // 100% coalesced 16-byte loads across 32 lanes (r = lane & 15, half = lane >> 4), with linear K staging
 // moe_step_column_k16(step, c) = step * 64 + c * 8 so panel p = 0..15 maps directly to cols 16*p + 8*half..+7.
+// Note: the packed FP16x2 finite guard uses 65408.0f (3 FP16 ULPs below max finite 65504.0f) so FP16
+// rounding of ds/dm/ds64 near the boundary cannot round up to Inf and produce 0 * Inf NaNs.
 template<int kind> struct MoeUnitK16;
 
 template<> struct MoeUnitK16<12> {
