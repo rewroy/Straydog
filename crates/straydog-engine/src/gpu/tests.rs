@@ -3729,14 +3729,14 @@ mod head_lora_gpu_tests {
         const STEPS: usize = 16;
 
         let mut seed = 0x2027_0101_cafe_babe_u64;
-        let mut next = || -> u64 {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
+        let next = |s: &mut u64| -> u64 {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            *s
         };
 
-        let make_blocks = |kind: u32, rows: usize, cols: usize, extreme: bool| -> Vec<u8> {
+        let make_blocks = |s: &mut u64, kind: u32, rows: usize, cols: usize, extreme: bool| -> Vec<u8> {
             let (blk_elems, blk_bytes): (usize, usize) = match kind {
                 12 => (256, 144),
                 13 => (256, 176),
@@ -3755,7 +3755,7 @@ mod head_lora_gpu_tests {
                         let hi = ((bi + i + 7) & 15) as u8;
                         lo | (hi << 4)
                     } else {
-                        (next() >> 56) as u8
+                        (next(s) >> 56) as u8
                     };
                 }
                 match kind {
@@ -3803,7 +3803,7 @@ mod head_lora_gpu_tests {
         };
 
         let input: Vec<f32> = (0..STEPS * HIDDEN)
-            .map(|_| (((next() >> 40) as f32 / (1u64 << 24) as f32) - 0.5) * 0.5)
+            .map(|_| (((next(&mut seed) >> 40) as f32 / (1u64 << 24) as f32) - 0.5) * 0.5)
             .collect();
         let selected: Vec<i32> = (0..STEPS)
             .flat_map(|s| [(s % BANK) as i32, ((s + 1) % BANK) as i32])
@@ -3816,9 +3816,9 @@ mod head_lora_gpu_tests {
             ("Q5_K/Q6_K extreme", [13i32, 13, 14], true),
             ("IQ4_NL/IQ4_XS", [20i32, 20, 23], false),
         ] {
-            let b_gate = make_blocks(kinds[0] as u32, FFN, HIDDEN, extreme);
-            let b_up = make_blocks(kinds[1] as u32, FFN, HIDDEN, extreme);
-            let b_down = make_blocks(kinds[2] as u32, HIDDEN, FFN, extreme);
+            let b_gate = make_blocks(&mut seed, kinds[0] as u32, FFN, HIDDEN, extreme);
+            let b_up = make_blocks(&mut seed, kinds[1] as u32, FFN, HIDDEN, extreme);
+            let b_down = make_blocks(&mut seed, kinds[2] as u32, HIDDEN, FFN, extreme);
             let a_gate = dev.upload(&b_gate).unwrap();
             let a_up = dev.upload(&b_up).unwrap();
             let a_down = dev.upload(&b_down).unwrap();
