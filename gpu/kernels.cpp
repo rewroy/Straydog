@@ -320,8 +320,14 @@ void expand_device(const Device& d, const Matrix& item, float* output, hipStream
         launch_expand_q4k_soa(item, output, stream, half);
     } else if (item.kind == 8 && q8_is_soa_range(d, item.data, item.rows, item.cols)) {
         launch_expand_q8_soa(item, output, stream, half);
-    } else if (item.kind == 8 && q8_ptr_in_soa(d, item.data)) {
+    } else if (kquant_k16_kind(item.kind) && kquant_k16_is_soa_range(d, item.kind, item.data, item.rows, item.cols)) {
+        launch_expand_kquant_k16_soa(item, output, stream, half);
+    } else if (q4k_ptr_in_soa(d, item.data)) {
+        throw std::runtime_error("Q4_K SoA matrix cannot fall back to row-major expand");
+    } else if (q8_ptr_in_soa(d, item.data)) {
         throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major expand");
+    } else if (dense_ptr_in_any_k16_soa(d, item.data)) {
+        throw std::runtime_error("Marlin-K16 SoA matrix cannot fall back to row-major expand");
     } else {
         expand(item, output, stream, half);
     }
@@ -1475,6 +1481,8 @@ int sd_draft_vocabulary(void* handle, void* head, int kind, uint64_t vocabulary,
             draft_gather_rows_q8_soa<<<unsigned(count), 64, 0, d.stream>>>(
                 head_bytes, hidden, d.draft_extra_tokens + d.draft_extra_count,
                 d.draft_extras + d.draft_extra_count * row_bytes);
+        } else if (kquant_k16_kind(kind) && kquant_k16_ptr_in_soa(d, kind, head_bytes)) {
+            throw std::runtime_error("Marlin-K16 SoA draft vocabulary head gather is not yet enabled");
         } else {
             draft_gather_rows<<<unsigned(count), 256, 0, d.stream>>>(head_bytes, row_bytes,
                                                                       d.draft_extra_tokens + d.draft_extra_count,

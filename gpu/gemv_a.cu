@@ -10,6 +10,7 @@ namespace sdgpu {
 #include "gemv_common.hpp"
 #include "gemv_kernels.hpp"
 #include "q8_soa.hpp"
+#include "kquant_marlin_soa.hpp"
 SD_IQ_GRIDS_UPLOAD(iq_grids_upload_gemv_a)
 
 __global__ void gemv_list(const GemvItem* items, size_t count, const float* input, float* output) {

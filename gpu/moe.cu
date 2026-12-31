@@ -3,6 +3,7 @@
 // declarations of the *_common.hpp headers, which also hold the types and device functions the two units share. A kernel is defined here and nowhere
 // else; the launches the other units make of these kernels are the functions at the end.
 #include "core.hpp"
+#include "q4k_soa_common.hpp"
 namespace sdgpu {
 #include "phase_profile_common.hpp"
 #include "host_io_common.hpp"

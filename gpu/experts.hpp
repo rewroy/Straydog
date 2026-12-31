@@ -1087,6 +1087,18 @@ __global__ void __launch_bounds__(512) slot_down_q5k(SlotExperts plan, const uin
 bool slot_experts(Device& d, SlotExperts plan, int stages, const uint64_t* bases, size_t tokens, const float* input,
                   size_t input_stride, const float* weights, float* product, float* out, size_t out_stride,
                   const LinkTail* tail, size_t send_at, int raise) {
+    auto check_slot_base = [&](uint64_t base_addr) {
+        if (!base_addr) return;
+        for (int r = 0; r < 3; ++r) {
+            const uint8_t* real_ptr = reinterpret_cast<const uint8_t*>(base_addr + reinterpret_cast<uintptr_t>(plan.role[r].data));
+            const size_t role_bytes = plan.role[r].rows * plan.role[r].row_bytes;
+            if (soa_range_overlaps_any(d, real_ptr, role_bytes)) {
+                throw std::runtime_error("SoA matrix cannot be read by slot_experts");
+            }
+        }
+    };
+    if (plan.uniform) check_slot_base(plan.uniform);
+    for (uint32_t i = 0; i < plan.inline_count; ++i) check_slot_base(plan.inline_bases[i]);
     const Matrix &gate = plan.role[0], &up = plan.role[1], &down = plan.role[2];
     auto fast = [](int kind) {
         switch (kind) {

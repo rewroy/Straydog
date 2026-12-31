@@ -1228,6 +1228,11 @@ void dflash2_maybe_repack(Device& d, DFlash2State& s) {
 void dflash2_project(Device& d, const Matrix* matrices, size_t count, const float* input, float* output,
                      size_t vectors, size_t cols, size_t output_stride, uint32_t* q8_xq, float* q8_xd,
                      bool skip_quantize = false) {
+    for (size_t i = 0; i < count; ++i) {
+        if (matrices[i].layout == MATRIX_LAYOUT_KQUANT_K16 || dense_ptr_in_any_k16_soa(d, matrices[i].data)) {
+            throw std::runtime_error("DFlash2 does not support Marlin-K16 layout (layout=3)");
+        }
+    }
 #if defined(__HIPCC__)
     if (q8_xq && count >= 1 && count <= 3 && vectors >= 1 && vectors <= dflash2_block_max &&
         (cols % 256 == 0) && (skip_quantize || (reinterpret_cast<uintptr_t>(input) % 16 == 0)) &&
@@ -2305,6 +2310,9 @@ void dflash2_create(Device& d, const sd_dflash2_weights& w, size_t parts = 1, si
 
 void dflash2_ingest_batch_project(Device& d, const Matrix& m, size_t steps, const float* in_f32, const __half* in_half,
                                   float* output, uint32_t* q8_xq, float* q8_xd) {
+    if (m.layout == MATRIX_LAYOUT_KQUANT_K16 || dense_ptr_in_any_k16_soa(d, m.data)) {
+        throw std::runtime_error("DFlash2 ingest does not support Marlin-K16 layout (layout=3)");
+    }
     if (m.layout != 1 && m.layout != 2) {
         batch_project(d, m, steps, in_f32, in_half, output);
         return;

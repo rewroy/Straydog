@@ -350,6 +350,17 @@ impl Backend {
         check(unsafe { ffi::sd_test_expand(self.handle(), weights.pointer.cast(), kind as i32, rows, cols, output.pointer, i32::from(generic)) })
     }
 
+    /// Tests: in-place Marlin-K16 16-row SoA repack of an uploaded K-quant matrix (`kind` in 12/13/14).
+    /// Returns `Ok(true)` if repacked (or already repacked), `Ok(false)` if ineligible/skipped.
+    pub fn test_repack_kquant_k16(&mut self, weights: &Buffer, kind: u32, rows: u64, cols: u64) -> Result<bool> {
+        // SAFETY: live handle; native code validates allocation, uploaded map, and dimensions.
+        let rc = unsafe { ffi::sd_test_repack_kquant_k16(self.handle(), weights.pointer.cast(), kind as i32, rows, cols) };
+        if rc < 0 {
+            check(rc)?;
+        }
+        Ok(rc > 0)
+    }
+
     /// Tests: the decode selection of `steps` rows of `pool` block scores (row t at position base + t) by the one-workgroup kernel and
     /// by the two launches (HIP): each one's indices and counts.
     pub fn test_qsa_select(&mut self, scores: &[f32], pool: u64, steps: u64, base: u64) -> Result<(Vec<f32>, Vec<f32>)> {

@@ -138,7 +138,7 @@ void register_decoder_layer(Device& d,size_t layer,size_t context,void* const* p
             rows=hc_rows[slot]; cols=hc_cols[slot];
             if ((slot==0 && kinds[i]!=0) || (kinds[i]!=0 && kinds[i]!=1 && kinds[i]!=30 && !(kinds[i]==8 && (slot==1 || slot==2))))
                 throw std::runtime_error("invalid decoder HC type");
-            if (kinds[i]==8 && pointers[i]) d.q8_no_repack.insert(static_cast<const uint8_t*>(pointers[i]));
+            if (pointers[i]) soa_mark_no_repack(d, kinds[i], pointers[i]);
         } else {
             const size_t slot=i-4;
             rows=linear ? gd_rows[slot] : qs_rows[slot]; cols=linear ? gd_cols[slot] : qs_cols[slot];

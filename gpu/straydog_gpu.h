@@ -91,6 +91,8 @@ int sd_host_free(int ordinal, void* pointer);
 int sd_test_refuse_host(uint64_t count);
 /* Tests: a matrix expanded to FP16 as a GEMM takes it, or (generic) through the generic expansion; waited for. */
 int sd_test_expand(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, void* output, int generic);
+/* Tests: in-place Marlin-K16 16-row SoA repack of an uploaded K-quant matrix (12/13/14). Returns 1 if repacked, 0 if skipped, -1 on error. */
+int sd_test_repack_kquant_k16(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols);
 /* Tests: a matrix (Q8_0, Q4_K, Q5_K or Q6_K) expanded to FP16 as a prompt batch's expert GEMMs decode it (CUDA); waited for. */
 int sd_test_expert_expand(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, void* output);
 /* Tests: `steps` rows of `pool` block scores (positions base..) selected by the one-workgroup decode selection and by the two launches

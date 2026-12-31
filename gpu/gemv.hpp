@@ -160,24 +160,30 @@ bool gemv_q8_wmma_try(Device& d, const FixedGemv& list, const float* input, size
 // wave and waves.)
 template<int V>
 bool gemv_q8_launch(Device& d, const FixedGemv& list_in, const float* input, float* output, const LinkTail* tail) {
-#if defined(__HIPCC__)
-    if (!d.q8_soa.empty() && list_in.count) {
-        bool has_soa_ptr = false;
+    if (list_in.count) {
+        bool has_q8_soa = false;
         for (unsigned i = 0; i < list_in.count; ++i) {
-            if (q8_ptr_in_soa(d, list_in.items[i].matrix.data)) {
-                has_soa_ptr = true;
-                break;
+            const Matrix& m = list_in.items[i].matrix;
+            if (dense_ptr_in_any_k16_soa(d, m.data)) {
+                throw std::runtime_error("Marlin-K16 SoA matrix cannot fall back to row-major Q8 GEMV");
+            }
+            if (!d.q4k_soa.empty() && q4k_ptr_in_soa(d, m.data)) {
+                throw std::runtime_error("Q4_K SoA matrix cannot fall back to row-major Q8 GEMV");
+            }
+            if (!d.q8_soa.empty() && q8_ptr_in_soa(d, m.data)) {
+                has_q8_soa = true;
             }
         }
-        if (has_soa_ptr) {
+        if (has_q8_soa) {
+#if defined(__HIPCC__)
             if (d.rdna4 && (d.q8_decode || d.q8_wide) && list_in.items[0].matrix.kind == 8 &&
                 q8_gemv_soa_try(d, list_in, input, size_t(V), output, tail)) {
                 return true;
             }
+#endif
             throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major Q8 GEMV");
         }
     }
-#endif
     if constexpr (V >= 5) {
         if (gemv_q8_wmma_try(d, list_in, input, size_t(V), output, tail)) return true;
     }
@@ -254,13 +260,13 @@ size_t gemv_q8_mixed_input(const Device& d, const FixedGemv& list, const float* 
     size_t words = 0;
     for (unsigned i = 0; i < list.count; ++i) {
         const Matrix& m = list.items[i].matrix;
-#if defined(__HIPCC__)
-        // Never feed already-repacked 16-row SoA Q8_0 matrices into the row-major mixed kernel;
-        // gemv() splits non-uniform lists by kind so repacked Q8_0 runs on its SoA sdot4 path.
-        if (d.rdna4 && (d.q8_decode || d.q8_wide) && m.kind == 8 && q8_is_soa_range(d, m.data, m.rows, m.cols)) {
+        // Never feed already-repacked 16-row SoA matrices into the row-major mixed kernel (HIP and CUDA common);
+        // gemv() splits non-uniform lists by kind/layout or fails closed on unsupported SoA pointers.
+        if ((!d.q8_soa.empty() && q8_ptr_in_soa(d, m.data)) ||
+            dense_ptr_in_any_k16_soa(d, m.data) ||
+            (!d.q4k_soa.empty() && q4k_ptr_in_soa(d, m.data))) {
             return 0;
         }
-#endif
         // (decode: not Q8_0, whose F32 rows, a value's decode a byte, took 35.7 / 36.5 us for wo_a's one and two rows against 37.4 / 38.7 here;
         //  Q6_K's took 38.2 / 55.6 against 32.6 / 34.9: 4 x 1024 x 4096 on an R9700, 2026-11-20)
         if (!list.items[i].lanes || (decode ? !gemv_q8_kind_taken(m.kind) : (!gemv_q8_wide_kind(m.kind) && m.kind != 30))) return 0;
@@ -297,6 +303,21 @@ template<int V>
 void gemv_launch(Device& d, const FixedGemv& list, unsigned blocks, bool uniform, const float* input, float* output) {
     // (the wide kinds take the Q8 kernels ahead of the F32 kernels' special shapes)
     if (d.q8_wide && ((uniform && gemv_q8_launch<V>(d, list, input, output, nullptr)) || gemv_q8_mixed_launch<V>(d, list, input, output))) return;
+#if defined(__HIPCC__)
+    if (uniform && gemv_q8_launch<V>(d, list, input, output, nullptr)) return;
+    // A list of one Q8 decode kind but Q8_0 whose matrices read different inputs (DeepSeek-V4.1's wo_a: a device's four groups, each its
+    // own 4096 of the attention's output) took the F32 kernel, which gemv_q8_kind's one staged input cannot replace: gemv_q8_mixed stages
+    // each block's own matrix's input. A row's sum is gemv_q8_kind's (the same staging, lanes and dots), whatever shares the launch.
+    if (uniform && gemv_q8_mixed_launch<V>(d, list, input, output, true)) return;
+#endif
+    for (unsigned i = 0; i < list.count; ++i) {
+        const uint8_t* ptr = list.items[i].matrix.data;
+        if ((!d.q8_soa.empty() && q8_ptr_in_soa(d, ptr)) ||
+            dense_ptr_in_any_k16_soa(d, ptr) ||
+            (!d.q4k_soa.empty() && q4k_ptr_in_soa(d, ptr))) {
+            throw std::runtime_error("SoA matrix cannot fall back to row-major F32/shared GEMV");
+        }
+    }
 #if !defined(__HIPCC__)
     if constexpr (V <= 2) {
         const int mixed = gemv_mixed_shared_list(list, uniform);
@@ -342,13 +363,6 @@ void gemv_launch(Device& d, const FixedGemv& list, unsigned blocks, bool uniform
             #undef SD_RDNA4_SHARED
         }
     }
-#endif
-#if defined(__HIPCC__)
-    if (uniform && gemv_q8_launch<V>(d, list, input, output, nullptr)) return;
-    // A list of one Q8 decode kind but Q8_0 whose matrices read different inputs (DeepSeek-V4.1's wo_a: a device's four groups, each its
-    // own 4096 of the attention's output) took the F32 kernel, which gemv_q8_kind's one staged input cannot replace: gemv_q8_mixed stages
-    // each block's own matrix's input. A row's sum is gemv_q8_kind's (the same staging, lanes and dots), whatever shares the launch.
-    if (uniform && gemv_q8_mixed_launch<V>(d, list, input, output, true)) return;
 #endif
     const unsigned threads = blocks < 2u * d.compute_units ? 64 : 256;
     blocks *= 256 / threads; // same logical waves, rows, lanes and reduction tree
@@ -404,6 +418,11 @@ bool gemv_linked_launch(Device& d, const Matrix& matrix, const float* input, flo
     // (CUDA's Q8 kernels have no linked form: gemv() runs the matrix on them, as it would here, and the sum is its own launch)
     if (d.q8_wide && gemv_q8_input(d, list, input, 1)) return false;
 #endif
+    if ((!d.q8_soa.empty() && q8_ptr_in_soa(d, matrix.data)) ||
+        dense_ptr_in_any_k16_soa(d, matrix.data) ||
+        (!d.q4k_soa.empty() && q4k_ptr_in_soa(d, matrix.data))) {
+        throw std::runtime_error("SoA matrix cannot fall back to row-major linked GEMV");
+    }
     #define SD_LINKED(format) case format: launch_gemv_linked_kind<format>(blocks, d.stream, list, input, output, tail); return true;
     switch (matrix.kind) {
         SD_FAST_FORMATS(SD_LINKED)
@@ -423,9 +442,12 @@ bool gemv_q8_wide_item_ok(const Device& d, const Matrix& m, const float* input, 
         lanes = std::min(32u, min_lanes);
     lanes = gemv_q8_lanes(d, m, lanes);
     if (!lanes) return false;
+    if (dense_ptr_in_any_k16_soa(d, m.data) || (!d.q4k_soa.empty() && q4k_ptr_in_soa(d, m.data))) {
+        return false;
+    }
+    if (!d.q8_soa.empty() && q8_ptr_in_soa(d, m.data)) {
 #if defined(__HIPCC__)
-    if (m.kind == 8 && !d.q8_soa.empty() && q8_ptr_in_soa(d, m.data)) {
-        if (!(d.rdna4 && (d.q8_decode || d.q8_wide) && m.rows && (m.rows % Q8_SOA_TILE_ROWS) == 0 &&
+        if (!(d.rdna4 && (d.q8_decode || d.q8_wide) && m.kind == 8 && m.rows && (m.rows % Q8_SOA_TILE_ROWS) == 0 &&
               m.cols && (m.cols % 256) == 0 && (reinterpret_cast<uintptr_t>(input + m.input_offset) % 16) == 0)) {
             return false;
         }
@@ -434,8 +456,10 @@ bool gemv_q8_wide_item_ok(const Device& d, const Matrix& m, const float* input, 
         const size_t padded_vectors = ((vectors + 15) / 16) * size_t(16);
         return padded_vectors * stride_words * sizeof(uint32_t) <= d.q8_stage_bytes &&
                q8_is_soa_range(d, m.data, m.rows, m.cols);
-    }
+#else
+        return false;
 #endif
+    }
     FixedGemv one{};
     one.items[0] = {m, 0, lanes};
     one.count = 1;
@@ -456,9 +480,9 @@ bool gemv_q8_wide_try(Device& d, const Matrix* matrices, size_t count, const flo
         return false;
     }
     auto item_tag = [&](const Matrix& m) -> int {
-#if defined(__HIPCC__)
-        if (m.kind == 8 && !d.q8_soa.empty() && q8_ptr_in_soa(d, m.data)) return m.kind + 1024;
-#endif
+        if (!d.q8_soa.empty() && q8_ptr_in_soa(d, m.data)) return m.kind + 1024;
+        if (dense_ptr_in_any_k16_soa(d, m.data)) return m.kind + 2048;
+        if (!d.q4k_soa.empty() && q4k_ptr_in_soa(d, m.data)) return m.kind + 3072;
         return m.kind;
     };
     const int tag0 = item_tag(matrices[0]);
@@ -500,10 +524,12 @@ bool gemv_q8_wide_try(Device& d, const Matrix* matrices, size_t count, const flo
             lanes = std::min(32u, min_lanes);
         lanes = gemv_q8_lanes(d, matrices[i], lanes);
         if (!lanes) {
-#if defined(__HIPCC__)
             if (!d.q8_soa.empty() && q8_ptr_in_soa(d, matrices[i].data))
                 throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major wide GEMV");
-#endif
+            if (dense_ptr_in_any_k16_soa(d, matrices[i].data))
+                throw std::runtime_error("Marlin-K16 SoA matrix cannot fall back to row-major wide GEMV");
+            if (!d.q4k_soa.empty() && q4k_ptr_in_soa(d, matrices[i].data))
+                throw std::runtime_error("Q4_K SoA matrix cannot fall back to row-major wide GEMV");
             return false;
         }
         list.items[i] = {matrices[i], uint32_t(waves), lanes};
@@ -513,24 +539,24 @@ bool gemv_q8_wide_try(Device& d, const Matrix* matrices, size_t count, const flo
     list.input_stride = uint32_t(input_stride);
     list.output_stride = uint32_t(output_stride);
     list.residual = residual;
-#if defined(__HIPCC__)
     bool any_q8_soa = false;
-    if (!d.q8_soa.empty()) {
-        for (size_t i = 0; i < count; ++i) {
-            if (q8_ptr_in_soa(d, list.items[i].matrix.data)) {
-                any_q8_soa = true;
-                break;
-            }
-        }
-    }
-    if (d.rdna4 && (d.q8_decode || d.q8_wide) && list.items[0].matrix.kind == 8 &&
-        !d.q8_soa.empty() && q8_gemv_soa_try(d, list, input, vectors, output, tail)) {
-        return true;
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t* ptr = list.items[i].matrix.data;
+        if (dense_ptr_in_any_k16_soa(d, ptr))
+            throw std::runtime_error("Marlin-K16 SoA matrix cannot fall back to row-major wide GEMV");
+        if (!d.q4k_soa.empty() && q4k_ptr_in_soa(d, ptr))
+            throw std::runtime_error("Q4_K SoA matrix cannot fall back to row-major wide GEMV");
+        if (!d.q8_soa.empty() && q8_ptr_in_soa(d, ptr)) any_q8_soa = true;
     }
     if (any_q8_soa) {
+#if defined(__HIPCC__)
+        if (d.rdna4 && (d.q8_decode || d.q8_wide) && list.items[0].matrix.kind == 8 &&
+            q8_gemv_soa_try(d, list, input, vectors, output, tail)) {
+            return true;
+        }
+#endif
         throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major wide GEMV");
     }
-#endif
     if (gemv_q8_wmma_try(d, list, input, vectors, output, tail)) return true;
     if (vectors > 16 || gemv_q8_global_bytes(d, list, input, vectors) == 0) return false;
     const unsigned blocks = unsigned((waves + 7) / 8);
@@ -601,24 +627,30 @@ void gemv(Device& d, const Matrix* matrices, size_t count, const float* input, f
     bool uniform = true;
     for (size_t i = 0; i < count; ++i)
         uniform &= list.items[i].lanes != 0 && list.items[i].matrix.kind == list.items[0].matrix.kind;
-#if defined(__HIPCC__)
     bool any_q8_soa = false;
     bool all_q8_soa = (count > 0);
-    if (!d.q8_soa.empty()) {
-        for (size_t i = 0; i < count; ++i) {
-            const Matrix& m = list.items[i].matrix;
-            if (q8_ptr_in_soa(d, m.data)) {
-                if (!d.rdna4 || (!d.q8_decode && !d.q8_wide) || m.kind != 8 || list.items[i].lanes == 0 || !q8_is_soa_range(d, m.data, m.rows, m.cols)) {
-                    throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major GEMV");
-                }
-                any_q8_soa = true;
-            } else {
-                all_q8_soa = false;
-            }
+    for (size_t i = 0; i < count; ++i) {
+        const Matrix& m = list.items[i].matrix;
+        if (dense_ptr_in_any_k16_soa(d, m.data)) {
+            throw std::runtime_error("Marlin-K16 SoA matrix cannot fall back to row-major GEMV");
         }
-    } else {
-        all_q8_soa = false;
+        if (!d.q4k_soa.empty() && q4k_ptr_in_soa(d, m.data)) {
+            throw std::runtime_error("Q4_K SoA matrix cannot fall back to row-major GEMV");
+        }
+        if (!d.q8_soa.empty() && q8_ptr_in_soa(d, m.data)) {
+#if defined(__HIPCC__)
+            if (!d.rdna4 || (!d.q8_decode && !d.q8_wide) || m.kind != 8 || list.items[i].lanes == 0 || !q8_is_soa_range(d, m.data, m.rows, m.cols)) {
+                throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major GEMV");
+            }
+            any_q8_soa = true;
+#else
+            throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major GEMV");
+#endif
+        } else {
+            all_q8_soa = false;
+        }
     }
+#if defined(__HIPCC__)
     if (uniform && any_q8_soa && !all_q8_soa && count > 1 && !residual.hidden) {
         Matrix soa_grp[gemv_fixed_items], plain_grp[gemv_fixed_items];
         size_t soa_n = 0, plain_n = 0;
@@ -636,7 +668,7 @@ void gemv(Device& d, const Matrix* matrices, size_t count, const float* input, f
     }
     const bool mixed_q8 = !uniform && !any_q8_soa && gemv_q8_mixed_input(d, list, input, vectors);
 #else
-    const bool any_q8_soa = false;
+    (void)all_q8_soa;
     // (or it goes whole to gemv_mixed_shared, or to the mixed Q8 kernel)
     const bool mixed_q8 = (!uniform && gemv_q8_mixed_input(d, list, input, vectors)) ||
                           (vectors == 2 && gemv_mixed_shared_list(list, uniform) == 1);

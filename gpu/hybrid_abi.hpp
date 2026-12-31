@@ -1259,6 +1259,14 @@ int sd_test_expand(void* handle, const void* weights, int kind, uint64_t rows, u
             launch_expand_q4k_soa(matrix, static_cast<float*>(output), d.stream, true);
         } else if (kind == 8 && q8_is_soa_range(d, matrix.data, size_t(rows), size_t(cols))) {
             launch_expand_q8_soa(matrix, static_cast<float*>(output), d.stream, true);
+        } else if (kquant_k16_kind(kind) && kquant_k16_is_soa_range(d, kind, matrix.data, size_t(rows), size_t(cols))) {
+            launch_expand_kquant_k16_soa(matrix, static_cast<float*>(output), d.stream, true);
+        } else if (q4k_ptr_in_soa(d, matrix.data)) {
+            throw std::runtime_error("Q4_K SoA matrix cannot fall back to row-major test expand");
+        } else if (q8_ptr_in_soa(d, matrix.data)) {
+            throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major test expand");
+        } else if (dense_ptr_in_any_k16_soa(d, matrix.data)) {
+            throw std::runtime_error("Marlin-K16 SoA matrix cannot fall back to row-major test expand");
         } else {
             expand_with(matrix, static_cast<float*>(output), d.stream, true, generic == 0);
         }
@@ -1268,6 +1276,17 @@ int sd_test_expand(void* handle, const void* weights, int kind, uint64_t rows, u
         }
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
+// Tests / Phase 2: in-place Marlin-K16 16-row SoA repack of an uploaded K-quant matrix (12/13/14).
+// Returns 1 if repacked (or already repacked), 0 if ineligible/skipped, -1 on error.
+int sd_test_repack_kquant_k16(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols) {
+    try {
+        auto& d = device(handle);
+        if (!weights || !rows || !cols) throw std::runtime_error("invalid Marlin-K16 repack test");
+        const bool ok = kquant_k16_repack_dense(d, static_cast<const uint8_t*>(weights), kind, size_t(rows), size_t(cols));
+        if (ok) check(hipStreamSynchronize(d.stream));
+        return ok ? 1 : 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 // Development: the next `count` page-locked host allocations a request makes are refused (0: none; host_allocate).
 int sd_test_refuse_host(uint64_t count) {

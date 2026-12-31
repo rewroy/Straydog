@@ -741,6 +741,14 @@ inline bool muse_prefill_q8_wmma_try(
     Device& d, const sd_linear* items, uint64_t count, uint64_t steps,
     uint64_t input_stride, uint64_t output_stride, float* scratch, uint64_t scratch_bytes) {
     if (!d.half_gemm || steps <= 16 || !count || count > 4 || !scratch || !d.mma_f16) return false;
+    for (uint64_t i = 0; i < count; ++i) {
+        const auto* wptr = static_cast<const uint8_t*>(items[i].weights);
+        if (dense_ptr_in_any_k16_soa(d, wptr) ||
+            (!d.q8_soa.empty() && q8_ptr_in_soa(d, wptr)) ||
+            (!d.q4k_soa.empty() && q4k_ptr_in_soa(d, wptr))) {
+            throw std::runtime_error("SoA matrix cannot fall back to row-major muse_prefill_q8_wmma");
+        }
+    }
     const float* shared_in = items[0].input;
     const uint64_t cols = items[0].cols;
     const uint64_t in_stride = input_stride ? input_stride : cols;
@@ -839,6 +847,14 @@ inline bool muse_prefill_swiglu_q8_wmma_try(
         (reinterpret_cast<uintptr_t>(scratch) % 16) != 0 ||
         (reinterpret_cast<uintptr_t>(weights) % muse_prefill_q8_weight_align(kind)) != 0) {
         return false;
+    }
+    {
+        const auto* wptr = static_cast<const uint8_t*>(weights);
+        if (dense_ptr_in_any_k16_soa(d, wptr) ||
+            (!d.q8_soa.empty() && q8_ptr_in_soa(d, wptr)) ||
+            (!d.q4k_soa.empty() && q4k_ptr_in_soa(d, wptr))) {
+            throw std::runtime_error("SoA matrix cannot fall back to row-major muse_prefill_swiglu_q8_wmma");
+        }
     }
     const bool needs_sum = (kind == 12 || kind == 13);
     const size_t m_tiles = (size_t(steps) + 127) / 128;

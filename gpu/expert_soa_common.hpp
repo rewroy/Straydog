@@ -163,7 +163,7 @@ __device__ __forceinline__ float expert_soa_weight(const Matrix& m, size_t row, 
 }
 
 __device__ inline float expert_soa_weight(const Matrix& m, size_t row, size_t col) {
-    if (m.layout == 1) {
+    if (m.layout == MATRIX_LAYOUT_LATTICE_SOA) {
         switch (m.kind) {
             case 16: return expert_soa_weight<16>(m, row, col);
             case 17: return expert_soa_weight<17>(m, row, col);
@@ -172,6 +172,9 @@ __device__ inline float expert_soa_weight(const Matrix& m, size_t row, size_t co
             case 22: return expert_soa_weight<22>(m, row, col);
             default: return 0;
         }
+    }
+    if (m.layout == MATRIX_LAYOUT_KQUANT_K16) {
+        return kquant_k16_weight_dyn(m.kind, m.data, m.cols, row, col);
     }
     #define SD_SOA_NATIVE(format) case format: return weight<format>(m.data + row * m.row_bytes, col);
     switch (m.kind) { SD_FORMATS(SD_SOA_NATIVE) default: return 0; }

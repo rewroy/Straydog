@@ -6442,6 +6442,24 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
         return false;
     }
     DenseWmmaList list = list_in;
+    for (int i = 0; i < list.count; ++i) {
+        const uint8_t* ptr = list.items[i].data;
+        if (dense_ptr_in_any_k16_soa(d, ptr)) {
+            throw std::runtime_error("Marlin-K16 SoA matrix is not supported in launch_dense_q_wmma_group");
+        }
+#if !defined(__HIPCC__)
+        if ((!d.q8_soa.empty() && q8_ptr_in_soa(d, ptr)) || (!d.q4k_soa.empty() && q4k_ptr_in_soa(d, ptr))) {
+            throw std::runtime_error("SoA matrix is not supported in CUDA launch_dense_q_wmma_group");
+        }
+#else
+        if (kind != 12 && !d.q4k_soa.empty() && q4k_ptr_in_soa(d, ptr)) {
+            throw std::runtime_error("Q4_K SoA matrix kind mismatch in launch_dense_q_wmma_group");
+        }
+        if (kind != 8 && !d.q8_soa.empty() && q8_ptr_in_soa(d, ptr)) {
+            throw std::runtime_error("Q8_0 SoA matrix kind mismatch in launch_dense_q_wmma_group");
+        }
+#endif
+    }
     const LinkTail lt = tail ? *tail : LinkTail{};
 #if defined(__HIPCC__)
     bool all_q4k_soa = (kind == 12 && d.muse_q8_soa);

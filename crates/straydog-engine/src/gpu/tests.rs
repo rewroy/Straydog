@@ -4040,4 +4040,220 @@ mod head_lora_gpu_tests {
             assert!(rel_rms < tol, "CUDA {label} prefill diverged from F32: rel_rms={rel_rms:.4e} (tol={tol:.1e})");
         }
     }
+
+    #[test]
+    fn phase2_1_kquant_marlin_k16_repack_expand_zero_ulp_and_fail_closed_guards() {
+        let Ok(mut gpu) = Backend::new(0, 512 << 20) else { return };
+        gpu.wide_q8_decode().unwrap();
+        let rows: u64 = 64;
+        let cols: u64 = 512;
+        let steps: u64 = 20;
+
+        let mut seed = 0x2026_1231_face_cafeu64;
+        let x_host: Vec<f32> = (0..(steps * cols) as usize)
+            .map(|i| (((i.wrapping_mul(29) ^ (i >> 2)) % 31) as f32 - 15.0) * 0.03125)
+            .collect();
+        let x_buf = gpu.buffer((x_host.len() * 4) as u64).unwrap();
+        gpu.write_buffer(&x_buf, 0, &x_host).unwrap();
+        let scratch = gpu.buffer(4 << 20).unwrap();
+        let out_f16_native = gpu.buffer(rows * cols * 2).unwrap();
+        let out_f16_k16 = gpu.buffer(rows * cols * 2).unwrap();
+        let out_f32_native = gpu.buffer(steps * rows * 4).unwrap();
+        let out_f32_k16 = gpu.buffer(steps * rows * 4).unwrap();
+        let out_f32_slice = gpu.buffer(steps * 32 * 4).unwrap();
+        let out_h_native = gpu.buffer(steps * rows * 4).unwrap();
+        let out_h_k16 = gpu.buffer(steps * rows * 4).unwrap();
+
+        let rms_weight = gpu.buffer(cols * 4).unwrap();
+        gpu.write_buffer(&rms_weight, 0, &vec![1.0f32; cols as usize]).unwrap();
+        let normed = gpu.buffer(cols * 4).unwrap();
+        let norm_out = gpu.buffer(rows * 4).unwrap();
+
+        for (kind, blk_bytes, label) in [(12u32, 144usize, "Q4_K"), (13u32, 176usize, "Q5_K"), (14u32, 210usize, "Q6_K")] {
+            let n_blocks = (rows as usize) * (cols as usize / 256);
+            let mut raw = vec![0u8; n_blocks * blk_bytes];
+            for (bi, blk) in raw.chunks_exact_mut(blk_bytes).enumerate() {
+                for b in blk.iter_mut() {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    *b = (seed >> 56) as u8;
+                }
+                // Keep FP16 scales finite & non-subnormal across positive and negative signs.
+                let d_bits: u16 = if bi % 3 == 0 { 0x9c00 } else { 0x1c00 };
+                let dm_bits: u16 = if bi % 5 == 0 { 0x9800 } else { 0x1800 };
+                if kind == 14 {
+                    blk[208..210].copy_from_slice(&d_bits.to_le_bytes());
+                } else {
+                    blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                    blk[2..4].copy_from_slice(&dm_bits.to_le_bytes());
+                }
+            }
+
+            let w_buf = gpu.upload_bytes(&raw).unwrap();
+
+            // 1. Native baselines: FP16 expand, F32 GEMM (via F32 expand), FP16 GEMM.
+            gpu.test_expand(&w_buf, kind, rows, cols, &out_f16_native, true).unwrap();
+            gpu.linear_gemm(&w_buf, kind, rows, cols, 0, x_buf.at(0), 0, steps, out_f32_native.at(0), 0, &scratch, false).unwrap();
+            gpu.linear_gemm(&w_buf, kind, rows, cols, 0, x_buf.at(0), 0, steps, out_h_native.at(0), 0, &scratch, true).unwrap();
+
+            let mut ref_f16 = vec![0u16; (rows * cols) as usize];
+            let mut ref_f32 = vec![0f32; (steps * rows) as usize];
+            let mut ref_h = vec![0f32; (steps * rows) as usize];
+            gpu.read_buffer(&out_f16_native, 0, &mut ref_f16).unwrap();
+            gpu.read_buffer(&out_f32_native, 0, &mut ref_f32).unwrap();
+            gpu.read_buffer(&out_h_native, 0, &mut ref_h).unwrap();
+
+            // 2. Graph recording must suppress in-place repack (returns false, leaves data untouched).
+            gpu.graph_begin().unwrap();
+            let during_graph = gpu.test_repack_kquant_k16(&w_buf, kind, rows, cols).unwrap();
+            gpu.graph_end(0x2100 + u64::from(kind), false).unwrap();
+            assert!(!during_graph, "{label}: repack must be suppressed while graph recording is active");
+
+            // 3. In-place Marlin-K16 repack (idempotent on second call).
+            assert!(gpu.test_repack_kquant_k16(&w_buf, kind, rows, cols).unwrap(), "{label}: repack must succeed");
+            assert!(gpu.test_repack_kquant_k16(&w_buf, kind, rows, cols).unwrap(), "{label}: second repack must be idempotent");
+
+            // 4. Tier 0 0-ULP reversibility: FP16 expand, F32 GEMM, FP16 GEMM, and 16-row slice.
+            gpu.test_expand(&w_buf, kind, rows, cols, &out_f16_k16, false).unwrap();
+            let mut got_f16 = vec![0u16; (rows * cols) as usize];
+            gpu.read_buffer(&out_f16_k16, 0, &mut got_f16).unwrap();
+            assert_eq!(got_f16, ref_f16, "{label}: Marlin-K16 FP16 expand must match native 0-ULP");
+
+            gpu.linear_gemm(&w_buf, kind, rows, cols, 0, x_buf.at(0), 0, steps, out_f32_k16.at(0), 0, &scratch, false).unwrap();
+            let mut got_f32 = vec![0f32; (steps * rows) as usize];
+            gpu.read_buffer(&out_f32_k16, 0, &mut got_f32).unwrap();
+            assert_eq!(
+                got_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{label}: Marlin-K16 F32 expand + SGEMM must match native 0-ULP"
+            );
+
+            gpu.linear_gemm(&w_buf, kind, rows, cols, 0, x_buf.at(0), 0, steps, out_h_k16.at(0), 0, &scratch, true).unwrap();
+            let mut got_h = vec![0f32; (steps * rows) as usize];
+            gpu.read_buffer(&out_h_k16, 0, &mut got_h).unwrap();
+            assert_eq!(
+                got_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{label}: Marlin-K16 FP16 expand + HGEMM must match native 0-ULP"
+            );
+
+            // 16-row-aligned slice [16..48] must work and match the corresponding slice of full F32 GEMM 0-ULP.
+            gpu.linear_gemm(&w_buf, kind, 32, cols, 16, x_buf.at(0), 0, steps, out_f32_slice.at(0), 0, &scratch, false).unwrap();
+            let mut got_slice = vec![0f32; (steps * 32) as usize];
+            gpu.read_buffer(&out_f32_slice, 0, &mut got_slice).unwrap();
+            for t in 0..steps as usize {
+                for r in 0..32usize {
+                    let a = got_slice[t * 32 + r].to_bits();
+                    let b = ref_f32[t * rows as usize + 16 + r].to_bits();
+                    assert_eq!(a, b, "{label}: 16-row slice mismatch at t={t} r={r}");
+                }
+            }
+
+            // 5. Fail-closed host-side throw guards:
+            // (a) Misaligned slice (first_row=1) in linear_gemm must fail.
+            assert!(
+                gpu.linear_gemm(&w_buf, kind, 16, cols, 1, x_buf.at(0), 0, steps, out_f32_slice.at(0), 0, &scratch, false).is_err(),
+                "{label}: misaligned first_row=1 slice must fail closed"
+            );
+            // (b) Cross-kind mismatch in test_expand must fail.
+            let wrong_kind = if kind == 12 { 13 } else { 12 };
+            assert!(
+                gpu.test_expand(&w_buf, wrong_kind, rows, cols, &out_f16_k16, false).is_err(),
+                "{label}: cross-kind test_expand must fail closed"
+            );
+            // (c) Misaligned pointer in sd_test_expand must fail.
+            let row_bytes = (cols as usize / 256) * blk_bytes;
+            let rc_misaligned = unsafe {
+                ffi::sd_test_expand(
+                    gpu.handle(),
+                    (w_buf.base() as *const u8).add(row_bytes).cast(),
+                    kind as i32,
+                    16,
+                    cols,
+                    out_f16_k16.base(),
+                    0,
+                )
+            };
+            assert!(rc_misaligned < 0, "{label}: misaligned pointer in sd_test_expand must fail closed");
+
+            // (d) Row-major GEMV via sd_matvec and sd_op_norm_linears (both aligned & misaligned) must fail closed in Phase 2-1.
+            let mut mv_out = vec![0f32; rows as usize];
+            let rc_mv = unsafe {
+                ffi::sd_matvec(
+                    gpu.handle(),
+                    w_buf.base(),
+                    kind as i32,
+                    rows,
+                    cols,
+                    x_host.as_ptr(),
+                    mv_out.as_mut_ptr(),
+                )
+            };
+            assert!(rc_mv < 0, "{label}: sd_matvec must fail closed on Marlin-K16 matrix in Phase 2-1");
+
+            for first_row in [0u64, 1u64] {
+                let item = ffi::sd_linear {
+                    weights: w_buf.base(),
+                    kind: kind as i32,
+                    rows: 16,
+                    cols,
+                    first_row,
+                    input: normed.base().cast(),
+                    output: norm_out.base().cast(),
+                };
+                let rc_nl = unsafe {
+                    ffi::sd_op_norm_linears(
+                        gpu.handle(),
+                        x_buf.base().cast(),
+                        rms_weight.base().cast(),
+                        cols,
+                        1e-6,
+                        normed.base().cast(),
+                        &item,
+                        1,
+                    )
+                };
+                assert!(rc_nl < 0, "{label}: sd_op_norm_linears(first_row={first_row}) must fail closed");
+            }
+
+            // (e) sd_draft_vocabulary must fail closed on Marlin-K16 head in Phase 2-1.
+            let extras = [32i32, 48i32];
+            let rc_dv = unsafe {
+                ffi::sd_draft_vocabulary(
+                    gpu.handle(),
+                    w_buf.base(),
+                    kind as i32,
+                    rows,
+                    32,
+                    extras.as_ptr(),
+                    extras.len() as u64,
+                    1,
+                )
+            };
+            assert!(rc_dv < 0, "{label}: sd_draft_vocabulary must fail closed on Marlin-K16 matrix in Phase 2-1");
+
+            // (f) sd_expert_table must reject a slot overlapping a repacked Marlin-K16 buffer.
+            let tbl_buf = gpu.buffer(64).unwrap();
+            let slot_base = w_buf.base() as u64;
+            let rc_tbl = unsafe {
+                ffi::sd_expert_table(
+                    gpu.handle(),
+                    tbl_buf.base().cast(),
+                    &slot_base,
+                    1,
+                    w_buf.bytes,
+                )
+            };
+            assert!(rc_tbl < 0, "{label}: sd_expert_table must fail closed on overlapping Marlin-K16 buffer");
+            gpu.release_buffer(tbl_buf).unwrap();
+
+            // 6. sd_release cleanup: freeing the repacked buffer removes its SoA entry cleanly.
+            gpu.release_buffer(w_buf).unwrap();
+            let w_fresh = gpu.upload_bytes(&raw).unwrap();
+            gpu.test_expand(&w_fresh, kind, rows, cols, &out_f16_k16, true).unwrap();
+            gpu.read_buffer(&out_f16_k16, 0, &mut got_f16).unwrap();
+            assert_eq!(got_f16, ref_f16, "{label}: fresh upload after sd_release must decode as native 0-ULP");
+            gpu.release_buffer(w_fresh).unwrap();
+        }
+        eprintln!("phase2_1_kquant_marlin_k16_repack_expand_zero_ulp_and_fail_closed_guards: Q4_K, Q5_K, Q6_K all PASS (0-ULP + guards)");
+    }
 }

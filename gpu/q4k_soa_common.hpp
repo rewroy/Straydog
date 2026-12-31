@@ -124,3 +124,5 @@ bool q8_maybe_repack_soa(Device& d, const uint8_t* ptr, size_t rows, size_t cols
 bool q8_maybe_repack_soa_min(Device& d, const uint8_t* ptr, size_t rows, size_t cols, size_t min_rows);
 
 } // namespace sdgpu
+
+#include "kquant_marlin_soa_common.hpp"

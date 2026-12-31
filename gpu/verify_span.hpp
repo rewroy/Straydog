@@ -2962,17 +2962,21 @@ void draft_head(Device& d, void* const* head, const int* head_kinds, size_t voca
     HeadRows rows_of{};
     if (split && d.draft_rows && d.draft_rows < vocabulary) {
         size_t low = std::min({split, (d.draft_rows + d.draft_extra_count) / 2, d.draft_rows - 1});
-        const bool head_soa = head_kinds[3] == 8 && (
+        const bool head_q8_soa = head_kinds[3] == 8 && (
             q8_ptr_in_soa(d, static_cast<const uint8_t*>(head[3])) ||
             (d.link.peer && peer_head && q8_ptr_in_soa(*d.link.peer, static_cast<const uint8_t*>(peer_head))));
+        const bool head_k16_soa = kquant_k16_kind(head_kinds[3]) && (
+            kquant_k16_ptr_in_soa(d, head_kinds[3], static_cast<const uint8_t*>(head[3])) ||
+            (d.link.peer && peer_head && kquant_k16_ptr_in_soa(*d.link.peer, head_kinds[3], static_cast<const uint8_t*>(peer_head))));
+        const bool head_soa = head_q8_soa || head_k16_soa;
         if (head_soa) {
             if (d.draft_rows < 2 * Q8_SOA_TILE_ROWS || (d.draft_rows % Q8_SOA_TILE_ROWS) != 0 || split < Q8_SOA_TILE_ROWS) {
-                throw std::runtime_error("Q8_0 SoA split draft head requires 16-row-aligned draft_rows");
+                throw std::runtime_error("SoA split draft head requires 16-row-aligned draft_rows");
             }
             const size_t max_low = std::min(split & ~size_t(Q8_SOA_TILE_ROWS - 1), d.draft_rows - Q8_SOA_TILE_ROWS);
             low = std::clamp<size_t>(low & ~size_t(Q8_SOA_TILE_ROWS - 1), Q8_SOA_TILE_ROWS, max_low);
             if ((low % Q8_SOA_TILE_ROWS) != 0 || ((d.draft_rows - low) % Q8_SOA_TILE_ROWS) != 0) {
-                throw std::runtime_error("Q8_0 SoA split draft head alignment invariant violated");
+                throw std::runtime_error("SoA split draft head alignment invariant violated");
             }
         }
         rows_of = {low, low, d.draft_rows, d.draft_extra_count, d.draft_extras, d.draft_extra_tokens};
