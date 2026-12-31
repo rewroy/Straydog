@@ -3720,7 +3720,6 @@ mod head_lora_gpu_tests {
 
     #[test]
     fn phase1_kquant_and_iq4_moe_gemm_parity_and_extreme_scale_non_nan() {
-        let _lock = gpu_test_lock();
         crate::gpu::load_iq_tables().unwrap();
         let dev = straydog_gpu::Device::new(0, 2 << 30).unwrap();
         const HIDDEN: usize = 512;
