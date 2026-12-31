@@ -148,8 +148,8 @@ fn qwen4_tp2_prefill_254_255_256_rows_no_deadlock() {
     )
     .unwrap();
     assert!(!model.partial, "TP=2 prefill boundary test requires fully resident placement");
-    // 1) Single-request TP=2 prefill across the 128-row per-GPU `moe_rows` threshold (254/255/256 rows).
-    for len in [254usize, 255, 256] {
+    // 1) Single-request TP=2 prefill across the 127/128 and 254/255/256 per-GPU `moe_rows` thresholds.
+    for len in [127usize, 128, 254, 255, 256] {
         model.release_slot(0).unwrap();
         model.switch_slot(0).unwrap();
         let mut prompt: Vec<u32> = (0..len).map(|i| 1000u32 + ((i + len * 7) % 500) as u32).collect();
@@ -160,8 +160,8 @@ fn qwen4_tp2_prefill_254_255_256_rows_no_deadlock() {
             .unwrap_or_else(|e| panic!("TP=2 prefill len={len} failed: {e}"));
         assert!(!out.is_empty(), "TP=2 prefill len={len} produced no tokens");
     }
-    // 2) Multi-slot batched TP=2 prefill (`prefill_layer_part_multi`) across 255 (128+127) and 256 (128+128) total rows.
-    for (len_a, len_b) in [(128usize, 127usize), (128, 128)] {
+    // 2) Multi-slot batched TP=2 prefill (`prefill_layer_part_multi`) across balanced and imbalanced 127/128 boundaries.
+    for (len_a, len_b) in [(127usize, 127usize), (128, 127), (128, 128), (200, 55)] {
         model.release_slot(0).unwrap();
         model.release_slot(1).unwrap();
         let mut pa: Vec<u32> = (0..len_a).map(|i| 2000u32 + ((i + len_b * 3) % 500) as u32).collect();
