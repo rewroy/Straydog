@@ -1666,9 +1666,11 @@ impl Group {
             }
         };
         let label = if head_kind == 8 { "Q8_0 SoA" } else { "Q6_K Marlin-K16 SoA" };
+        let k16_disabled = head_kind != 8 && std::env::var("STRAYDOG_DENSE_K16").as_deref() == Ok("0");
         let last = self.backends.len() - 1;
         let repacked_main = repack_key(&mut self.backends[last], head_key)?;
         if !matches!(repacked_main, Some(true))
+            && !k16_disabled
             && (cfg!(feature = "cuda") || self.backends[last].hybrid_supported().unwrap_or(false))
         {
             eprintln!("Straydog warning: {head_key} {label} repack was not applied ({repacked_main:?}) on GPU {last}");
@@ -1677,6 +1679,7 @@ impl Group {
             let low_key = format!("{head_key}:rows0");
             let repacked_low = repack_key(&mut self.backends[0], &low_key)?;
             if !matches!(repacked_low, Some(true))
+                && !k16_disabled
                 && (cfg!(feature = "cuda") || self.backends[0].hybrid_supported().unwrap_or(false))
             {
                 eprintln!("Straydog warning: {low_key} {label} repack was not applied ({repacked_low:?}) on GPU 0");

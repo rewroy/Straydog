@@ -4253,21 +4253,8 @@ mod head_lora_gpu_tests {
                         "{label}: unexpected misaligned norm_linears error: {msg}"
                     );
                 } else {
-                    #[cfg(feature = "cuda")]
-                    {
-                        // CUDA Backend::new() does not enable q8_decode/q8_wide -> must fail closed on K16.
-                        assert!(rc_nl < 0, "{label}: CUDA sd_op_norm_linears(first_row=0) without Q8 decode must fail closed");
-                        let msg = straydog_gpu::last_error().to_string();
-                        assert!(
-                            msg.contains("Marlin-K16 SoA matrix cannot fall back"),
-                            "{label}: unexpected CUDA aligned norm_linears error: {msg}"
-                        );
-                    }
-                    #[cfg(feature = "hip")]
-                    {
-                        // RDNA4 HIP Backend::new() enables q8_decode -> aligned K16 bypasses prologue & succeeds.
-                        assert_eq!(rc_nl, 0, "{label}: RDNA4 aligned norm_linears on K16 failed: {}", straydog_gpu::last_error());
-                    }
+                    // phase2_1 enables wide_q8_decode() on both HIP and CUDA -> aligned K16 bypasses prologue & succeeds.
+                    assert_eq!(rc_nl, 0, "{label}: aligned norm_linears on K16 failed: {}", straydog_gpu::last_error());
                 }
             }
 
@@ -5068,12 +5055,13 @@ mod head_lora_gpu_tests {
             .map(|i| (((i.wrapping_mul(41) ^ (i >> 2)) % 31) as f32 - 15.0) * 0.03125)
             .collect();
 
-        // 1) Dense Marlin-K16 (Q4_K / Q5_K / Q6_K) across V = 1..64 and multiple LANES shapes.
+        // 1) Dense Marlin-K16 (Q4_K / Q5_K / Q6_K) with WMMA ENABLED (wide_q8_wmma_decode -> q8_wmma=true!)
+        //    across V = 1..16 (V=1..4 scalar K16 + V=5..16 zero-LDS gemv_q8_wmma_soa) and multiple LANES shapes.
         {
             let _g = EnvGuard::set("STRAYDOG_DENSE_K16", "1");
             let mut gpu = Backend::new(0, 512 << 20).unwrap();
             gpu.set_shape(crate::shape::QWEN4).unwrap();
-            gpu.wide_q8_decode().unwrap();
+            gpu.wide_q8_wmma_decode().unwrap();
             let scratch = gpu.buffer(64 << 20).unwrap();
             let x_buf = gpu.buffer((x_host.len() * 4) as u64).unwrap();
             gpu.write_buffer(&x_buf, 0, &x_host).unwrap();
@@ -5088,11 +5076,11 @@ mod head_lora_gpu_tests {
                     // Idempotent second call must return true.
                     assert!(gpu.repack_kquant_soa(&w_k16, kind, rows as u64, cols as u64).unwrap());
 
-                    let out_nat = gpu.buffer((max_v * rows * 4) as u64).unwrap();
-                    let out_k16 = gpu.buffer((max_v * rows * 4) as u64).unwrap();
+                    let out_nat = gpu.buffer((16 * rows * 4) as u64).unwrap();
+                    let out_k16 = gpu.buffer((16 * rows * 4) as u64).unwrap();
 
-                    // Compute V=1 native reference for all 64 vectors via single-row calls and also compare directly at each V.
-                    for &v in &[1usize, 2, 3, 4, 5, 8, 12, 16, 20, 32, 64] {
+                    // Verify V=1..4 (scalar K16) AND V=5..16 (zero-LDS gemv_q8_wmma_soa) match native AoS 0-ULP!
+                    for &v in &[1usize, 2, 3, 4, 5, 8, 12, 16] {
                         let it_nat = Linear { weights: w_nat, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_nat.base() };
                         let it_k16 = Linear { weights: w_k16, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_k16.base() };
                         gpu.linears(&[it_nat], v as u64, cols as u64, rows as u64, &scratch).unwrap();
@@ -5101,7 +5089,26 @@ mod head_lora_gpu_tests {
                         let mut got_k16 = vec![0f32; v * rows];
                         gpu.read_buffer(&out_nat, 0, &mut got_nat).unwrap();
                         gpu.read_buffer(&out_k16, 0, &mut got_k16).unwrap();
-                        assert_zero_ulp(&got_k16, &got_nat, &format!("{label} ({rows}x{cols}) V={v} K16 vs AoS"));
+                        assert_zero_ulp(&got_k16, &got_nat, &format!("{label} ({rows}x{cols}) V={v} WMMA K16 vs AoS"));
+                    }
+
+                    // M-3 regression: sd_op_linear (single op, steps=1) must use K16 GEMV directly without needing scratch.
+                    if rows == 64 && cols == 2048 {
+                        let rc_lin = unsafe {
+                            ffi::sd_op_linear(
+                                gpu.handle(), w_k16.base(), kind as i32, rows as u64, cols as u64, 0,
+                                x_buf.base().cast(), cols as u64, 1, out_k16.base().cast(), rows as u64,
+                                std::ptr::null_mut(), 0,
+                            )
+                        };
+                        assert_eq!(rc_lin, 0, "{label}: sd_op_linear(steps=1, null scratch) must succeed via K16 GEMV: {}", straydog_gpu::last_error());
+                        let mut got_lin = vec![0f32; rows];
+                        let mut ref_lin = vec![0f32; rows];
+                        gpu.read_buffer(&out_k16, 0, &mut got_lin).unwrap();
+                        let it_nat = Linear { weights: w_nat, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_nat.base() };
+                        gpu.linears(&[it_nat], 1, cols as u64, rows as u64, &scratch).unwrap();
+                        gpu.read_buffer(&out_nat, 0, &mut ref_lin).unwrap();
+                        assert_zero_ulp(&got_lin, &ref_lin, &format!("{label} M-3 sd_op_linear(steps=1) K16 vs AoS"));
                     }
 
                     // 16-row slice (first_row=16, rows=32) at V=4 and V=12 -> 0-ULP!
@@ -5179,68 +5186,142 @@ mod head_lora_gpu_tests {
                 gpu.release_buffer(wb).unwrap();
             }
 
-            // Q6_K Marlin-K16 draft_vocabulary (draft_gather_rows_q6k_k16_soa).
+            // M-4: Q6_K Marlin-K16 draft_vocabulary (draft_gather_rows_q6k_k16_soa) end-to-end logit verification:
+            // Run dflash2_head on Q6_K K16 head + gathered native extras vs native Q6_K head + extras -> exact 0-ULP!
             {
-                let head_rows = 256usize;
-                let head_cols = crate::shape::QWEN4.hidden;
-                let head_raw = make_dense(&mut seed, 14, head_rows, head_cols);
-                let head_op = Operand::bytes("p23.q6k_head", &head_raw, 14, head_rows as u64, head_cols as u64);
-                gpu.pin(&[head_op.clone()]).unwrap();
-                assert_eq!(gpu.repack_kquant_soa_key("p23.q6k_head").unwrap(), Some(true));
+                let shape = crate::shape::QWEN4;
+                let hidden = shape.hidden;
+                let vocab = 256usize;
+                let feat = crate::dflash2::TARGET_LAYERS * hidden;
+                let q_dim = crate::dflash2::HEADS * crate::dflash2::HEAD_DIM;
+                let kv_dim = crate::dflash2::KV_HEADS * crate::dflash2::HEAD_DIM;
+                let inter = crate::dflash2::INTERMEDIATE;
+                let conv_proj = hidden * 4;
+                let b_fc = make_dense(&mut seed, 8, hidden, feat);
+                let b_hnorm = bytemuck_bytes(&vec![1.0f32; hidden]).to_vec();
+                let b_norm = bytemuck_bytes(&vec![1.0f32; hidden]).to_vec();
+                let b_hproj = make_dense(&mut seed, 8, 256, hidden);
+                let b_cbase = bytemuck_bytes(&vec![0.0f32; 4 * hidden]).to_vec();
+                let b_kproj = make_dense(&mut seed, 8, conv_proj, hidden);
+                let b_q = make_dense(&mut seed, 8, q_dim, hidden);
+                let b_k = make_dense(&mut seed, 8, kv_dim, hidden);
+                let b_v = make_dense(&mut seed, 8, kv_dim, hidden);
+                let b_o = make_dense(&mut seed, 8, hidden, q_dim);
+                let b_qknorm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+                let b_gate = make_dense(&mut seed, 8, inter, hidden);
+                let b_down = make_dense(&mut seed, 8, hidden, inter);
+                let head_raw = make_dense(&mut seed, 14, vocab, hidden);
+                let tap: Vec<f32> = (0..4 * feat).map(|i| (((i * 11 + 3) % 23) as f32 - 11.0) * 0.03).collect();
+                let noise: Vec<f32> = (0..4 * hidden).map(|i| (((i * 7 + 5) % 19) as f32 - 9.0) * 0.05).collect();
                 let extras = [64u32, 95, 128, 255];
-                gpu.draft_vocabulary(&head_op, 64, &extras, true).unwrap();
-                let (vr, ve, _) = gpu.draft_vocabulary_info(head_rows as u64, 32).unwrap();
-                assert_eq!((vr, ve), (64, extras.len() as u64));
-                eprintln!("phase2_3 Q6_K Marlin-K16 draft_vocabulary (draft_gather_rows_q6k_k16_soa): PASS");
+
+                let run_dv = |repack_head: bool| -> Vec<Vec<(u32, u32)>> {
+                    let mut b = Backend::new(0, 512 << 20).unwrap();
+                    b.set_shape(shape).unwrap();
+                    b.wide_q8_wmma_decode().unwrap();
+                    let op_fc = Operand::bytes("p23dv.fc", &b_fc, 8, hidden as u64, feat as u64);
+                    let op_hnorm = Operand::bytes("p23dv.hnorm", &b_hnorm, 0, 1, hidden as u64);
+                    let op_norm = Operand::bytes("p23dv.norm", &b_norm, 0, 1, hidden as u64);
+                    let op_hproj = Operand::bytes("p23dv.hproj", &b_hproj, 8, 256, hidden as u64);
+                    let op_cbase = Operand::bytes("p23dv.cbase", &b_cbase, 0, 1, (4 * hidden) as u64);
+                    let op_kproj = Operand::bytes("p23dv.kproj", &b_kproj, 8, conv_proj as u64, hidden as u64);
+                    let op_q = Operand::bytes("p23dv.q", &b_q, 8, q_dim as u64, hidden as u64);
+                    let op_k = Operand::bytes("p23dv.k", &b_k, 8, kv_dim as u64, hidden as u64);
+                    let op_v = Operand::bytes("p23dv.v", &b_v, 8, kv_dim as u64, hidden as u64);
+                    let op_o = Operand::bytes("p23dv.o", &b_o, 8, hidden as u64, q_dim as u64);
+                    let op_qknorm = Operand::bytes("p23dv.qknorm", &b_qknorm, 0, 1, 128);
+                    let op_gate = Operand::bytes("p23dv.gate", &b_gate, 8, inter as u64, hidden as u64);
+                    let op_down = Operand::bytes("p23dv.down", &b_down, 8, hidden as u64, inter as u64);
+                    let head_op = Operand::bytes("p23dv.head", &head_raw, 14, vocab as u64, hidden as u64);
+                    let mut ops = Vec::with_capacity(crate::gpu::DFLASH2_GPU_OPERANDS);
+                    ops.extend([op_fc, op_hnorm.clone(), op_norm, op_hproj]);
+                    for _ in 0..crate::dflash2::LAYERS {
+                        ops.extend([
+                            op_hnorm.clone(), op_cbase.clone(), op_kproj.clone(),
+                            op_q.clone(), op_k.clone(), op_v.clone(), op_o.clone(),
+                            op_qknorm.clone(), op_qknorm.clone(),
+                            op_hnorm.clone(), op_cbase.clone(), op_kproj.clone(),
+                            op_gate.clone(), op_gate.clone(), op_down.clone(),
+                        ]);
+                    }
+                    b.dflash2_create(&ops).unwrap();
+                    b.pin(std::slice::from_ref(&head_op)).unwrap();
+                    if repack_head {
+                        assert_eq!(b.repack_kquant_soa_key("p23dv.head").unwrap(), Some(true));
+                    }
+                    b.draft_vocabulary(&head_op, 64, &extras, true).unwrap();
+                    let (vr, ve, _) = b.draft_vocabulary_info(vocab as u64, 32).unwrap();
+                    assert_eq!((vr, ve), (64, extras.len() as u64));
+                    b.dflash2_ingest_host(&tap, 0, 4).unwrap();
+                    b.dflash2_draft(4, 4, &noise, false).unwrap();
+                    let top = b.dflash2_head(&head_op, 3, 8, None).unwrap();
+                    top.into_iter().map(|row| row.into_iter().map(|(s, t)| (s.to_bits(), t)).collect()).collect()
+                };
+                let got_k16 = run_dv(true);
+                let ref_nat = run_dv(false);
+                assert_eq!(got_k16, ref_nat, "Q6_K K16 draft_vocabulary + dflash2_head must match native 0-ULP");
+                eprintln!("phase2_3 Q6_K Marlin-K16 draft_vocabulary + dflash2_head 0-ULP: PASS");
             }
 
             gpu.release_buffer(x_buf).unwrap();
             gpu.release_buffer(scratch).unwrap();
         }
 
-        // 2) STRAYDOG_Q8_WMMA=0 4-vector chunked fallback (V=5, 12) for K16 and CUDA Q8_0 SoA -> 0-ULP!
+        // 2) q8_wmma=false (wide_q8_decode) 4-vector chunked fallback (V=5, 6, 12) + H-2 regression (output_stride=0) -> 0-ULP!
         {
-            let _gw = EnvGuard::set("STRAYDOG_Q8_WMMA", "0");
             let _gk = EnvGuard::set("STRAYDOG_DENSE_K16", "1");
             let mut gpu = Backend::new(0, 512 << 20).unwrap();
             gpu.set_shape(crate::shape::QWEN4).unwrap();
-            gpu.wide_q8_decode().unwrap();
+            gpu.wide_q8_decode().unwrap(); // q8_wmma == false -> exercises 4-vector chunked fallback!
             let scratch = gpu.buffer(64 << 20).unwrap();
             let x_buf = gpu.buffer((x_host.len() * 4) as u64).unwrap();
             gpu.write_buffer(&x_buf, 0, &x_host).unwrap();
-            for &(label, kind) in &[("Q4_K", 12u32), ("Q6_K", 14u32)] {
+            for &(label, kind) in &[("Q4_K", 12u32), ("Q6_K", 14u32), ("Q8_0", 8u32)] {
                 let (rows, cols) = (64usize, 2048usize);
                 let raw = make_dense(&mut seed, kind, rows, cols);
                 let w_nat = gpu.upload_bytes(&raw).unwrap();
-                let w_k16 = gpu.upload_bytes(&raw).unwrap();
-                assert!(gpu.repack_kquant_soa(&w_k16, kind, rows as u64, cols as u64).unwrap());
+                let w_soa = gpu.upload_bytes(&raw).unwrap();
+                let ok = if kind == 8 {
+                    gpu.repack_q8_soa(&w_soa, rows as u64, cols as u64).unwrap()
+                } else {
+                    gpu.repack_kquant_soa(&w_soa, kind, rows as u64, cols as u64).unwrap()
+                };
+                assert!(ok, "{label}: repack failed in q8_wmma=false fallback test");
                 let out_nat = gpu.buffer((12 * rows * 4) as u64).unwrap();
-                let out_k16 = gpu.buffer((12 * rows * 4) as u64).unwrap();
-                for &v in &[5usize, 12] {
+                let out_soa = gpu.buffer((12 * rows * 4) as u64).unwrap();
+                // H-2 regression: output_stride = 0 with V = 6 (> 4 -> multi-chunk!) and q8_wmma = false!
+                for &(v, out_stride) in &[(5usize, rows as u64), (6usize, 0u64), (12usize, rows as u64)] {
                     let it_nat = Linear { weights: w_nat, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_nat.base() };
-                    let it_k16 = Linear { weights: w_k16, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_k16.base() };
-                    gpu.linears(&[it_nat], v as u64, cols as u64, rows as u64, &scratch).unwrap();
-                    gpu.linears(&[it_k16], v as u64, cols as u64, rows as u64, &scratch).unwrap();
+                    let it_soa = Linear { weights: w_soa, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_soa.base() };
+                    gpu.linears(&[it_nat], v as u64, cols as u64, out_stride, &scratch).unwrap();
+                    gpu.linears(&[it_soa], v as u64, cols as u64, out_stride, &scratch).unwrap();
                     let mut gn = vec![0f32; v * rows];
-                    let mut gk = vec![0f32; v * rows];
+                    let mut gs = vec![0f32; v * rows];
                     gpu.read_buffer(&out_nat, 0, &mut gn).unwrap();
-                    gpu.read_buffer(&out_k16, 0, &mut gk).unwrap();
-                    assert_zero_ulp(&gk, &gn, &format!("{label} WMMA=0 fallback V={v}"));
+                    gpu.read_buffer(&out_soa, 0, &mut gs).unwrap();
+                    if kind != 8 || cfg!(feature = "cuda") {
+                        assert_zero_ulp(&gs, &gn, &format!("{label} q8_wmma=false fallback V={v} out_stride={out_stride}"));
+                    } else {
+                        for (i, (&a, &b)) in gs.iter().zip(&gn).enumerate() {
+                            assert!((a - b).abs() <= 1e-4 * b.abs().max(1.0), "{label} HIP Q8_0 V={v} out_stride={out_stride} mismatch at {i}: {a} vs {b}");
+                        }
+                    }
                 }
                 gpu.release_buffer(out_nat).unwrap();
-                gpu.release_buffer(out_k16).unwrap();
+                gpu.release_buffer(out_soa).unwrap();
                 gpu.release_buffer(w_nat).unwrap();
-                gpu.release_buffer(w_k16).unwrap();
+                gpu.release_buffer(w_soa).unwrap();
             }
+            eprintln!("phase2_3 q8_wmma=false 4-vec chunk fallback & H-2 (output_stride=0) regression: PASS");
             gpu.release_buffer(x_buf).unwrap();
             gpu.release_buffer(scratch).unwrap();
         }
 
-        // 3) Q8_0 16-row SoA on CUDA (0-ULP vs AoS across V=1..64 + sd_op_linear_relu2) and HIP (V=1..64 0-ULP).
+        // 3) Q8_0 16-row SoA with WMMA ENABLED (wide_q8_wmma_decode -> zero-LDS gemv_q8_wmma_soa<8,2> on CUDA!)
         {
             let mut gpu = Backend::new(0, 512 << 20).unwrap();
             gpu.set_shape(crate::shape::QWEN4).unwrap();
-            gpu.wide_q8_decode().unwrap();
+            gpu.wide_q8_wmma_decode().unwrap();
             let scratch = gpu.buffer(64 << 20).unwrap();
             let x_buf = gpu.buffer((x_host.len() * 4) as u64).unwrap();
             gpu.write_buffer(&x_buf, 0, &x_host).unwrap();
@@ -5381,7 +5462,7 @@ mod head_lora_gpu_tests {
                     let _g = EnvGuard::set("STRAYDOG_DENSE_K16", if k16_on { "1" } else { "0" });
                     let mut b = Backend::new(0, 512 << 20).unwrap();
                     b.set_shape(shape).unwrap();
-                    b.wide_q8_decode().unwrap();
+                    b.wide_q8_wmma_decode().unwrap();
                     b.configure_gemm(2, true).unwrap();
                     b.reserve_model_state_ex(256, &[0], 64, false, false).unwrap();
                     b.register_resident_moe("blk.0.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();

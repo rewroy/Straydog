@@ -400,7 +400,6 @@ void gemv_launch(Device& d, const FixedGemv& list, unsigned blocks, bool uniform
 template<int V>
 bool gemv_launch_wide(Device& d, const FixedGemv& list, bool uniform, const float* input, float* output) {
     if (d.q8_wide && ((uniform && gemv_q8_launch<V>(d, list, input, output, nullptr)) || gemv_q8_mixed_launch<V>(d, list, input, output))) return true;
-    if (d.q8_decode && uniform && gemv_q8_launch<V>(d, list, input, output, nullptr)) return true;
 #if defined(__HIPCC__)
     // A decode device's kinds (Q6_K, Q5_K, Q8_0, etc.), as gemv_launch takes them for <= 4 vectors:
     // weights read once for a 5..6-row verify pass, each vector bitwise identical to 1 vector alone.
@@ -633,6 +632,46 @@ bool gemv_linked_launch_multi(Device& d, const Matrix& matrix, const float* inpu
                               const LinkTail& tail, unsigned min_lanes) {
     if (!steps || steps > 64) return false;
     if (steps == 1) return gemv_linked_launch(d, matrix, input, output, tail, min_lanes);
+    // For SoA matrices, verify single-launch linked capability upfront so unsupported multi-chunk
+    // cases (e.g. STRAYDOG_Q8_WMMA=0 at steps>=5, or side/helper stream LDS chunking) cleanly return
+    // false for sd_op_linear_send's op_linear + part_send fallback instead of throwing.
+    const bool is_k16 = dense_ptr_in_any_k16_soa(d, matrix.data);
+    const bool is_q8 = !d.q8_soa.empty() && q8_ptr_in_soa(d, matrix.data);
+    if (is_k16 || is_q8) {
+        if (is_k16 && !(kquant_k16_kind(matrix.kind) && kquant_k16_is_soa_range(d, matrix.kind, matrix.data, matrix.rows, matrix.cols))) {
+            throw std::runtime_error("Marlin-K16 SoA matrix cannot fall back to row-major linked GEMV");
+        }
+        if (is_q8 && !(matrix.kind == 8 && q8_is_soa_range(d, matrix.data, matrix.rows, matrix.cols))) {
+            throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major linked GEMV");
+        }
+#if defined(__HIPCC__)
+        if (is_k16) {
+            const size_t wmma_stride = matrix.cols / 4u + (matrix.cols / 32u) * (gemv_q8_needs_sum(matrix.kind) ? 2u : 1u);
+            const bool can_wmma = steps >= 5u && d.q8_wmma && d.q8_stage &&
+                                  d.stream != d.side_stream && d.stream != d.helper_stream &&
+                                  (((steps + 15u) / 16u) * size_t(16u) * wmma_stride * 4u <= d.q8_stage_bytes);
+            if (!can_wmma) {
+                const size_t groups = matrix.cols / 32u;
+                const size_t stride_words = ((groups * (gemv_q8_needs_sum(matrix.kind) ? 10u : 9u)) + 3u) & ~size_t(3u);
+                const bool can_glb = d.q8_stage && d.stream != d.side_stream && d.stream != d.helper_stream;
+                const size_t max_chunk = can_glb ? 4u : std::max<size_t>(1u, std::min<size_t>(4u, (24u * 1024u) / (stride_words * 4u)));
+                if (steps > max_chunk) return false;
+            }
+        }
+#else
+        const size_t wmma_stride = matrix.cols / 4u + (matrix.cols / 32u) * (gemv_q8_needs_sum(matrix.kind) ? 2u : 1u);
+        const bool can_wmma = steps >= 5u && d.q8_wmma && d.q8_stage &&
+                              d.stream != d.side_stream && d.stream != d.helper_stream &&
+                              (((steps + 15u) / 16u) * size_t(16u) * wmma_stride * 4u <= d.q8_stage_bytes);
+        if (!can_wmma) {
+            const size_t groups = matrix.cols / 32u;
+            const size_t stride_words = ((groups * (gemv_q8_needs_sum(matrix.kind) ? 10u : 9u)) + 3u) & ~size_t(3u);
+            const bool can_glb = d.q8_stage && d.stream != d.side_stream && d.stream != d.helper_stream;
+            const size_t max_chunk = can_glb ? 4u : std::max<size_t>(1u, std::min<size_t>(4u, (24u * 1024u) / (stride_words * 4u)));
+            if (steps > max_chunk) return false;
+        }
+#endif
+    }
     if (steps > size_t(gemv_wide_vectors)) {
         return gemv_q8_wide_try(d, &matrix, 1, input, output, steps, matrix.cols, matrix.rows, &tail, min_lanes);
     }

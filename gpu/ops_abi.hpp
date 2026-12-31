@@ -160,7 +160,8 @@ static int op_linear_checked(void* handle, const void* weights, int kind, uint64
         const uint8_t* w_ptr = static_cast<const uint8_t*>(weights) + first_row * row_bytes;
         const bool is_soa_no_gemv =
             (kind == 12 && q4k_is_soa_range(value, w_ptr, size_t(rows), size_t(cols))) ||
-            (kquant_k16_kind(kind) && kquant_k16_is_soa_range(value, kind, w_ptr, size_t(rows), size_t(cols))) ||
+            (kquant_k16_kind(kind) && !(value.q8_decode || value.q8_wide) &&
+             kquant_k16_is_soa_range(value, kind, w_ptr, size_t(rows), size_t(cols))) ||
             (kind == 8 && !(value.q8_decode || value.q8_wide) && q8_is_soa_range(value, w_ptr, size_t(rows), size_t(cols)));
         if (steps > gemv_limit || is_soa_no_gemv) op_span(value, scratch, size_t(scratch_bytes), "a linear scratch");
         op_linear(value, static_cast<const uint8_t*>(weights), kind, size_t(rows), size_t(cols), size_t(first_row), input,
@@ -264,7 +265,10 @@ int sd_op_linear_relu2(void* handle, const void* weights, int kind, uint64_t row
         list.input_stride = uint32_t(in_stride);
         list.output_stride = uint32_t(out_stride);
         list.items[0].matrix = Matrix{static_cast<const uint8_t*>(weights), row_bytes, size_t(rows), size_t(cols), 0, 0, 0, kind, 0};
-        list.items[0].lanes = gemv_q8_lanes(value, list.items[0].matrix, gemv_lanes(list.items[0].matrix, input));
+        unsigned lanes = gemv_lanes(list.items[0].matrix, input);
+        size_t align_tmp = 0;
+        if (lanes == 2 && op_lanes > 2 && cols / gemv_unit(kind, align_tmp) >= 32) lanes = std::min(32u, op_lanes);
+        list.items[0].lanes = gemv_q8_lanes(value, list.items[0].matrix, lanes);
         if (q8_gemv_soa_try(value, list, input, size_t(steps), output, nullptr, clamp)) {
             return 0;
         }

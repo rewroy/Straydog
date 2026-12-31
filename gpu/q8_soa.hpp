@@ -1311,7 +1311,7 @@ void launch_q8_cuda_group_v14(Device& d, const FixedGemv& grp, const float* inpu
     for (size_t v0 = 0; v0 < vectors; v0 += max_chunk) {
         const size_t chunk = std::min<size_t>(max_chunk, vectors - v0);
         const float* in_ptr = input ? (input + v0 * size_t(grp.input_stride)) : nullptr;
-        float* out_ptr = output + v0 * size_t(grp.output_stride);
+        float* out_ptr = (output && grp.output_stride) ? (output + v0 * size_t(grp.output_stride)) : output;
         GemvResidual res = grp.residual;
         if (v0 > 0) {
             if (res.hidden) res.hidden += v0 * size_t(res.hidden_stride);
@@ -1342,8 +1342,10 @@ void launch_q8_cuda_group_v14(Device& d, const FixedGemv& grp, const float* inpu
             uint32_t tiles = 0u;
             for (unsigned i = 0; i < grp.count; ++i) {
                 if (grp.items[i].lanes == target_lanes) {
-                    sub.items[sub.count++] = {grp.items[i].matrix, tiles};
-                    tiles += uint32_t(grp.items[i].matrix.rows / Q8_SOA_TILE_ROWS);
+                    Matrix mi = grp.items[i].matrix;
+                    if (!grp.output_stride && v0 > 0) mi.output_offset += v0 * mi.rows;
+                    sub.items[sub.count++] = {mi, tiles};
+                    tiles += uint32_t(mi.rows / Q8_SOA_TILE_ROWS);
                 }
             }
             if (!sub.count) continue;
@@ -1492,7 +1494,13 @@ bool q8_gemv_soa_try(Device& d, const FixedGemv& list_in, const float* input, si
             launch_gemv_q8_wmma_soa<8, int(MATRIX_LAYOUT_Q8_SOA16)>(d.stream, grp, input, vectors, d.q8_stage, output, tail, false);
             check(hipGetLastError());
         } else {
-            if (tail && vectors > 4u) return false;
+            const size_t stride_words = ((cols / 32u) * 9u + 3u) & ~size_t(3u);
+            const size_t per_vec_bytes = stride_words * sizeof(uint32_t);
+            const bool can_glb = d.q8_stage && d.stream != d.side_stream && d.stream != d.helper_stream;
+            const size_t max_chunk = can_glb
+                ? 4u
+                : std::max<size_t>(1u, std::min<size_t>(4u, Q8_SOA_CUDA_LDS_LIMIT / per_vec_bytes));
+            if (tail && vectors > max_chunk) return false;
             launch_q8_cuda_group_v14(d, grp, input, vectors, nullptr, output, tail, relu_clamp);
         }
     }
@@ -1519,6 +1527,9 @@ void q8_soa_gemv_prestaged(Device& d, const FixedGemv& list_in, size_t vectors, 
     } else {
         if (vectors > 8u) {
             throw std::runtime_error("prestaged CUDA Q8_0 SoA GEMV for >8 vectors requires INT8 MMA and relu_clamp==0");
+        }
+        if (tail && vectors > 4u) {
+            throw std::runtime_error("prestaged CUDA Q8_0 SoA linked GEMV supports at most 4 vectors without INT8 MMA");
         }
         launch_q8_cuda_group_v14(d, list, nullptr, vectors, stage, output, tail, relu_clamp);
     }

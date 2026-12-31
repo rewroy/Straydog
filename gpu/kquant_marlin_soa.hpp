@@ -640,7 +640,7 @@ void launch_k16_group_v14(Device& d, const FixedGemv& grp, const float* input, s
     for (size_t v0 = 0; v0 < vectors; v0 += max_chunk) {
         const size_t chunk = std::min<size_t>(max_chunk, vectors - v0);
         const float* in_ptr = input + v0 * size_t(grp.input_stride);
-        float* out_ptr = output + v0 * size_t(grp.output_stride);
+        float* out_ptr = (output && grp.output_stride) ? (output + v0 * size_t(grp.output_stride)) : output;
         GemvResidual res = grp.residual;
         if (v0 > 0) {
             if (res.hidden) res.hidden += v0 * size_t(res.hidden_stride);
@@ -666,8 +666,10 @@ void launch_k16_group_v14(Device& d, const FixedGemv& grp, const float* input, s
             uint32_t tiles = 0u;
             for (unsigned i = 0; i < grp.count; ++i) {
                 if (grp.items[i].lanes == target_lanes) {
-                    sub.items[sub.count++] = {grp.items[i].matrix, tiles};
-                    tiles += uint32_t(grp.items[i].matrix.rows / K16_TILE_ROWS);
+                    Matrix mi = grp.items[i].matrix;
+                    if (!grp.output_stride && v0 > 0) mi.output_offset += v0 * mi.rows;
+                    sub.items[sub.count++] = {mi, tiles};
+                    tiles += uint32_t(mi.rows / K16_TILE_ROWS);
                 }
             }
             if (!sub.count) continue;
@@ -742,7 +744,12 @@ bool kquant_k16_gemv_try(Device& d, const FixedGemv& list, const float* input, s
             else launch_gemv_q8_wmma_soa<14, int(MATRIX_LAYOUT_KQUANT_K16)>(d.stream, grp, input, vectors, d.q8_stage, output, tail);
             check(hipGetLastError());
         } else {
-            if (tail && vectors > 4u) return false;
+            const size_t per_vec_bytes = k16_vec_stride_words(cols, kind) * sizeof(uint32_t);
+            const bool can_glb = d.q8_stage && d.stream != d.side_stream && d.stream != d.helper_stream;
+            const size_t max_chunk = can_glb
+                ? 4u
+                : std::max<size_t>(1u, std::min<size_t>(4u, K16_GEMV_LDS_LIMIT / per_vec_bytes));
+            if (tail && vectors > max_chunk) return false;
             if (kind == 12) launch_k16_group_v14<12>(d, grp, input, vectors, output, tail);
             else if (kind == 13) launch_k16_group_v14<13>(d, grp, input, vectors, output, tail);
             else launch_k16_group_v14<14>(d, grp, input, vectors, output, tail);
