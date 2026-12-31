@@ -91,6 +91,8 @@ int sd_moe_groups(void* handle, void* groups, const uint64_t* bases, uint64_t ex
                 op_span(value, data, rows * row_bytes, "an expert matrix");
                 if (soa_range_overlaps_any(value, data, rows * row_bytes))
                     throw std::runtime_error("SoA-repacked buffer cannot be registered in sd_moe_groups");
+                if (value.allocations.find(const_cast<uint8_t*>(data)) != value.allocations.end())
+                    soa_mark_no_repack(value, kinds[role], data);
             }
             group.weights[role] = {data, row_bytes, rows, cols, 0, 0, 0, kinds[role]};
         }

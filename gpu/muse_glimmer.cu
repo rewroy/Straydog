@@ -6557,6 +6557,16 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
     }
     size_t total_rows = 0;
     for (int i = 0; i < list.count; ++i) total_rows += list.items[i].rows;
+    if (!(kind == 12 && all_q4k_soa) && !(kind == 8 && all_q8_soa) && !(kind == 1 && all_f16_soa)) {
+        for (int i = 0; i < list.count; ++i) {
+            const uint8_t* ptr = list.items[i].data;
+            if ((!d.q4k_soa.empty() && q4k_ptr_in_soa(d, ptr)) ||
+                (!d.q8_soa.empty() && q8_ptr_in_soa(d, ptr)) ||
+                (!d.f16_soa.empty() && f16_ptr_in_soa(d, ptr))) {
+                throw std::runtime_error("SoA matrix cannot fall back to row-major launch_dense_q_wmma_group");
+            }
+        }
+    }
     const bool muse_soa_multi = d.muse_q8_soa && steps >= 2 && steps <= 16 &&
                                 (all_q4k_soa || all_q8_soa || all_f16_soa);
     const int waves = (steps > 16)

@@ -206,9 +206,21 @@ inline bool soa_range_overlaps_map(const std::unordered_map<const uint8_t*, Devi
     return false;
 }
 
+inline bool f16_ptr_in_soa(const Device& d, const uint8_t* ptr) {
+    if (!ptr || d.f16_soa.empty()) return false;
+    if (d.f16_soa.find(ptr) != d.f16_soa.end()) return true;
+    for (const auto& kv : d.f16_soa) {
+        const uint8_t* base = kv.first;
+        const size_t total = kv.second.rows * kv.second.cols * 2u;
+        if (ptr >= base && size_t(ptr - base) < total) return true;
+    }
+    return false;
+}
+
 inline bool soa_range_overlaps_any(const Device& d, const uint8_t* ptr, size_t bytes) {
     return soa_range_overlaps_map(d.q8_soa, 32, 34, ptr, bytes)
         || soa_range_overlaps_map(d.q4k_soa, 256, 144, ptr, bytes)
+        || soa_range_overlaps_map(d.f16_soa, 1, 2, ptr, bytes)
         || soa_range_overlaps_map(d.q4k_k16_soa, 256, 144, ptr, bytes)
         || soa_range_overlaps_map(d.q5k_k16_soa, 256, 176, ptr, bytes)
         || soa_range_overlaps_map(d.q6k_k16_soa, 256, 210, ptr, bytes);

@@ -362,10 +362,26 @@ impl Backend {
     }
 
     /// Tests: verify all MoE layout==3 host-side fail-closed guards and decode `k16_weights` via
-    /// `expert_soa_weight(layout=3)` into FP16 `out_f16`.
-    pub fn test_kquant_k16_moe_guards(&mut self, k16_weights: &Buffer, kind: u32, rows: u64, cols: u64, out_f16: &Buffer) -> Result<()> {
+    /// `expert_soa_weight(layout=3)` into `out_soa_f16` (plus CUDA `moe_store16<0, true>` into optional `out_store16_f16`).
+    pub fn test_kquant_k16_moe_guards(
+        &mut self,
+        k16_weights: &Buffer,
+        kind: u32,
+        rows: u64,
+        cols: u64,
+        out_soa_f16: &Buffer,
+        out_store16_f16: Option<&Buffer>,
+    ) -> Result<()> {
         check(unsafe {
-            ffi::sd_test_kquant_k16_moe_guards(self.handle(), k16_weights.pointer.cast(), kind as i32, rows, cols, out_f16.pointer)
+            ffi::sd_test_kquant_k16_moe_guards(
+                self.handle(),
+                k16_weights.pointer.cast(),
+                kind as i32,
+                rows,
+                cols,
+                out_soa_f16.pointer,
+                out_store16_f16.map_or(std::ptr::null_mut(), |b| b.pointer),
+            )
         })
     }
 

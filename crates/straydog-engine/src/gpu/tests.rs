@@ -4058,6 +4058,9 @@ mod head_lora_gpu_tests {
         let scratch = gpu.buffer(4 << 20).unwrap();
         let out_f16_native = gpu.buffer(rows * cols * 2).unwrap();
         let out_f16_k16 = gpu.buffer(rows * cols * 2).unwrap();
+        let out_f16_soa_weight = gpu.buffer(rows * cols * 2).unwrap();
+        let out_f16_store16 = gpu.buffer(rows * cols * 2).unwrap();
+        let sentinel_f16 = vec![0xFFFFu16; (rows * cols) as usize];
         let out_f32_native = gpu.buffer(steps * rows * 4).unwrap();
         let out_f32_k16 = gpu.buffer(steps * rows * 4).unwrap();
         let out_f32_slice = gpu.buffer(steps * 32 * 4).unwrap();
@@ -4275,14 +4278,33 @@ mod head_lora_gpu_tests {
             );
             gpu.release_buffer(tbl_buf).unwrap();
 
-            // (g) MoE layout==3 host guards + expert_soa_weight(layout=3) / CUDA moe_store16 0-ULP verification (M-4).
-            gpu.test_kquant_k16_moe_guards(&w_buf, kind, rows, cols, &out_f16_k16).unwrap();
-            let mut got_moe_f16 = vec![0u16; (rows * cols) as usize];
-            gpu.read_buffer(&out_f16_k16, 0, &mut got_moe_f16).unwrap();
-            assert_eq!(
-                got_moe_f16, ref_f16,
-                "{label}: expert_soa_weight(layout=3) / moe_store16 must match native 0-ULP"
-            );
+            // (g) MoE layout==3 host guards + independent expert_soa_weight(layout=3) & CUDA moe_store16 0-ULP verification (M-4 / MEDIUM-2).
+            // Pre-fill distinct output buffers with 0xFFFF sentinel so stale data or silent no-ops cannot pass.
+            // Note: on RDNA4 HIP, LLVM folds `(a*b)` -> `__half` inside `expand_matrix` into `v_fma_mixlo_f16(..., +0.0)`
+            // which canonicalizes `-0.0` (0x8000) to `+0.0` (0x0000), whereas non-fused `expert_soa_weight` preserves `-0.0`.
+            // All non-zero values must match bit-for-bit (0-ULP); signed zeros are mathematically identical.
+            let assert_f16_zero_ulp = |got: &[u16], expected: &[u16], what: &str| {
+                assert_eq!(got.len(), expected.len(), "{what}: length mismatch");
+                for (i, (&a, &b)) in got.iter().zip(expected.iter()).enumerate() {
+                    let both_zero = (a & 0x7FFF) == 0 && (b & 0x7FFF) == 0;
+                    assert!(
+                        a == b || both_zero,
+                        "{what}: mismatch at index {i}: got=0x{a:04x} expected=0x{b:04x}"
+                    );
+                }
+            };
+            gpu.write_buffer(&out_f16_soa_weight, 0, &sentinel_f16).unwrap();
+            gpu.write_buffer(&out_f16_store16, 0, &sentinel_f16).unwrap();
+            gpu.test_kquant_k16_moe_guards(&w_buf, kind, rows, cols, &out_f16_soa_weight, Some(&out_f16_store16)).unwrap();
+            let mut got_soa_f16 = vec![0u16; (rows * cols) as usize];
+            gpu.read_buffer(&out_f16_soa_weight, 0, &mut got_soa_f16).unwrap();
+            assert_f16_zero_ulp(&got_soa_f16, &ref_f16, &format!("{label}: expert_soa_weight(layout=3)"));
+            #[cfg(feature = "cuda")]
+            {
+                let mut got_store16_f16 = vec![0u16; (rows * cols) as usize];
+                gpu.read_buffer(&out_f16_store16, 0, &mut got_store16_f16).unwrap();
+                assert_f16_zero_ulp(&got_store16_f16, &ref_f16, &format!("{label}: CUDA moe_store16(layout=3)"));
+            }
 
             // 6. sd_release cleanup: freeing the repacked buffer removes its SoA entry cleanly.
             gpu.release_buffer(w_buf).unwrap();
@@ -4373,6 +4395,51 @@ mod head_lora_gpu_tests {
             );
             for buf in [b_g, b_u, b_d, s_g, s_u, s_d, rt, mx, ws, head_buf] {
                 gpu.release_buffer(buf).unwrap();
+            }
+
+            // MEDIUM-1 regression (HIP RDNA4): calling sd_op_muse_wmma_linears on an already-repacked Q8_0 SoA
+            // buffer with a non-16-row-aligned row count (same base & kind) must fail closed instead of silently
+            // falling back to row-major dense_q_wmma_rdna4_kernel.
+            #[cfg(feature = "hip")]
+            {
+                let q8_rows: u64 = 512;
+                let q8_cols: u64 = 512;
+                let q8_raw = vec![0u8; (q8_rows as usize) * (q8_cols as usize / 32) * 34];
+                let q8_buf = gpu.upload_bytes(&q8_raw).unwrap();
+                let rc_rq8 = unsafe { ffi::sd_repack_q8_soa(gpu.handle(), q8_buf.base(), q8_rows, q8_cols) };
+                if rc_rq8 > 0 {
+                    gpu.configure_gemm(2, true).unwrap();
+                    let bad_out = gpu.buffer(24 * 4).unwrap();
+                    let bad_item = ffi::sd_linear {
+                        weights: q8_buf.base(),
+                        kind: 8,
+                        rows: 24, // not divisible by 16 -> q8_is_soa_range == false, q8_ptr_in_soa == true
+                        cols: q8_cols,
+                        first_row: 0,
+                        input: x_buf.base().cast(),
+                        output: bad_out.base().cast(),
+                    };
+                    let rc_mw = unsafe {
+                        ffi::sd_op_muse_wmma_linears(
+                            gpu.handle(),
+                            &bad_item,
+                            1,
+                            1,
+                            q8_cols,
+                            24,
+                            scratch.base().cast(),
+                            scratch.bytes,
+                        )
+                    };
+                    assert!(rc_mw < 0, "sd_op_muse_wmma_linears must fail closed on mismatched-shape Q8_0 SoA");
+                    let mw_err = straydog_gpu::last_error().to_string();
+                    assert!(
+                        mw_err.contains("SoA matrix cannot fall back to row-major launch_dense_q_wmma_group"),
+                        "unexpected sd_op_muse_wmma_linears error on mismatched Q8_0 SoA: {mw_err}"
+                    );
+                    gpu.release_buffer(bad_out).unwrap();
+                }
+                gpu.release_buffer(q8_buf).unwrap();
             }
         }
         eprintln!("phase2_1_kquant_marlin_k16_repack_expand_zero_ulp_and_fail_closed_guards: Q4_K, Q5_K, Q6_K all PASS (0-ULP + dense/MoE/draft/double-repack guards)");

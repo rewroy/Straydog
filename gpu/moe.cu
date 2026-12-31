@@ -259,7 +259,7 @@ __global__ void test_expert_soa_weight_k16_kernel(Matrix m, __half* out) {
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t total = m.rows * m.cols;
     if (idx < total) {
-        out[idx] = __float2half(expert_soa_weight(m, idx / m.cols, idx % m.cols));
+        out[idx] = __float2half_rn(expert_soa_weight(m, idx / m.cols, idx % m.cols));
     }
 }
 #if !defined(__HIPCC__)
@@ -275,10 +275,12 @@ __global__ void test_moe_store16_k16_kernel(Matrix m, __half* out) {
 
 // Tests (Phase 2-1): verify all host-side MoE layout==3 fail-closed guards (expert_q8_taken,
 // resident_check_no_k16, resident_gate_up_q8_*, and CUDA resident_expert_kq8_fused_* / down_kq8_*)
-// and decode k16_weights via expert_soa_weight(layout=3) into out_f16 for 0-ULP comparison.
-int sd_test_kquant_k16_moe_guards(void* handle, const void* k16_weights, int kind, uint64_t rows, uint64_t cols, void* out_f16) {
+// and decode k16_weights via expert_soa_weight(layout=3) into out_soa_f16 (plus CUDA moe_store16<0, true>
+// into distinct out_store16_f16 when non-null) for independent 0-ULP comparisons.
+int sd_test_kquant_k16_moe_guards(void* handle, const void* k16_weights, int kind, uint64_t rows, uint64_t cols,
+                                  void* out_soa_f16, void* out_store16_f16) {
     SD_OP_BEGIN
-    if (!k16_weights || !out_f16 || !kquant_k16_kind(kind) || !rows || (rows % K16_TILE_ROWS) != 0 || !cols || (cols % 256) != 0)
+    if (!k16_weights || !out_soa_f16 || !kquant_k16_kind(kind) || !rows || (rows % K16_TILE_ROWS) != 0 || !cols || (cols % 256) != 0)
         throw std::runtime_error("invalid K16 MoE guard test parameters");
     const auto* wptr = static_cast<const uint8_t*>(k16_weights);
     if (!kquant_k16_is_soa_range(value, kind, wptr, size_t(rows), size_t(cols)))
@@ -327,14 +329,18 @@ int sd_test_kquant_k16_moe_guards(void* handle, const void* k16_weights, int kin
     }, "resident_expert_down_kq8_launch");
 #endif
 
-    // Verify expert_soa_weight(layout=3) -> kquant_k16_weight_dyn (and CUDA moe_store16<0, true>) on GPU.
+    // Verify expert_soa_weight(layout=3) -> kquant_k16_weight_dyn (and CUDA moe_store16<0, true> into separate output) on GPU.
     const size_t total = size_t(rows) * size_t(cols);
-    test_expert_soa_weight_k16_kernel<<<unsigned((total + 255) / 256), 256, 0, value.stream>>>(mk16, static_cast<__half*>(out_f16));
+    test_expert_soa_weight_k16_kernel<<<unsigned((total + 255) / 256), 256, 0, value.stream>>>(mk16, static_cast<__half*>(out_soa_f16));
     check(hipGetLastError());
 #if !defined(__HIPCC__)
-    const unsigned mblocks = unsigned(std::min<size_t>((total / 16 + 255) / 256, 4096));
-    test_moe_store16_k16_kernel<<<mblocks, 256, 0, value.stream>>>(mk16, static_cast<__half*>(out_f16));
-    check(hipGetLastError());
+    if (out_store16_f16) {
+        const unsigned mblocks = unsigned(std::min<size_t>((total / 16 + 255) / 256, 4096));
+        test_moe_store16_k16_kernel<<<mblocks, 256, 0, value.stream>>>(mk16, static_cast<__half*>(out_store16_f16));
+        check(hipGetLastError());
+    }
+#else
+    (void)out_store16_f16;
 #endif
     check(hipStreamSynchronize(value.stream));
     SD_OP_END

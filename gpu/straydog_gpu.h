@@ -93,8 +93,8 @@ int sd_test_refuse_host(uint64_t count);
 int sd_test_expand(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, void* output, int generic);
 /* Tests: in-place Marlin-K16 16-row SoA repack of an uploaded K-quant matrix (12/13/14). Returns 1 if repacked, 0 if skipped, -1 on error. */
 int sd_test_repack_kquant_k16(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols);
-/* Tests: verify MoE layout==3 fail-closed guards and decode k16_weights via expert_soa_weight into FP16 out_f16. */
-int sd_test_kquant_k16_moe_guards(void* handle, const void* k16_weights, int kind, uint64_t rows, uint64_t cols, void* out_f16);
+/* Tests: verify MoE layout==3 fail-closed guards and decode k16_weights via expert_soa_weight (and CUDA moe_store16) into FP16 outputs. */
+int sd_test_kquant_k16_moe_guards(void* handle, const void* k16_weights, int kind, uint64_t rows, uint64_t cols, void* out_soa_f16, void* out_store16_f16);
 /* Tests: a matrix (Q8_0, Q4_K, Q5_K or Q6_K) expanded to FP16 as a prompt batch's expert GEMMs decode it (CUDA); waited for. */
 int sd_test_expert_expand(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, void* output);
 /* Tests: `steps` rows of `pool` block scores (positions base..) selected by the one-workgroup decode selection and by the two launches

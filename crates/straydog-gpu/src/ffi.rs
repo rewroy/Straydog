@@ -269,7 +269,8 @@ unsafe extern "C" {
         kind: ::std::os::raw::c_int,
         rows: u64,
         cols: u64,
-        out_f16: *mut ::std::os::raw::c_void,
+        out_soa_f16: *mut ::std::os::raw::c_void,
+        out_store16_f16: *mut ::std::os::raw::c_void,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
