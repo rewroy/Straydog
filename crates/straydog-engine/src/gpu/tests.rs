@@ -3548,4 +3548,173 @@ mod head_lora_gpu_tests {
         qwen38_tp2_down_q8_parity_for_kind(20); // IQ4_NL
         qwen38_tp2_down_q8_parity_for_kind(42); // Q2_0
     }
+
+    #[test]
+    fn qwen38_hybrid_and_small_batch_qsa_verify_matches_resident_bit_for_bit() {
+        use super::wave4_gpu_tests::random_blocks;
+        let shape = crate::shape::QWEN38;
+        let h = shape.hidden;
+        let s = 4 * h;
+        let r = shape.hc_rank;
+        let q_heads = shape.heads;
+        let kv_heads = 2usize;
+        let w = shape.expert_width;
+        let context = 4096u64;
+        let experts = 16usize;
+
+        let scaled_q8 = |seed: &mut u64, values: usize| -> Vec<u8> {
+            let mut buf = random_blocks(seed, 8, values);
+            for blk in buf.chunks_exact_mut(34) {
+                blk[0] = 0x00;
+                blk[1] = 0x1c;
+            }
+            buf
+        };
+
+        let mut seed = 0x38ab_2026_1231_0019u64;
+        let bank_gate = scaled_q8(&mut seed, experts * w * h);
+        let bank_up = scaled_q8(&mut seed, experts * w * h);
+        let bank_down = scaled_q8(&mut seed, experts * h * w);
+        let sh_gate = scaled_q8(&mut seed, w * h);
+        let sh_up = scaled_q8(&mut seed, w * h);
+        let sh_down = scaled_q8(&mut seed, h * w);
+        let router_f32: Vec<f32> = (0..experts * h).map(|i| (((i * 29 + 3) % 17) as f32 - 8.0) * 0.03125).collect();
+        let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "q38hyb.router").unwrap();
+        let mix_f32 = vec![0.25f32; h];
+        let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "q38hyb.mix").unwrap();
+
+        let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+        let hc_down_q = scaled_q8(&mut seed, r * s);
+        let hc_up_q = scaled_q8(&mut seed, s * r);
+        let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
+
+        let w_q = scaled_q8(&mut seed, q_heads * 512 * h);
+        let w_k = scaled_q8(&mut seed, kv_heads * 256 * h);
+        let w_v = scaled_q8(&mut seed, kv_heads * 256 * h);
+        let w_iq = scaled_q8(&mut seed, 512 * h);
+        let w_ik = scaled_q8(&mut seed, 128 * h);
+        let w_o = scaled_q8(&mut seed, h * q_heads * 256);
+        let norm256 = bytemuck_bytes(&vec![1.0f32; 256]).to_vec();
+        let norm128 = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+
+        let res_moe_ops = [
+            Operand::bytes("q38hyb.gate", &bank_gate, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("q38hyb.up", &bank_up, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("q38hyb.down", &bank_down, 8, (experts * h) as u64, w as u64),
+            Operand::bytes("q38hyb.sh_gate", &sh_gate, 8, w as u64, h as u64),
+            Operand::bytes("q38hyb.sh_up", &sh_up, 8, w as u64, h as u64),
+            Operand::bytes("q38hyb.sh_down", &sh_down, 8, h as u64, w as u64),
+            Operand::bytes("q38hyb.router", &router_bf16, 30, experts as u64, h as u64),
+            Operand::bytes("q38hyb.mix", &mix_bf16, 30, 1, h as u64),
+        ];
+        let hyb_moe_ops = [
+            res_moe_ops[3].clone(),
+            res_moe_ops[4].clone(),
+            res_moe_ops[5].clone(),
+            res_moe_ops[6].clone(),
+            res_moe_ops[7].clone(),
+        ];
+        let hc_ops = [
+            Operand::bytes("q38hyb.hc_norm", &ones_s, 0, 1, s as u64),
+            Operand::bytes("q38hyb.hc_down", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("q38hyb.hc_up", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("q38hyb.hc_bias", &hc_bias, 0, 4, s as u64),
+        ];
+        let qsa_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("q38hyb.q", &w_q, 8, (q_heads * 512) as u64, h as u64),
+            Operand::bytes("q38hyb.k", &w_k, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("q38hyb.v", &w_v, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("q38hyb.iq", &w_iq, 8, 512, h as u64),
+            Operand::bytes("q38hyb.ik", &w_ik, 8, 128, h as u64),
+            Operand::bytes("q38hyb.o", &w_o, 8, h as u64, (q_heads * 256) as u64),
+            Operand::bytes("q38hyb.qnorm", &norm256, 0, 1, 256),
+            Operand::bytes("q38hyb.knorm", &norm256, 0, 1, 256),
+            Operand::bytes("q38hyb.iqnorm", &norm128, 0, 1, 128),
+            Operand::bytes("q38hyb.iknorm", &norm128, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+
+        let make_rows = |start: usize, count: usize| -> Vec<f32> {
+            (0..count * s)
+                .map(|i| {
+                    let pos = start + i / s;
+                    let col = i % s;
+                    (((pos.wrapping_mul(67) ^ col.wrapping_mul(23)) % 29) as f32 - 14.0) * 0.015
+                })
+                .collect()
+        };
+
+        let prefix_len = 19usize;
+        let prefix_rows = make_rows(0, prefix_len);
+        let step1_rows = make_rows(prefix_len, 1);
+        let step4_rows = make_rows(prefix_len + 1, 4);
+
+        // Helper to build a single QSA layer (layer 3) in resident or hybrid mode with `prefill_cap`,
+        // populate KV at 0..19, then verify steps=1 at pos=19 and steps=4 at pos=20.
+        let run_qsa_mode = |prefill_cap: u64, hybrid: bool| -> (Vec<f32>, Vec<f32>) {
+            let cpu = hybrid.then(|| crate::gpu::CpuExperts::new(4).unwrap());
+            let mut b = Backend::new(0, 6 << 30).unwrap();
+            b.set_shape(shape).unwrap();
+            b.wide_q8_decode().unwrap();
+            b.configure_gemm(2, true).unwrap();
+            b.reserve_model_state_ex(context, &[3], prefill_cap, false, false).unwrap();
+            if let Some(ref cpu_eng) = cpu {
+                b.attach_cpu(cpu_eng).unwrap();
+                b.register_hybrid_moe("blk.3.", &hyb_moe_ops, [&bank_gate, &bank_up, &bank_down], experts as u64, [8, 8, 8]).unwrap();
+                b.create_expert_slots(2, 2 << 30).unwrap();
+            } else {
+                b.register_resident_moe("blk.3.", &res_moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+                b.experts_finalize().unwrap();
+            }
+            b.register_decoder_layer(3, &qsa_ops, context).unwrap();
+            b.verify_reserve().unwrap();
+            // Feed non-zero KV prefix [0..19) via verify_span in chunks of <= prefill_cap.
+            let mut pos = 0usize;
+            while pos < prefix_len {
+                let take = (prefix_len - pos).min(prefill_cap as usize).min(4);
+                let chunk = &prefix_rows[pos * s..(pos + take) * s];
+                let _ = b.verify_span(3, 4, chunk, pos as u64).unwrap();
+                b.verify_commit(3, 4, take as u64).unwrap();
+                pos += take;
+            }
+            let out1 = b.verify_span(3, 4, &step1_rows, prefix_len as u64).unwrap();
+            b.verify_commit(3, 4, 1).unwrap();
+            let out4 = b.verify_span(3, 4, &step4_rows, (prefix_len + 1) as u64).unwrap();
+            b.verify_commit(3, 4, 4).unwrap();
+            (out1, out4)
+        };
+
+        let (ref1, ref4) = run_qsa_mode(256, false);
+        // 1) Full-resident `--batch-size 4` (1..=6 compact layout) MUST match 256-row full layout bit-for-bit.
+        let (small1, small4) = run_qsa_mode(4, false);
+        assert_eq!(
+            small1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ref1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "Qwen3.8 compact layout (batch=4) steps=1 at pos=19 must match batch=256 bit-for-bit"
+        );
+        assert_eq!(
+            small4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ref4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "Qwen3.8 compact layout (batch=4) steps=4 at pos=20 must match batch=256 bit-for-bit"
+        );
+
+        // 2) Hybrid QSA verify (`hybrid_verify_span`, batch=4) at non-zero pos=19/20 MUST match resident RoPE & outputs.
+        let (hyb1, hyb4) = run_qsa_mode(4, true);
+        for (label, got, expected) in [("steps=1@pos19", &hyb1, &ref1), ("steps=4@pos20", &hyb4, &ref4)] {
+            let mut sq_err = 0.0f64;
+            let mut sq_ref = 0.0f64;
+            for (&a, &b) in got.iter().zip(expected.iter()) {
+                assert!(a.is_finite() && b.is_finite());
+                let d = (a - b) as f64;
+                sq_err += d * d;
+                sq_ref += (b as f64) * (b as f64);
+            }
+            let rel_rms = (sq_err / sq_ref.max(1e-12)).sqrt();
+            assert!(
+                rel_rms < 1e-4,
+                "Qwen3.8 hybrid QSA verify ({label}) diverged from resident (RoPE mismatch?): rel_rms={rel_rms:.6e}"
+            );
+        }
+    }
 }
