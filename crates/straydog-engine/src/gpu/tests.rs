@@ -4848,14 +4848,14 @@ mod head_lora_gpu_tests {
                     if col >= h { 0.25 } else { (((tok.wrapping_mul(53) ^ col.wrapping_mul(19)) % 29) as f32 - 14.0) * 0.02 }
                 })
                 .collect();
-            let in_dev = gpu.buffer(in_host.len() * 4).unwrap();
+            let in_dev = gpu.buffer((in_host.len() * 4) as u64).unwrap();
             gpu.write_buffer(&in_dev, 0, &in_host).unwrap();
-            let hid_dev = gpu.buffer(64 * s * 4).unwrap();
+            let hid_dev = gpu.buffer((64 * s * 4) as u64).unwrap();
             let zeros_hid = vec![0f32; 64 * s];
 
             // Compute true V=1 reference for each of the 64 rows individually.
             let mut ref_v1 = vec![0f32; 64 * s];
-            let one_in_dev = gpu.buffer(stride * 4).unwrap();
+            let one_in_dev = gpu.buffer((stride * 4) as u64).unwrap();
             for t in 0..64usize {
                 gpu.write_buffer(&one_in_dev, 0, &in_host[t * stride..(t + 1) * stride]).unwrap();
                 gpu.write_buffer(&hid_dev, 0, &zeros_hid[..s]).unwrap();
