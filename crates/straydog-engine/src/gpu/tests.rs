@@ -4446,6 +4446,40 @@ mod head_lora_gpu_tests {
         eprintln!("phase2_1_kquant_marlin_k16_repack_expand_zero_ulp_and_fail_closed_guards: Q4_K, Q5_K, Q6_K all PASS (0-ULP + dense/MoE/draft/double-repack guards)");
     }
 
+    // RAII env-var guard updating both OS env and Windows UCRT environ (so C++ std::getenv sees changes).
+    #[cfg(windows)]
+    unsafe extern "C" {
+        fn _putenv_s(name: *const std::ffi::c_char, val: *const std::ffi::c_char) -> i32;
+    }
+    struct EnvGuard(&'static str, Option<String>);
+    impl EnvGuard {
+        fn set(k: &'static str, v: &str) -> Self {
+            let prev = std::env::var(k).ok();
+            unsafe { std::env::set_var(k, v) };
+            #[cfg(windows)]
+            {
+                let ck = std::ffi::CString::new(k).unwrap();
+                let cv = std::ffi::CString::new(v).unwrap();
+                unsafe { _putenv_s(ck.as_ptr(), cv.as_ptr()) };
+            }
+            Self(k, prev)
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => unsafe { std::env::set_var(self.0, v) },
+                None => unsafe { std::env::remove_var(self.0) },
+            }
+            #[cfg(windows)]
+            {
+                let ck = std::ffi::CString::new(self.0).unwrap();
+                let cv = std::ffi::CString::new(self.1.as_deref().unwrap_or("")).unwrap();
+                unsafe { _putenv_s(ck.as_ptr(), cv.as_ptr()) };
+            }
+        }
+    }
+
     #[test]
     fn phase2_2_moe_marlin_k16_decode_e2_prefill_and_fallbacks() {
         // Exercises Phase 2-2 MoE Marlin-K16 (MatrixLayout::KQuantK16 = 3) across:
@@ -4530,53 +4564,6 @@ mod head_lora_gpu_tests {
             }
             buf
         };
-
-        // RAII env-var guard updating both OS env and Windows UCRT environ (so C++ std::getenv sees changes).
-        #[cfg(windows)]
-        unsafe extern "C" {
-            fn _putenv_s(name: *const std::ffi::c_char, val: *const std::ffi::c_char) -> i32;
-        }
-        let set_env = |k: &str, v: Option<&str>| {
-            match v {
-                Some(val) => unsafe { std::env::set_var(k, val) },
-                None => unsafe { std::env::remove_var(k) },
-            }
-            #[cfg(windows)]
-            {
-                let ck = std::ffi::CString::new(k).unwrap();
-                let cv = std::ffi::CString::new(v.unwrap_or("")).unwrap();
-                unsafe { _putenv_s(ck.as_ptr(), cv.as_ptr()) };
-            }
-        };
-        struct EnvGuard(&'static str, Option<String>);
-        impl EnvGuard {
-            fn set(k: &'static str, v: &str) -> Self {
-                let prev = std::env::var(k).ok();
-                unsafe { std::env::set_var(k, v) };
-                #[cfg(windows)]
-                {
-                    let ck = std::ffi::CString::new(k).unwrap();
-                    let cv = std::ffi::CString::new(v).unwrap();
-                    unsafe { _putenv_s(ck.as_ptr(), cv.as_ptr()) };
-                }
-                Self(k, prev)
-            }
-        }
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                match &self.1 {
-                    Some(v) => unsafe { std::env::set_var(self.0, v) },
-                    None => unsafe { std::env::remove_var(self.0) },
-                }
-                #[cfg(windows)]
-                {
-                    let ck = std::ffi::CString::new(self.0).unwrap();
-                    let cv = std::ffi::CString::new(self.1.as_deref().unwrap_or("")).unwrap();
-                    unsafe { _putenv_s(ck.as_ptr(), cv.as_ptr()) };
-                }
-            }
-        }
-        let _ = set_env;
 
         let rel_rms = |a: &[f32], b: &[f32], what: &str| -> f64 {
             assert_eq!(a.len(), b.len(), "{what}: length mismatch");
