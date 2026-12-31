@@ -142,6 +142,17 @@ The engine is built in layers:
    routed experts, a gathered table, the head, a drafter) and composes its layers from the ops.
    `arch/served.rs` holds what every served model shares: continuing the held sequence,
    checkpoints, sampling, metrics, the warm-up of expert stores.
+   Cross-architecture runtime helpers live in neutral modules: `lora.rs` (GGUF LoRA adapter
+   parsing shared by `head_lora.rs` and `arch/muse_glimmer/lora.rs`), `arch/graph_cache.rs`
+   (symmetric LRU `E2GraphCache<K>` with warmup gating, persistent per-key `disabled` set, and
+   bit-disjoint backend namespaces), `dflash2::selector_pool()` (shared resident rayon pool for
+   parallel host-side `CandidateSelector` scoring), `paged_kv_pool.rs` (thin shared physical page
+   ledger `PhysicalPagePool` and DMA coalescer `PhysicalRun`, keeping Qwen's Host-Park overcommit
+   policy in `paged_kv.rs` and Muse-Glimmer's strict unique-page policy in
+   `arch/muse_glimmer/paged_kv.rs` strictly separate, with sticky `slot_table_dirty`,
+   host-blocking `Backend::stream_synchronize()`, and fail-closed CoW-rollback eviction
+   invalidation), and `gpu/peer_common.hpp::cooperative_allreduce_max_blocks` (shared multi-GPU
+   cooperative AllReduce grid sizing).
 5. **Placement.** Roles go to tiers by their sizes and access patterns: VRAM per device,
    page-locked host memory, the drive (§5). The architecture never chooses between splitting
    by layers and splitting every layer across the GPUs; placement does.
@@ -1292,6 +1303,11 @@ for bit. A deliberate numerical change is checked against an F32-GEMM run, then 
     once across all active rows for `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, and `IQ2_S` (AVX-512 and AVX2) and `Q4_K`, `Q5_K`,
     `Q6_K`, and `IQ4_NL` (AVX2), preserving 0-ULP bit-identity against single-row and pair kernels across all ISA dispatch
     levels (including VEX-encoded `_mm256_dpbusd_avx_epi32` on AVX-VNNI CPUs).
+  - **E2 continuous batching & 64-row verification (`qwen4exp`).** Both Qwen4 and Qwen3.8 share
+    multi-slot batched prefill and 64-row E2 continuous-batch verification
+    (`Shape::verify_max_rows() == 64`, per-slot verify cap `<= 8` for Qwen3.8 and `<= 14` for
+    Qwen4, `e2_verify_rows_for` TP=2 MoE workspace-fit clamping, zero-extra-VRAM `row_base` merge
+    chunking in `qsa_attention_rows_batch`, and clean E1 fallback when `--batch-size < 8`).
   - **Output-head LoRA (`qwen4exp`).** `--lora` / `--lora-scaled` adapters targeting `output.weight` (`head_lora.rs`,
     total merged rank `<= 64`, `<= 64 MiB` per device; any other site is refused) are concatenated along rank with
     `strength * alpha / rank` pre-multiplied into `A_scaled [rank, hidden]` (F32) and `B` transposed to coalesced
@@ -2498,9 +2514,10 @@ is smaller than the model (`crates/straydog-engine/src/arch/muse_glimmer`, `gpu/
   and the fused `muse_post_add_pre_norm_part` kernel reads the peer inbox directly into registers without an intermediate sum launch.
   Part-link health (`part_status`) is piggybacked onto the single async top-k / logits readback DMA per pass.
 - **DFlash2 drafter.** When `dflash-*.gguf` sits beside the model, the 5-layer block-diffusion drafter shares the target's GPUs
-  and `lm_head`, tapping 5 target layers (2, 14, 26, 38, 50) into a 2,048-token FP16 K/V ring (`ingest` graph-captured for decode/verify) and running
+  and `lm_head`, tapping 5 target layers (2, 14, 26, 38, 50) into a 2,048-token FP16 K/V ring (`ingest` graph-captured for decode/verify,
+  managed via shared `E2GraphCache` on bit 61 alongside bit 62 for E2 draft graphs and bit 63 for main decoder graphs) and running
   a captured block-diffusion pass (`block_size = 16`, 11 drafts by default via `--draft-max`, up to 15; tree verification supported) with Split-K
-  matrix-core attention and fused dynamic-convolution residual blocks. Candidate selection runs on CPU over the packed GPU top-k
-  and `h_proj` readback.
+  matrix-core attention and fused dynamic-convolution residual blocks. Candidate tree selection runs on CPU over the packed GPU top-k
+  and `h_proj` readback, parallelized across batched slots (`>= 2`) via the shared `dflash2::selector_pool()` with bit-exact determinism.
 - **Images.** When `mmproj-*.gguf` sits beside the model, the vision projector encodes images on GPU 0 and splices visual
   embeddings into the prompt's image token spans (`crates/straydog-engine/src/muse_vision.rs`).
