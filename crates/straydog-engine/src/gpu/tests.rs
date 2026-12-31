@@ -4444,4 +4444,573 @@ mod head_lora_gpu_tests {
         }
         eprintln!("phase2_1_kquant_marlin_k16_repack_expand_zero_ulp_and_fail_closed_guards: Q4_K, Q5_K, Q6_K all PASS (0-ULP + dense/MoE/draft/double-repack guards)");
     }
+
+    #[test]
+    fn phase2_2_moe_marlin_k16_decode_e2_prefill_and_fallbacks() {
+        // Exercises Phase 2-2 MoE Marlin-K16 (MatrixLayout::KQuantK16 = 3) across:
+        // - Q4_K/Q6_K, Q5_K/Q5_K, and mixed (Q4_K K16 gate/up + ineligible Q4_K native down)
+        // - Decode V=1, Verify V=4, Grouped E2 V=20 (HIP, experts=256 -> Tier 0 0-ULP V=1 == V=20)
+        // - Prefill steps=16 (RDNA4 MoeUnitK16 FP16 WMMA / CUDA INT8 MMA K16 + CUDA FP16 fallback)
+        // - Fallback resident_kquant_k16_launch: steps=1 prefill & STRAYDOG_EXPERT_Q8=0 / STRAYDOG_MOE_DOWN_Q8=0
+        // - Extreme-scale (>= 65408) non-NaN verification & --gemm f32 native preservation
+        crate::gpu::load_iq_tables().unwrap();
+        let shape = crate::shape::QWEN4;
+        let h = shape.hidden;
+        let s = 4 * h;
+        let r = shape.hc_rank;
+        let w = shape.expert_width;
+        #[cfg(feature = "hip")]
+        let (experts, budget): (usize, u64) = (256, 2 << 30);
+        #[cfg(not(feature = "hip"))]
+        let (experts, budget): (usize, u64) = (16, 512 << 20);
+
+        let repack_bytes = |handle: *mut std::ffi::c_void| -> u64 {
+            let mut out = 0u64;
+            let rc = unsafe { ffi::sd_expert_repack_bytes(handle, &mut out) };
+            assert_eq!(rc, 0, "sd_expert_repack_bytes failed: {}", straydog_gpu::last_error());
+            out
+        };
+
+        let make_kquant = |seed: &mut u64, kind: u32, rows: usize, cols: usize, extreme: bool| -> Vec<u8> {
+            let blk_bytes: usize = match kind {
+                12 => 144,
+                13 => 176,
+                14 => 210,
+                _ => unreachable!(),
+            };
+            let n_blocks = rows * (cols / 256);
+            let mut buf = vec![0u8; n_blocks * blk_bytes];
+            for blk in buf.chunks_exact_mut(blk_bytes) {
+                for b in blk.iter_mut() {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    *b = (*seed >> 56) as u8;
+                }
+                match kind {
+                    12 | 13 => {
+                        let d_bits: u16 = if extreme { 0x6c00 } else { 0x1c00 }; // 4096.0 or 2^-8
+                        let dm_bits: u16 = if extreme { 0x6c00 } else { 0x1800 };
+                        blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                        blk[2..4].copy_from_slice(&dm_bits.to_le_bytes());
+                        if extreme {
+                            for sc in &mut blk[4..16] {
+                                *sc = 0x3f;
+                            }
+                            blk[16] = 0x00;
+                            if kind == 13 {
+                                blk[48] = 0x00;
+                            }
+                        }
+                    }
+                    14 => {
+                        let d_bits: u16 = if extreme { 0x5c00 } else { 0x1c00 }; // 256.0 -> ds64 > 65408
+                        blk[208..210].copy_from_slice(&d_bits.to_le_bytes());
+                        if extreme {
+                            for sc in &mut blk[192..208] {
+                                *sc = 127u8;
+                            }
+                            blk[0] = 0x00;
+                            blk[128] = 0xaa;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            buf
+        };
+
+        let make_q8 = |seed: &mut u64, values: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; (values / 32) * 34];
+            for blk in buf.chunks_exact_mut(34) {
+                blk[0..2].copy_from_slice(&0x1c00u16.to_le_bytes());
+                for b in &mut blk[2..34] {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *b = (*seed >> 56) as u8;
+                }
+            }
+            buf
+        };
+
+        // RAII env-var guard updating both OS env and Windows UCRT environ (so C++ std::getenv sees changes).
+        #[cfg(windows)]
+        unsafe extern "C" {
+            fn _putenv_s(name: *const std::ffi::c_char, val: *const std::ffi::c_char) -> i32;
+        }
+        let set_env = |k: &str, v: Option<&str>| {
+            match v {
+                Some(val) => unsafe { std::env::set_var(k, val) },
+                None => unsafe { std::env::remove_var(k) },
+            }
+            #[cfg(windows)]
+            {
+                let ck = std::ffi::CString::new(k).unwrap();
+                let cv = std::ffi::CString::new(v.unwrap_or("")).unwrap();
+                unsafe { _putenv_s(ck.as_ptr(), cv.as_ptr()) };
+            }
+        };
+        struct EnvGuard(&'static str, Option<String>);
+        impl EnvGuard {
+            fn set(k: &'static str, v: &str) -> Self {
+                let prev = std::env::var(k).ok();
+                unsafe { std::env::set_var(k, v) };
+                #[cfg(windows)]
+                {
+                    let ck = std::ffi::CString::new(k).unwrap();
+                    let cv = std::ffi::CString::new(v).unwrap();
+                    unsafe { _putenv_s(ck.as_ptr(), cv.as_ptr()) };
+                }
+                Self(k, prev)
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(v) => unsafe { std::env::set_var(self.0, v) },
+                    None => unsafe { std::env::remove_var(self.0) },
+                }
+                #[cfg(windows)]
+                {
+                    let ck = std::ffi::CString::new(self.0).unwrap();
+                    let cv = std::ffi::CString::new(self.1.as_deref().unwrap_or("")).unwrap();
+                    unsafe { _putenv_s(ck.as_ptr(), cv.as_ptr()) };
+                }
+            }
+        }
+        let _ = set_env;
+
+        let rel_rms = |a: &[f32], b: &[f32], what: &str| -> f64 {
+            assert_eq!(a.len(), b.len(), "{what}: length mismatch");
+            let (mut sq_err, mut sq_ref) = (0.0f64, 0.0f64);
+            for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                assert!(x.is_finite() && y.is_finite(), "{what}: non-finite at {i}: x={x} y={y}");
+                let d = f64::from(x) - f64::from(y);
+                sq_err += d * d;
+                sq_ref += f64::from(y) * f64::from(y);
+            }
+            (sq_err / sq_ref.max(1e-12)).sqrt()
+        };
+
+        let mut seed = 0x2027_0222_a1b2_c3d4u64;
+        let sh_gu = make_q8(&mut seed, w * h);
+        let sh_dn = make_q8(&mut seed, h * w);
+        let router_f32: Vec<f32> = (0..experts * h)
+            .map(|i| {
+                let e = i / h;
+                let col = i % h;
+                (((col * 29 + e * 7 + 3) % 17) as f32 - 8.0) * 0.015625 + ((e % 16) as f32 - 7.5) * 0.03125
+            })
+            .collect();
+        let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "p22.router").unwrap();
+        let mix_f32 = vec![0.25f32; h];
+        let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "p22.mix").unwrap();
+        let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+        let hc_down_q = make_q8(&mut seed, r * s);
+        let hc_up_q = make_q8(&mut seed, s * r);
+        let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
+        let w_qkv = make_q8(&mut seed, shape.delta_channels() * h);
+        let w_gate = make_q8(&mut seed, (shape.delta_value_heads * 128) * h);
+        let w_beta = vec![0u8; shape.delta_value_heads * h * 2];
+        let w_alpha = vec![0u8; shape.delta_value_heads * h * 2];
+        let w_out = make_q8(&mut seed, h * (shape.delta_value_heads * 128));
+        let conv_w = bytemuck_bytes(&vec![0.1f32; shape.delta_channels() * 4]).to_vec();
+        let a_log = bytemuck_bytes(&vec![-1.0f32; shape.delta_value_heads]).to_vec();
+        let dt_bias = bytemuck_bytes(&vec![0.0f32; shape.delta_value_heads]).to_vec();
+        let d_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+        let layer_ops = [
+            Operand::bytes("p22.hc_norm0", &ones_s, 0, 1, s as u64),
+            Operand::bytes("p22.hc_down0", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("p22.hc_up0", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("p22.hc_bias0", &hc_bias, 0, 4, s as u64),
+            Operand::bytes("p22.qkv", &w_qkv, 8, shape.delta_channels() as u64, h as u64),
+            Operand::bytes("p22.gate", &w_gate, 8, (shape.delta_value_heads * 128) as u64, h as u64),
+            Operand::bytes("p22.beta", &w_beta, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("p22.alpha", &w_alpha, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("p22.out", &w_out, 8, h as u64, (shape.delta_value_heads * 128) as u64),
+            Operand::bytes("p22.conv", &conv_w, 0, shape.delta_channels() as u64, 4),
+            Operand::bytes("p22.alog", &a_log, 0, 1, shape.delta_value_heads as u64),
+            Operand::bytes("p22.dtbias", &dt_bias, 0, 1, shape.delta_value_heads as u64),
+            Operand::bytes("p22.dnorm", &d_norm, 0, 1, 128),
+            Operand::bytes("p22.hc_norm1", &ones_s, 0, 1, s as u64),
+            Operand::bytes("p22.hc_down1", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("p22.hc_up1", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("p22.hc_bias1", &hc_bias, 0, 4, s as u64),
+        ];
+
+        let rows_in: Vec<f32> = (0..20 * s)
+            .map(|i| (((i.wrapping_mul(37) ^ (i >> 3)) % 29) as f32 - 14.0) * 0.02)
+            .collect();
+
+        for &(label, gu_kind, dn_kind) in &[
+            ("Q4_K/Q6_K", 12u32, 14u32),
+            ("Q5_K/Q5_K", 13u32, 13u32),
+            ("Q4_K/Q4_K(mixed K16+native)", 12u32, 12u32),
+        ] {
+            let bank_gate = make_kquant(&mut seed, gu_kind, experts * w, h, false);
+            let bank_up = make_kquant(&mut seed, gu_kind, experts * w, h, false);
+            let bank_down = make_kquant(&mut seed, dn_kind, experts * h, w, false);
+            let moe_ops = [
+                Operand::bytes("p22.bg", &bank_gate, gu_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("p22.bu", &bank_up, gu_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("p22.bd", &bank_down, dn_kind, (experts * h) as u64, w as u64),
+                Operand::bytes("p22.sg", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p22.su", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p22.sd", &sh_dn, 8, h as u64, w as u64),
+                Operand::bytes("p22.rt", &router_bf16, 30, experts as u64, h as u64),
+                Operand::bytes("p22.mx", &mix_bf16, 30, 1, h as u64),
+            ];
+
+            let make_backend = |half_gemm: bool, k16_on: bool| -> Backend {
+                let _g = EnvGuard::set("STRAYDOG_EXPERT_K16", if k16_on { "1" } else { "0" });
+                let mut b = Backend::new(0, budget).unwrap();
+                b.set_shape(shape).unwrap();
+                b.wide_q8_decode().unwrap();
+                b.configure_gemm(2, half_gemm).unwrap();
+                b.reserve_model_state_ex(256, &[0], 24, false, false).unwrap();
+                b.register_resident_moe("blk.0.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+                if k16_on {
+                    b.experts_finalize().unwrap();
+                }
+                let expected_repack = if k16_on && half_gemm {
+                    let gu_bytes = (experts * w * (h / 256) * if gu_kind == 12 { 144 } else { 176 }) as u64;
+                    let dn_bytes = if dn_kind == 13 || dn_kind == 14 {
+                        (experts * h * (w / 256) * if dn_kind == 13 { 176 } else { 210 }) as u64
+                    } else {
+                        0u64
+                    };
+                    2 * gu_bytes + dn_bytes
+                } else {
+                    0u64
+                };
+                assert_eq!(
+                    repack_bytes(b.handle()),
+                    expected_repack,
+                    "{label} (half_gemm={half_gemm}, k16_on={k16_on}): unexpected expert K16 repack byte count"
+                );
+                b.register_decoder_layer(0, &layer_ops, 256).unwrap();
+                b.verify_reserve().unwrap();
+                b
+            };
+
+            let run_step1 = |b: &mut Backend| -> Vec<f32> {
+                let mut out = vec![0f32; s];
+                let rc = unsafe {
+                    ffi::sd_prefill_span(b.handle(), 0, 1, 0, 1, rows_in.as_ptr(), out.as_mut_ptr(), 1, std::ptr::null_mut())
+                };
+                assert_eq!(rc, 0, "{label}: sd_prefill_span(steps=1) failed: {}", straydog_gpu::last_error());
+                out
+            };
+
+            // 1) Decode V=1 & Verify V=4: K16 vs Native parity.
+            let (k16_v1, k16_v4, k16_step1, k16_prefill16) = {
+                let mut b = make_backend(true, true);
+                let v1 = b.verify_span(0, 1, &rows_in[..s], 0).unwrap();
+                let v4 = b.verify_span(0, 1, &rows_in[..4 * s], 0).unwrap();
+                let p1 = run_step1(&mut b);
+                let p16 = b.prefill_layers(0, 1, Some(&rows_in[..16 * s]), 0, 16, 16).unwrap();
+                (v1, v4, p1, p16)
+            };
+            let (nat_v1, nat_v4, nat_step1, nat_prefill16) = {
+                let mut b = make_backend(true, false);
+                let v1 = b.verify_span(0, 1, &rows_in[..s], 0).unwrap();
+                let v4 = b.verify_span(0, 1, &rows_in[..4 * s], 0).unwrap();
+                let p1 = run_step1(&mut b);
+                let p16 = b.prefill_layers(0, 1, Some(&rows_in[..16 * s]), 0, 16, 16).unwrap();
+                (v1, v4, p1, p16)
+            };
+
+            let err_v1 = rel_rms(&k16_v1, &nat_v1, &format!("{label} V=1"));
+            let err_v4 = rel_rms(&k16_v4, &nat_v4, &format!("{label} V=4"));
+            let err_p1 = rel_rms(&k16_step1, &nat_step1, &format!("{label} prefill steps=1"));
+            let err_p16 = rel_rms(&k16_prefill16, &nat_prefill16, &format!("{label} prefill steps=16"));
+            eprintln!(
+                "phase2_2 {label}: V=1 rel_rms={err_v1:.4e}, V=4 rel_rms={err_v4:.4e}, steps=1 rel_rms={err_p1:.4e}, prefill16 rel_rms={err_p16:.4e}"
+            );
+            assert!(err_v1 < 1e-4, "{label} V=1 K16 vs native drift: {err_v1:.4e}");
+            assert!(err_v4 < 1e-4, "{label} V=4 K16 vs native drift: {err_v4:.4e}");
+            assert!(err_p1 < 1e-5, "{label} steps=1 K16 fallback vs native drift: {err_p1:.4e}");
+            #[cfg(feature = "cuda")]
+            assert_eq!(
+                k16_prefill16.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                nat_prefill16.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{label} CUDA prefill16 K16 must match native 0-ULP"
+            );
+            #[cfg(not(feature = "cuda"))]
+            assert!(err_p16 < 2e-3, "{label} prefill16 K16 vs native drift: {err_p16:.4e}");
+
+            // 2) Fallback paths: STRAYDOG_EXPERT_Q8=0 & STRAYDOG_MOE_DOWN_Q8=0 -> resident_kquant_k16_launch.
+            {
+                let _g1 = EnvGuard::set("STRAYDOG_EXPERT_Q8", "0");
+                let _g2 = EnvGuard::set("STRAYDOG_MOE_DOWN_Q8", "0");
+                let k16_fb = {
+                    let mut b = make_backend(true, true);
+                    b.verify_span(0, 1, &rows_in[..2 * s], 0).unwrap()
+                };
+                let nat_fb = {
+                    let mut b = make_backend(true, false);
+                    b.verify_span(0, 1, &rows_in[..2 * s], 0).unwrap()
+                };
+                let err_fb = rel_rms(&k16_fb, &nat_fb, &format!("{label} Q8=0 fallback"));
+                eprintln!("phase2_2 {label}: Q8=0 fallback V=2 rel_rms={err_fb:.4e}");
+                assert!(err_fb < 1e-5, "{label} Q8=0 fallback K16 vs native drift: {err_fb:.4e}");
+            }
+
+            // 3) HIP Grouped E2 (V=20 >= 17): Tier 0 strict 0-ULP across ALL 20 tokens between ungrouped
+            //    V=1..16 K16 kernels (STRAYDOG_MOE_GROUPED_DECODE=0) and grouped V=17..64 K16 kernels
+            //    (STRAYDOG_MOE_GROUPED_DECODE=1), plus K16 vs native parity on all 20 rows.
+            #[cfg(feature = "hip")]
+            if dn_kind != 12 {
+                let k16_v20_grouped = {
+                    let _gm = EnvGuard::set("STRAYDOG_MOE_GROUPED_DECODE", "1");
+                    let mut b = make_backend(true, true);
+                    b.verify_span(0, 1, &rows_in[..20 * s], 0).unwrap()
+                };
+                let k16_v20_ungrouped = {
+                    let _gm = EnvGuard::set("STRAYDOG_MOE_GROUPED_DECODE", "0");
+                    let mut b = make_backend(true, true);
+                    b.verify_span(0, 1, &rows_in[..20 * s], 0).unwrap()
+                };
+                let nat_v20 = {
+                    let _gm = EnvGuard::set("STRAYDOG_MOE_GROUPED_DECODE", "1");
+                    let mut b = make_backend(true, false);
+                    b.verify_span(0, 1, &rows_in[..20 * s], 0).unwrap()
+                };
+                let err_v20 = rel_rms(&k16_v20_grouped, &nat_v20, &format!("{label} grouped V=20"));
+                eprintln!("phase2_2 {label}: HIP grouped V=20 rel_rms={err_v20:.4e} (checking 163840 floats 0-ULP grouped vs ungrouped)");
+                assert!(err_v20 < 1e-4, "{label} grouped V=20 K16 vs native drift: {err_v20:.4e}");
+                assert_eq!(
+                    k16_v20_grouped.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    k16_v20_ungrouped.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{label}: HIP Marlin-K16 grouped E2 V=20 must be Tier 0 0-ULP identical to V=1..16 K16 across all 20 tokens"
+                );
+            }
+
+            // 4) CUDA FP16 prefill fallback (STRAYDOG_PROMPT_Q8=0 -> moe_gate_up_pipe / moe_down_pipe moe_store16<Mode, true>).
+            #[cfg(feature = "cuda")]
+            {
+                let _gp = EnvGuard::set("STRAYDOG_PROMPT_Q8", "0");
+                let k16_fp16 = {
+                    let mut b = make_backend(true, true);
+                    b.prefill_layers(0, 1, Some(&rows_in[..16 * s]), 0, 16, 16).unwrap()
+                };
+                let nat_fp16 = {
+                    let mut b = make_backend(true, false);
+                    b.prefill_layers(0, 1, Some(&rows_in[..16 * s]), 0, 16, 16).unwrap()
+                };
+                let err_fp16 = rel_rms(&k16_fp16, &nat_fp16, &format!("{label} CUDA FP16 prefill"));
+                eprintln!("phase2_2 {label}: CUDA FP16 prefill fallback rel_rms={err_fp16:.4e}");
+                assert_eq!(
+                    k16_fp16.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    nat_fp16.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{label} CUDA FP16 prefill K16 (moe_k16_decode16_kind) must match native 0-ULP"
+                );
+            }
+
+            // 5) --gemm f32 native-only mode leaves banks native (repack_bytes == 0) and succeeds.
+            if gu_kind == 12 && dn_kind == 14 {
+                let mut b = make_backend(false, true);
+                let out_f32 = b.prefill_layers(0, 1, Some(&rows_in[..4 * s]), 0, 4, 4).unwrap();
+                assert!(out_f32.iter().all(|v| v.is_finite()), "{label} --gemm f32 non-finite");
+            }
+        }
+
+        // 5b) M-2 (HIP RDNA4): Direct isolated MoE Tier 0 0-ULP check across V = 1, 4, 16, 17, 20, 64
+        //     via sd_test_resident_moe_tokens (no upstream DeltaNet/QSA variation).
+        #[cfg(feature = "hip")]
+        for &(label, gu_kind, dn_kind) in &[("Q4_K/Q6_K", 12u32, 14u32), ("Q5_K/Q5_K", 13u32, 13u32)] {
+            let bank_gate = make_kquant(&mut seed, gu_kind, experts * w, h, false);
+            let bank_up = make_kquant(&mut seed, gu_kind, experts * w, h, false);
+            let bank_down = make_kquant(&mut seed, dn_kind, experts * h, w, false);
+            let _g = EnvGuard::set("STRAYDOG_EXPERT_K16", "1");
+            let mut gpu = Backend::new(0, budget).unwrap();
+            gpu.set_shape(shape).unwrap();
+            gpu.wide_q8_decode().unwrap();
+            gpu.configure_gemm(2, true).unwrap();
+            let b_g = gpu.upload_bytes(&bank_gate).unwrap();
+            let b_u = gpu.upload_bytes(&bank_up).unwrap();
+            let b_d = gpu.upload_bytes(&bank_down).unwrap();
+            let s_g = gpu.upload_bytes(&sh_gu).unwrap();
+            let s_u = gpu.upload_bytes(&sh_gu).unwrap();
+            let s_d = gpu.upload_bytes(&sh_dn).unwrap();
+            let rt = gpu.upload_bytes(&router_bf16).unwrap();
+            let mx = gpu.upload_bytes(&mix_bf16).unwrap();
+            let ws = gpu.buffer((64 * super::MOE_ROW + 65536) * 4).unwrap();
+            let mut ptrs = [b_g.base(), b_u.base(), b_d.base(), s_g.base(), s_u.base(), s_d.base(), rt.base(), mx.base()];
+            let kinds = [gu_kind as i32, gu_kind as i32, dn_kind as i32, 8, 8, 8, 30, 30];
+            let plan = unsafe { ffi::sd_resident_moe_create(gpu.handle(), ptrs.as_mut_ptr(), kinds.as_ptr(), experts as u64, ws.base(), 64) };
+            assert!(!plan.is_null(), "{label}: sd_resident_moe_create failed: {}", straydog_gpu::last_error());
+            gpu.experts_finalize().unwrap();
+            assert!(repack_bytes(gpu.handle()) > 0, "{label}: direct MoE K16 repack must have executed");
+
+            let stride = h + 4;
+            let in_host: Vec<f32> = (0..64 * stride)
+                .map(|i| {
+                    let tok = i / stride;
+                    let col = i % stride;
+                    if col >= h { 0.25 } else { (((tok.wrapping_mul(53) ^ col.wrapping_mul(19)) % 29) as f32 - 14.0) * 0.02 }
+                })
+                .collect();
+            let in_dev = gpu.buffer((in_host.len() * 4) as u64).unwrap();
+            gpu.write_buffer(&in_dev, 0, &in_host).unwrap();
+            let hid_dev = gpu.buffer((64 * s * 4) as u64).unwrap();
+            let zeros_hid = vec![0f32; 64 * s];
+
+            // Compute true V=1 reference for each of the 64 rows individually.
+            let mut ref_v1 = vec![0f32; 64 * s];
+            let one_in_dev = gpu.buffer((stride * 4) as u64).unwrap();
+            for t in 0..64usize {
+                gpu.write_buffer(&one_in_dev, 0, &in_host[t * stride..(t + 1) * stride]).unwrap();
+                gpu.write_buffer(&hid_dev, 0, &zeros_hid[..s]).unwrap();
+                let rc = unsafe {
+                    ffi::sd_test_resident_moe_tokens(gpu.handle(), plan, 1, one_in_dev.base().cast(), stride as u64, hid_dev.base().cast())
+                };
+                assert_eq!(rc, 0, "{label}: V=1 token {t} failed: {}", straydog_gpu::last_error());
+                gpu.read_buffer(&hid_dev, 0, &mut ref_v1[t * s..(t + 1) * s]).unwrap();
+            }
+
+            // Compare V = 4, 16, 17, 20, 64 row-by-row against V=1 strictly bit-for-bit (0-ULP).
+            for &v in &[4usize, 16, 17, 20, 64] {
+                gpu.write_buffer(&hid_dev, 0, &zeros_hid[..v * s]).unwrap();
+                let rc = unsafe {
+                    ffi::sd_test_resident_moe_tokens(gpu.handle(), plan, v as u64, in_dev.base().cast(), stride as u64, hid_dev.base().cast())
+                };
+                assert_eq!(rc, 0, "{label}: V={v} failed: {}", straydog_gpu::last_error());
+                let mut got = vec![0f32; v * s];
+                gpu.read_buffer(&hid_dev, 0, &mut got).unwrap();
+                assert_eq!(
+                    got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    ref_v1[..v * s].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "{label}: direct MoE K16 V={v} must match V=1 bit-for-bit (Tier 0 0-ULP) across all {v} rows"
+                );
+            }
+            eprintln!("phase2_2 {label}: direct MoE K16 Tier 0 0-ULP PASS across V=1,4,16,17,20,64");
+        }
+
+        // 5c) H-1 & M-3: Alias blocking (same-role different-kind Q4_K vs IQ4_NL of identical 144B/256 size,
+        //     plus transitive atomic gate+up pair blocking across plans) AND M-1 (graph capture before finalize).
+        {
+            let small_e = 8usize;
+            let mut q4k_gu = make_kquant(&mut seed, 12, small_e * w, h, false);
+            // Clear bit 6 in Q4_K qs bytes so arbitrary 18B-strided slices also decode as finite FP16 scales when aliased as IQ4_NL.
+            for blk in q4k_gu.chunks_exact_mut(144) {
+                for b in &mut blk[16..] {
+                    *b &= 0xbf;
+                }
+            }
+            let q6k_dn = make_kquant(&mut seed, 14, small_e * h, w, false);
+            let rt_small_f32: Vec<f32> = (0..small_e * h).map(|i| (((i * 29 + 3) % 17) as f32 - 8.0) * 0.015625).collect();
+            let rt_small = super::narrow_bf16(bytemuck_bytes(&rt_small_f32), "p22a.rt").unwrap();
+            let _g = EnvGuard::set("STRAYDOG_EXPERT_K16", "1");
+
+            // (a) H-1 + transitive atomic gate+up blocking:
+            //     Plan A: gate=g0 (Q4_K), up=u0 (Q4_K), down=d0 (Q6_K)
+            //     Plan B: gate=u0 (Q4_K), up=u1 (Q4_K), down=d1 (Q6_K)
+            //     Plan C: gate=g0 (IQ4_NL kind 20, identical byte size 18B/32 == 144B/256!), up=u2 (IQ4_NL), down=d1 (Q6_K)
+            //   Expected: g0 is blocked by kind mismatch in Plan C -> u0 blocked by Plan A -> u1 blocked transitively by Plan B!
+            //   Meanwhile d0 and d1 (both Q6_K down across all plans) pack cleanly!
+            let mut gpu = Backend::new(0, budget).unwrap();
+            gpu.set_shape(shape).unwrap();
+            gpu.configure_gemm(2, true).unwrap();
+            let g0 = gpu.upload_bytes(&q4k_gu).unwrap();
+            let u0 = gpu.upload_bytes(&q4k_gu).unwrap();
+            let u1 = gpu.upload_bytes(&q4k_gu).unwrap();
+            let u2 = gpu.upload_bytes(&q4k_gu).unwrap();
+            let d0 = gpu.upload_bytes(&q6k_dn).unwrap();
+            let d1 = gpu.upload_bytes(&q6k_dn).unwrap();
+            let sg = gpu.upload_bytes(&sh_gu).unwrap();
+            let su = gpu.upload_bytes(&sh_gu).unwrap();
+            let sd = gpu.upload_bytes(&sh_dn).unwrap();
+            let rt = gpu.upload_bytes(&rt_small).unwrap();
+            let mx = gpu.upload_bytes(&mix_bf16).unwrap();
+            let ws = gpu.buffer((8 * super::MOE_ROW + 65536) * 4).unwrap();
+            let mut ptrs_a = [g0.base(), u0.base(), d0.base(), sg.base(), su.base(), sd.base(), rt.base(), mx.base()];
+            let mut ptrs_b = [u0.base(), u1.base(), d1.base(), sg.base(), su.base(), sd.base(), rt.base(), mx.base()];
+            let mut ptrs_c = [g0.base(), u2.base(), d1.base(), sg.base(), su.base(), sd.base(), rt.base(), mx.base()];
+            let k_q46 = [12i32, 12, 14, 8, 8, 8, 30, 30];
+            let k_iq4 = [20i32, 20, 14, 8, 8, 8, 30, 30];
+            let pa = unsafe { ffi::sd_resident_moe_create(gpu.handle(), ptrs_a.as_mut_ptr(), k_q46.as_ptr(), small_e as u64, ws.base(), 8) };
+            let pb = unsafe { ffi::sd_resident_moe_create(gpu.handle(), ptrs_b.as_mut_ptr(), k_q46.as_ptr(), small_e as u64, ws.base(), 8) };
+            let pc = unsafe { ffi::sd_resident_moe_create(gpu.handle(), ptrs_c.as_mut_ptr(), k_iq4.as_ptr(), small_e as u64, ws.base(), 8) };
+            assert!(!pa.is_null() && !pb.is_null() && !pc.is_null(), "alias plans create failed");
+            gpu.experts_finalize().unwrap();
+            // Only d0 and d1 (2 * q6k_dn.len()) may be repacked; g0, u0, u1 MUST all be blocked!
+            assert_eq!(
+                repack_bytes(gpu.handle()),
+                (2 * q6k_dn.len()) as u64,
+                "H-1 + transitive pair block: g0, u0, u1 must all stay native while d0, d1 pack"
+            );
+            let x_one: Vec<f32> = (0..h).map(|i| (((i * 17 + 5) % 23) as f32 - 11.0) * 0.02).collect();
+            let mut out_a = vec![0f32; h];
+            let mut out_b = vec![0f32; h];
+            let mut out_c = vec![0f32; h];
+            for (name, p, o) in [("A", pa, &mut out_a), ("B", pb, &mut out_b), ("C", pc, &mut out_c)] {
+                let rc = unsafe { ffi::sd_test_resident_moe_step(gpu.handle(), p, 1, x_one.as_ptr(), o.as_mut_ptr()) };
+                assert_eq!(rc, 0, "alias plan {name} failed: {}", straydog_gpu::last_error());
+                assert!(o.iter().all(|v| v.is_finite()), "alias plan {name} non-finite");
+            }
+            eprintln!("phase2_2 H-1 same-role kind-mismatch & transitive gate+up pair block: PASS");
+
+            // (b) M-1: Graph captured BEFORE experts_finalize() must be invalidated upon repack (no stale native replay on K16 bytes).
+            let mut gpu_m1 = Backend::new(0, budget).unwrap();
+            gpu_m1.set_shape(shape).unwrap();
+            gpu_m1.configure_gemm(2, true).unwrap();
+            let mg = gpu_m1.upload_bytes(&q4k_gu).unwrap();
+            let mu = gpu_m1.upload_bytes(&q4k_gu).unwrap();
+            let md = gpu_m1.upload_bytes(&q6k_dn).unwrap();
+            let sg2 = gpu_m1.upload_bytes(&sh_gu).unwrap();
+            let su2 = gpu_m1.upload_bytes(&sh_gu).unwrap();
+            let sd2 = gpu_m1.upload_bytes(&sh_dn).unwrap();
+            let rt2 = gpu_m1.upload_bytes(&rt_small).unwrap();
+            let mx2 = gpu_m1.upload_bytes(&mix_bf16).unwrap();
+            let ws2 = gpu_m1.buffer((8 * super::MOE_ROW + 65536) * 4).unwrap();
+            let mut ptrs_m1 = [mg.base(), mu.base(), md.base(), sg2.base(), su2.base(), sd2.base(), rt2.base(), mx2.base()];
+            let pm1 = unsafe { ffi::sd_resident_moe_create(gpu_m1.handle(), ptrs_m1.as_mut_ptr(), k_q46.as_ptr(), small_e as u64, ws2.base(), 8) };
+            assert!(!pm1.is_null());
+            let mut out_before = vec![0f32; h];
+            let mut out_after = vec![0f32; h];
+            // Call twice before finalize so the resident-moe graph is definitely captured AND replayed.
+            for _ in 0..2 {
+                let rc = unsafe { ffi::sd_test_resident_moe_step(gpu_m1.handle(), pm1, 1, x_one.as_ptr(), out_before.as_mut_ptr()) };
+                assert_eq!(rc, 0, "M-1 pre-finalize step failed: {}", straydog_gpu::last_error());
+            }
+            gpu_m1.experts_finalize().unwrap();
+            assert_eq!(
+                repack_bytes(gpu_m1.handle()),
+                (2 * q4k_gu.len() + q6k_dn.len()) as u64,
+                "M-1: finalize must pack gate, up, and down"
+            );
+            let rc_after = unsafe { ffi::sd_test_resident_moe_step(gpu_m1.handle(), pm1, 1, x_one.as_ptr(), out_after.as_mut_ptr()) };
+            assert_eq!(rc_after, 0, "M-1 post-finalize step failed: {}", straydog_gpu::last_error());
+            let err_m1 = rel_rms(&out_after, &out_before, "M-1 graph invalidation");
+            eprintln!("phase2_2 M-1 graph invalidation before/after finalize rel_rms={err_m1:.4e}");
+            assert!(err_m1 < 1e-5, "M-1: stale pre-finalize graph replayed on K16 bytes! rel_rms={err_m1:.4e}");
+        }
+
+        // 6) Extreme-scale (>= 65408) non-NaN verification on K16 prefill (exercises MoeUnitK16<12/13/14> saturated F32 fallback).
+        for &(label, gu_kind, dn_kind) in &[("Q4_K/Q6_K extreme", 12u32, 14u32), ("Q5_K/Q5_K extreme", 13u32, 13u32)] {
+            let bank_gate = make_kquant(&mut seed, gu_kind, experts * w, h, true);
+            let bank_up = make_kquant(&mut seed, gu_kind, experts * w, h, true);
+            let bank_down = make_kquant(&mut seed, dn_kind, experts * h, w, true);
+            let moe_ops = [
+                Operand::bytes("p22e.bg", &bank_gate, gu_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("p22e.bu", &bank_up, gu_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("p22e.bd", &bank_down, dn_kind, (experts * h) as u64, w as u64),
+                Operand::bytes("p22e.sg", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p22e.su", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p22e.sd", &sh_dn, 8, h as u64, w as u64),
+                Operand::bytes("p22e.rt", &router_bf16, 30, experts as u64, h as u64),
+                Operand::bytes("p22e.mx", &mix_bf16, 30, 1, h as u64),
+            ];
+            let _g = EnvGuard::set("STRAYDOG_EXPERT_K16", "1");
+            let mut b = Backend::new(0, budget).unwrap();
+            b.set_shape(shape).unwrap();
+            b.wide_q8_decode().unwrap();
+            b.configure_gemm(2, true).unwrap();
+            b.reserve_model_state_ex(256, &[0], 16, false, false).unwrap();
+            b.register_resident_moe("blk.0.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+            b.experts_finalize().unwrap();
+            b.register_decoder_layer(0, &layer_ops, 256).unwrap();
+            let out = b.prefill_layers(0, 1, Some(&rows_in[..16 * s]), 0, 16, 16).unwrap();
+            assert!(out.iter().all(|v| v.is_finite()), "{label}: K16 prefill produced NaN/Inf on extreme scales");
+        }
+        eprintln!("phase2_2_moe_marlin_k16_decode_e2_prefill_and_fallbacks: ALL PASS");
+    }
 }

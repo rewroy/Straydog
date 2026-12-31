@@ -214,6 +214,234 @@ unsigned resident_lanes(const std::vector<Matrix>& weights,size_t role,const flo
     const unsigned first=gemv_lanes(weights[role],input,concurrent), second=gemv_lanes(weights[3+role],input,concurrent);
     return first==second ? first : 0;
 }
+// Shared Marlin-K16 (layout == 3) 16-row coalesced tile-dot helpers (HIP + CUDA).
+// Explicit FMA with fp-contract(off) guarantees Tier 0 0-ULP parity between V=1..16 (MAX_R=1) and V=17..64 (MAX_R=4).
+__device__ __forceinline__ float moe_k16_q45_accum(
+    float acc, float d, float dmin, float sc0, float sc1, float mn0, float mn1,
+    float xd0, float xd1, float xs0, float xs1, int s0, int s1) {
+#if defined(__clang__)
+    #pragma clang fp contract(off)
+#endif
+    {
+        const float p0 = fmaf(d * sc0 * xd0, float(s0), -(dmin * mn0) * xs0);
+        const float p1 = fmaf(d * sc1 * xd1, float(s1), -(dmin * mn1) * xs1);
+        return acc + (p0 + p1);
+    }
+}
+
+__device__ __forceinline__ float moe_k16_q6_accum(float acc, float d, float xd, int sc_lo, int sc_hi, int lo, int hi) {
+#if defined(__clang__)
+    #pragma clang fp contract(off)
+#endif
+    {
+        return fmaf(d * xd, float(sc_lo * lo + sc_hi * hi), acc);
+    }
+}
+
+// One 16-row x 256-col Marlin-K16 tile-unit (Q4_K 12 or Q5_K 13) against 1..MAX_R Q8_1 input vectors.
+// All 32 lanes of a wave/warp (r = lane & 15, half = lane >> 4) participate in lockstep; exact integer
+// reduction across halves via __shfl_xor(..., 16, 32) occurs before F32 scaling.
+template<int kind, int MAX_R>
+__device__ __forceinline__ void moe_k16_q4k_q5k_tile_multi_dot(
+    const uint8_t* __restrict__ tb, uint32_t u,
+    const uint32_t* const* xq_list, const float* const* xd_list, const float* const* xs_list,
+    uint32_t n_routes, float* acc) {
+    static_assert(kind == 12 || kind == 13);
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned r = lane & 15u, half = lane >> 4;
+    const uint4 head = *reinterpret_cast<const uint4*>(tb + size_t(r) * 16u);
+    const float d = gemv_half(head.x), dmin = gemv_half(head.x >> 16);
+    uint4 qh = make_uint4(0, 0, 0, 0);
+    if constexpr (kind == 13) {
+        qh = *reinterpret_cast<const uint4*>(tb + 256u + size_t(lane) * 16u);
+    }
+    constexpr size_t qs_off = (kind == 13) ? 768u : 256u;
+    const unsigned x_off = half * 2u;
+    #pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+        uint32_t scales, mins;
+        gemv_pair_scale_min(pair, head.y, head.z, head.w, scales, mins);
+        const float sc0 = float(scales & 255u), sc1 = float(scales >> 8);
+        const float mn0 = float(mins & 255u), mn1 = float(mins >> 8);
+        const uint4 qv = *reinterpret_cast<const uint4*>(tb + qs_off + size_t(pair) * 512u + size_t(lane) * 16u);
+        uint32_t lo0, lo1, lo2, lo3, hi0, hi1, hi2, hi3;
+        if constexpr (kind == 12) {
+            lo0 = qv.x & 0x0F0F0F0Fu; lo1 = qv.z & 0x0F0F0F0Fu;
+            lo2 = qv.y & 0x0F0F0F0Fu; lo3 = qv.w & 0x0F0F0F0Fu;
+            hi0 = (qv.x >> 4) & 0x0F0F0F0Fu; hi1 = (qv.z >> 4) & 0x0F0F0F0Fu;
+            hi2 = (qv.y >> 4) & 0x0F0F0F0Fu; hi3 = (qv.w >> 4) & 0x0F0F0F0Fu;
+        } else {
+            const unsigned g0 = unsigned(2 * pair), g1 = unsigned(2 * pair + 1);
+            lo0 = (qv.x & 0x0F0F0F0Fu) | (((qh.x >> g0) & 0x01010101u) << 4);
+            lo1 = (qv.z & 0x0F0F0F0Fu) | (((qh.z >> g0) & 0x01010101u) << 4);
+            lo2 = (qv.y & 0x0F0F0F0Fu) | (((qh.y >> g0) & 0x01010101u) << 4);
+            lo3 = (qv.w & 0x0F0F0F0Fu) | (((qh.w >> g0) & 0x01010101u) << 4);
+            hi0 = ((qv.x >> 4) & 0x0F0F0F0Fu) | (((qh.x >> g1) & 0x01010101u) << 4);
+            hi1 = ((qv.z >> 4) & 0x0F0F0F0Fu) | (((qh.z >> g1) & 0x01010101u) << 4);
+            hi2 = ((qv.y >> 4) & 0x0F0F0F0Fu) | (((qh.y >> g1) & 0x01010101u) << 4);
+            hi3 = ((qv.w >> 4) & 0x0F0F0F0Fu) | (((qh.w >> g1) & 0x01010101u) << 4);
+        }
+        const uint32_t unit = u * 4u + uint32_t(pair);
+        #pragma unroll
+        for (int ri = 0; ri < MAX_R; ++ri) {
+            if (uint32_t(ri) < n_routes) {
+                const uint32_t* x0 = xq_list[ri] + unit * 16u;
+                const uint32_t* x1 = x0 + 8u;
+                const uint2 xa0 = *reinterpret_cast<const uint2*>(x0 + x_off);
+                const uint2 xb0 = *reinterpret_cast<const uint2*>(x0 + 4u + x_off);
+                const uint2 xa1 = *reinterpret_cast<const uint2*>(x1 + x_off);
+                const uint2 xb1 = *reinterpret_cast<const uint2*>(x1 + 4u + x_off);
+                int s0 = gemv_dot_u8s8(lo0, xa0.x, 0);
+                s0 = gemv_dot_u8s8(lo1, xa0.y, s0);
+                s0 = gemv_dot_u8s8(lo2, xb0.x, s0);
+                s0 = gemv_dot_u8s8(lo3, xb0.y, s0);
+                int s1 = gemv_dot_u8s8(hi0, xa1.x, 0);
+                s1 = gemv_dot_u8s8(hi1, xa1.y, s1);
+                s1 = gemv_dot_u8s8(hi2, xb1.x, s1);
+                s1 = gemv_dot_u8s8(hi3, xb1.y, s1);
+                s0 += __shfl_xor(s0, 16, 32);
+                s1 += __shfl_xor(s1, 16, 32);
+                const float* xd = xd_list[ri] + 2u * unit;
+                const float* xs = xs_list[ri] + 2u * unit;
+                acc[ri] = moe_k16_q45_accum(acc[ri], d, dmin, sc0, sc1, mn0, mn1, xd[0], xd[1], xs[0], xs[1], s0, s1);
+            }
+        }
+    }
+}
+
+// One 16-row x 256-col Marlin-K16 Q6_K tile-unit against 1..MAX_R Q8_1 input vectors (zero realign shifts).
+template<int MAX_R>
+__device__ __forceinline__ void moe_k16_q6k_tile_multi_dot(
+    const uint8_t* __restrict__ tb, uint32_t u,
+    const uint32_t* const* xq_list, const float* const* xd_list,
+    uint32_t n_routes, float* acc) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned r = lane & 15u, half = lane >> 4;
+    const float d = gemv_half(*reinterpret_cast<const uint16_t*>(tb + 3328u + size_t(r) * 2u));
+    const unsigned x_off = half * 2u;
+    #pragma unroll 1
+    for (uint32_t H = 0u; H < 2u; ++H) {
+        const uint4 qh = *reinterpret_cast<const uint4*>(tb + 2048u + size_t(H) * 512u + size_t(lane) * 16u);
+        const uint2 sc = *reinterpret_cast<const uint2*>(tb + 3072u + size_t(H * 16u + r) * 8u);
+        const uint4 ql0 = *reinterpret_cast<const uint4*>(tb + size_t(H * 2u) * 512u + size_t(lane) * 16u);
+        const uint4 ql1 = *reinterpret_cast<const uint4*>(tb + size_t(H * 2u + 1u) * 512u + size_t(lane) * 16u);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint4& ql = (k & 1) ? ql1 : ql0;
+            const unsigned lsh = 4u * unsigned(k >> 1);
+            const unsigned hsh = 2u * unsigned(k);
+            const uint32_t sw = (k < 2) ? sc.x : sc.y;
+            const unsigned sbit = 16u * unsigned(k & 1);
+            const int sc_lo = int(int8_t((sw >> sbit) & 0xFFu));
+            const int sc_hi = int(int8_t((sw >> (sbit + 8u)) & 0xFFu));
+            const uint32_t q_lo0 = gemv_q6_signed(((ql.x >> lsh) & 0x0F0F0F0Fu) | (((qh.x >> hsh) & 0x03030303u) << 4));
+            const uint32_t q_lo1 = gemv_q6_signed(((ql.z >> lsh) & 0x0F0F0F0Fu) | (((qh.z >> hsh) & 0x03030303u) << 4));
+            const uint32_t q_hi0 = gemv_q6_signed(((ql.y >> lsh) & 0x0F0F0F0Fu) | (((qh.y >> hsh) & 0x03030303u) << 4));
+            const uint32_t q_hi1 = gemv_q6_signed(((ql.w >> lsh) & 0x0F0F0F0Fu) | (((qh.w >> hsh) & 0x03030303u) << 4));
+            const uint32_t grp = u * 8u + H * 4u + uint32_t(k);
+            #pragma unroll
+            for (int ri = 0; ri < MAX_R; ++ri) {
+                if (uint32_t(ri) < n_routes) {
+                    const uint32_t* x = xq_list[ri] + grp * 8u;
+                    const uint2 xa = *reinterpret_cast<const uint2*>(x + x_off);
+                    const uint2 xb = *reinterpret_cast<const uint2*>(x + 4u + x_off);
+                    int lo = gemv_dot_s8s8(q_lo0, xa.x, 0);
+                    lo = gemv_dot_s8s8(q_lo1, xa.y, lo);
+                    int hi = gemv_dot_s8s8(q_hi0, xb.x, 0);
+                    hi = gemv_dot_s8s8(q_hi1, xb.y, hi);
+                    lo += __shfl_xor(lo, 16, 32);
+                    hi += __shfl_xor(hi, 16, 32);
+                    acc[ri] = moe_k16_q6_accum(acc[ri], d, xd_list[ri][grp], sc_lo, sc_hi, lo, hi);
+                }
+            }
+        }
+    }
+}
+
+// Coalesced 16-row F32-activation Marlin-K16 dot product for HIP+CUDA common fallback (resident_kquant_k16_launch).
+template<int kind>
+__device__ __forceinline__ float moe_k16_f32_tile_dot(const Matrix& m, size_t tile, const float* __restrict__ x) {
+    static_assert(kind == 12 || kind == 13 || kind == 14);
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned r = lane & 15u, half = lane >> 4;
+    const size_t units = m.cols / 256u;
+    float acc = 0.0f;
+    for (size_t u = 0; u < units; ++u) {
+        const uint8_t* tb = m.data + (tile * units + u) * kquant_k16_unit_bytes(kind);
+        if constexpr (kind == 12 || kind == 13) {
+            const uint4 head = *reinterpret_cast<const uint4*>(tb + size_t(r) * 16u);
+            const float d = gemv_half(head.x), dmin = gemv_half(head.x >> 16);
+            uint4 qhv = make_uint4(0, 0, 0, 0);
+            if constexpr (kind == 13) qhv = *reinterpret_cast<const uint4*>(tb + 256u + size_t(lane) * 16u);
+            const uint32_t qhw[4] = {qhv.x, qhv.z, qhv.y, qhv.w};
+            constexpr size_t qs_off = (kind == 13) ? 768u : 256u;
+            #pragma unroll
+            for (int pair = 0; pair < 4; ++pair) {
+                uint32_t scales, mins;
+                gemv_pair_scale_min(pair, head.y, head.z, head.w, scales, mins);
+                const float ds0 = d * float(scales & 255u), dm0 = dmin * float(mins & 255u);
+                const float ds1 = d * float(scales >> 8), dm1 = dmin * float(mins >> 8);
+                const uint4 qv = *reinterpret_cast<const uint4*>(tb + qs_off + size_t(pair) * 512u + size_t(lane) * 16u);
+                const uint32_t qw[4] = {qv.x, qv.z, qv.y, qv.w};
+                const float* x0 = x + u * 256u + size_t(pair) * 64u + size_t(half) * 8u;
+                const float* x1 = x0 + 32u;
+                const unsigned g0 = unsigned(2 * pair), g1 = unsigned(2 * pair + 1);
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const size_t off = (w < 2) ? size_t(w * 4) : size_t(16 + (w - 2) * 4);
+                    const uint32_t cw = qw[w], hw = qhw[w];
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const unsigned bq = (cw >> (8 * b)) & 0xFFu;
+                        unsigned c0 = bq & 15u, c1 = (bq >> 4) & 15u;
+                        if constexpr (kind == 13) {
+                            const unsigned bh = (hw >> (8 * b)) & 0xFFu;
+                            c0 |= ((bh >> g0) & 1u) << 4;
+                            c1 |= ((bh >> g1) & 1u) << 4;
+                        }
+                        acc = fmaf(ds0 * float(c0) - dm0, x0[off + size_t(b)], acc);
+                        acc = fmaf(ds1 * float(c1) - dm1, x1[off + size_t(b)], acc);
+                    }
+                }
+            }
+        } else {
+            const float d = gemv_half(*reinterpret_cast<const uint16_t*>(tb + 3328u + size_t(r) * 2u));
+            #pragma unroll 1
+            for (int H = 0; H < 2; ++H) {
+                const uint4 qhv = *reinterpret_cast<const uint4*>(tb + 2048u + size_t(H) * 512u + size_t(lane) * 16u);
+                const uint32_t qhw[4] = {qhv.x, qhv.z, qhv.y, qhv.w};
+                const int8_t* sc = reinterpret_cast<const int8_t*>(tb + 3072u + size_t(H * 16 + int(r)) * 8u);
+                #pragma unroll
+                for (int qtr = 0; qtr < 2; ++qtr) {
+                    const uint4 qlv = *reinterpret_cast<const uint4*>(tb + size_t(H * 2 + qtr) * 512u + size_t(lane) * 16u);
+                    const uint32_t qlw[4] = {qlv.x, qlv.z, qlv.y, qlv.w};
+                    #pragma unroll
+                    for (int pass = 0; pass < 2; ++pass) {
+                        const int k = pass * 2 + qtr;
+                        const unsigned lsh = 4u * unsigned(pass), hsh = 2u * unsigned(k);
+                        const float ds_lo = d * float(int(sc[2 * k])), ds_hi = d * float(int(sc[2 * k + 1]));
+                        const float* xp = x + u * 256u + size_t(H) * 128u + size_t(k) * 32u + size_t(half) * 8u;
+                        #pragma unroll
+                        for (int w = 0; w < 4; ++w) {
+                            const size_t off = (w < 2) ? size_t(w * 4) : size_t(16 + (w - 2) * 4);
+                            const float ds = (w < 2) ? ds_lo : ds_hi;
+                            const uint32_t lw = qlw[w], hw = qhw[w];
+                            #pragma unroll
+                            for (int b = 0; b < 4; ++b) {
+                                const unsigned lo = (lw >> (8 * b + int(lsh))) & 15u;
+                                const unsigned hi = (hw >> (8 * b + int(hsh))) & 3u;
+                                acc = fmaf(ds * float(int(lo | (hi << 4)) - 32), xp[off + size_t(b)], acc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    acc += __shfl_xor(acc, 16, 32);
+    return acc;
+}
+
 #include "resident_expert_q8.hpp"
 #include "moe_gemm_cuda_q8.hpp"
 
@@ -517,15 +745,12 @@ __device__ __forceinline__ float moe_kq8_block_dot(const uint8_t* block, uint32_
 // - `STRAYDOG_MOE_GROUPED_DECODE=1`: `2` (explicitly activates grouped MoE at 2..=16 rows for 0-ULP parity testing).
 // - `STRAYDOG_MOE_GROUPED_DECODE=0`: `SIZE_MAX` (disabled).
 inline size_t moe_grouped_decode_min_tokens() {
-    static const size_t min_tok = []() -> size_t {
-        const char* v = std::getenv("STRAYDOG_MOE_GROUPED_DECODE");
-        if (!v || !*v) return 17;
-        const std::string s(v);
-        if (s == "0" || s == "off" || s == "false") return SIZE_MAX;
-        if (s == "1" || s == "on" || s == "true") return 2;
-        return 17;
-    }();
-    return min_tok;
+    const char* v = std::getenv("STRAYDOG_MOE_GROUPED_DECODE");
+    if (!v || !*v) return 17;
+    const std::string s(v);
+    if (s == "0" || s == "off" || s == "false") return SIZE_MAX;
+    if (s == "1" || s == "on" || s == "true") return 2;
+    return 17;
 }
 
 __device__ __forceinline__ uint32_t moe_q6k_realign4(uint32_t lo, uint32_t hi, uint32_t bs) {
@@ -1276,6 +1501,337 @@ __global__ void __launch_bounds__(256) moe_grouped_down_kq8(
 }
 #endif
 
+#if defined(__HIPCC__)
+// RDNA4 Marlin-K16 (layout == 3) gate+up+SiLU for V=1..16: 8 waves = 4 gate (waves 0..3) + 4 up (waves 4..7)
+// covering 64 output rows/block (F / 64 blocks/route), 100% 16B coalesced loads, Tier 0 0-ULP vs moe_grouped_pairs_kq8_k16.
+template<class M, int routed, bool HAS_META = false>
+__global__ void __launch_bounds__(256) resident_expert_pairs_kq8_k16(const MoeGroup* groups, const int32_t* selected,
+                                                                     const uint32_t* q8_rows, const float* gate_up,
+                                                                     float* product, size_t shared_cols,
+                                                                     uint32_t num_tokens = 1u,
+                                                                     const E2BatchMeta* e2_meta = nullptr) { SD_KERNEL_ACQUIRE;
+    static_assert(routed == 12 || routed == 13);
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
+    constexpr uint32_t units = uint32_t(H / 256);
+    static_assert(F % 64 == 0 && H % 256 == 0);
+    constexpr uint32_t blocks_per_route = uint32_t(F / 64), routed_blocks = uint32_t(K) * blocks_per_route;
+    const size_t token = blockIdx.y;
+    if constexpr (HAS_META) {
+        const uint32_t valid_tokens = min(num_tokens, e2_meta->total_steps);
+        if (token >= valid_tokens) return;
+    }
+    const float* own = gate_up + token * (K + 1) * 2 * F;
+    float* products = product + token * (K + 1) * F;
+    if (shared_cols && blockIdx.x >= routed_blocks) {
+        const size_t i = size_t(blockIdx.x - routed_blocks) * 256u + threadIdx.x;
+        if (i < shared_cols) {
+            const float gate = own[K * 2 * F + i];
+            products[K * F + i] = gate * hc_sigmoid(gate) * own[K * 2 * F + F + i];
+        }
+        return;
+    }
+    const size_t route = blockIdx.x / blocks_per_route, block_in_route = blockIdx.x % blocks_per_route;
+    const int32_t expert = selected[token * K + route];
+    const Matrix& m_gate = groups[expert].weights[0];
+    if (!m_gate.data) return;
+    const Matrix& m_up = groups[expert].weights[1];
+
+    const unsigned wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned r = lane & 15u, half = lane >> 4;
+    const bool is_up = wave >= 4u;
+    const uint32_t local_w = wave & 3u;
+    const size_t tile = block_in_route * 4u + size_t(local_w);
+    const Matrix& m = is_up ? m_up : m_gate;
+
+    const uint32_t* xq = q8_rows + token * expert_q8_row_words(H);
+    const uint32_t* xq_ptrs[1] = {xq};
+    const float* xd_ptrs[1] = {reinterpret_cast<const float*>(xq + H / 4)};
+    const float* xs_ptrs[1] = {reinterpret_cast<const float*>(q8_rows + expert_q8_sums_words()) + token * (H / 32)};
+
+    float acc[1] = {0.0f};
+    constexpr size_t ub = kquant_k16_unit_bytes(routed);
+    const uint8_t* tile_base = m.data + tile * size_t(units) * ub;
+    #pragma unroll 1
+    for (uint32_t u = 0u; u < units; ++u) {
+        moe_k16_q4k_q5k_tile_multi_dot<routed, 1>(tile_base + size_t(u) * ub, u, xq_ptrs, xd_ptrs, xs_ptrs, 1u, acc);
+    }
+
+    __shared__ float s_up[64];
+    if (is_up && half == 0u) s_up[local_w * 16u + r] = acc[0];
+    __syncthreads();
+    if (!is_up && half == 0u) {
+        const float g = acc[0];
+        const float up = s_up[local_w * 16u + r];
+        products[route * F + tile * 16u + size_t(r)] = g * hc_sigmoid(g) * up;
+    }
+}
+
+// RDNA4 Marlin-K16 (layout == 3) routed down + native shared down for V=1..16 (128 output rows/block, H/128 blocks/route).
+template<class M, int routed, bool HAS_META = false>
+__global__ void __launch_bounds__(256) resident_expert_down_kq8_k16(const MoeGroup* groups, const int32_t* selected,
+                                                                    size_t experts, const float* product, float* outputs,
+                                                                    uint32_t num_tokens = 1u,
+                                                                    const E2BatchMeta* e2_meta = nullptr) { SD_KERNEL_ACQUIRE;
+    static_assert(routed == 13 || routed == 14);
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
+    constexpr uint32_t blocks_per_route = uint32_t(H / 128), units = uint32_t(F / 256);
+    static_assert(H % 128 == 0 && F % 256 == 0);
+    const uint32_t valid_tokens = HAS_META ? min(num_tokens, e2_meta->total_steps) : num_tokens;
+    const size_t token = blockIdx.y, route = blockIdx.x / blocks_per_route, block_in_route = blockIdx.x % blocks_per_route;
+    if constexpr (HAS_META) {
+        if (token >= valid_tokens) return;
+    }
+    if (route == K && token > 0) return;
+
+    const size_t expert = route < K ? size_t(selected[token * K + route]) : experts;
+    const Matrix& m = groups[expert].weights[2];
+    if (!m.data) return;
+    const uint32_t n_groups = uint32_t(m.cols / 32u);
+    const unsigned wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+
+    constexpr int SH_TILE = 8;
+    __shared__ __align__(16) uint32_t xq_lds[SH_TILE][F / 4];
+    __shared__ __align__(16) float xd_lds[SH_TILE][F / 32];
+    __shared__ __align__(16) float xs_lds[SH_TILE][F / 32];
+
+    if (route < K) {
+        constexpr bool need_xs = (routed == 13);
+        if (threadIdx.x < n_groups) {
+            gemv_q8_group(product + (token * (K + 1) + route) * F + size_t(threadIdx.x) * 32u,
+                          xq_lds[0] + threadIdx.x * 8u, xd_lds[0] + threadIdx.x,
+                          need_xs ? (xs_lds[0] + threadIdx.x) : nullptr);
+        }
+        __syncthreads();
+        const unsigned r = lane & 15u, half = lane >> 4;
+        const size_t tile = block_in_route * 8u + size_t(wave);
+        const uint32_t* xq_one[1] = {xq_lds[0]};
+        const float* xd_one[1] = {xd_lds[0]};
+        const float* xs_one[1] = {xs_lds[0]};
+        float acc[1] = {0.0f};
+        constexpr size_t ub = kquant_k16_unit_bytes(routed);
+        const uint8_t* tile_base = m.data + tile * size_t(units) * ub;
+        #pragma unroll 1
+        for (uint32_t u = 0u; u < units; ++u) {
+            if constexpr (routed == 13)
+                moe_k16_q4k_q5k_tile_multi_dot<13, 1>(tile_base + size_t(u) * ub, u, xq_one, xd_one, xs_one, 1u, acc);
+            else
+                moe_k16_q6k_tile_multi_dot<1>(tile_base + size_t(u) * ub, u, xq_one, xd_one, 1u, acc);
+        }
+        if (half == 0u) outputs[(token * (K + 1) + route) * H + tile * 16u + size_t(r)] = acc[0];
+        return;
+    }
+
+    // Native shared expert down (Q8_0 or Q5_K), identical to resident_expert_down_kq8.
+    const unsigned sub = lane & 1u;
+    const size_t row = (block_in_route * 8u + wave) * 16u + (lane >> 1);
+    const uint8_t* row_ptr = m.data + row * m.row_bytes;
+    const bool need_xs = (m.kind == 13);
+    for (uint32_t v_base = 0u; v_base < valid_tokens; v_base += uint32_t(SH_TILE)) {
+        const uint32_t nt = min(uint32_t(SH_TILE), valid_tokens - v_base);
+        const uint32_t total_g = nt * n_groups;
+        for (uint32_t idx = threadIdx.x; idx < total_g; idx += 256u) {
+            const uint32_t vi = idx / n_groups, g = idx % n_groups;
+            gemv_q8_group(product + (size_t(v_base + vi) * (K + 1) + K) * F + size_t(g) * 32u,
+                          xq_lds[vi] + g * 8u, xd_lds[vi] + g,
+                          need_xs ? (xs_lds[vi] + g) : nullptr);
+        }
+        __syncthreads();
+        if (m.kind == 13) {
+            const uint32_t n_blocks = uint32_t(m.cols / 256u);
+            #pragma unroll 1
+            for (uint32_t vi = 0u; vi < nt; ++vi) {
+                const GemvQ8Input in_v{xq_lds[vi], xd_lds[vi], xs_lds[vi], 0};
+                float s = 0.0f;
+                #pragma unroll 1
+                for (uint32_t b = sub; b < n_blocks; b += 2u) {
+                    const uint8_t* block = row_ptr + size_t(b) * 176u;
+                    const uint4 header = *reinterpret_cast<const uint4*>(block);
+                    const uint4 h0 = reinterpret_cast<const uint4*>(block + 16u)[0];
+                    const uint4 h1 = reinterpret_cast<const uint4*>(block + 16u)[1];
+                    #pragma unroll 1
+                    for (uint32_t pair = 0u; pair < 4u; ++pair) {
+                        const uint4* packed = reinterpret_cast<const uint4*>(block + 48u + 32u * pair);
+                        const uint32_t unit = b * 4u + pair;
+                        float r_out[1];
+                        GemvQ8<13>::template dots<1>(GemvQ8<13>::Unit{header, packed[0], packed[1], h0, h1},
+                                                     unit, GemvQ8<13>::Staged<0>{in_v, unit}, r_out);
+                        s += r_out[0];
+                    }
+                }
+                s += __shfl_xor(s, 1, 32);
+                if (sub == 0u) outputs[(size_t(v_base + vi) * (K + 1) + K) * H + row] = s;
+            }
+        } else {
+            float sum[SH_TILE] = {};
+            #pragma unroll 1
+            for (uint32_t u = sub; u < n_groups; u += 2u) {
+                const uint8_t* blk = row_ptr + u * 34u;
+                const float d = gemv_half(*reinterpret_cast<const uint16_t*>(blk));
+                const gemv_word4 q0 = *reinterpret_cast<const gemv_word4_u*>(blk + 2);
+                const gemv_word4 q1 = *reinterpret_cast<const gemv_word4_u*>(blk + 18);
+                #pragma unroll
+                for (int vi = 0; vi < SH_TILE; ++vi) {
+                    if (uint32_t(vi) < nt) {
+                        const uint4* x4 = reinterpret_cast<const uint4*>(xq_lds[vi] + u * 8u);
+                        const uint4 xa = x4[0], xb = x4[1];
+                        int t = 0;
+                        t = gemv_dot_s8s8(q0[0], xa.x, t); t = gemv_dot_s8s8(q0[1], xa.y, t);
+                        t = gemv_dot_s8s8(q0[2], xa.z, t); t = gemv_dot_s8s8(q0[3], xa.w, t);
+                        t = gemv_dot_s8s8(q1[0], xb.x, t); t = gemv_dot_s8s8(q1[1], xb.y, t);
+                        t = gemv_dot_s8s8(q1[2], xb.z, t); t = gemv_dot_s8s8(q1[3], xb.w, t);
+                        sum[vi] = fmaf(d * xd_lds[vi][u], float(t), sum[vi]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int vi = 0; vi < SH_TILE; ++vi) {
+                float s = sum[vi];
+                s += __shfl_xor(s, 1, 32);
+                if (uint32_t(vi) < nt && sub == 0u) outputs[(size_t(v_base + uint32_t(vi)) * (K + 1) + K) * H + row] = s;
+            }
+        }
+        if (v_base + uint32_t(SH_TILE) < valid_tokens) __syncthreads();
+    }
+}
+
+// Expert-grouped Marlin-K16 Gate+Up+SiLU for V=2..64 (Tier 0 0-ULP vs resident_expert_pairs_kq8_k16).
+template<class M, int routed>
+__global__ void __launch_bounds__(256) moe_grouped_pairs_kq8_k16(
+    const MoeGroup* __restrict__ groups, const MoeDecodeWorklist* __restrict__ wl,
+    const uint32_t* __restrict__ q8_rows, float* __restrict__ product) {
+    SD_KERNEL_ACQUIRE;
+    static_assert(routed == 12 || routed == 13);
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
+    constexpr uint32_t units = uint32_t(H / 256);
+    constexpr int R_TILE = 4;
+    static_assert(F % 64 == 0 && H % 256 == 0);
+
+    const uint32_t u_idx = blockIdx.y;
+    if (u_idx >= wl->unique_count) return;
+    const uint32_t expert = wl->active_experts[u_idx];
+    const Matrix& m_gate = groups[expert].weights[0];
+    if (!m_gate.data) return;
+    const Matrix& m_up = groups[expert].weights[1];
+
+    const uint32_t beg = wl->expert_offsets[u_idx];
+    const uint32_t end = wl->expert_offsets[u_idx + 1u];
+    const unsigned wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned r = lane & 15u, half = lane >> 4;
+    const bool is_up = wave >= 4u;
+    const uint32_t local_w = wave & 3u;
+    const size_t tile = size_t(blockIdx.x) * 4u + size_t(local_w);
+    const Matrix& m = is_up ? m_up : m_gate;
+    constexpr size_t ub = kquant_k16_unit_bytes(routed);
+    const uint8_t* tile_base = m.data + tile * size_t(units) * ub;
+    const float* xs_all = reinterpret_cast<const float*>(q8_rows + expert_q8_sums_words());
+
+    __shared__ float s_up[R_TILE][64];
+    for (uint32_t base = beg; base < end; base += uint32_t(R_TILE)) {
+        const uint32_t n_chunk = min(uint32_t(R_TILE), end - base);
+        uint32_t toks[R_TILE] = {}, rts[R_TILE] = {};
+        const uint32_t* xq_ptrs[R_TILE] = {};
+        const float* xd_ptrs[R_TILE] = {};
+        const float* xs_ptrs[R_TILE] = {};
+        #pragma unroll
+        for (int ri = 0; ri < R_TILE; ++ri) {
+            if (uint32_t(ri) < n_chunk) {
+                const uint16_t pr = wl->packed_routes[base + uint32_t(ri)];
+                const uint32_t tok = uint32_t(pr >> 4);
+                toks[ri] = tok; rts[ri] = uint32_t(pr & 15u);
+                const uint32_t* xq = q8_rows + size_t(tok) * expert_q8_row_words(H);
+                xq_ptrs[ri] = xq;
+                xd_ptrs[ri] = reinterpret_cast<const float*>(xq + H / 4);
+                xs_ptrs[ri] = xs_all + size_t(tok) * (H / 32);
+            }
+        }
+        float acc[R_TILE] = {};
+        #pragma unroll 1
+        for (uint32_t u = 0u; u < units; ++u) {
+            moe_k16_q4k_q5k_tile_multi_dot<routed, R_TILE>(tile_base + size_t(u) * ub, u, xq_ptrs, xd_ptrs, xs_ptrs, n_chunk, acc);
+        }
+        if (is_up && half == 0u) {
+            #pragma unroll
+            for (int ri = 0; ri < R_TILE; ++ri)
+                if (uint32_t(ri) < n_chunk) s_up[ri][local_w * 16u + r] = acc[ri];
+        }
+        __syncthreads();
+        if (!is_up && half == 0u) {
+            #pragma unroll
+            for (int ri = 0; ri < R_TILE; ++ri) {
+                if (uint32_t(ri) < n_chunk) {
+                    const float g = acc[ri];
+                    const float up = s_up[ri][local_w * 16u + r];
+                    product[(size_t(toks[ri]) * (K + 1) + rts[ri]) * F + tile * 16u + size_t(r)] = g * hc_sigmoid(g) * up;
+                }
+            }
+        }
+        if (base + uint32_t(R_TILE) < end) __syncthreads();
+    }
+}
+
+// Expert-grouped Marlin-K16 Routed Down for V=2..64 (Tier 0 0-ULP vs resident_expert_down_kq8_k16).
+template<class M, int routed>
+__global__ void __launch_bounds__(256) moe_grouped_down_kq8_k16(
+    const MoeGroup* __restrict__ groups, const MoeDecodeWorklist* __restrict__ wl,
+    const uint32_t* __restrict__ stage_q8, float* __restrict__ outputs) {
+    SD_KERNEL_ACQUIRE;
+    static_assert(routed == 13 || routed == 14);
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
+    constexpr size_t route_words = F / 4 + 2 * (F / 32);
+    constexpr uint32_t units = uint32_t(F / 256);
+    constexpr int R_TILE = 4;
+    static_assert(H % 128 == 0 && F % 256 == 0);
+
+    const uint32_t u_idx = blockIdx.y;
+    if (u_idx >= wl->unique_count) return;
+    const uint32_t expert = wl->active_experts[u_idx];
+    const Matrix& m = groups[expert].weights[2];
+    if (!m.data) return;
+
+    const uint32_t beg = wl->expert_offsets[u_idx];
+    const uint32_t end = wl->expert_offsets[u_idx + 1u];
+    const unsigned wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned r = lane & 15u, half = lane >> 4;
+    const size_t tile = size_t(blockIdx.x) * 8u + size_t(wave);
+    constexpr size_t ub = kquant_k16_unit_bytes(routed);
+    const uint8_t* tile_base = m.data + tile * size_t(units) * ub;
+
+    for (uint32_t base = beg; base < end; base += uint32_t(R_TILE)) {
+        const uint32_t n_chunk = min(uint32_t(R_TILE), end - base);
+        size_t route_idx[R_TILE] = {};
+        const uint32_t* xq_ptrs[R_TILE] = {};
+        const float* xd_ptrs[R_TILE] = {};
+        const float* xs_ptrs[R_TILE] = {};
+        #pragma unroll
+        for (int ri = 0; ri < R_TILE; ++ri) {
+            if (uint32_t(ri) < n_chunk) {
+                const uint16_t pr = wl->packed_routes[base + uint32_t(ri)];
+                const size_t idx = size_t(pr >> 4) * (K + 1) + size_t(pr & 15u);
+                route_idx[ri] = idx;
+                const uint32_t* sb = stage_q8 + idx * route_words;
+                xq_ptrs[ri] = sb;
+                xd_ptrs[ri] = reinterpret_cast<const float*>(sb + F / 4);
+                xs_ptrs[ri] = reinterpret_cast<const float*>(sb + F / 4 + F / 32);
+            }
+        }
+        float acc[R_TILE] = {};
+        #pragma unroll 1
+        for (uint32_t u = 0u; u < units; ++u) {
+            if constexpr (routed == 13)
+                moe_k16_q4k_q5k_tile_multi_dot<13, R_TILE>(tile_base + size_t(u) * ub, u, xq_ptrs, xd_ptrs, xs_ptrs, n_chunk, acc);
+            else
+                moe_k16_q6k_tile_multi_dot<R_TILE>(tile_base + size_t(u) * ub, u, xq_ptrs, xd_ptrs, n_chunk, acc);
+        }
+        if (half == 0u) {
+            #pragma unroll
+            for (int ri = 0; ri < R_TILE; ++ri) {
+                if (uint32_t(ri) < n_chunk) outputs[route_idx[ri] * H + tile * 16u + size_t(r)] = acc[ri];
+            }
+        }
+    }
+}
+#endif
+
 // Fused Qwen4 Router (256x2048 BF16) + Mix (1x2048 BF16) + parallel V-wave Top-8 Softmax + Shared Gate/Up (sh_rows x 2048 Q8_0 or Q5_K) + SiLU + Q8 input staging.
 // Grid: (32 + sh_rows/8) blocks x 256 threads (64 on TP=2 with sh_rows=256; 96 on 1-GPU with sh_rows=512).
 // Blocks 0..31: Router 8 rows/blk [1 row/wave, 32 lanes/row] + Mix + last-block parallel V-wave Top-8 with zero LDS/barriers;
@@ -1724,6 +2280,11 @@ __global__ void __launch_bounds__(256) moe_qwen4_router_shared_wide(
     }
 }
 #endif
+inline bool expert_k16_enabled() {
+    const char* v = std::getenv("STRAYDOG_EXPERT_K16");
+    return !v || v[0] != '0' || v[1] != '\0';
+}
+
 inline void resident_check_no_k16(const ResidentMoe& plan, bool check_gate_up, bool check_down, const char* where) {
     const size_t groups = plan.experts + (plan.shared ? 1u : 0u);
     for (size_t g = 0; g < groups; ++g) {
@@ -1744,13 +2305,133 @@ inline void resident_check_no_k16(const ResidentMoe& plan, bool check_gate_up, b
     }
 }
 
+struct ResidentK16State { bool gate_up = false, down = false; };
+
+inline ResidentK16State resident_validate_k16(const ResidentMoe& plan, bool check_gate_up, bool check_down, const char* where) {
+    ResidentK16State st{};
+    if (plan.shared) {
+        const size_t sh = plan.experts * 3;
+        if (check_gate_up) {
+            if ((plan.weights[sh].data && plan.weights[sh].layout == MATRIX_LAYOUT_KQUANT_K16) ||
+                (plan.weights[sh + 1].data && plan.weights[sh + 1].layout == MATRIX_LAYOUT_KQUANT_K16))
+                throw std::runtime_error(std::string(where) + ": shared expert gate/up does not accept Marlin-K16");
+        }
+        if (check_down && plan.weights[sh + 2].data && plan.weights[sh + 2].layout == MATRIX_LAYOUT_KQUANT_K16)
+            throw std::runtime_error(std::string(where) + ": shared expert down does not accept Marlin-K16");
+    }
+    bool gu_k16 = false, gu_other = false, dn_k16 = false, dn_other = false;
+    for (size_t e = 0; e < plan.experts; ++e) {
+        if (check_gate_up) {
+            const Matrix &g = plan.weights[e * 3], &u = plan.weights[e * 3 + 1];
+            const bool gk = g.data && g.layout == MATRIX_LAYOUT_KQUANT_K16;
+            const bool uk = u.data && u.layout == MATRIX_LAYOUT_KQUANT_K16;
+            if (gk || uk) {
+                if (plan.hybrid || !gk || !uk || g.kind != u.kind || g.rows != u.rows || g.cols != u.cols ||
+                    !expert_kquant_k16_eligible(g.kind, 0, g.rows, g.cols) ||
+                    reinterpret_cast<uintptr_t>(g.data) % 16 != 0 || reinterpret_cast<uintptr_t>(u.data) % 16 != 0)
+                    throw std::runtime_error(std::string(where) + ": invalid or unpaired Marlin-K16 gate/up bank");
+                gu_k16 = true;
+            } else if (g.data || u.data) {
+                gu_other = true;
+            }
+        }
+        if (check_down) {
+            const Matrix& dm = plan.weights[e * 3 + 2];
+            if (dm.data && dm.layout == MATRIX_LAYOUT_KQUANT_K16) {
+                if (plan.hybrid || !expert_kquant_k16_eligible(dm.kind, 2, dm.rows, dm.cols) ||
+                    reinterpret_cast<uintptr_t>(dm.data) % 16 != 0)
+                    throw std::runtime_error(std::string(where) + ": invalid Marlin-K16 down bank");
+                dn_k16 = true;
+            } else if (dm.data) {
+                dn_other = true;
+            }
+        }
+    }
+    if (gu_k16 && gu_other) throw std::runtime_error(std::string(where) + ": mixed native and Marlin-K16 routed gate/up");
+    if (dn_k16 && dn_other) throw std::runtime_error(std::string(where) + ": mixed native and Marlin-K16 routed down");
+    st.gate_up = gu_k16;
+    st.down = dn_k16;
+    return st;
+}
+
+// HIP+CUDA common F32-activation Marlin-K16 routed expert GEMV fallback (used by resident_expert_launch
+// for CUDA TP=2 together==true, HIP !pairs_q8/!down_q8/!paired, and moe_steps_compute(steps==1)).
+template<class M>
+__global__ void __launch_bounds__(256) resident_kquant_k16_gemv(const MoeGroup* groups, const int32_t* selected,
+                                                                size_t experts, bool down, ExpertGemv plan,
+                                                                const float* input, float* output,
+                                                                size_t input_stride, size_t output_stride) { SD_KERNEL_ACQUIRE;
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
+    const size_t tiles_per_mat = (down ? H : F) / K16_TILE_ROWS;
+    const size_t roles = down ? 1u : 2u;
+    const size_t total_waves = K * roles * tiles_per_mat;
+    const size_t wave = size_t(blockIdx.x) * 8u + size_t(threadIdx.x >> 5);
+    if (wave >= total_waves) return;
+
+    const size_t mat_idx = wave / tiles_per_mat;
+    const size_t tile = wave % tiles_per_mat;
+    const size_t role = down ? 2u : (mat_idx / K);
+    const size_t route = down ? mat_idx : (mat_idx % K);
+
+    selected += size_t(blockIdx.y) * K;
+    input += size_t(blockIdx.y) * input_stride;
+    output += size_t(blockIdx.y) * output_stride;
+    const ExpertRow row_stage = expert_row_stage<M>(plan);
+    const Matrix m = expert_matrix<M>(groups, selected, experts, down, plan, row_stage, route, role);
+    if (!m.data) return;
+
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned r = lane & 15u, half = lane >> 4;
+    const float* x = input + m.input_offset;
+    float sum = 0.0f;
+    if (m.layout == MATRIX_LAYOUT_KQUANT_K16) {
+        if (m.kind == 12) sum = moe_k16_f32_tile_dot<12>(m, tile, x);
+        else if (m.kind == 13) sum = moe_k16_f32_tile_dot<13>(m, tile, x);
+        else if (m.kind == 14) sum = moe_k16_f32_tile_dot<14>(m, tile, x);
+    } else {
+        const size_t row = tile * K16_TILE_ROWS + size_t(r);
+        for (size_t col = half; col < m.cols; col += 2u) {
+            sum = fmaf(expert_soa_weight(m, row, col), x[col], sum);
+        }
+        sum += __shfl_xor(sum, 16, 32);
+    }
+    if (half == 0u) output[m.output_offset + tile * K16_TILE_ROWS + size_t(r)] = sum;
+}
+
+template<class M>
+void resident_kquant_k16_launch(Device& d, const ResidentMoe& plan, const MoeGroup* groups, const int32_t* selected,
+                                bool down, const ExpertGemv& geometry, const float* input, float* output,
+                                size_t tokens, size_t input_stride, size_t output_stride, bool with_shared, unsigned only) {
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
+    const size_t shared = plan.experts * 3;
+    if (with_shared && only != 2) {
+        if (!down) {
+            Matrix pair[2] = {plan.weights[shared], plan.weights[shared + 1]};
+            pair[1].output_offset = F;
+            gemv_qwen(d, pair, 2, input, output + K * 2 * F, tokens,
+                      input_stride ? input_stride : H, output_stride ? output_stride : (K + 1) * 2 * F);
+        } else {
+            Matrix sm = plan.weights[shared + 2];
+            sm.input_offset = K * F;
+            gemv_qwen(d, &sm, 1, input, output + K * H, tokens,
+                      input_stride ? input_stride : (K + 1) * F, output_stride ? output_stride : (K + 1) * H);
+        }
+    }
+    const size_t tiles_per_mat = (down ? H : F) / K16_TILE_ROWS;
+    const size_t total_waves = K * (down ? 1u : 2u) * tiles_per_mat;
+    const dim3 grid(unsigned((total_waves + 7u) / 8u), unsigned(tokens));
+    resident_kquant_k16_gemv<M><<<grid, 256, 0, d.stream>>>(
+        groups, selected, plan.experts, down, geometry, input, output, input_stride, output_stride);
+    check(hipGetLastError());
+}
+
 // shared_done: the shared expert's gate and up are in `output` already (moe_tokens_experts' router launch).
 template<class M>
 void resident_expert_launch(Device& d,const ResidentMoe& plan,const MoeGroup* groups,const int32_t* selected,
                             bool down,const float* input,float* output,
                             size_t tokens,size_t input_stride,size_t output_stride,bool shared_done,
                             const uint8_t* assist_stage,uint64_t assist_slot_bytes,const int32_t* assist_assign,unsigned only) {
-    resident_check_no_k16(plan, !down, down, "resident_expert_launch");
+    const ResidentK16State k16 = resident_validate_k16(plan, !down, down, "resident_expert_launch");
     constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
     const auto& weights=plan.weights;
     const size_t shared=plan.experts*3, roles=down ? 1 : 2;
@@ -1759,6 +2440,11 @@ void resident_expert_launch(Device& d,const ResidentMoe& plan,const MoeGroup* gr
     for (size_t role=0;role<3;++role) { geometry.mapped[role]=plan.mapped[role]; geometry.bytes[role]=plan.host_bytes[role]; }
     geometry.assist=plan.mapped[0] ? hybrid_level(d,plan) : 0;
     geometry.stage=assist_stage; geometry.slot_bytes=assist_slot_bytes; geometry.assign=assist_assign; geometry.only=only;
+    if ((!down && k16.gate_up) || (down && k16.down)) {
+        resident_kquant_k16_launch<M>(d, plan, groups, selected, down, geometry, input, output,
+                                      tokens, input_stride, output_stride, with_shared, only);
+        return;
+    }
     // The routed gate and up of the experts in SoA slots on INT8 activations (resident_expert_q8.hpp). The shared expert's gate and up go to the
     // dense GEMV on the side stream, forked before the routed launches and joined after them, so that the two run together: behind them on the
     // device's stream they added 11 to 33 us a launch (RTX 3090, 1 to 4 rows). What else the GPU evaluates of the launch -- a staged expert,
@@ -1950,6 +2636,16 @@ void* create_resident_moe(Device& d,void* const* pointers,const int* kinds,size_
     }
     plan->routed_count=count;
     plan->pack_routed=kinds[0]==kinds[1];
+    const bool k16_device_ok =
+#if defined(__HIPCC__)
+        d.rdna4 && d.half_gemm;
+#else
+        d.half_gemm;
+#endif
+    plan->pack_kquant_pairs = k16_device_ok && kinds[0] == kinds[1] &&
+        expert_kquant_k16_eligible(kinds[0], 0, rows[0], cols[0]);
+    plan->pack_kquant_down = k16_device_ok &&
+        expert_kquant_k16_eligible(kinds[2], 2, rows[2], cols[2]);
     size_t held_count=0;
     for (size_t expert=0;expert<experts;++expert) {
         const bool held=expert>=first && expert-first<count && expert>=own_first && expert-own_first<own_count;
@@ -1987,28 +2683,147 @@ void* create_resident_moe(Device& d,void* const* pointers,const int* kinds,size_
 void finalize_resident_experts(Device& d) {
     check(hipStreamSynchronize(d.stream));
     struct Bank { Matrix matrix; size_t count; bool blocked; };
+    struct K16Bank { Matrix matrix; size_t role_group; size_t count; bool blocked; };
     std::unordered_map<const uint8_t*,Bank> banks;
+    std::unordered_map<const uint8_t*,K16Bank> k16_banks;
+    const bool k16_on = expert_k16_enabled();
     for (const auto& item:d.resident) {
         const ResidentMoe& plan=*item.second;
         if (plan.hybrid || !plan.routed_count) continue;
-        for (const Matrix& matrix:plan.routed_banks) {
-            const auto scratch=d.allocations.find(plan.workspace);
-            const bool allowed=plan.pack_routed && expert_soa_eligible(matrix.kind,matrix.rows,matrix.cols) &&
-                scratch!=d.allocations.end() && scratch->second>=matrix.rows*matrix.row_bytes;
-            const auto inserted=banks.emplace(matrix.data,Bank{matrix,plan.routed_count,!allowed});
-            Bank& bank=inserted.first->second;
-            bank.blocked|=!allowed || bank.matrix.kind!=matrix.kind || bank.matrix.rows!=matrix.rows ||
-                bank.matrix.cols!=matrix.cols || bank.matrix.row_bytes!=matrix.row_bytes || bank.count!=plan.routed_count;
+        const auto scratch=d.allocations.find(plan.workspace);
+        for (size_t role=0;role<2;++role) {
+            const Matrix& matrix=plan.routed_banks[role];
+            const size_t mat_bytes=matrix.rows*matrix.row_bytes;
+            if (expert_soa_eligible(matrix.kind,matrix.rows,matrix.cols)) {
+                const bool allowed=plan.pack_routed &&
+                    scratch!=d.allocations.end() && scratch->second>=mat_bytes;
+                const auto inserted=banks.emplace(matrix.data,Bank{matrix,plan.routed_count,!allowed});
+                Bank& bank=inserted.first->second;
+                bank.blocked|=!allowed || bank.matrix.kind!=matrix.kind || bank.matrix.rows!=matrix.rows ||
+                    bank.matrix.cols!=matrix.cols || bank.matrix.row_bytes!=matrix.row_bytes || bank.count!=plan.routed_count;
+            }
+
+            if (expert_kquant_k16_eligible(matrix.kind,role,matrix.rows,matrix.cols)) {
+                const bool k16_allowed=k16_on && plan.pack_kquant_pairs &&
+                    reinterpret_cast<uintptr_t>(matrix.data)%16==0 &&
+                    scratch!=d.allocations.end() && scratch->second>=mat_bytes &&
+                    !soa_range_overlaps_any(d,matrix.data,plan.routed_count*mat_bytes);
+                const auto kins=k16_banks.emplace(matrix.data,K16Bank{matrix,0u,plan.routed_count,!k16_allowed});
+                K16Bank& kb=kins.first->second;
+                kb.blocked|=!k16_allowed || kb.role_group!=0u || kb.matrix.kind!=matrix.kind ||
+                    kb.matrix.rows!=matrix.rows || kb.matrix.cols!=matrix.cols ||
+                    kb.matrix.row_bytes!=matrix.row_bytes || kb.count!=plan.routed_count;
+            }
+        }
+        const Matrix& down_mat=plan.routed_down_bank;
+        if (down_mat.data && expert_kquant_k16_eligible(down_mat.kind,2,down_mat.rows,down_mat.cols)) {
+            const size_t mat_bytes=down_mat.rows*down_mat.row_bytes;
+            const bool k16_allowed=k16_on && plan.pack_kquant_down &&
+                reinterpret_cast<uintptr_t>(down_mat.data)%16==0 &&
+                scratch!=d.allocations.end() && scratch->second>=mat_bytes &&
+                !soa_range_overlaps_any(d,down_mat.data,plan.routed_count*mat_bytes);
+            const auto kins=k16_banks.emplace(down_mat.data,K16Bank{down_mat,1u,plan.routed_count,!k16_allowed});
+            K16Bank& kb=kins.first->second;
+            kb.blocked|=!k16_allowed || kb.role_group!=1u || kb.matrix.kind!=down_mat.kind ||
+                kb.matrix.rows!=down_mat.rows || kb.matrix.cols!=down_mat.cols ||
+                kb.matrix.row_bytes!=down_mat.row_bytes || kb.count!=plan.routed_count;
         }
     }
-    // Down and shared weights keep their native readers, even if a direct caller
-    // reused an allocation as both a routed bank and one of these matrices.
+    // Down and shared weights keep their native readers for lattice IQ banks; for both lattice IQ
+    // and K16 banks, block any incompatible alias (shared experts, hybrid plans, cross-role,
+    // mismatched kind/shape/stride, or misaligned sub-range overlap).
     for (const auto& item:d.resident) {
         const ResidentMoe& plan=*item.second;
         for (size_t index=0;index<plan.weights.size();++index) {
-            if (index<plan.experts*3 && index%3!=2) continue;
-            const auto bank=banks.find(plan.weights[index].data);
-            if (bank!=banks.end()) bank->second.blocked=true;
+            const uint8_t* ptr=plan.weights[index].data;
+            if (!ptr) continue;
+            const Matrix& wm = plan.weights[index];
+            const bool is_shared_or_other = plan.hybrid || index>=plan.experts*3;
+            const size_t expected_rg = (index%3==2) ? 1u : 0u;
+            const size_t wbytes = wm.rows * wm.row_bytes;
+            const uintptr_t p0 = reinterpret_cast<uintptr_t>(ptr), p1 = p0 + wbytes;
+            for (auto& bv : banks) {
+                const size_t bv_mat_bytes = bv.second.matrix.rows * bv.second.matrix.row_bytes;
+                const uintptr_t b0 = reinterpret_cast<uintptr_t>(bv.first);
+                const uintptr_t b1 = b0 + bv.second.count * bv_mat_bytes;
+                if (p0 < b1 && b0 < p1) {
+                    const bool compatible_slice =
+                        !is_shared_or_other &&
+                        expected_rg == 0u &&
+                        wm.kind == bv.second.matrix.kind &&
+                        wm.rows == bv.second.matrix.rows &&
+                        wm.cols == bv.second.matrix.cols &&
+                        wm.row_bytes == bv.second.matrix.row_bytes &&
+                        p0 >= b0 && p1 <= b1 && ((p0 - b0) % bv_mat_bytes) == 0;
+                    if (!compatible_slice) {
+                        bv.second.blocked = true;
+                    }
+                }
+            }
+            for (auto& kv : k16_banks) {
+                const size_t kb_mat_bytes = kv.second.matrix.rows * kv.second.matrix.row_bytes;
+                const uintptr_t b0 = reinterpret_cast<uintptr_t>(kv.first);
+                const uintptr_t b1 = b0 + kv.second.count * kb_mat_bytes;
+                if (p0 < b1 && b0 < p1) {
+                    const bool compatible_slice =
+                        !is_shared_or_other &&
+                        kv.second.role_group == expected_rg &&
+                        wm.kind == kv.second.matrix.kind &&
+                        wm.rows == kv.second.matrix.rows &&
+                        wm.cols == kv.second.matrix.cols &&
+                        wm.row_bytes == kv.second.matrix.row_bytes &&
+                        p0 >= b0 && p1 <= b1 && ((p0 - b0) % kb_mat_bytes) == 0;
+                    if (!compatible_slice) {
+                        kv.second.blocked = true;
+                    }
+                }
+            }
+        }
+        for (size_t hr = 0; hr < 3; ++hr) {
+            const uint8_t* ptr = plan.half[hr].data;
+            if (!ptr) continue;
+            const uintptr_t p0 = reinterpret_cast<uintptr_t>(ptr);
+            const uintptr_t p1 = p0 + plan.half[hr].rows * plan.half[hr].row_bytes;
+            for (auto& bv : banks) {
+                const uintptr_t b0 = reinterpret_cast<uintptr_t>(bv.first);
+                const uintptr_t b1 = b0 + bv.second.count * bv.second.matrix.rows * bv.second.matrix.row_bytes;
+                if (p0 < b1 && b0 < p1) bv.second.blocked = true;
+            }
+            for (auto& kv : k16_banks) {
+                const uintptr_t b0 = reinterpret_cast<uintptr_t>(kv.first);
+                const uintptr_t b1 = b0 + kv.second.count * kv.second.matrix.rows * kv.second.matrix.row_bytes;
+                if (p0 < b1 && b0 < p1) kv.second.blocked = true;
+            }
+        }
+    }
+    // Cross-layout collision (exact pointer or overlapping range) between lattice IQ and K16 blocks both.
+    for (auto& kv : k16_banks) {
+        const uintptr_t k0 = reinterpret_cast<uintptr_t>(kv.first);
+        const uintptr_t k1 = k0 + kv.second.count * kv.second.matrix.rows * kv.second.matrix.row_bytes;
+        for (auto& bv : banks) {
+            const uintptr_t b0 = reinterpret_cast<uintptr_t>(bv.first);
+            const uintptr_t b1 = b0 + bv.second.count * bv.second.matrix.rows * bv.second.matrix.row_bytes;
+            if (k0 < b1 && b0 < k1) {
+                bv.second.blocked = true;
+                kv.second.blocked = true;
+            }
+        }
+    }
+    // Atomic gate+up pair blocking (transitive across plans sharing a gate/up bank).
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const auto& item : d.resident) {
+            const ResidentMoe& plan = *item.second;
+            if (plan.hybrid || !plan.routed_count) continue;
+            auto g = k16_banks.find(plan.routed_banks[0].data);
+            auto u = k16_banks.find(plan.routed_banks[1].data);
+            const bool g_ok = g != k16_banks.end() && !g->second.blocked;
+            const bool u_ok = u != k16_banks.end() && !u->second.blocked;
+            if (g_ok != u_ok) {
+                if (g_ok) { g->second.blocked = true; changed = true; }
+                if (u_ok) { u->second.blocked = true; changed = true; }
+            }
         }
     }
     // An incompatible or native-only alias prevents conversion, independent of plan order.
@@ -2019,14 +2834,38 @@ void finalize_resident_experts(Device& d) {
             throw std::runtime_error("an already converted expert bank has a native-only alias");
         d.expert_layouts.emplace(item.first,ExpertBankLayout{bank.matrix.kind,bank.matrix.rows,bank.matrix.cols,bank.count,0});
     }
+    for (const auto& item:k16_banks) if (item.second.blocked) {
+        const K16Bank& bank=item.second;
+        const auto old=d.expert_layouts.find(item.first);
+        if (old!=d.expert_layouts.end() && (old->second.layout || old->second.packing))
+            throw std::runtime_error("an already converted expert bank has a native-only alias");
+        d.expert_layouts.emplace(item.first,ExpertBankLayout{bank.matrix.kind,bank.matrix.rows,bank.matrix.cols,bank.count,0});
+    }
     for (auto& item:d.resident) {
         ResidentMoe& plan=*item.second;
         if (plan.hybrid || !plan.routed_count) continue;
         for (size_t role=0;role<2;++role) {
             Matrix bank=plan.routed_banks[role];
-            resident_pack_bank(d,bank,plan.routed_count,plan.workspace,plan.pack_routed);
+            if (expert_soa_eligible(bank.kind,bank.rows,bank.cols)) {
+                resident_pack_bank(d,bank,plan.routed_count,plan.workspace,plan.pack_routed);
+            } else if (expert_kquant_k16_eligible(bank.kind,role,bank.rows,bank.cols)) {
+                const auto ki = k16_banks.find(bank.data);
+                const bool en = k16_on && plan.pack_kquant_pairs && ki != k16_banks.end() && !ki->second.blocked;
+                resident_pack_kquant_bank(d,bank,role,plan.routed_count,plan.workspace,en);
+            }
             for (size_t expert=0;expert<plan.experts;++expert) {
                 Matrix& matrix=plan.weights[expert*3+role];
+                matrix.layout=matrix.data ? bank.layout : 0;
+            }
+        }
+        if (plan.routed_down_bank.data &&
+            expert_kquant_k16_eligible(plan.routed_down_bank.kind,2,plan.routed_down_bank.rows,plan.routed_down_bank.cols)) {
+            Matrix bank=plan.routed_down_bank;
+            const auto ki = k16_banks.find(bank.data);
+            const bool en = k16_on && plan.pack_kquant_down && ki != k16_banks.end() && !ki->second.blocked;
+            resident_pack_kquant_bank(d,bank,2,plan.routed_count,plan.workspace,en);
+            for (size_t expert=0;expert<plan.experts;++expert) {
+                Matrix& matrix=plan.weights[expert*3+2];
                 matrix.layout=matrix.data ? bank.layout : 0;
             }
         }
@@ -2233,7 +3072,7 @@ inline void download_side(Device& d,hipStream_t stream,void* host,const void* de
 template<class M>
 void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t experts,size_t steps,const int32_t* selected,
                             int32_t* positions,unsigned* cursors,const float* input,float* scratch,float* outputs) {
-    resident_check_no_k16(plan, true, true, "grouped_expert_prefill");
+    const ResidentK16State k16 = resident_validate_k16(plan, true, true, "grouped_expert_prefill");
     constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
     const size_t routes=steps*(K+1), groups_count=experts+1;
     unsigned* counts=cursors+((experts+2)&~size_t(1));
@@ -2416,8 +3255,13 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
         auto* product=reinterpret_cast<_Float16*>(scratch);
         auto* half_input=product+routes*F;
         moe_input_half<<<unsigned((steps*H+1023)/1024),256,0,d.stream>>>(steps*H,input,half_input);
+        const MoeLayouts routed_layouts{
+            k16.gate_up ? MATRIX_LAYOUT_KQUANT_K16 : 0u,
+            k16.gate_up ? MATRIX_LAYOUT_KQUANT_K16 : 0u,
+            k16.down ? MATRIX_LAYOUT_KQUANT_K16 : 0u,
+        };
         moe_expert_launch<H,F,K,true>(d.stream,moe_kinds(plan,0),moe_kinds(plan,experts),groups,tiles,positions,steps,resident_shape<M>,half_input,
-                          product,outputs,tile_count,unsigned(max_tiles),shared);
+                          product,outputs,tile_count,unsigned(max_tiles),shared,routed_layouts);
         check(hipGetLastError());
         if (banked) {
             observe_deferred(d,false);
@@ -2577,8 +3421,13 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
         // The resident list ends with the shared expert's tiles.
         const unsigned shared=begin==0 && end==resident_tiles && !absent[experts] ?
             unsigned((host_counts[experts]+moe_block_m-1)/moe_block_m) : 0;
+        const MoeLayouts routed_layouts{
+            k16.gate_up ? MATRIX_LAYOUT_KQUANT_K16 : 0u,
+            k16.gate_up ? MATRIX_LAYOUT_KQUANT_K16 : 0u,
+            k16.down ? MATRIX_LAYOUT_KQUANT_K16 : 0u,
+        };
         moe_expert_launch<H,F,K,true>(d.stream,moe_kinds(plan,0),moe_kinds(plan,experts),groups,tiles+begin,positions,steps,resident_shape<M>,half_input,
-                          product,outputs,nullptr,unsigned(end-begin),shared);
+                          product,outputs,nullptr,unsigned(end-begin),shared,routed_layouts);
 #else
         if (begin==0 && end==resident_tiles) {
             const size_t shared_begin=end-(host_counts[experts]+moe_block_m-1)/moe_block_m;
@@ -2755,7 +3604,7 @@ template<class M>
 void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float* input,size_t input_stride,const E2BatchMeta* e2_meta) {
     constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
     const ResidentMoe& plan=*moe.plan;
-    resident_check_no_k16(plan, true, true, "moe_tokens_experts");
+    const ResidentK16State k16 = resident_validate_k16(plan, true, true, "moe_tokens_experts");
     const size_t experts=plan.experts,routes=tokens*(K+1);
     Matrix projections[2]={plan.weights[(experts+1)*3],plan.weights[(experts+1)*3+1]};
     projections[1].output_offset=experts;   // each token: router scores then mix
@@ -2890,13 +3739,13 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
     }
 #if defined(__HIPCC__)
     const int down_kind = plan.weights[2].kind;
-    // (Q5_K's units load as 16-byte words (GemvQ8<13>): a held expert's down rows must start 16-byte aligned, as resident_expert_pairs_kq8's)
-    bool down_aligned = down_kind != 13;
+    // (Q5_K's units and Marlin-K16 banks load as 16-byte words: a held expert's down must start 16-byte aligned)
+    bool down_aligned = down_kind != 13 && !k16.down;
     if (!down_aligned)
         for (size_t e = 0; e < experts; ++e) {
             const Matrix& m = plan.weights[e * 3 + 2];
             if (m.data) {
-                down_aligned = reinterpret_cast<uintptr_t>(m.data) % 16 == 0 && m.row_bytes % 16 == 0;
+                down_aligned = reinterpret_cast<uintptr_t>(m.data) % 16 == 0 && (k16.down || m.row_bytes % 16 == 0);
                 break;
             }
         }
@@ -2928,33 +3777,54 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
             const unsigned max_held = unsigned(std::min<size_t>(plan.held_count, tokens * K));
             moe_build_decode_worklist_kernel<M><<<1, 256, 0, d.stream>>>(
                 moe.groups, moe.selected, e2_meta, uint32_t(tokens), d.moe_decode_worklist);
-            const dim3 gu_grid(unsigned(F / 32), max_held);
-            if (routed == 12)
-                moe_grouped_pairs_kq8<M, 12><<<gu_grid, 256, 0, d.stream>>>(moe.groups, d.moe_decode_worklist, q8_rows, product);
-            else
-                moe_grouped_pairs_kq8<M, 13><<<gu_grid, 256, 0, d.stream>>>(moe.groups, d.moe_decode_worklist, q8_rows, product);
+            if (k16.gate_up) {
+                const dim3 gu_k16_grid(unsigned(F / 64), max_held);
+                if (routed == 12)
+                    moe_grouped_pairs_kq8_k16<M, 12><<<gu_k16_grid, 256, 0, d.stream>>>(moe.groups, d.moe_decode_worklist, q8_rows, product);
+                else
+                    moe_grouped_pairs_kq8_k16<M, 13><<<gu_k16_grid, 256, 0, d.stream>>>(moe.groups, d.moe_decode_worklist, q8_rows, product);
+            } else {
+                const dim3 gu_grid(unsigned(F / 32), max_held);
+                if (routed == 12)
+                    moe_grouped_pairs_kq8<M, 12><<<gu_grid, 256, 0, d.stream>>>(moe.groups, d.moe_decode_worklist, q8_rows, product);
+                else
+                    moe_grouped_pairs_kq8<M, 13><<<gu_grid, 256, 0, d.stream>>>(moe.groups, d.moe_decode_worklist, q8_rows, product);
+            }
             moe_quantize_products_q8_kernel<M><<<unsigned(tokens), 256, 0, d.stream>>>(
                 moe.groups, moe.selected, product, d.moe_decode_worklist, d.q8_stage);
             const unsigned sh_v_tiles = unsigned((tokens + 7) / 8);
             moe_shared_down_wide_kq8<M><<<dim3(unsigned(H / 32), sh_v_tiles), 64, 0, d.stream>>>(
                 moe.groups, d.moe_decode_worklist, d.q8_stage, moe.outputs);
             const dim3 dn_grid(unsigned(H / 128), max_held);
-            if (down_kind == 13)
-                moe_grouped_down_kq8<M, 13><<<dn_grid, 256, 0, d.stream>>>(moe.groups, d.moe_decode_worklist, d.q8_stage, moe.outputs);
-            else
-                moe_grouped_down_kq8<M, 14><<<dn_grid, 256, 0, d.stream>>>(moe.groups, d.moe_decode_worklist, d.q8_stage, moe.outputs);
+            if (k16.down) {
+                if (down_kind == 13)
+                    moe_grouped_down_kq8_k16<M, 13><<<dn_grid, 256, 0, d.stream>>>(moe.groups, d.moe_decode_worklist, d.q8_stage, moe.outputs);
+                else
+                    moe_grouped_down_kq8_k16<M, 14><<<dn_grid, 256, 0, d.stream>>>(moe.groups, d.moe_decode_worklist, d.q8_stage, moe.outputs);
+            } else {
+                if (down_kind == 13)
+                    moe_grouped_down_kq8<M, 13><<<dn_grid, 256, 0, d.stream>>>(moe.groups, d.moe_decode_worklist, d.q8_stage, moe.outputs);
+                else
+                    moe_grouped_down_kq8<M, 14><<<dn_grid, 256, 0, d.stream>>>(moe.groups, d.moe_decode_worklist, d.q8_stage, moe.outputs);
+            }
             check(hipGetLastError());
             return;
         }
     }
 #endif
-    if (paired) {
+#if defined(__HIPCC__)
+    const bool use_paired = paired && (pairs_q8 || !k16.gate_up);
+#else
+    const bool use_paired = paired && !k16.gate_up;
+#endif
+    if (use_paired) {
         const unsigned shared_cols=router_shared_fused ? 0u : unsigned(plan.weights[experts*3].rows);
 #if defined(__HIPCC__)
         if (pairs_q8) {
             const unsigned shared_blocks = shared_cols ? (shared_cols + 255) / 256 : 0u;
             const dim3 grid(unsigned(K * F / 64) + shared_blocks, unsigned(tokens));
             const dim3 kq_grid(unsigned(K * F / 32) + shared_blocks, unsigned(tokens));
+            const dim3 kq_k16_grid(unsigned(K * F / 64) + shared_blocks, unsigned(tokens));
             switch (routed) {
                 case 16: resident_expert_pairs_q8<M,16><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
                 case 17: resident_expert_pairs_q8<M,17><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
@@ -2962,12 +3832,22 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
                 case 21: resident_expert_pairs_q8<M,21><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
                 case 22: resident_expert_pairs_q8<M,22><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
                 case 12:
-                    if (e2_meta) resident_expert_pairs_kq8<M,12,true><<<kq_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),e2_meta);
-                    else resident_expert_pairs_kq8<M,12,false><<<kq_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),nullptr);
+                    if (k16.gate_up) {
+                        if (e2_meta) resident_expert_pairs_kq8_k16<M,12,true><<<kq_k16_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),e2_meta);
+                        else resident_expert_pairs_kq8_k16<M,12,false><<<kq_k16_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),nullptr);
+                    } else {
+                        if (e2_meta) resident_expert_pairs_kq8<M,12,true><<<kq_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),e2_meta);
+                        else resident_expert_pairs_kq8<M,12,false><<<kq_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),nullptr);
+                    }
                     break;
                 case 13:
-                    if (e2_meta) resident_expert_pairs_kq8<M,13,true><<<kq_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),e2_meta);
-                    else resident_expert_pairs_kq8<M,13,false><<<kq_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),nullptr);
+                    if (k16.gate_up) {
+                        if (e2_meta) resident_expert_pairs_kq8_k16<M,13,true><<<kq_k16_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),e2_meta);
+                        else resident_expert_pairs_kq8_k16<M,13,false><<<kq_k16_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),nullptr);
+                    } else {
+                        if (e2_meta) resident_expert_pairs_kq8<M,13,true><<<kq_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),e2_meta);
+                        else resident_expert_pairs_kq8<M,13,false><<<kq_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols,uint32_t(tokens),nullptr);
+                    }
                     break;
             }
             check(hipGetLastError());
@@ -3006,7 +3886,15 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
             default:
                 // (a K-quant's rows are whole blocks of 256: not Qwen3.8's experts, whose 640 columns no K-quant down has)
                 if constexpr (F % 256 == 0) {
-                    if (down_kind == 13) {
+                    if (k16.down) {
+                        if (down_kind == 13) {
+                            if (e2_meta) resident_expert_down_kq8_k16<M,13,true><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs,uint32_t(tokens),e2_meta);
+                            else resident_expert_down_kq8_k16<M,13,false><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs,uint32_t(tokens),nullptr);
+                        } else {
+                            if (e2_meta) resident_expert_down_kq8_k16<M,14,true><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs,uint32_t(tokens),e2_meta);
+                            else resident_expert_down_kq8_k16<M,14,false><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs,uint32_t(tokens),nullptr);
+                        }
+                    } else if (down_kind == 13) {
                         if (e2_meta) resident_expert_down_kq8<M,13,true><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs,uint32_t(tokens),e2_meta);
                         else resident_expert_down_kq8<M,13,false><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs,uint32_t(tokens),nullptr);
                     } else {
@@ -3220,7 +4108,7 @@ template<class M>
 void moe_steps_compute(Device& d,const StepMoe& moe,size_t steps,const float* source) {
     constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
     const ResidentMoe& plan=*moe.plan;
-    resident_check_no_k16(plan, true, true, "moe_steps_compute");
+    (void)resident_validate_k16(plan, true, true, "moe_steps_compute");
     const size_t experts=plan.experts,routes=steps*(K+1),max_tiles=moe.max_tiles;
     float* gate_up=moe.gate_up; float* product=gate_up+routes*2*F; float* outputs=moe.outputs;
     MoeGroup* groups=moe.groups; MoeTile* tiles=moe.tiles; unsigned* total=moe.total;
@@ -3244,10 +4132,10 @@ void moe_steps_compute(Device& d,const StepMoe& moe,size_t steps,const float* so
         grouped_moe<M,true><<<dim3(gate_columns,unsigned(max_tiles),2),256,0,d.stream>>>(groups,tiles+max_tiles,moe.positions,steps,false,source,gate_up,total+1);
         moe_product<M><<<unsigned((routes*F+255)/256),256,0,d.stream>>>(gate_up,routes,product);
         if (d.rdna4 && d.half_gemm) {
-            grouped_moe_wmma<M,16><<<dim3(down_columns,unsigned(max_tiles),1),128,0,d.stream>>>(groups,tiles,moe.positions,steps,true,product,outputs,total,2);
-            grouped_moe_wmma<M,32><<<dim3(down_columns,unsigned(max_tiles),1),256,0,d.stream>>>(groups,tiles,moe.positions,steps,true,product,outputs,total);
+            grouped_moe_wmma<M,16,true><<<dim3(down_columns,unsigned(max_tiles),1),128,0,d.stream>>>(groups,tiles,moe.positions,steps,true,product,outputs,total,2);
+            grouped_moe_wmma<M,32,true><<<dim3(down_columns,unsigned(max_tiles),1),256,0,d.stream>>>(groups,tiles,moe.positions,steps,true,product,outputs,total);
         }
-        grouped_moe<M><<<dim3(down_columns,unsigned(max_tiles),1),256,0,d.stream>>>(groups,tiles+max_tiles,moe.positions,steps,true,product,outputs,total+1);
+        grouped_moe<M,true><<<dim3(down_columns,unsigned(max_tiles),1),256,0,d.stream>>>(groups,tiles+max_tiles,moe.positions,steps,true,product,outputs,total+1);
     }
 }
 void moe_steps_compute(Device& d,const StepMoe& moe,size_t steps,const float* source) {

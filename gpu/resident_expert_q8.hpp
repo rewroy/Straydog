@@ -925,7 +925,140 @@ __global__ void __launch_bounds__(256) resident_gate_up_kq8_fused(const uint8_t*
     }
 }
 
+// CUDA Marlin-K16 (layout == 3) fused routed gate+up+SiLU + native shared gate+up+SiLU on INT8 activations.
+// Grid: (F / 64, tokens * K + shared_slices), 256 threads (8 warps):
+//   routed: warps 0..3 Gate (64 rows), warps 4..7 Up (64 rows), 100% 16B coalesced uint4 loads + __dp4a + __shfl_xor(16).
+//   shared: native (Q8_0 or routed kind), each warp covers 8 rows via existing expert_kq8_eval_units.
+template<class M, int kind>
+__global__ void __launch_bounds__(256) resident_gate_up_kq8_fused_k16(const uint8_t* __restrict__ scratch, float* __restrict__ product,
+                                                                      size_t output_stride, uint32_t tokens,
+                                                                      const uint8_t* __restrict__ sh_gate, const uint8_t* __restrict__ sh_up,
+                                                                      uint32_t sh_row_bytes, uint32_t sh_is_q8) {
+    SD_KERNEL_ACQUIRE;
+    static_assert(kind == 12 || kind == 13);
+    constexpr uint32_t K = uint32_t(M::top_k), F = uint32_t(M::ffn), H = uint32_t(M::hidden);
+    static_assert(F % 64 == 0 && H % 256 == 0);
+    constexpr uint32_t units = H / 256u;
+    const uint32_t routed_y = tokens * K;
+    const bool is_shared = blockIdx.y >= routed_y;
+    uint32_t count = 0u, base_v = 0u;
+    uint32_t users[4] = {}, user_rows[4] = {};
+    const uint8_t *gate_ptr = nullptr, *up_ptr = nullptr;
+    if (!is_shared) {
+        const uint32_t* entry = reinterpret_cast<const uint32_t*>(scratch + expert_q8_entries_at) + blockIdx.y * expert_q8_entry_words;
+        count = entry[0];
+        if (!count) return;
+        users[0] = entry[1]; users[1] = entry[2]; users[2] = entry[3]; users[3] = entry[4];
+        user_rows[0] = users[0] / K; user_rows[1] = users[1] / K; user_rows[2] = users[2] / K; user_rows[3] = users[3] / K;
+        gate_ptr = *reinterpret_cast<const uint8_t* const*>(entry + 6);
+        up_ptr = *reinterpret_cast<const uint8_t* const*>(entry + 8);
+    } else {
+        base_v = (blockIdx.y - routed_y) * expert_q8_share;
+        if (base_v >= tokens) return;
+        count = min(uint32_t(expert_q8_share), tokens - base_v);
+        user_rows[0] = base_v; user_rows[1] = base_v + 1u; user_rows[2] = base_v + 2u; user_rows[3] = base_v + 3u;
+    }
+
+    constexpr uint32_t each = uint32_t(expert_q8_row_words(H)), n_groups = H / 32u;
+    const uint32_t* rows_base = reinterpret_cast<const uint32_t*>(scratch + expert_q8_rows_at);
+    const float* sums_base = reinterpret_cast<const float*>(rows_base + expert_q8_sums_words());
+    const uint32_t* xq_ptrs[4];
+    const float* xd_ptrs[4];
+    const float* xs_ptrs[4];
+    #pragma unroll
+    for (int v = 0; v < 4; ++v) {
+        const uint32_t ur = user_rows[v];
+        xq_ptrs[v] = rows_base + size_t(ur) * each;
+        xd_ptrs[v] = reinterpret_cast<const float*>(xq_ptrs[v] + H / 4u);
+        xs_ptrs[v] = sums_base + size_t(ur) * n_groups;
+    }
+
+    const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    if (is_shared) {
+        const bool is_up = lane >= 16u;
+        const uint32_t sub = lane & 15u;
+        const bool is_q80 = (sh_is_q8 != 0);
+        for (uint32_t r_it = 0u; r_it < 8u; ++r_it) {
+            const uint32_t matrix_row = blockIdx.x * 64u + wave * 8u + r_it;
+            const uint8_t* row_ptr = (is_up ? sh_up : sh_gate) + size_t(matrix_row) * sh_row_bytes;
+            float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            switch (count) {
+                case 1: expert_kq8_eval_units<kind, 1, 16u>(row_ptr, sub, H, xq_ptrs, xd_ptrs, xs_ptrs, is_q80, sums); break;
+                case 2: expert_kq8_eval_units<kind, 2, 16u>(row_ptr, sub, H, xq_ptrs, xd_ptrs, xs_ptrs, is_q80, sums); break;
+                case 3: expert_kq8_eval_units<kind, 3, 16u>(row_ptr, sub, H, xq_ptrs, xd_ptrs, xs_ptrs, is_q80, sums); break;
+                default: expert_kq8_eval_units<kind, 4, 16u>(row_ptr, sub, H, xq_ptrs, xd_ptrs, xs_ptrs, is_q80, sums); break;
+            }
+            #pragma unroll
+            for (uint32_t v = 0u; v < expert_q8_share; ++v) {
+                if (v >= count) break;
+                float val = sums[v];
+                val += __shfl_xor(val, 8, 32);
+                val += __shfl_xor(val, 4, 32);
+                val += __shfl_xor(val, 2, 32);
+                val += __shfl_xor(val, 1, 32);
+                const float up_val = __shfl_xor(val, 16, 32);
+                if (!is_up && sub == 0u) {
+                    product[size_t(base_v + v) * output_stride + size_t(K) * F + matrix_row] = val * hc_sigmoid(val) * up_val;
+                }
+            }
+        }
+        return;
+    }
+
+    const unsigned r = lane & 15u, half = lane >> 4;
+    const bool is_up = wave >= 4u;
+    const uint32_t local_w = wave & 3u;
+    const size_t tile = size_t(blockIdx.x) * 4u + size_t(local_w);
+    constexpr size_t ub = kquant_k16_unit_bytes(kind);
+    const uint8_t* tile_base = (is_up ? up_ptr : gate_ptr) + tile * size_t(units) * ub;
+
+    float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    switch (count) {
+        case 1:
+            #pragma unroll 1
+            for (uint32_t u = 0u; u < units; ++u)
+                moe_k16_q4k_q5k_tile_multi_dot<kind, 1>(tile_base + size_t(u) * ub, u, xq_ptrs, xd_ptrs, xs_ptrs, 1u, sums);
+            break;
+        case 2:
+            #pragma unroll 1
+            for (uint32_t u = 0u; u < units; ++u)
+                moe_k16_q4k_q5k_tile_multi_dot<kind, 2>(tile_base + size_t(u) * ub, u, xq_ptrs, xd_ptrs, xs_ptrs, 2u, sums);
+            break;
+        case 3:
+            #pragma unroll 1
+            for (uint32_t u = 0u; u < units; ++u)
+                moe_k16_q4k_q5k_tile_multi_dot<kind, 3>(tile_base + size_t(u) * ub, u, xq_ptrs, xd_ptrs, xs_ptrs, 3u, sums);
+            break;
+        default:
+            #pragma unroll 1
+            for (uint32_t u = 0u; u < units; ++u)
+                moe_k16_q4k_q5k_tile_multi_dot<kind, 4>(tile_base + size_t(u) * ub, u, xq_ptrs, xd_ptrs, xs_ptrs, 4u, sums);
+            break;
+    }
+
+    __shared__ float s_up[4][64];
+    if (is_up && half == 0u) {
+        #pragma unroll
+        for (uint32_t v = 0u; v < expert_q8_share; ++v)
+            if (v < count) s_up[v][local_w * 16u + r] = sums[v];
+    }
+    __syncthreads();
+    if (!is_up && half == 0u) {
+        const size_t matrix_row = tile * 16u + size_t(r);
+        #pragma unroll
+        for (uint32_t v = 0u; v < expert_q8_share; ++v) {
+            if (v >= count) break;
+            const float g = sums[v], up = s_up[v][local_w * 16u + r];
+            const uint32_t p = users[v];
+            product[size_t(p / K) * output_stride + size_t(p % K) * F + matrix_row] = g * hc_sigmoid(g) * up;
+        }
+    }
+}
+
 inline bool expert_kq8_matrix_aligned(const Matrix& m) {
+    if (m.layout == MATRIX_LAYOUT_KQUANT_K16) {
+        return !m.data || reinterpret_cast<uintptr_t>(m.data) % 16u == 0;
+    }
     const size_t align = (m.kind == 14) ? 4u : 16u;
     const size_t row_align = (m.kind == 14) ? 2u : 16u;
     return (!m.data || reinterpret_cast<uintptr_t>(m.data) % align == 0) && (m.row_bytes % row_align == 0);
@@ -973,13 +1106,29 @@ bool resident_expert_kq8_fused_takes(const Device& d, const ResidentMoe& plan, c
         if (plan.host_bytes[0] % align != 0 || plan.host_bytes[1] % align != 0) return false;
         if (d.slots.bytes && d.slots.bytes % align != 0) return false;
     }
+    bool any_k16 = false, any_native = false;
     for (size_t e = 0; e < plan.experts; ++e) {
         const Matrix &g = plan.weights[e * 3], &u = plan.weights[e * 3 + 1];
-        if (!g.data) continue;
-        if (g.layout != MATRIX_LAYOUT_NATIVE || !expert_kq8_matrix_aligned(g)) return false;
-        if (!plan.hybrid && (!u.data || u.layout != MATRIX_LAYOUT_NATIVE || !expert_kq8_matrix_aligned(u))) return false;
-        if (u.data && (u.layout != MATRIX_LAYOUT_NATIVE || !expert_kq8_matrix_aligned(u))) return false;
+        if (!g.data) {
+            if (u.data && u.layout == MATRIX_LAYOUT_KQUANT_K16) return false;
+            continue;
+        }
+        if (g.layout == MATRIX_LAYOUT_KQUANT_K16) {
+            if (plan.hybrid || !u.data || u.layout != MATRIX_LAYOUT_KQUANT_K16 ||
+                !expert_kquant_k16_eligible(kind, 0, F, H) || (F % 64 != 0) ||
+                !expert_kq8_matrix_aligned(g) || !expert_kq8_matrix_aligned(u))
+                return false;
+            any_k16 = true;
+        } else if (g.layout == MATRIX_LAYOUT_NATIVE) {
+            if (!expert_kq8_matrix_aligned(g)) return false;
+            if (!plan.hybrid && (!u.data || u.layout != MATRIX_LAYOUT_NATIVE || !expert_kq8_matrix_aligned(u))) return false;
+            if (u.data && (u.layout != MATRIX_LAYOUT_NATIVE || !expert_kq8_matrix_aligned(u))) return false;
+            any_native = true;
+        } else {
+            return false;
+        }
     }
+    if (any_k16 && any_native) return false;
     return true;
 }
 
@@ -988,12 +1137,21 @@ bool resident_expert_kq8_fused_launch(Device& d, const ResidentMoe& plan, const 
                                       const float* input, float* output, size_t tokens, size_t input_stride,
                                       size_t output_stride, bool shared_done, const uint8_t* assist_stage,
                                       uint64_t assist_slot_bytes, const int32_t* assist_assign, unsigned only) {
+    bool any_k16 = false, any_other = false;
     for (size_t e = 0; e < plan.experts; ++e) {
         const Matrix &g = plan.weights[e * 3], &u = plan.weights[e * 3 + 1];
-        if ((g.data && g.layout == MATRIX_LAYOUT_KQUANT_K16) || (u.data && u.layout == MATRIX_LAYOUT_KQUANT_K16)) {
-            throw std::runtime_error("resident_expert_kq8_fused_launch does not accept Marlin-K16 layout yet");
+        const bool gk = g.data && g.layout == MATRIX_LAYOUT_KQUANT_K16;
+        const bool uk = u.data && u.layout == MATRIX_LAYOUT_KQUANT_K16;
+        if (gk || uk) {
+            if (plan.hybrid || !gk || !uk || g.kind != u.kind || !expert_kquant_k16_eligible(g.kind, 0, g.rows, g.cols))
+                throw std::runtime_error("resident_expert_kq8_fused_launch: invalid or unsupported Marlin-K16 gate/up layout");
+            any_k16 = true;
+        } else if (g.data || u.data) {
+            any_other = true;
         }
     }
+    if (any_k16 && any_other)
+        throw std::runtime_error("resident_expert_kq8_fused_launch: mixed native and Marlin-K16 routed gate/up");
     if (plan.shared && only != 2) {
         const size_t sh = plan.experts * 3;
         if ((plan.weights[sh].data && plan.weights[sh].layout == MATRIX_LAYOUT_KQUANT_K16) ||
@@ -1026,18 +1184,26 @@ bool resident_expert_kq8_fused_launch(Device& d, const ResidentMoe& plan, const 
     static bool told_gu[64] = {};
     if (!told_gu[kind & 63]) {
         told_gu[kind & 63] = true;
-        std::fprintf(stderr, "Straydog expert Q8: fused K-quant gate+up+SiLU of kind %d (lanes=16, share=%u, %zu rows at first)\n",
-                     kind, share, tokens);
+        std::fprintf(stderr, "Straydog expert Q8: fused K-quant%s gate+up+SiLU of kind %d (share=%u, %zu rows at first)\n",
+                     any_k16 ? " K16" : "", kind, share, tokens);
     }
     const uint8_t* sh_g = with_shared ? plan.weights[shared].data : nullptr;
     const uint8_t* sh_u = with_shared ? plan.weights[shared + 1].data : nullptr;
     const uint32_t sh_rb = with_shared ? uint32_t(plan.weights[shared].row_bytes) : 0u;
     const uint32_t sh_q8 = with_shared && plan.weights[shared].kind == 8 ? 1u : 0u;
-    const dim3 grid(unsigned((F + 7) / 8), unsigned(tokens * K + shared_slices));
-    switch (kind) {
-        case 12: resident_gate_up_kq8_fused<M, 12><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(gate.row_bytes), sh_g, sh_u, sh_rb, sh_q8); break;
-        case 13: resident_gate_up_kq8_fused<M, 13><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(gate.row_bytes), sh_g, sh_u, sh_rb, sh_q8); break;
-        case 14: resident_gate_up_kq8_fused<M, 14><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(gate.row_bytes), sh_g, sh_u, sh_rb, sh_q8); break;
+    if (any_k16) {
+        const dim3 grid(unsigned(F / 64), unsigned(tokens * K + shared_slices));
+        if (kind == 12)
+            resident_gate_up_kq8_fused_k16<M, 12><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), sh_g, sh_u, sh_rb, sh_q8);
+        else
+            resident_gate_up_kq8_fused_k16<M, 13><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), sh_g, sh_u, sh_rb, sh_q8);
+    } else {
+        const dim3 grid(unsigned((F + 7) / 8), unsigned(tokens * K + shared_slices));
+        switch (kind) {
+            case 12: resident_gate_up_kq8_fused<M, 12><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(gate.row_bytes), sh_g, sh_u, sh_rb, sh_q8); break;
+            case 13: resident_gate_up_kq8_fused<M, 13><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(gate.row_bytes), sh_g, sh_u, sh_rb, sh_q8); break;
+            case 14: resident_gate_up_kq8_fused<M, 14><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(gate.row_bytes), sh_g, sh_u, sh_rb, sh_q8); break;
+        }
     }
     check(hipGetLastError());
     return true;
@@ -1293,6 +1459,123 @@ __global__ void __launch_bounds__(256) resident_down_iq_q8_fused(const uint8_t* 
     }
 }
 
+// CUDA Marlin-K16 (layout == 3) fused routed down + native shared down on INT8 activations.
+// Grid: (H / 128, tokens * K + shared_slices), 256 threads (8 warps = 128 output rows/block).
+template<class M, int kind>
+__global__ void __launch_bounds__(256) resident_down_kq8_fused_k16(const uint8_t* __restrict__ scratch, float* __restrict__ outputs,
+                                                                   size_t output_stride, uint32_t tokens,
+                                                                   const uint8_t* __restrict__ sh_down, uint32_t sh_row_bytes, uint32_t sh_is_q8) {
+    SD_KERNEL_ACQUIRE;
+    static_assert(kind == 13 || kind == 14);
+    constexpr uint32_t K = uint32_t(M::top_k), F = uint32_t(M::ffn), H = uint32_t(M::hidden);
+    static_assert(H % 128 == 0 && F % 256 == 0);
+    constexpr uint32_t route_words = uint32_t(expert_q8_down_route_words(F)), G = F / 32u, units = F / 256u;
+    const uint32_t routed_y = tokens * K;
+    const bool is_shared = blockIdx.y >= routed_y;
+    uint32_t count = 0u, base_v = 0u;
+    uint32_t users[4] = {}, flat_routes[4] = {};
+    const uint8_t* down_ptr = nullptr;
+    if (!is_shared) {
+        const uint32_t* entry = reinterpret_cast<const uint32_t*>(scratch + expert_q8_entries_at) + blockIdx.y * expert_q8_entry_words;
+        count = entry[0];
+        if (!count) return;
+        users[0] = entry[1]; users[1] = entry[2]; users[2] = entry[3]; users[3] = entry[4];
+        #pragma unroll
+        for (int v = 0; v < 4; ++v) flat_routes[v] = (users[v] / K) * (K + 1u) + (users[v] % K);
+        down_ptr = *reinterpret_cast<const uint8_t* const*>(entry + 6);
+    } else {
+        base_v = (blockIdx.y - routed_y) * expert_q8_share;
+        if (base_v >= tokens) return;
+        count = min(uint32_t(expert_q8_share), tokens - base_v);
+        #pragma unroll
+        for (uint32_t v = 0u; v < 4u; ++v) flat_routes[v] = (base_v + v) * (K + 1u) + K;
+    }
+
+    const uint32_t* rows_base = reinterpret_cast<const uint32_t*>(scratch + expert_q8_rows_at);
+    const uint32_t* xq_ptrs[4];
+    const float* xd_ptrs[4];
+    const float* xs_ptrs[4];
+    #pragma unroll
+    for (int v = 0; v < 4; ++v) {
+        const uint32_t* base = rows_base + size_t(flat_routes[v]) * route_words;
+        xq_ptrs[v] = base;
+        xd_ptrs[v] = reinterpret_cast<const float*>(base + F / 4u);
+        xs_ptrs[v] = xd_ptrs[v] + G;
+    }
+
+    const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    if (is_shared) {
+        const uint32_t row_in_wave = lane >> 3, sub = lane & 7u;
+        const bool is_q80 = (sh_is_q8 != 0);
+        for (uint32_t r_it = 0u; r_it < 4u; ++r_it) {
+            const uint32_t matrix_row = blockIdx.x * 128u + wave * 16u + r_it * 4u + row_in_wave;
+            const uint8_t* row_ptr = sh_down + size_t(matrix_row) * sh_row_bytes;
+            float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            switch (count) {
+                case 1: expert_kq8_eval_units<kind, 1, 8u>(row_ptr, sub, F, xq_ptrs, xd_ptrs, xs_ptrs, is_q80, sums); break;
+                case 2: expert_kq8_eval_units<kind, 2, 8u>(row_ptr, sub, F, xq_ptrs, xd_ptrs, xs_ptrs, is_q80, sums); break;
+                case 3: expert_kq8_eval_units<kind, 3, 8u>(row_ptr, sub, F, xq_ptrs, xd_ptrs, xs_ptrs, is_q80, sums); break;
+                default: expert_kq8_eval_units<kind, 4, 8u>(row_ptr, sub, F, xq_ptrs, xd_ptrs, xs_ptrs, is_q80, sums); break;
+            }
+            #pragma unroll
+            for (uint32_t v = 0u; v < expert_q8_share; ++v) {
+                if (v >= count) break;
+                float val = sums[v];
+                val += __shfl_xor(val, 4, 32);
+                val += __shfl_xor(val, 2, 32);
+                val += __shfl_xor(val, 1, 32);
+                if (sub == 0u) outputs[size_t(base_v + v) * output_stride + size_t(K) * H + matrix_row] = val;
+            }
+        }
+        return;
+    }
+
+    const unsigned r = lane & 15u, half = lane >> 4;
+    const size_t tile = size_t(blockIdx.x) * 8u + size_t(wave);
+    constexpr size_t ub = kquant_k16_unit_bytes(kind);
+    const uint8_t* tile_base = down_ptr + tile * size_t(units) * ub;
+    float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    switch (count) {
+        case 1:
+            #pragma unroll 1
+            for (uint32_t u = 0u; u < units; ++u) {
+                if constexpr (kind == 13) moe_k16_q4k_q5k_tile_multi_dot<13, 1>(tile_base + size_t(u) * ub, u, xq_ptrs, xd_ptrs, xs_ptrs, 1u, sums);
+                else moe_k16_q6k_tile_multi_dot<1>(tile_base + size_t(u) * ub, u, xq_ptrs, xd_ptrs, 1u, sums);
+            }
+            break;
+        case 2:
+            #pragma unroll 1
+            for (uint32_t u = 0u; u < units; ++u) {
+                if constexpr (kind == 13) moe_k16_q4k_q5k_tile_multi_dot<13, 2>(tile_base + size_t(u) * ub, u, xq_ptrs, xd_ptrs, xs_ptrs, 2u, sums);
+                else moe_k16_q6k_tile_multi_dot<2>(tile_base + size_t(u) * ub, u, xq_ptrs, xd_ptrs, 2u, sums);
+            }
+            break;
+        case 3:
+            #pragma unroll 1
+            for (uint32_t u = 0u; u < units; ++u) {
+                if constexpr (kind == 13) moe_k16_q4k_q5k_tile_multi_dot<13, 3>(tile_base + size_t(u) * ub, u, xq_ptrs, xd_ptrs, xs_ptrs, 3u, sums);
+                else moe_k16_q6k_tile_multi_dot<3>(tile_base + size_t(u) * ub, u, xq_ptrs, xd_ptrs, 3u, sums);
+            }
+            break;
+        default:
+            #pragma unroll 1
+            for (uint32_t u = 0u; u < units; ++u) {
+                if constexpr (kind == 13) moe_k16_q4k_q5k_tile_multi_dot<13, 4>(tile_base + size_t(u) * ub, u, xq_ptrs, xd_ptrs, xs_ptrs, 4u, sums);
+                else moe_k16_q6k_tile_multi_dot<4>(tile_base + size_t(u) * ub, u, xq_ptrs, xd_ptrs, 4u, sums);
+            }
+            break;
+    }
+    if (half == 0u) {
+        const size_t matrix_row = tile * 16u + size_t(r);
+        #pragma unroll
+        for (uint32_t v = 0u; v < expert_q8_share; ++v) {
+            if (v >= count) break;
+            const uint32_t p = users[v];
+            outputs[size_t(p / K) * output_stride + size_t(p % K) * H + matrix_row] = sums[v];
+        }
+    }
+}
+
 template<class M>
 bool resident_expert_down_kq8_takes(const Device& d, const ResidentMoe& plan, const float* input, size_t tokens,
                                     size_t input_stride, const uint8_t* assist_stage, uint64_t assist_slot_bytes, unsigned only) {
@@ -1337,11 +1620,22 @@ bool resident_expert_down_kq8_takes(const Device& d, const ResidentMoe& plan, co
         if ((plan.host_bytes[0] + plan.host_bytes[1]) % align != 0) return false;
         if (d.slots.bytes && d.slots.bytes % align != 0) return false;
     }
+    bool any_k16 = false, any_native = false;
     for (size_t e = 0; e < plan.experts; ++e) {
         const Matrix& dm = plan.weights[e * 3 + 2];
         if (!dm.data) continue;
-        if (dm.layout != MATRIX_LAYOUT_NATIVE || !aligned_matrix(dm)) return false;
+        if (dm.layout == MATRIX_LAYOUT_KQUANT_K16) {
+            if (plan.hybrid || is_iq || !expert_kquant_k16_eligible(kind, 2, H, F) || (H % 128 != 0) || !aligned_matrix(dm))
+                return false;
+            any_k16 = true;
+        } else if (dm.layout == MATRIX_LAYOUT_NATIVE) {
+            if (!aligned_matrix(dm)) return false;
+            any_native = true;
+        } else {
+            return false;
+        }
     }
+    if (any_k16 && any_native) return false;
     return true;
 }
 
@@ -1350,12 +1644,20 @@ bool resident_expert_down_kq8_launch(Device& d, const ResidentMoe& plan, const M
                                      const float* input, float* output, size_t tokens, size_t input_stride,
                                      size_t output_stride, const uint8_t* assist_stage, uint64_t assist_slot_bytes,
                                      const int32_t* assist_assign, unsigned only) {
+    bool any_k16 = false, any_other = false;
     for (size_t e = 0; e < plan.experts; ++e) {
         const Matrix& dm = plan.weights[e * 3 + 2];
-        if (dm.data && dm.layout == MATRIX_LAYOUT_KQUANT_K16) {
-            throw std::runtime_error("resident_expert_down_kq8_launch does not accept Marlin-K16 layout yet");
+        if (!dm.data) continue;
+        if (dm.layout == MATRIX_LAYOUT_KQUANT_K16) {
+            if (plan.hybrid || !expert_kquant_k16_eligible(dm.kind, 2, dm.rows, dm.cols))
+                throw std::runtime_error("resident_expert_down_kq8_launch: invalid or unsupported Marlin-K16 down layout");
+            any_k16 = true;
+        } else {
+            any_other = true;
         }
     }
+    if (any_k16 && any_other)
+        throw std::runtime_error("resident_expert_down_kq8_launch: mixed native and Marlin-K16 routed down");
     if (plan.shared && only != 2) {
         const Matrix& sd = plan.weights[plan.experts * 3 + 2];
         if (sd.data && sd.layout == MATRIX_LAYOUT_KQUANT_K16) {
@@ -1389,19 +1691,27 @@ bool resident_expert_down_kq8_launch(Device& d, const ResidentMoe& plan, const M
         static bool told_down[64] = {};
         if (!told_down[kind & 63]) {
             told_down[kind & 63] = true;
-            std::fprintf(stderr, "Straydog expert Q8: fused %s down of kind %d (lanes=8, share=%u, %zu rows at first)\n",
-                         expert_down_iq_kind(kind) ? "IQ" : "K-quant", kind, share, tokens);
+            std::fprintf(stderr, "Straydog expert Q8: fused %s%s down of kind %d (share=%u, %zu rows at first)\n",
+                         expert_down_iq_kind(kind) ? "IQ" : "K-quant", any_k16 ? " K16" : "", kind, share, tokens);
         }
         const uint8_t* sh_d = with_shared ? plan.weights[shared + 2].data : nullptr;
         const uint32_t sh_rb = with_shared ? uint32_t(plan.weights[shared + 2].row_bytes) : 0u;
         const uint32_t sh_q8 = with_shared && plan.weights[shared + 2].kind == 8 ? 1u : 0u;
-        const dim3 grid(unsigned((H + 31) / 32), unsigned(tokens * K + shared_slices));
-        switch (kind) {
-            case 12: resident_down_kq8_fused<M, 12><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
-            case 13: resident_down_kq8_fused<M, 13><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
-            case 14: resident_down_kq8_fused<M, 14><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
-            case 18: resident_down_iq_q8_fused<M, 18><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
-            case 22: resident_down_iq_q8_fused<M, 22><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
+        if (any_k16) {
+            const dim3 grid(unsigned(H / 128), unsigned(tokens * K + shared_slices));
+            if (kind == 13)
+                resident_down_kq8_fused_k16<M, 13><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), sh_d, sh_rb, sh_q8);
+            else
+                resident_down_kq8_fused_k16<M, 14><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), sh_d, sh_rb, sh_q8);
+        } else {
+            const dim3 grid(unsigned((H + 31) / 32), unsigned(tokens * K + shared_slices));
+            switch (kind) {
+                case 12: resident_down_kq8_fused<M, 12><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
+                case 13: resident_down_kq8_fused<M, 13><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
+                case 14: resident_down_kq8_fused<M, 14><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
+                case 18: resident_down_iq_q8_fused<M, 18><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
+                case 22: resident_down_iq_q8_fused<M, 22><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
+            }
         }
         check(hipGetLastError());
         return true;

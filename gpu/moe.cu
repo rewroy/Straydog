@@ -310,6 +310,61 @@ int sd_test_kquant_k16_moe_guards(void* handle, const void* k16_weights, int kin
 
     expect_throw([&]() { resident_check_no_k16(plan, true, false, "test_gu"); }, "resident_check_no_k16(gate_up)");
     expect_throw([&]() { resident_check_no_k16(plan, false, true, "test_dn"); }, "resident_check_no_k16(down)");
+
+    // Verify resident_validate_k16 fail-closed throws (ineligible kinds, shared K16, mixed K16/native, hybrid K16).
+    if (!expert_kquant_k16_eligible(kind, 0, Qwen4::ffn, Qwen4::hidden)) {
+        expect_throw([&]() { (void)resident_validate_k16(plan, true, false, "test_val_gu"); }, "resident_validate_k16(ineligible gu)");
+    }
+    if (!expert_kquant_k16_eligible(kind, 2, Qwen4::hidden, Qwen4::ffn)) {
+        expect_throw([&]() { (void)resident_validate_k16(plan, false, true, "test_val_dn"); }, "resident_validate_k16(ineligible dn)");
+    }
+    {
+        ResidentMoe sh_p = plan;
+        sh_p.shared = true;
+        sh_p.weights.resize(6);
+        sh_p.weights[0].layout = sh_p.weights[1].layout = sh_p.weights[2].layout = MATRIX_LAYOUT_NATIVE;
+        sh_p.weights[3] = plan.weights[0]; sh_p.weights[4] = plan.weights[1]; sh_p.weights[5] = plan.weights[2];
+        expect_throw([&]() { (void)resident_validate_k16(sh_p, true, false, "test_val_sh_gu"); }, "resident_validate_k16(shared gu)");
+        expect_throw([&]() { (void)resident_validate_k16(sh_p, false, true, "test_val_sh_dn"); }, "resident_validate_k16(shared dn)");
+    }
+    {
+        ResidentMoe mix_p = plan;
+        mix_p.weights[1].layout = MATRIX_LAYOUT_NATIVE;
+        expect_throw([&]() { (void)resident_validate_k16(mix_p, true, false, "test_val_mix"); }, "resident_validate_k16(unpaired gu)");
+    }
+    {
+        ResidentMoe hyb_p = plan;
+        hyb_p.hybrid = true;
+        expect_throw([&]() { (void)resident_validate_k16(hyb_p, true, false, "test_val_hyb_gu"); }, "resident_validate_k16(hybrid gu)");
+        expect_throw([&]() { (void)resident_validate_k16(hyb_p, false, true, "test_val_hyb_dn"); }, "resident_validate_k16(hybrid dn)");
+    }
+#if defined(__HIPCC__)
+    // Verify HIP moe_expert_launch fail-closed throws on unsupported K16 combinations.
+    {
+        const MoeShape sh{uint32_t(Qwen4::hidden), uint32_t(Qwen4::ffn), uint32_t(Qwen4::top_k)};
+        const MoeKinds rk{kind, kind, kind}, ck{8, 8, 8};
+        if (!expert_kquant_k16_eligible(kind, 0, sh.ffn, sh.hidden)) {
+            expect_throw([&]() {
+                moe_expert_launch(value.stream, rk, ck, nullptr, nullptr, nullptr, 1, sh, nullptr, nullptr, nullptr, nullptr, 1, 0,
+                                  MoeLayouts{MATRIX_LAYOUT_KQUANT_K16, MATRIX_LAYOUT_KQUANT_K16, 0});
+            }, "moe_expert_launch(ineligible gu K16)");
+        }
+        if (!expert_kquant_k16_eligible(kind, 2, sh.hidden, sh.ffn)) {
+            expect_throw([&]() {
+                moe_expert_launch(value.stream, rk, ck, nullptr, nullptr, nullptr, 1, sh, nullptr, nullptr, nullptr, nullptr, 1, 0,
+                                  MoeLayouts{0, 0, MATRIX_LAYOUT_KQUANT_K16});
+            }, "moe_expert_launch(ineligible dn K16)");
+        }
+        expect_throw([&]() {
+            moe_expert_launch(value.stream, rk, ck, nullptr, nullptr, nullptr, 1, sh, nullptr, nullptr, nullptr, nullptr, 1, 0,
+                              MoeLayouts{MATRIX_LAYOUT_KQUANT_K16, 0, 0});
+        }, "moe_expert_launch(unpaired gu K16)");
+        expect_throw([&]() {
+            moe_expert_launch(value.stream, rk, ck, nullptr, nullptr, nullptr, 1, sh, nullptr, nullptr, nullptr, nullptr, 2, 1,
+                              MoeLayouts{0, 0, 0}, MoeLayouts{MATRIX_LAYOUT_KQUANT_K16, MATRIX_LAYOUT_KQUANT_K16, 0});
+        }, "moe_expert_launch(shared K16)");
+    }
+#endif
     const float* aligned_dummy_in = reinterpret_cast<const float*>(uintptr_t(256));
     if (resident_gate_up_q8_takes<Qwen4>(value, plan, aligned_dummy_in, 1, Qwen4::hidden))
         throw std::runtime_error("resident_gate_up_q8_takes must return false on layout=3");
@@ -317,16 +372,48 @@ int sd_test_kquant_k16_moe_guards(void* handle, const void* k16_weights, int kin
         resident_gate_up_q8_launch<Qwen4>(value, plan, nullptr, nullptr, ExpertGemv{}, aligned_dummy_in, nullptr, 1, Qwen4::hidden, 0);
     }, "resident_gate_up_q8_launch");
 #if !defined(__HIPCC__)
-    if (resident_expert_kq8_fused_takes<Qwen4>(value, plan, aligned_dummy_in, 1, Qwen4::hidden, false, nullptr, 0, 0))
-        throw std::runtime_error("resident_expert_kq8_fused_takes must return false on layout=3");
+    // Phase 2-2: CUDA fused K-quant kernels accept eligible routed K16 (gate/up: 12/13, down: 13/14),
+    // and must fail closed on ineligible kinds (Q6_K gate/up, Q4_K down), shared K16, and mixed layouts.
+    if (!expert_kquant_k16_eligible(kind, 0, Qwen4::ffn, Qwen4::hidden)) {
+        if (resident_expert_kq8_fused_takes<Qwen4>(value, plan, aligned_dummy_in, 1, Qwen4::hidden, false, nullptr, 0, 0))
+            throw std::runtime_error("resident_expert_kq8_fused_takes must reject ineligible K16 gate/up kind");
+        expect_throw([&]() {
+            resident_expert_kq8_fused_launch<Qwen4>(value, plan, nullptr, nullptr, aligned_dummy_in, nullptr, 1, Qwen4::hidden, 0, false, nullptr, 0, nullptr, 0);
+        }, "resident_expert_kq8_fused_launch(ineligible kind)");
+    }
+    if (!expert_kquant_k16_eligible(kind, 2, Qwen4::hidden, Qwen4::ffn)) {
+        if (resident_expert_down_kq8_takes<Qwen4>(value, plan, aligned_dummy_in, 1, (Qwen4::top_k + 1) * Qwen4::ffn, nullptr, 0, 0))
+            throw std::runtime_error("resident_expert_down_kq8_takes must reject ineligible K16 down kind");
+        expect_throw([&]() {
+            resident_expert_down_kq8_launch<Qwen4>(value, plan, nullptr, nullptr, aligned_dummy_in, nullptr, 1, (Qwen4::top_k + 1) * Qwen4::ffn, 0, nullptr, 0, nullptr, 0);
+        }, "resident_expert_down_kq8_launch(ineligible kind)");
+    }
+    // Shared expert K16 must always be rejected on both gate/up and down.
+    ResidentMoe shared_k16_plan = plan;
+    shared_k16_plan.shared = true;
+    shared_k16_plan.weights.resize(6);
+    shared_k16_plan.weights[0].layout = MATRIX_LAYOUT_NATIVE;
+    shared_k16_plan.weights[1].layout = MATRIX_LAYOUT_NATIVE;
+    shared_k16_plan.weights[2].layout = MATRIX_LAYOUT_NATIVE;
+    shared_k16_plan.weights[3] = plan.weights[0];
+    shared_k16_plan.weights[4] = plan.weights[1];
+    shared_k16_plan.weights[5] = plan.weights[2];
+    if (resident_expert_kq8_fused_takes<Qwen4>(value, shared_k16_plan, aligned_dummy_in, 1, Qwen4::hidden, false, nullptr, 0, 0))
+        throw std::runtime_error("resident_expert_kq8_fused_takes must reject shared K16");
     expect_throw([&]() {
-        resident_expert_kq8_fused_launch<Qwen4>(value, plan, nullptr, nullptr, aligned_dummy_in, nullptr, 1, Qwen4::hidden, 0, false, nullptr, 0, nullptr, 0);
-    }, "resident_expert_kq8_fused_launch");
-    if (resident_expert_down_kq8_takes<Qwen4>(value, plan, aligned_dummy_in, 1, (Qwen4::top_k + 1) * Qwen4::ffn, nullptr, 0, 0))
-        throw std::runtime_error("resident_expert_down_kq8_takes must return false on layout=3");
+        resident_expert_kq8_fused_launch<Qwen4>(value, shared_k16_plan, nullptr, nullptr, aligned_dummy_in, nullptr, 1, Qwen4::hidden, 0, false, nullptr, 0, nullptr, 0);
+    }, "resident_expert_kq8_fused_launch(shared K16)");
+    if (resident_expert_down_kq8_takes<Qwen4>(value, shared_k16_plan, aligned_dummy_in, 1, (Qwen4::top_k + 1) * Qwen4::ffn, nullptr, 0, 0))
+        throw std::runtime_error("resident_expert_down_kq8_takes must reject shared K16");
     expect_throw([&]() {
-        resident_expert_down_kq8_launch<Qwen4>(value, plan, nullptr, nullptr, aligned_dummy_in, nullptr, 1, (Qwen4::top_k + 1) * Qwen4::ffn, 0, nullptr, 0, nullptr, 0);
-    }, "resident_expert_down_kq8_launch");
+        resident_expert_down_kq8_launch<Qwen4>(value, shared_k16_plan, nullptr, nullptr, aligned_dummy_in, nullptr, 1, (Qwen4::top_k + 1) * Qwen4::ffn, 0, nullptr, 0, nullptr, 0);
+    }, "resident_expert_down_kq8_launch(shared K16)");
+    // Mixed gate (K16) + up (native) must fail closed.
+    ResidentMoe mixed_plan = plan;
+    mixed_plan.weights[1].layout = MATRIX_LAYOUT_NATIVE;
+    expect_throw([&]() {
+        resident_expert_kq8_fused_launch<Qwen4>(value, mixed_plan, nullptr, nullptr, aligned_dummy_in, nullptr, 1, Qwen4::hidden, 0, false, nullptr, 0, nullptr, 0);
+    }, "resident_expert_kq8_fused_launch(mixed K16/native)");
 #endif
 
     // Verify expert_soa_weight(layout=3) -> kquant_k16_weight_dyn (and CUDA moe_store16<0, true> into separate output) on GPU.
@@ -343,6 +430,32 @@ int sd_test_kquant_k16_moe_guards(void* handle, const void* k16_weights, int kin
     (void)out_store16_f16;
 #endif
     check(hipStreamSynchronize(value.stream));
+    SD_OP_END
+}
+
+int sd_expert_repack_bytes(void* handle, uint64_t* bytes_out) {
+    SD_OP_BEGIN
+    if (!bytes_out) throw std::runtime_error("invalid sd_expert_repack_bytes output pointer");
+    *bytes_out = value.expert_repack_bytes;
+    SD_OP_END
+}
+
+int sd_test_resident_moe_tokens(void* handle, void* plan, uint64_t tokens, const float* input_dev, uint64_t input_stride, float* hidden_dev) {
+    SD_OP_BEGIN
+    if (!plan || !tokens || !input_dev || !hidden_dev) throw std::runtime_error("invalid sd_test_resident_moe_tokens parameters");
+    const size_t H = with_qwen_model(value.qwen_model, [](auto m) { return size_t(decltype(m)::hidden); });
+    const size_t eff_stride = input_stride ? size_t(input_stride) : (H + 4u);
+    op_span(value, input_dev, size_t(tokens) * eff_stride * sizeof(float), "moe tokens input");
+    op_span(value, hidden_dev, size_t(tokens) * 4u * H * sizeof(float), "moe tokens hidden");
+    moe_tokens(value, plan, size_t(tokens), input_dev, eff_stride, hidden_dev, nullptr);
+    check(hipStreamSynchronize(value.stream));
+    SD_OP_END
+}
+
+int sd_test_resident_moe_step(void* handle, void* plan, uint64_t steps, const float* input_host, float* output_host) {
+    SD_OP_BEGIN
+    if (!plan || !steps || !input_host || !output_host) throw std::runtime_error("invalid sd_test_resident_moe_step parameters");
+    resident_moe(value, plan, size_t(steps), input_host, output_host, false);
     SD_OP_END
 }
 } // extern C

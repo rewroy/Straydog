@@ -118,6 +118,19 @@ template<int Kind>
 __device__ __forceinline__ MoeQ8Raw<Kind> moe_q8_fetch(const MoeQ8Source& s, uint32_t row, uint32_t unit) {
     MoeQ8Raw<Kind> r{};
     if constexpr (Kind == 12) {
+        if (s.layout == MATRIX_LAYOUT_KQUANT_K16) {
+            const size_t n_blk = size_t(s.units / 8u), tile = size_t(row) / K16_TILE_ROWS, blk = size_t(unit / 8u);
+            const unsigned rr = row & 15u, pair = (unit % 8u) / 2u;
+            const uint8_t* tb = s.at + (tile * n_blk + blk) * Q4K_K16_UNIT_BYTES;
+            const uint4 hdr = *reinterpret_cast<const uint4*>(tb + size_t(rr) * 16u);
+            const uint8_t* sl = tb + 256u + size_t(pair) * 512u;
+            const uint4 qa = *reinterpret_cast<const uint4*>(sl + size_t(rr) * 16u);
+            const uint4 qb = *reinterpret_cast<const uint4*>(sl + size_t(16u + rr) * 16u);
+            r.h[0] = hdr.x; r.h[1] = hdr.y; r.h[2] = hdr.z; r.h[3] = hdr.w;
+            r.h[4] = qa.x; r.h[5] = qa.z; r.h[6] = qb.x; r.h[7] = qb.z;
+            r.h[8] = qa.y; r.h[9] = qa.w; r.h[10] = qb.y; r.h[11] = qb.w;
+            return r;
+        }
         const uint8_t* b = s.at + size_t(unit / 8) * 144;
         const unsigned pair = (unit % 8) / 2;
         const uint4 hdr = *reinterpret_cast<const uint4*>(b);
@@ -127,6 +140,24 @@ __device__ __forceinline__ MoeQ8Raw<Kind> moe_q8_fetch(const MoeQ8Source& s, uin
         r.h[4] = q0.x; r.h[5] = q0.y; r.h[6] = q0.z; r.h[7] = q0.w;
         r.h[8] = q1.x; r.h[9] = q1.y; r.h[10] = q1.z; r.h[11] = q1.w;
     } else if constexpr (Kind == 13) {
+        if (s.layout == MATRIX_LAYOUT_KQUANT_K16) {
+            const size_t n_blk = size_t(s.units / 8u), tile = size_t(row) / K16_TILE_ROWS, blk = size_t(unit / 8u);
+            const unsigned rr = row & 15u, pair = (unit % 8u) / 2u;
+            const uint8_t* tb = s.at + (tile * n_blk + blk) * Q5K_K16_UNIT_BYTES;
+            const uint4 hdr = *reinterpret_cast<const uint4*>(tb + size_t(rr) * 16u);
+            const uint8_t* hsl = tb + 256u;
+            const uint8_t* qsl = tb + 768u + size_t(pair) * 512u;
+            const uint4 ha = *reinterpret_cast<const uint4*>(hsl + size_t(rr) * 16u);
+            const uint4 hb = *reinterpret_cast<const uint4*>(hsl + size_t(16u + rr) * 16u);
+            const uint4 qa = *reinterpret_cast<const uint4*>(qsl + size_t(rr) * 16u);
+            const uint4 qb = *reinterpret_cast<const uint4*>(qsl + size_t(16u + rr) * 16u);
+            r.h[0] = hdr.x; r.h[1] = hdr.y; r.h[2] = hdr.z; r.h[3] = hdr.w;
+            r.h[4] = qa.x; r.h[5] = qa.z; r.h[6] = qb.x; r.h[7] = qb.z;
+            r.h[8] = qa.y; r.h[9] = qa.w; r.h[10] = qb.y; r.h[11] = qb.w;
+            r.h[12] = ha.x; r.h[13] = ha.z; r.h[14] = hb.x; r.h[15] = hb.z;
+            r.h[16] = ha.y; r.h[17] = ha.w; r.h[18] = hb.y; r.h[19] = hb.w;
+            return r;
+        }
         const uint8_t* b = s.at + size_t(unit / 8) * 176;
         const unsigned pair = (unit % 8) / 2;
         const uint4 hdr = *reinterpret_cast<const uint4*>(b);
@@ -139,6 +170,28 @@ __device__ __forceinline__ MoeQ8Raw<Kind> moe_q8_fetch(const MoeQ8Source& s, uin
         r.h[12] = h0.x; r.h[13] = h0.y; r.h[14] = h0.z; r.h[15] = h0.w;
         r.h[16] = h1.x; r.h[17] = h1.y; r.h[18] = h1.z; r.h[19] = h1.w;
     } else if constexpr (Kind == 14) {
+        if (s.layout == MATRIX_LAYOUT_KQUANT_K16) {
+            const size_t n_blk = size_t(s.units / 8u), tile = size_t(row) / K16_TILE_ROWS, blk = size_t(unit / 8u);
+            const unsigned rr = row & 15u, half = (unit % 8u) / 4u, k = unit % 4u;
+            const uint8_t* tb = s.at + (tile * n_blk + blk) * Q6K_K16_UNIT_BYTES;
+            const uint8_t* ql_sl = tb + size_t(half * 2u + (k & 1u)) * 512u;
+            const uint8_t* qh_sl = tb + 2048u + size_t(half) * 512u;
+            const uint4 la = *reinterpret_cast<const uint4*>(ql_sl + size_t(rr) * 16u);
+            const uint4 lb = *reinterpret_cast<const uint4*>(ql_sl + size_t(16u + rr) * 16u);
+            const uint4 ha = *reinterpret_cast<const uint4*>(qh_sl + size_t(rr) * 16u);
+            const uint4 hb = *reinterpret_cast<const uint4*>(qh_sl + size_t(16u + rr) * 16u);
+            r.h[0] = la.x; r.h[1] = la.z; r.h[2] = lb.x; r.h[3] = lb.z;
+            r.h[4] = la.y; r.h[5] = la.w; r.h[6] = lb.y; r.h[7] = lb.w;
+            r.h[8] = 0u;
+            r.h[9] = ha.x; r.h[10] = ha.z; r.h[11] = hb.x; r.h[12] = hb.z;
+            r.h[13] = ha.y; r.h[14] = ha.w; r.h[15] = hb.y; r.h[16] = hb.w;
+            r.h[17] = 0u;
+            const uint32_t sc = *reinterpret_cast<const uint16_t*>(tb + 3072u + size_t(half * 16u + rr) * 8u + size_t(k) * 2u);
+            const uint32_t d = *reinterpret_cast<const uint16_t*>(tb + 3328u + size_t(rr) * 2u);
+            r.h[18] = sc | (d << 16);
+            r.h[19] = 0u;
+            return r;
+        }
         const uint8_t* b = s.at + size_t(unit / 8) * 210;
         const unsigned half = (unit % 8) / 4, k = unit % 4;
         const uintptr_t address = reinterpret_cast<uintptr_t>(b);
