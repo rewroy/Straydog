@@ -3760,8 +3760,8 @@ mod head_lora_gpu_tests {
                 }
                 match kind {
                     12 | 13 => {
-                        let d_bits: u16 = if extreme { 0x6c00 } else { 0x2c00 }; // 16384.0 or 0.0625
-                        let dm_bits: u16 = if extreme { 0x6c00 } else { 0x2800 };
+                        let d_bits: u16 = if extreme { 0x6c00 } else { 0x1c00 }; // 16384.0 or 0.00390625
+                        let dm_bits: u16 = if extreme { 0x6c00 } else { 0x1800 };
                         blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
                         blk[2..4].copy_from_slice(&dm_bits.to_le_bytes());
                         if extreme {
@@ -3777,7 +3777,7 @@ mod head_lora_gpu_tests {
                         }
                     }
                     14 => {
-                        let d_bits: u16 = if extreme { 0x5c00 } else { 0x2c00 }; // 256.0 -> ds64 = 256*127*64 > 65504
+                        let d_bits: u16 = if extreme { 0x5c00 } else { 0x1c00 }; // 256.0 -> ds64 = 256*127*64 > 65504
                         blk[208..210].copy_from_slice(&d_bits.to_le_bytes());
                         if extreme {
                             for s in &mut blk[192..208] {
@@ -3789,11 +3789,11 @@ mod head_lora_gpu_tests {
                         }
                     }
                     20 => {
-                        let d_bits: u16 = 0x2c00;
+                        let d_bits: u16 = 0x1c00;
                         blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
                     }
                     23 => {
-                        let d_bits: u16 = 0x2c00;
+                        let d_bits: u16 = 0x1c00;
                         blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
                     }
                     _ => unreachable!(),
