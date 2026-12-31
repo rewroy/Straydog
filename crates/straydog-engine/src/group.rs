@@ -3088,7 +3088,7 @@ mod wide_batch_link_tests {
         let mut pairs = std::collections::BTreeMap::new();
         pairs.insert(
             crate::head_lora::SITE.to_string(),
-            crate::arch::muse_glimmer::lora::Pair {
+            crate::lora::Pair {
                 rank: 2,
                 a: vec![0.125; 2 * hidden],
                 a_dims: [hidden, 2],
@@ -3098,7 +3098,7 @@ mod wide_batch_link_tests {
                 scale: 1.0,
             },
         );
-        let adapter = crate::arch::muse_glimmer::lora::Adapter {
+        let adapter = crate::lora::Adapter {
             name: "test.gguf".into(),
             sha256: "00".into(),
             alpha: 2.0,

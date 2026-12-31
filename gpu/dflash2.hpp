@@ -2912,8 +2912,7 @@ void dflash2_draft_batch(Device& d, const sd_dflash2_batch_slot* slots, size_t n
 #if defined(__HIPCC__)
             if (s.parts == 2) {
                 const unsigned sum_threads = unsigned(width / 4);
-                const unsigned wgps = std::max<unsigned>(1u, (d.compute_units ? d.compute_units : 64u) / 2u);
-                const unsigned max_coop = std::max<unsigned>(1u, wgps * (64u / ((sum_threads + 31u) / 32u)));
+                const unsigned max_coop = std::max<unsigned>(1u, cooperative_allreduce_max_blocks(d, sum_threads));
                 const unsigned sum_grid = std::min<unsigned>(unsigned(b_pad), max_coop);
                 dflash2_sum_conv_add_batch_kernel<<<sum_grid, sum_threads, 0, d.stream>>>(
                     branch_out, dyn, ly.attn_base, meta, hidden, uint32_t(b_pad), uint32_t(s.part),
@@ -2952,8 +2951,7 @@ void dflash2_draft_batch(Device& d, const sd_dflash2_batch_slot* slots, size_t n
 #if defined(__HIPCC__)
             if (s.parts == 2) {
                 const unsigned sum_threads = unsigned(width / 4);
-                const unsigned wgps = std::max<unsigned>(1u, (d.compute_units ? d.compute_units : 64u) / 2u);
-                const unsigned max_coop = std::max<unsigned>(1u, wgps * (64u / ((sum_threads + 31u) / 32u)));
+                const unsigned max_coop = std::max<unsigned>(1u, cooperative_allreduce_max_blocks(d, sum_threads));
                 const unsigned sum_grid = std::min<unsigned>(unsigned(b_pad), max_coop);
                 dflash2_sum_conv_add_batch_kernel<<<sum_grid, sum_threads, 0, d.stream>>>(
                     branch_out, dyn, ly.ffn_base, meta, hidden, uint32_t(b_pad), uint32_t(s.part),

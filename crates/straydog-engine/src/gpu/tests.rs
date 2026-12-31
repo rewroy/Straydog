@@ -2635,10 +2635,8 @@ mod head_lora_gpu_tests {
         assert_eq!(gpu_batch.paged_kv_oob_check().unwrap(), 0);
     }
 
-    #[test]
-    fn qwen4_prefill_span_multi_matches_single_slot() {
+    fn prefill_span_multi_matches_single_slot_for(shape: crate::shape::Shape) {
         use super::wave4_gpu_tests::random_blocks;
-        let shape = crate::shape::QWEN4;
         let h = shape.hidden;
         let s = 4 * h;
         let r = shape.hc_rank;
@@ -2887,5 +2885,216 @@ mod head_lora_gpu_tests {
             }
             assert_eq!(gpu_multi.paged_kv_oob_check().unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn qwen4_prefill_span_multi_matches_single_slot() {
+        prefill_span_multi_matches_single_slot_for(crate::shape::QWEN4);
+    }
+
+    #[test]
+    fn qwen38_prefill_span_multi_matches_single_slot() {
+        prefill_span_multi_matches_single_slot_for(crate::shape::QWEN38);
+    }
+
+    #[cfg(feature = "hip")]
+    fn tp2_prefill_127_128_imbalanced_no_deadlock_for(shape: crate::shape::Shape) {
+        use super::wave4_gpu_tests::random_blocks;
+        if straydog_gpu::device_count().unwrap_or(0) < 2 {
+            eprintln!("SKIPPED: tp2_prefill_127_128_imbalanced_no_deadlock ({}) requires >= 2 GPUs", shape.model);
+            return;
+        }
+        let mut group = crate::group::Group::new(&[0, 1], &[8 << 30, 8 << 30], crate::group::SplitMode::Experts, shape).unwrap();
+        // `configure_gemm(2, true)` MUST precede `enable_parts()` so `sd_hybrid_supported` sees `half_gemm == true`.
+        group.configure_gemm(2, true).unwrap();
+        assert!(group.enable_parts().unwrap(), "TP=2 enable_parts() must succeed on 2 HIP GPUs ({})", shape.model);
+        group.set_experts_both(true);
+        assert!(group.experts_both(), "TP=2 experts_both must stay active to exercise plan.moe_rows ({})", shape.model);
+
+        let h = shape.hidden;
+        let s = 4 * h;
+        let r = shape.hc_rank;
+        let q_heads = shape.heads / 2;
+        let kv_heads = 1usize;
+        let delta_ch = shape.delta_channels() / 2;
+        let delta_vh = shape.delta_value_heads / 2;
+        let w = shape.expert_width;
+        let context = 4096u64;
+        let pages_per_slot = (context as usize) / 256;
+        let total_slots = 2usize;
+        let total_pages = (total_slots * pages_per_slot) as u32;
+        let prefill_cap = 256u64;
+        let experts = 16usize;
+
+        let scaled_q8 = |seed: &mut u64, values: usize| -> Vec<u8> {
+            let mut buf = random_blocks(seed, 8, values);
+            for blk in buf.chunks_exact_mut(34) {
+                blk[0] = 0x00;
+                blk[1] = 0x1c;
+            }
+            buf
+        };
+
+        let mut seed = 0x51a7_2026_1231_0001u64 ^ (h as u64);
+        let bank_gate = scaled_q8(&mut seed, experts * w * h);
+        let bank_up = scaled_q8(&mut seed, experts * w * h);
+        let bank_down = scaled_q8(&mut seed, experts * h * w);
+        let sh_gate = scaled_q8(&mut seed, w * h);
+        let sh_up = scaled_q8(&mut seed, w * h);
+        let sh_down = scaled_q8(&mut seed, h * w);
+        let router_f32: Vec<f32> = (0..experts * h)
+            .map(|i| {
+                let e = i / h;
+                let col = i % h;
+                (((col * 29 + e * 7 + 3) % 17) as f32 - 8.0) * 0.0078125 + (e as f32 - 7.5) * 0.0625
+            })
+            .collect();
+        let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "tp2.router").unwrap();
+        let mix_f32 = vec![0.25f32; h];
+        let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "tp2.mix").unwrap();
+
+        let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+        let hc_down_q = scaled_q8(&mut seed, r * s);
+        let hc_up_q = scaled_q8(&mut seed, s * r);
+        let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
+
+        let gd_qkv = scaled_q8(&mut seed, delta_ch * h);
+        let gd_gate = scaled_q8(&mut seed, delta_vh * 128 * h);
+        let gd_beta_f32: Vec<f32> = (0..delta_vh * h).map(|i| (((i * 13 + 7) % 19) as f32 - 9.0) * 0.0078125).collect();
+        let gd_beta = super::narrow_bf16(bytemuck_bytes(&gd_beta_f32), "tp2.beta").unwrap();
+        let gd_alpha_f32: Vec<f32> = (0..delta_vh * h).map(|i| (((i * 17 + 5) % 23) as f32 - 11.0) * 0.0078125).collect();
+        let gd_alpha = super::narrow_bf16(bytemuck_bytes(&gd_alpha_f32), "tp2.alpha").unwrap();
+        let gd_out = scaled_q8(&mut seed, h * delta_vh * 128);
+        let gd_conv_f32: Vec<f32> = (0..delta_ch * 4).map(|i| (((i * 11 + 1) % 15) as f32 - 7.0) * 0.01).collect();
+        let gd_conv = bytemuck_bytes(&gd_conv_f32).to_vec();
+        let gd_a = bytemuck_bytes(&vec![-4.0f32; delta_vh]).to_vec();
+        let gd_dt = bytemuck_bytes(&vec![0.5f32; delta_vh]).to_vec();
+        let gd_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+
+        let w_q = scaled_q8(&mut seed, q_heads * 512 * h);
+        let w_k = scaled_q8(&mut seed, kv_heads * 256 * h);
+        let w_v = scaled_q8(&mut seed, kv_heads * 256 * h);
+        let w_iq = scaled_q8(&mut seed, 512 * h);
+        let w_ik = scaled_q8(&mut seed, 128 * h);
+        let w_o = scaled_q8(&mut seed, h * q_heads * 256);
+        let norm256 = bytemuck_bytes(&vec![1.0f32; 256]).to_vec();
+        let norm128 = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+
+        let moe_ops = [
+            Operand::bytes("tp2.gate", &bank_gate, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("tp2.up", &bank_up, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("tp2.down", &bank_down, 8, (experts * h) as u64, w as u64),
+            Operand::bytes("tp2.sh_gate", &sh_gate, 8, w as u64, h as u64),
+            Operand::bytes("tp2.sh_up", &sh_up, 8, w as u64, h as u64),
+            Operand::bytes("tp2.sh_down", &sh_down, 8, h as u64, w as u64),
+            Operand::bytes("tp2.router", &router_bf16, 30, experts as u64, h as u64),
+            Operand::bytes("tp2.mix", &mix_bf16, 30, 1, h as u64),
+        ];
+        let hc_ops = [
+            Operand::bytes("tp2.hc_norm", &ones_s, 0, 1, s as u64),
+            Operand::bytes("tp2.hc_down", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("tp2.hc_up", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("tp2.hc_bias", &hc_bias, 0, 4, s as u64),
+        ];
+        let linear_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("tp2.qkv", &gd_qkv, 8, delta_ch as u64, h as u64),
+            Operand::bytes("tp2.z", &gd_gate, 8, (delta_vh * 128) as u64, h as u64),
+            Operand::bytes("tp2.beta", &gd_beta, 30, delta_vh as u64, h as u64),
+            Operand::bytes("tp2.alpha", &gd_alpha, 30, delta_vh as u64, h as u64),
+            Operand::bytes("tp2.out", &gd_out, 8, h as u64, (delta_vh * 128) as u64),
+            Operand::bytes("tp2.conv", &gd_conv, 0, delta_ch as u64, 4),
+            Operand::bytes("tp2.dt", &gd_dt, 0, 1, delta_vh as u64),
+            Operand::bytes("tp2.a", &gd_a, 0, 1, delta_vh as u64),
+            Operand::bytes("tp2.gnorm", &gd_norm, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+        let qsa_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("tp2.q", &w_q, 8, (q_heads * 512) as u64, h as u64),
+            Operand::bytes("tp2.k", &w_k, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("tp2.v", &w_v, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("tp2.iq", &w_iq, 8, 512, h as u64),
+            Operand::bytes("tp2.ik", &w_ik, 8, 128, h as u64),
+            Operand::bytes("tp2.o", &w_o, 8, h as u64, (q_heads * 256) as u64),
+            Operand::bytes("tp2.qnorm", &norm256, 0, 1, 256),
+            Operand::bytes("tp2.knorm", &norm256, 0, 1, 256),
+            Operand::bytes("tp2.iqnorm", &norm128, 0, 1, 128),
+            Operand::bytes("tp2.iknorm", &norm128, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+
+        group.reserve_model_state_ex(context, prefill_cap, false, false, true).unwrap();
+        for l in 0..4 {
+            group.register_resident_moe(&format!("blk.{l}."), &moe_ops, experts as u64).unwrap();
+        }
+        group.experts_finalize().unwrap();
+        group.create_paged_kv(context, false, total_pages, total_slots as u32).unwrap();
+        for part in 0..2 {
+            for l in 0..3 {
+                group.register_decoder_part(l, part, &linear_ops, context).unwrap();
+            }
+            group.register_decoder_part(3, part, &qsa_ops, context).unwrap();
+        }
+        group.verify_reserve().unwrap();
+        group.configure_paged_vram_slots(total_slots).unwrap();
+        for slot in 0..total_slots {
+            let table: Vec<i32> = (0..pages_per_slot)
+                .map(|p| (slot * pages_per_slot + p) as i32)
+                .collect();
+            for backend in &mut group.backends {
+                backend.paged_kv_set_table(slot, 0, &table).unwrap();
+            }
+        }
+
+        let make_emb = |count: usize, salt: usize| -> Vec<f32> {
+            (0..count * h)
+                .map(|i| (((i.wrapping_mul(37) ^ salt.wrapping_mul(17)) % 29) as f32 - 14.0) * 0.015)
+                .collect()
+        };
+
+        // 1) Single-slot TP=2 prefill across 127/128 and 254/255/256:
+        //    GPU0/GPU1 split is `(steps+1)/2` vs `steps/2` (max 1-row GPU skew: 128 vs 127 at `steps=255` -> `least=127`,
+        //    while `steps=256` hits 128 vs 128 -> `least=128` entering the `plan.moe_rows` fast path).
+        for len in [127usize, 128, 254, 255, 256] {
+            group.select_vram_slot(0).unwrap();
+            let emb = make_emb(len, len);
+            group.prefill_embed(0, &emb).unwrap();
+            let out = group.prefill_layers(0, 4, None, 0, len as u64, 1).unwrap();
+            assert_eq!(out.len(), s);
+            assert!(out.iter().all(|v| v.is_finite()), "TP=2 single prefill ({}) len={len} produced non-finite output", shape.model);
+        }
+
+        // 2) Multi-slot TP=2 prefill (`prefill_layer_part_multi`) covering both the 254/255/256 total-row
+        //    boundary (GPU split 127/127, 128/127, 128/128) and strongly skewed per-slot lengths `(200, 55)` / `(55, 200)`.
+        for (len_a, len_b) in [(127usize, 127usize), (128, 127), (127, 128), (128, 128), (200, 55), (55, 200)] {
+            let total = len_a + len_b;
+            let emb = make_emb(total, len_a * 13 + len_b);
+            let slots = [
+                PrefillSlot { slot: 0, row_off: 0, rows: len_a as u32, position: 0, tap_off: 0, tap_rows: 0, want_output: 1, reserved: 0 },
+                PrefillSlot { slot: 1, row_off: len_a as u32, rows: len_b as u32, position: 0, tap_off: 0, tap_rows: 0, want_output: 1, reserved: 0 },
+            ];
+            group.prefill_embed(0, &emb).unwrap();
+            let out = group.prefill_layers_multi(0, 4, &slots, None, 2).unwrap();
+            assert_eq!(out.len(), 2 * s);
+            assert!(
+                out.iter().all(|v| v.is_finite()),
+                "TP=2 multi prefill ({}) ({len_a}+{len_b}) produced non-finite output",
+                shape.model
+            );
+        }
+        assert_eq!(group.paged_kv_oob_check().unwrap(), 0);
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn qwen4_tp2_prefill_127_128_imbalanced_no_deadlock() {
+        tp2_prefill_127_128_imbalanced_no_deadlock_for(crate::shape::QWEN4);
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn qwen38_tp2_prefill_127_128_imbalanced_no_deadlock() {
+        tp2_prefill_127_128_imbalanced_no_deadlock_for(crate::shape::QWEN38);
     }
 }

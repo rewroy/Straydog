@@ -358,8 +358,7 @@ void qwen_sum_rows(Device& d, const float* part, size_t steps, float* hidden, co
     const unsigned sum_blocks = steps == 1 ? 1u : (full_row ? unsigned(steps) : unsigned(steps * 2));
     const unsigned threads = (steps == 1 || full_row) ? one : half;
     const unsigned cu_cap = d.compute_units ? d.compute_units : 64u;
-    const unsigned wgps = std::max<unsigned>(1u, cu_cap / 2u);
-    const unsigned max_coop = wgps * (64u / ((threads + 31u) / 32u));
+    const unsigned max_coop = cooperative_allreduce_max_blocks(d, threads);
     if (sum_blocks > max_coop)
         throw std::runtime_error("Straydog part sum exceeds device cooperative block capacity");
     // Cap HC read-ahead blocks to genuinely idle CUs so they NEVER oversubscribe
