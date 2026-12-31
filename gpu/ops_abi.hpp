@@ -160,7 +160,8 @@ static int op_linear_checked(void* handle, const void* weights, int kind, uint64
         const uint8_t* w_ptr = static_cast<const uint8_t*>(weights) + first_row * row_bytes;
         const bool is_soa_no_gemv =
             (kind == 12 && q4k_is_soa_range(value, w_ptr, size_t(rows), size_t(cols))) ||
-            (kquant_k16_kind(kind) && kquant_k16_is_soa_range(value, kind, w_ptr, size_t(rows), size_t(cols))) ||
+            (kquant_k16_kind(kind) && !(value.q8_decode || value.q8_wide) &&
+             kquant_k16_is_soa_range(value, kind, w_ptr, size_t(rows), size_t(cols))) ||
             (kind == 8 && !(value.q8_decode || value.q8_wide) && q8_is_soa_range(value, w_ptr, size_t(rows), size_t(cols)));
         if (steps > gemv_limit || is_soa_no_gemv) op_span(value, scratch, size_t(scratch_bytes), "a linear scratch");
         op_linear(value, static_cast<const uint8_t*>(weights), kind, size_t(rows), size_t(cols), size_t(first_row), input,
@@ -233,6 +234,16 @@ int sd_repack_q8_soa(void* handle, const void* weights, uint64_t rows, uint64_t 
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
+int sd_repack_kquant_soa(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols) {
+    try {
+        auto& value = device(handle);
+        if (!weights || !rows || !cols || !kquant_k16_kind(kind)) return 0;
+        const size_t row_bytes = matrix_row_bytes(kind, cols);
+        op_span(value, weights, checked_product({rows, row_bytes}), "a K-quant weight matrix");
+        return kquant_k16_maybe_repack(value, static_cast<const uint8_t*>(weights), kind, size_t(rows), size_t(cols), 16) ? 1 : 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
 // Fused Q8_0 SoA linear + clamped ReLU^2 activation for decode/verify rows (returns 0 if handled, 1 if fallback needed).
 int sd_op_linear_relu2(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols,
                        const float* input, uint64_t input_stride, uint64_t steps,
@@ -254,6 +265,10 @@ int sd_op_linear_relu2(void* handle, const void* weights, int kind, uint64_t row
         list.input_stride = uint32_t(in_stride);
         list.output_stride = uint32_t(out_stride);
         list.items[0].matrix = Matrix{static_cast<const uint8_t*>(weights), row_bytes, size_t(rows), size_t(cols), 0, 0, 0, kind, 0};
+        unsigned lanes = gemv_lanes(list.items[0].matrix, input);
+        size_t align_tmp = 0;
+        if (lanes == 2 && op_lanes > 2 && cols / gemv_unit(kind, align_tmp) >= 32) lanes = std::min(32u, op_lanes);
+        list.items[0].lanes = gemv_q8_lanes(value, list.items[0].matrix, lanes);
         if (q8_gemv_soa_try(value, list, input, size_t(steps), output, nullptr, clamp)) {
             return 0;
         }
@@ -375,7 +390,8 @@ int sd_op_linears(void* handle, const sd_linear* items, uint64_t count, uint64_t
         for (size_t i = 0; i < count; ++i) {
             all_q8_wide &= gemv_q8_wide_kind(items[i].kind);
             if ((matrices[i].kind == 12 && q4k_is_soa_range(value, matrices[i].data, matrices[i].rows, matrices[i].cols)) ||
-                (kquant_k16_kind(matrices[i].kind) && kquant_k16_is_soa_range(value, matrices[i].kind, matrices[i].data, matrices[i].rows, matrices[i].cols)) ||
+                (kquant_k16_kind(matrices[i].kind) && !(value.q8_decode || value.q8_wide) &&
+                 kquant_k16_is_soa_range(value, matrices[i].kind, matrices[i].data, matrices[i].rows, matrices[i].cols)) ||
                 (matrices[i].kind == 8 && !(value.q8_decode || value.q8_wide) && q8_is_soa_range(value, matrices[i].data, matrices[i].rows, matrices[i].cols))) {
                 any_soa_no_gemv = true;
             }

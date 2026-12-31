@@ -1192,7 +1192,7 @@ impl Backend {
         check(unsafe { ffi::sd_mark_uploaded(self.handle, pointer.cast_const()) }).map(drop)
     }
 
-    /// In-place 16-row SoA repack of a cached `Q8_0` weight tensor on RDNA4 (no-op on CUDA / non-RDNA4 / non-Q8_0).
+    /// In-place 16-row SoA repack of a cached `Q8_0` weight tensor on RDNA4 and CUDA.
     /// Returns `Ok(Some(true))` when repacked, `Ok(Some(false))` when eligible Q8_0 was skipped, or `Ok(None)` when not eligible.
     pub fn repack_q8_soa_key(&mut self, key: &str) -> Result<Option<bool>> {
         let Some(&entry) = self.cache.get(key) else {
@@ -1203,6 +1203,28 @@ impl Backend {
         }
         // SAFETY: `entry.pointer` is a live pinned weight allocation of `(entry.rows, entry.cols)` Q8_0.
         let rc = unsafe { ffi::sd_repack_q8_soa(self.handle, entry.pointer.cast_const(), entry.rows, entry.cols) };
+        check(rc.min(0))?;
+        Ok(Some(rc == 1))
+    }
+
+    /// In-place 16-row Marlin-K16 SoA repack of a cached `Q4_K` (12), `Q5_K` (13), or `Q6_K` (14) weight tensor.
+    /// Returns `Ok(Some(true))` when repacked, `Ok(Some(false))` when eligible tensor was skipped, or `Ok(None)` when not eligible.
+    pub fn repack_kquant_soa_key(&mut self, key: &str) -> Result<Option<bool>> {
+        let Some(&entry) = self.cache.get(key) else {
+            return Ok(None);
+        };
+        if !matches!(entry.kind, 12 | 13 | 14)
+            || entry.rows < 16
+            || entry.rows % 16 != 0
+            || entry.cols == 0
+            || entry.cols % 256 != 0
+        {
+            return Ok(None);
+        }
+        // SAFETY: `entry.pointer` is a live pinned weight allocation of `(entry.rows, entry.cols)` of `entry.kind`.
+        let rc = unsafe {
+            ffi::sd_repack_kquant_soa(self.handle, entry.pointer.cast_const(), entry.kind, entry.rows, entry.cols)
+        };
         check(rc.min(0))?;
         Ok(Some(rc == 1))
     }

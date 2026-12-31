@@ -1652,22 +1652,37 @@ impl Group {
         Ok(())
     }
 
-    /// In-place 16-row SoA repack of `Q8_0` vocabulary heads (`head_key` on the last GPU and,
-    /// in two-GPU split mode, `{head_key}:rows0` on GPU 0) on RDNA4 when Q8 decode is enabled.
+    /// In-place 16-row SoA repack of `Q8_0` (kind 8) and `Q6_K` (kind 14, Marlin-K16) vocabulary heads
+    /// (`head_key` on the last GPU and, in two-GPU split mode, `{head_key}:rows0` on GPU 0) on both RDNA4 and CUDA.
     pub fn repack_head_q8_soa(&mut self, head_key: &str, head_kind: u32) -> Result<()> {
-        if !cfg!(feature = "hip") || !self.q8_enabled || head_kind != 8 {
+        if !self.q8_enabled || !matches!(head_kind, 8 | 14) {
             return Ok(());
         }
+        let repack_key = |backend: &mut Backend, key: &str| -> Result<Option<bool>> {
+            if head_kind == 8 {
+                backend.repack_q8_soa_key(key)
+            } else {
+                backend.repack_kquant_soa_key(key)
+            }
+        };
+        let label = if head_kind == 8 { "Q8_0 SoA" } else { "Q6_K Marlin-K16 SoA" };
+        let k16_disabled = head_kind != 8 && std::env::var("STRAYDOG_DENSE_K16").as_deref() == Ok("0");
         let last = self.backends.len() - 1;
-        let repacked_main = self.backends[last].repack_q8_soa_key(head_key)?;
-        if !matches!(repacked_main, Some(true)) && self.backends[last].hybrid_supported().unwrap_or(false) {
-            eprintln!("Straydog warning: {head_key} Q8_0 SoA repack was not applied ({repacked_main:?}) on GPU {last}");
+        let repacked_main = repack_key(&mut self.backends[last], head_key)?;
+        if !matches!(repacked_main, Some(true))
+            && !k16_disabled
+            && (cfg!(feature = "cuda") || self.backends[last].hybrid_supported().unwrap_or(false))
+        {
+            eprintln!("Straydog warning: {head_key} {label} repack was not applied ({repacked_main:?}) on GPU {last}");
         }
         if self.backends.len() >= 2 && self.expert_parallel()? && self.linked {
             let low_key = format!("{head_key}:rows0");
-            let repacked_low = self.backends[0].repack_q8_soa_key(&low_key)?;
-            if !matches!(repacked_low, Some(true)) && self.backends[0].hybrid_supported().unwrap_or(false) {
-                eprintln!("Straydog warning: {low_key} Q8_0 SoA repack was not applied ({repacked_low:?}) on GPU 0");
+            let repacked_low = repack_key(&mut self.backends[0], &low_key)?;
+            if !matches!(repacked_low, Some(true))
+                && !k16_disabled
+                && (cfg!(feature = "cuda") || self.backends[0].hybrid_supported().unwrap_or(false))
+            {
+                eprintln!("Straydog warning: {low_key} {label} repack was not applied ({repacked_low:?}) on GPU 0");
             }
         }
         Ok(())

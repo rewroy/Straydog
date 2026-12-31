@@ -217,13 +217,31 @@ inline bool f16_ptr_in_soa(const Device& d, const uint8_t* ptr) {
     return false;
 }
 
+inline bool dense_k16_enabled() {
+    const char* env = std::getenv("STRAYDOG_DENSE_K16");
+    return !(env && env[0] == '0' && env[1] == '\0');
+}
+
 inline bool soa_range_overlaps_any(const Device& d, const uint8_t* ptr, size_t bytes) {
-    return soa_range_overlaps_map(d.q8_soa, 32, 34, ptr, bytes)
+    if (soa_range_overlaps_map(d.q8_soa, 32, 34, ptr, bytes)
         || soa_range_overlaps_map(d.q4k_soa, 256, 144, ptr, bytes)
         || soa_range_overlaps_map(d.f16_soa, 1, 2, ptr, bytes)
         || soa_range_overlaps_map(d.q4k_k16_soa, 256, 144, ptr, bytes)
         || soa_range_overlaps_map(d.q5k_k16_soa, 256, 176, ptr, bytes)
-        || soa_range_overlaps_map(d.q6k_k16_soa, 256, 210, ptr, bytes);
+        || soa_range_overlaps_map(d.q6k_k16_soa, 256, 210, ptr, bytes)) {
+        return true;
+    }
+    if (ptr && bytes && !d.expert_layouts.empty()) {
+        const uintptr_t p0 = reinterpret_cast<uintptr_t>(ptr), p1 = p0 + bytes;
+        for (const auto& kv : d.expert_layouts) {
+            if (!kv.second.layout && !kv.second.packing) continue;
+            const uintptr_t b0 = reinterpret_cast<uintptr_t>(kv.first);
+            const size_t total = kv.second.count * kv.second.rows * matrix_row_bytes(kv.second.kind, kv.second.cols);
+            const uintptr_t b1 = b0 + total;
+            if (p0 < b1 && b0 < p1) return true;
+        }
+    }
+    return false;
 }
 
 inline void soa_erase_maps(Device& d, const uint8_t* ptr) {
@@ -250,6 +268,8 @@ inline void soa_mark_no_repack(Device& d, int kind, const void* ptr) {
 
 void kquant_k16_pack_launch(const uint8_t* src, uint8_t* dst, int kind, size_t rows, size_t cols, hipStream_t stream);
 bool kquant_k16_repack_dense(Device& d, const uint8_t* ptr, int kind, size_t rows, size_t cols);
+bool kquant_k16_can_repack(const Device& d, const uint8_t* ptr, int kind, size_t rows, size_t cols, size_t min_rows = 16);
+bool kquant_k16_maybe_repack(Device& d, const uint8_t* ptr, int kind, size_t rows, size_t cols, size_t min_rows = 16);
 void launch_expand_kquant_k16_soa(const Matrix& item, float* output, hipStream_t stream, bool half);
 
 } // namespace sdgpu

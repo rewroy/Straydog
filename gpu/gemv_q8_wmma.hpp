@@ -272,6 +272,142 @@ __device__ __forceinline__ void wmma_q8_unit_rdna4(
     }
 }
 
+// Zero-LDS Marlin-K16 (SOA_LAYOUT == 3) RDNA4 WMMA unit: 100% coalesced 16B uint4 loads,
+// bit-identical 0-ULP to wmma_q8_unit_rdna4<kind> and GemvQ8<kind>.
+template<int kind, bool TWO_HALVES>
+__device__ __forceinline__ void wmma_q8_unit_rdna4_k16(
+    const Matrix& m, size_t tile, size_t unit, const uint32_t* xq, const float* xd, const float* xs,
+    unsigned g, unsigned r, float (&sum)[8]) {
+    const unsigned lane = g * 16u + r;
+    const size_t n_sb = m.cols / 256u;
+    auto load_a = [&](size_t grp, uint2& a_lo, uint2& a_hi) {
+        const uint32_t* p = xq + (grp * 16 + r) * 8 + g * 2;
+        a_lo = *reinterpret_cast<const uint2*>(p);
+        a_hi = *reinterpret_cast<const uint2*>(p + 4);
+    };
+    auto load_f8 = [&](const float* base, size_t grp, float (&out)[8]) {
+        const float* p = base + grp * 16 + g * 8;
+        const float4 f0 = *reinterpret_cast<const float4*>(p);
+        const float4 f1 = *reinterpret_cast<const float4*>(p + 4);
+        out[0] = f0.x; out[1] = f0.y; out[2] = f0.z; out[3] = f0.w;
+        out[4] = f1.x; out[5] = f1.y; out[6] = f1.z; out[7] = f1.w;
+    };
+
+    if constexpr (kind == 12) {
+        const size_t sb = unit / 4u;
+        const int pair = int(unit % 4u);
+        const uint8_t* tb = m.data + (tile * n_sb + sb) * Q4K_K16_UNIT_BYTES;
+        const uint4 header = *reinterpret_cast<const uint4*>(tb + size_t(r) * 16u);
+        const uint4 qv = *reinterpret_cast<const uint4*>(tb + 256u + size_t(pair) * 512u + size_t(lane) * 16u);
+        uint2 a0_lo, a0_hi, a1_lo, a1_hi;
+        load_a(2 * unit, a0_lo, a0_hi);
+        load_a(2 * unit + 1, a1_lo, a1_hi);
+        wmma_q8_i32x8 s0 = {};
+        s0 = wmma_q8_iu8<true, false>(a0_lo.x, a0_lo.y, qv.x & 0x0F0F0F0Fu, qv.z & 0x0F0F0F0Fu, s0);
+        s0 = wmma_q8_iu8<true, false>(a0_hi.x, a0_hi.y, qv.y & 0x0F0F0F0Fu, qv.w & 0x0F0F0F0Fu, s0);
+        wmma_q8_i32x8 s1 = {};
+        s1 = wmma_q8_iu8<true, false>(a1_lo.x, a1_lo.y, (qv.x >> 4) & 0x0F0F0F0Fu, (qv.z >> 4) & 0x0F0F0F0Fu, s1);
+        s1 = wmma_q8_iu8<true, false>(a1_hi.x, a1_hi.y, (qv.y >> 4) & 0x0F0F0F0Fu, (qv.w >> 4) & 0x0F0F0F0Fu, s1);
+        if (TWO_HALVES || g == 0) {
+            uint32_t scales, mins;
+            gemv_pair_scale_min(pair, header.y, header.z, header.w, scales, mins);
+            const unsigned scale0 = scales & 255u, scale1 = scales >> 8, min0 = mins & 255u, min1 = mins >> 8;
+            float xd0[8], xd1[8], xs0[8], xs1[8];
+            load_f8(xd, 2 * unit, xd0);
+            load_f8(xd, 2 * unit + 1, xd1);
+            load_f8(xs, 2 * unit, xs0);
+            load_f8(xs, 2 * unit + 1, xs1);
+            const float d = gemv_half(header.x);
+            const float dmin = gemv_half(header.x >> 16);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float rv = d * (float(scale0) * xd0[i] * float(s0[i]) + float(scale1) * xd1[i] * float(s1[i]))
+                               - dmin * (float(min0) * xs0[i] + float(min1) * xs1[i]);
+                sum[i] += rv;
+            }
+        }
+    } else if constexpr (kind == 13) {
+        const size_t sb = unit / 4u;
+        const int pair = int(unit % 4u);
+        const uint8_t* tb = m.data + (tile * n_sb + sb) * Q5K_K16_UNIT_BYTES;
+        const uint4 header = *reinterpret_cast<const uint4*>(tb + size_t(r) * 16u);
+        const uint4 hv = *reinterpret_cast<const uint4*>(tb + 256u + size_t(lane) * 16u);
+        const uint4 qv = *reinterpret_cast<const uint4*>(tb + 768u + size_t(pair) * 512u + size_t(lane) * 16u);
+        const unsigned sh0 = unsigned(2 * pair), sh1 = unsigned(2 * pair + 1);
+        const uint32_t w0_l0 = (qv.x & 0x0F0F0F0Fu) | (((hv.x >> sh0) & 0x01010101u) << 4);
+        const uint32_t w0_l1 = (qv.z & 0x0F0F0F0Fu) | (((hv.z >> sh0) & 0x01010101u) << 4);
+        const uint32_t w0_h0 = (qv.y & 0x0F0F0F0Fu) | (((hv.y >> sh0) & 0x01010101u) << 4);
+        const uint32_t w0_h1 = (qv.w & 0x0F0F0F0Fu) | (((hv.w >> sh0) & 0x01010101u) << 4);
+        const uint32_t w1_l0 = ((qv.x >> 4) & 0x0F0F0F0Fu) | (((hv.x >> sh1) & 0x01010101u) << 4);
+        const uint32_t w1_l1 = ((qv.z >> 4) & 0x0F0F0F0Fu) | (((hv.z >> sh1) & 0x01010101u) << 4);
+        const uint32_t w1_h0 = ((qv.y >> 4) & 0x0F0F0F0Fu) | (((hv.y >> sh1) & 0x01010101u) << 4);
+        const uint32_t w1_h1 = ((qv.w >> 4) & 0x0F0F0F0Fu) | (((hv.w >> sh1) & 0x01010101u) << 4);
+        uint2 a0_lo, a0_hi, a1_lo, a1_hi;
+        load_a(2 * unit, a0_lo, a0_hi);
+        load_a(2 * unit + 1, a1_lo, a1_hi);
+        wmma_q8_i32x8 s0 = {};
+        s0 = wmma_q8_iu8<true, false>(a0_lo.x, a0_lo.y, w0_l0, w0_l1, s0);
+        s0 = wmma_q8_iu8<true, false>(a0_hi.x, a0_hi.y, w0_h0, w0_h1, s0);
+        wmma_q8_i32x8 s1 = {};
+        s1 = wmma_q8_iu8<true, false>(a1_lo.x, a1_lo.y, w1_l0, w1_l1, s1);
+        s1 = wmma_q8_iu8<true, false>(a1_hi.x, a1_hi.y, w1_h0, w1_h1, s1);
+        if (TWO_HALVES || g == 0) {
+            uint32_t scales, mins;
+            gemv_pair_scale_min(pair, header.y, header.z, header.w, scales, mins);
+            const unsigned scale0 = scales & 255u, scale1 = scales >> 8, min0 = mins & 255u, min1 = mins >> 8;
+            float xd0[8], xd1[8], xs0[8], xs1[8];
+            load_f8(xd, 2 * unit, xd0);
+            load_f8(xd, 2 * unit + 1, xd1);
+            load_f8(xs, 2 * unit, xs0);
+            load_f8(xs, 2 * unit + 1, xs1);
+            const float d = gemv_half(header.x);
+            const float dmin = gemv_half(header.x >> 16);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float rv = d * (float(scale0) * xd0[i] * float(s0[i]) + float(scale1) * xd1[i] * float(s1[i]))
+                               - dmin * (float(min0) * xs0[i] + float(min1) * xs1[i]);
+                sum[i] += rv;
+            }
+        }
+    } else if constexpr (kind == 14) {
+        const size_t sb = unit / 2u;
+        const int half = int(unit % 2u);
+        const uint8_t* tb = m.data + (tile * n_sb + sb) * Q6K_K16_UNIT_BYTES;
+        const uint4 qhv = *reinterpret_cast<const uint4*>(tb + 2048u + size_t(half) * 512u + size_t(lane) * 16u);
+        const uint4 qlv0 = *reinterpret_cast<const uint4*>(tb + size_t(half * 2) * 512u + size_t(lane) * 16u);
+        const uint4 qlv1 = *reinterpret_cast<const uint4*>(tb + size_t(half * 2 + 1) * 512u + size_t(lane) * 16u);
+        const int8_t* sc = reinterpret_cast<const int8_t*>(tb + 3072u + size_t(half * 16 + int(r)) * 8u);
+        const float d = gemv_half(*reinterpret_cast<const uint16_t*>(tb + 3328u + size_t(r) * 2u));
+        float result[8] = {};
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint4& qlv = (k & 1) ? qlv1 : qlv0;
+            const unsigned ql_shift = 4u * unsigned(k >> 1);
+            const unsigned qh_shift = 2u * unsigned(k);
+            const uint32_t wlo0 = gemv_q6_signed(((qlv.x >> ql_shift) & 0x0F0F0F0Fu) | (((qhv.x >> qh_shift) & 0x03030303u) << 4));
+            const uint32_t wlo1 = gemv_q6_signed(((qlv.z >> ql_shift) & 0x0F0F0F0Fu) | (((qhv.z >> qh_shift) & 0x03030303u) << 4));
+            const uint32_t whi0 = gemv_q6_signed(((qlv.y >> ql_shift) & 0x0F0F0F0Fu) | (((qhv.y >> qh_shift) & 0x03030303u) << 4));
+            const uint32_t whi1 = gemv_q6_signed(((qlv.w >> ql_shift) & 0x0F0F0F0Fu) | (((qhv.w >> qh_shift) & 0x03030303u) << 4));
+            uint2 a_lo, a_hi;
+            load_a(unit * 4 + size_t(k), a_lo, a_hi);
+            const wmma_q8_i32x8 lo = wmma_q8_iu8<true, true>(a_lo.x, a_lo.y, wlo0, wlo1, wmma_q8_i32x8{});
+            const wmma_q8_i32x8 hi = wmma_q8_iu8<true, true>(a_hi.x, a_hi.y, whi0, whi1, wmma_q8_i32x8{});
+            if (TWO_HALVES || g == 0) {
+                const int scale_lo = int(sc[2 * k]), scale_hi = int(sc[2 * k + 1]);
+                float xdv[8];
+                load_f8(xd, unit * 4 + size_t(k), xdv);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    result[i] = fmaf(xdv[i], float(scale_lo * lo[i] + scale_hi * hi[i]), result[i]);
+            }
+        }
+        if (TWO_HALVES || g == 0) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) sum[i] += d * result[i];
+        }
+    }
+}
+
 #else
 
 __device__ __forceinline__ void wmma_q8_mma32_s8(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
@@ -511,6 +647,156 @@ __device__ __forceinline__ void wmma_q8_unit_cuda(
     }
 }
 
+// Zero-LDS SoA CUDA MMA unit:
+//   - SOA_LAYOUT == 2 (MATRIX_LAYOUT_Q8_SOA16): Q8_0 (kind 8), 4B-aligned __ldg loads from qs_lo/qs_hi (no 16b splits/funnelshifts)
+//   - SOA_LAYOUT == 3 (MATRIX_LAYOUT_KQUANT_K16): Q4_K/Q5_K/Q6_K (kinds 12/13/14), 8B coalesced uint2 __ldg loads
+// Bit-identical 0-ULP to wmma_q8_unit_cuda<kind> and GemvQ8<kind> (preserving Q6_K k = 0,2,1,3 order & explicit __fadd_rn/__fmul_rn).
+template<int kind, int SOA_LAYOUT, bool TWO_HALVES>
+__device__ __forceinline__ void wmma_q8_unit_cuda_soa(
+    const Matrix& m, size_t tile, size_t unit, const uint32_t* xq, const float* xd, const float* xs,
+    unsigned g, unsigned t4, float (&sum)[2][TWO_HALVES ? 4 : 2]) {
+    constexpr int HALVES = TWO_HALVES ? 2 : 1;
+    const unsigned half = t4 >> 1;
+    const unsigned sub = t4 & 1u;
+    auto k16_u2 = [&](const uint8_t* slice512, unsigned row) -> uint2 {
+        return __ldg(reinterpret_cast<const uint2*>(slice512 + size_t(half * 16u + row) * 16u + size_t(sub) * 8u));
+    };
+
+    if constexpr (kind == 8 && SOA_LAYOUT == int(MATRIX_LAYOUT_Q8_SOA16)) {
+        const size_t n_sb = m.cols / 64u;
+        const size_t sb = unit / 2u;
+        const unsigned bh = unsigned(unit & 1u);
+        const uint8_t* tb = m.data + (tile * n_sb + sb) * Q8_SOA_UNIT_BYTES;
+        const uint32_t dp0 = __ldg(reinterpret_cast<const uint32_t*>(tb) + g);
+        const uint32_t dp1 = __ldg(reinterpret_cast<const uint32_t*>(tb) + g + 8u);
+        const float d0 = gemv_half(bh ? (dp0 >> 16) : (dp0 & 0xffffu));
+        const float d1 = gemv_half(bh ? (dp1 >> 16) : (dp1 & 0xffffu));
+        const uint32_t a0 = __ldg(reinterpret_cast<const uint32_t*>(tb + 64u + size_t(bh * 16u + g) * 16u + size_t(t4) * 4u));
+        const uint32_t a1 = __ldg(reinterpret_cast<const uint32_t*>(tb + 64u + size_t(bh * 16u + g + 8u) * 16u + size_t(t4) * 4u));
+        const uint32_t a2 = __ldg(reinterpret_cast<const uint32_t*>(tb + 576u + size_t(bh * 16u + g) * 16u + size_t(t4) * 4u));
+        const uint32_t a3 = __ldg(reinterpret_cast<const uint32_t*>(tb + 576u + size_t(bh * 16u + g + 8u) * 16u + size_t(t4) * 4u));
+        #pragma unroll
+        for (int h = 0; h < HALVES; ++h) {
+            const uint32_t* xp = xq + (unit * 16 + size_t(h * 8 + g)) * 8;
+            const uint32_t xb0 = __ldg(xp + t4);
+            const uint32_t xb1 = __ldg(xp + 4 + t4);
+            int c[4] = {0, 0, 0, 0};
+            wmma_q8_mma32_s8(c, a0, a1, a2, a3, xb0, xb1);
+            const float2 sc = *reinterpret_cast<const float2*>(xd + unit * 16 + size_t(h * 8 + 2 * t4));
+            sum[0][2 * h + 0] = __fadd_rn(sum[0][2 * h + 0], __fmul_rn(__fmul_rn(d0, sc.x), float(c[0])));
+            sum[0][2 * h + 1] = __fadd_rn(sum[0][2 * h + 1], __fmul_rn(__fmul_rn(d0, sc.y), float(c[1])));
+            sum[1][2 * h + 0] = __fadd_rn(sum[1][2 * h + 0], __fmul_rn(__fmul_rn(d1, sc.x), float(c[2])));
+            sum[1][2 * h + 1] = __fadd_rn(sum[1][2 * h + 1], __fmul_rn(__fmul_rn(d1, sc.y), float(c[3])));
+        }
+    } else if constexpr ((kind == 12 || kind == 13) && SOA_LAYOUT == int(MATRIX_LAYOUT_KQUANT_K16)) {
+        const size_t n_sb = m.cols / 256u;
+        const size_t sb = unit / 4u;
+        const int pair = int(unit % 4u);
+        const uint8_t* tb = m.data + (tile * n_sb + sb) * kquant_k16_unit_bytes(kind);
+        const uint4 hdr0 = gemv_ldg(reinterpret_cast<const uint4*>(tb + size_t(g) * 16u));
+        const uint4 hdr1 = gemv_ldg(reinterpret_cast<const uint4*>(tb + size_t(g + 8u) * 16u));
+        constexpr size_t qs_off = (kind == 13) ? 768u : 256u;
+        const uint2 c0 = k16_u2(tb + qs_off + size_t(pair) * 512u, g);
+        const uint2 c1 = k16_u2(tb + qs_off + size_t(pair) * 512u, g + 8u);
+        uint32_t w0_a0 = c0.x & 0x0F0F0F0Fu, w0_a1 = c1.x & 0x0F0F0F0Fu;
+        uint32_t w0_a2 = c0.y & 0x0F0F0F0Fu, w0_a3 = c1.y & 0x0F0F0F0Fu;
+        uint32_t w1_a0 = (c0.x >> 4) & 0x0F0F0F0Fu, w1_a1 = (c1.x >> 4) & 0x0F0F0F0Fu;
+        uint32_t w1_a2 = (c0.y >> 4) & 0x0F0F0F0Fu, w1_a3 = (c1.y >> 4) & 0x0F0F0F0Fu;
+        if constexpr (kind == 13) {
+            const uint2 h0 = k16_u2(tb + 256u, g);
+            const uint2 h1 = k16_u2(tb + 256u, g + 8u);
+            const unsigned sh0 = unsigned(2 * pair), sh1 = unsigned(2 * pair + 1);
+            w0_a0 |= ((h0.x >> sh0) & 0x01010101u) << 4;
+            w0_a1 |= ((h1.x >> sh0) & 0x01010101u) << 4;
+            w0_a2 |= ((h0.y >> sh0) & 0x01010101u) << 4;
+            w0_a3 |= ((h1.y >> sh0) & 0x01010101u) << 4;
+            w1_a0 |= ((h0.x >> sh1) & 0x01010101u) << 4;
+            w1_a1 |= ((h1.x >> sh1) & 0x01010101u) << 4;
+            w1_a2 |= ((h0.y >> sh1) & 0x01010101u) << 4;
+            w1_a3 |= ((h1.y >> sh1) & 0x01010101u) << 4;
+        }
+        uint32_t sc0_w, mn0_w, sc1_w, mn1_w;
+        gemv_pair_scale_min(pair, hdr0.y, hdr0.z, hdr0.w, sc0_w, mn0_w);
+        gemv_pair_scale_min(pair, hdr1.y, hdr1.z, hdr1.w, sc1_w, mn1_w);
+        const float d0 = gemv_half(hdr0.x), dm0 = gemv_half(hdr0.x >> 16);
+        const float d1 = gemv_half(hdr1.x), dm1 = gemv_half(hdr1.x >> 16);
+        const float s0_r0 = float(sc0_w & 255u), s1_r0 = float(sc0_w >> 8);
+        const float m0_r0 = float(mn0_w & 255u), m1_r0 = float(mn0_w >> 8);
+        const float s0_r1 = float(sc1_w & 255u), s1_r1 = float(sc1_w >> 8);
+        const float m0_r1 = float(mn1_w & 255u), m1_r1 = float(mn1_w >> 8);
+        #pragma unroll
+        for (int h = 0; h < HALVES; ++h) {
+            const uint32_t* xp0 = xq + ((2 * unit) * 16 + size_t(h * 8 + g)) * 8;
+            const uint32_t* xp1 = xq + ((2 * unit + 1) * 16 + size_t(h * 8 + g)) * 8;
+            int g0[4] = {0, 0, 0, 0}, g1[4] = {0, 0, 0, 0};
+            wmma_q8_mma32_s8(g0, w0_a0, w0_a1, w0_a2, w0_a3, __ldg(xp0 + t4), __ldg(xp0 + 4 + t4));
+            wmma_q8_mma32_s8(g1, w1_a0, w1_a1, w1_a2, w1_a3, __ldg(xp1 + t4), __ldg(xp1 + 4 + t4));
+            const float2 xd0 = *reinterpret_cast<const float2*>(xd + (2 * unit) * 16 + size_t(h * 8 + 2 * t4));
+            const float2 xd1 = *reinterpret_cast<const float2*>(xd + (2 * unit + 1) * 16 + size_t(h * 8 + 2 * t4));
+            const float2 xs0 = *reinterpret_cast<const float2*>(xs + (2 * unit) * 16 + size_t(h * 8 + 2 * t4));
+            const float2 xs1 = *reinterpret_cast<const float2*>(xs + (2 * unit + 1) * 16 + size_t(h * 8 + 2 * t4));
+            auto finish = [](float d, float dm, float sc0, float sc1, float mn0, float mn1,
+                             float xda, float xdb, float xsa, float xsb, int da, int db) {
+                const float pa = __fmul_rn(__fmul_rn(sc0, xda), float(da));
+                const float pb = __fmul_rn(__fmul_rn(sc1, xdb), float(db));
+                const float ma = __fmul_rn(mn0, xsa);
+                const float mb = __fmul_rn(mn1, xsb);
+                return __fsub_rn(__fmul_rn(d, __fadd_rn(pa, pb)), __fmul_rn(dm, __fadd_rn(ma, mb)));
+            };
+            sum[0][2 * h + 0] = __fadd_rn(sum[0][2 * h + 0], finish(d0, dm0, s0_r0, s1_r0, m0_r0, m1_r0, xd0.x, xd1.x, xs0.x, xs1.x, g0[0], g1[0]));
+            sum[0][2 * h + 1] = __fadd_rn(sum[0][2 * h + 1], finish(d0, dm0, s0_r0, s1_r0, m0_r0, m1_r0, xd0.y, xd1.y, xs0.y, xs1.y, g0[1], g1[1]));
+            sum[1][2 * h + 0] = __fadd_rn(sum[1][2 * h + 0], finish(d1, dm1, s0_r1, s1_r1, m0_r1, m1_r1, xd0.x, xd1.x, xs0.x, xs1.x, g0[2], g1[2]));
+            sum[1][2 * h + 1] = __fadd_rn(sum[1][2 * h + 1], finish(d1, dm1, s0_r1, s1_r1, m0_r1, m1_r1, xd0.y, xd1.y, xs0.y, xs1.y, g0[3], g1[3]));
+        }
+    } else if constexpr (kind == 14 && SOA_LAYOUT == int(MATRIX_LAYOUT_KQUANT_K16)) {
+        const size_t n_sb = m.cols / 256u;
+        const size_t sb = unit / 2u;
+        const int bh = int(unit % 2u);
+        const uint8_t* tb = m.data + (tile * n_sb + sb) * Q6K_K16_UNIT_BYTES;
+        const uint2 qh0 = k16_u2(tb + 2048u + size_t(bh) * 512u, g);
+        const uint2 qh1 = k16_u2(tb + 2048u + size_t(bh) * 512u, g + 8u);
+        const int8_t* sc0 = reinterpret_cast<const int8_t*>(tb + 3072u + size_t(bh * 16 + int(g)) * 8u);
+        const int8_t* sc1 = reinterpret_cast<const int8_t*>(tb + 3072u + size_t(bh * 16 + int(g + 8u)) * 8u);
+        const float d0 = gemv_half(__ldg(reinterpret_cast<const uint16_t*>(tb + 3328u + size_t(g) * 2u)));
+        const float d1 = gemv_half(__ldg(reinterpret_cast<const uint16_t*>(tb + 3328u + size_t(g + 8u) * 2u)));
+        float res[2][TWO_HALVES ? 4 : 2] = {};
+        #pragma unroll
+        for (int qtr = 0; qtr < 2; ++qtr) {
+            const uint2 ql0 = k16_u2(tb + size_t(bh * 2 + qtr) * 512u, g);
+            const uint2 ql1 = k16_u2(tb + size_t(bh * 2 + qtr) * 512u, g + 8u);
+            #pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int k = pass * 2 + qtr;
+                const unsigned lsh = 4u * unsigned(pass), hsh = 2u * unsigned(k);
+                const uint32_t a_lo0 = gemv_q6_signed(((ql0.x >> lsh) & 0x0F0F0F0Fu) | (((qh0.x >> hsh) & 0x03030303u) << 4));
+                const uint32_t a_lo1 = gemv_q6_signed(((ql1.x >> lsh) & 0x0F0F0F0Fu) | (((qh1.x >> hsh) & 0x03030303u) << 4));
+                const uint32_t a_hi0 = gemv_q6_signed(((ql0.y >> lsh) & 0x0F0F0F0Fu) | (((qh0.y >> hsh) & 0x03030303u) << 4));
+                const uint32_t a_hi1 = gemv_q6_signed(((ql1.y >> lsh) & 0x0F0F0F0Fu) | (((qh1.y >> hsh) & 0x03030303u) << 4));
+                const int sl0 = int(__ldg(sc0 + 2 * k)), sh0 = int(__ldg(sc0 + 2 * k + 1));
+                const int sl1 = int(__ldg(sc1 + 2 * k)), sh1 = int(__ldg(sc1 + 2 * k + 1));
+                const size_t grp = unit * 4 + size_t(k);
+                #pragma unroll
+                for (int h = 0; h < HALVES; ++h) {
+                    const uint32_t* xp = xq + (grp * 16 + size_t(h * 8 + g)) * 8;
+                    int lo[4] = {0, 0, 0, 0}, hi[4] = {0, 0, 0, 0};
+                    wmma_q8_mma16_s8(lo, a_lo0, a_lo1, __ldg(xp + t4));
+                    wmma_q8_mma16_s8(hi, a_hi0, a_hi1, __ldg(xp + 4 + t4));
+                    const float2 sc = *reinterpret_cast<const float2*>(xd + grp * 16 + size_t(h * 8 + 2 * t4));
+                    res[0][2 * h + 0] = fmaf(sc.x, float(sl0 * lo[0] + sh0 * hi[0]), res[0][2 * h + 0]);
+                    res[0][2 * h + 1] = fmaf(sc.y, float(sl0 * lo[1] + sh0 * hi[1]), res[0][2 * h + 1]);
+                    res[1][2 * h + 0] = fmaf(sc.x, float(sl1 * lo[2] + sh1 * hi[2]), res[1][2 * h + 0]);
+                    res[1][2 * h + 1] = fmaf(sc.y, float(sl1 * lo[3] + sh1 * hi[3]), res[1][2 * h + 1]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int v = 0; v < (TWO_HALVES ? 4 : 2); ++v) {
+            sum[0][v] = __fadd_rn(sum[0][v], __fmul_rn(d0, res[0][v]));
+            sum[1][v] = __fadd_rn(sum[1][v], __fmul_rn(d1, res[1][v]));
+        }
+    }
+}
+
 #endif
 
 template<int kind, unsigned W>
@@ -528,14 +814,14 @@ constexpr size_t wmma_stage_stride() {
     return (raw % 32 == 0) ? (raw + 16) : raw;
 }
 
-template<int kind, unsigned LANES, bool TWO_HALVES, int M_TILES = 1>
+template<int kind, unsigned LANES, bool TWO_HALVES, int M_TILES = 1, int SOA_LAYOUT = 0>
 __global__ void __launch_bounds__((LANES == 32 ? 16 : LANES) * 32) gemv_q8_wmma_kernel(
     WmmaGemvList list, const uint32_t* stage, size_t vectors, float* output, LinkTail tail) {
     SD_KERNEL_ACQUIRE;
     static_assert(M_TILES >= 1 && M_TILES <= 4 && (M_TILES == 1 || TWO_HALVES), "WMMA M_TILES in 1..4");
     constexpr unsigned W = LANES == 32 ? 16u : LANES;
     constexpr unsigned V_SLOTS = TWO_HALVES ? 16u : 8u;
-    constexpr bool USE_STAGE = W >= 4u;
+    constexpr bool USE_STAGE = (SOA_LAYOUT == 0) && (W >= 4u);
     constexpr size_t STAGE_STRIDE = USE_STAGE ? wmma_stage_stride<kind, W>() : 16;
     constexpr bool DOUBLE_BUF = USE_STAGE && (2 * 16 * STAGE_STRIDE <= 28672);
     union SharedBuf {
@@ -669,6 +955,39 @@ __global__ void __launch_bounds__((LANES == 32 ? 16 : LANES) * 32) gemv_q8_wmma_
                     for (int i = 0; i < 8; ++i) sum_lo[mt][i] = sum_lo[mt][i] + sum_hi[mt][i];
             }
         }
+    } else if constexpr (SOA_LAYOUT != 0) {
+        const size_t local_tile = tile - item.first_tile;
+        auto eval_soa = [&](size_t u, auto hi_tag) {
+            constexpr bool USE_HI = decltype(hi_tag)::value;
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                const uint32_t* st_mt = stage + size_t(mt) * tile_words;
+                const float* xd_mt = reinterpret_cast<const float*>(st_mt + groups * 128);
+                const float* xs_mt = gemv_q8_needs_sum(kind) ? reinterpret_cast<const float*>(st_mt + groups * 144) : nullptr;
+                if constexpr (LANES == 32 && USE_HI) {
+                    wmma_q8_unit_rdna4_k16<kind, TWO_HALVES>(m, local_tile, u, st_mt, xd_mt, xs_mt, g, r, sum_hi[mt]);
+                } else {
+                    wmma_q8_unit_rdna4_k16<kind, TWO_HALVES>(m, local_tile, u, st_mt, xd_mt, xs_mt, g, r, sum_lo[mt]);
+                }
+                if constexpr (M_TILES > 1) __builtin_amdgcn_sched_barrier(0);
+            }
+        };
+        if constexpr (LANES == 32) {
+            for (size_t u_base = 0; u_base < units; u_base += 32u) {
+                if (u_base + wave < units) eval_soa(u_base + wave, std::false_type{});
+                if (u_base + 16u + wave < units) eval_soa(u_base + 16u + wave, std::true_type{});
+            }
+            if (TWO_HALVES || g == 0) {
+                #pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt)
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) sum_lo[mt][i] = sum_lo[mt][i] + sum_hi[mt][i];
+            }
+        } else {
+            for (size_t u = wave; u < units; u += LANES) {
+                eval_soa(u, std::false_type{});
+            }
+        }
     } else {
         const size_t my_row = row0 + r < m.rows ? row0 + r : row0;
         const uint8_t* wrow = m.data + my_row * m.row_bytes;
@@ -745,6 +1064,38 @@ __global__ void __launch_bounds__((LANES == 32 ? 16 : LANES) * 32) gemv_q8_wmma_
                     #pragma unroll
                     for (int v = 0; v < NV; ++v) sum_lo[mt][rr][v] = sum_lo[mt][rr][v] + sum_hi[mt][rr][v];
         }
+    } else if constexpr (SOA_LAYOUT != 0) {
+        const size_t local_tile = tile - item.first_tile;
+        auto eval_soa = [&](size_t u, auto hi_tag) {
+            constexpr bool USE_HI = decltype(hi_tag)::value;
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                const uint32_t* st_mt = stage + size_t(mt) * tile_words;
+                const float* xd_mt = reinterpret_cast<const float*>(st_mt + groups * 128);
+                const float* xs_mt = gemv_q8_needs_sum(kind) ? reinterpret_cast<const float*>(st_mt + groups * 144) : nullptr;
+                if constexpr (LANES == 32 && USE_HI) {
+                    wmma_q8_unit_cuda_soa<kind, SOA_LAYOUT, TWO_HALVES>(m, local_tile, u, st_mt, xd_mt, xs_mt, g, t4, sum_hi[mt]);
+                } else {
+                    wmma_q8_unit_cuda_soa<kind, SOA_LAYOUT, TWO_HALVES>(m, local_tile, u, st_mt, xd_mt, xs_mt, g, t4, sum_lo[mt]);
+                }
+            }
+        };
+        if constexpr (LANES == 32) {
+            for (size_t u_base = 0; u_base < units; u_base += 32u) {
+                if (u_base + wave < units) eval_soa(u_base + wave, std::false_type{});
+                if (u_base + 16u + wave < units) eval_soa(u_base + 16u + wave, std::true_type{});
+            }
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt)
+                #pragma unroll
+                for (int rr = 0; rr < 2; ++rr)
+                    #pragma unroll
+                    for (int v = 0; v < NV; ++v) sum_lo[mt][rr][v] = __fadd_rn(sum_lo[mt][rr][v], sum_hi[mt][rr][v]);
+        } else {
+            for (size_t u = wave; u < units; u += LANES) {
+                eval_soa(u, std::false_type{});
+            }
+        }
     } else {
         const size_t r_lo = row0 + g < m.rows ? row0 + g : row0;
         const size_t r_hi = row0 + g + 8 < m.rows ? row0 + g + 8 : row0;
@@ -806,15 +1157,17 @@ __global__ void __launch_bounds__((LANES == 32 ? 16 : LANES) * 32) gemv_q8_wmma_
     if (tail.state) link_tail(tail);
 }
 
-template<int kind>
-void launch_gemv_q8_wmma(hipStream_t stream, const FixedGemv& list, const float* input, size_t vectors,
-                         uint32_t* stage, float* output, const LinkTail* tail) {
+template<int kind, int SOA_LAYOUT>
+void launch_gemv_q8_wmma_soa(hipStream_t stream, const FixedGemv& list, const float* input, size_t vectors,
+                             uint32_t* stage, float* output, const LinkTail* tail, bool prestaged) {
     const Matrix& first = list.items[0].matrix;
     const size_t m_tiles = (vectors + 15) / 16;
-    const size_t total = m_tiles * size_t(16) * (first.cols / 32);
-    const unsigned qblocks = unsigned((total + 255) / 256);
-    gemv_q8_quantize_wmma<kind><<<qblocks, 256, 0, stream>>>(
-        input, first.input_offset, list.input_stride, first.cols, vectors, m_tiles, stage);
+    if (!prestaged) {
+        const size_t total = m_tiles * size_t(16) * (first.cols / 32);
+        const unsigned qblocks = unsigned((total + 255) / 256);
+        gemv_q8_quantize_wmma<kind><<<qblocks, 256, 0, stream>>>(
+            input, first.input_offset, list.input_stride, first.cols, vectors, m_tiles, stage);
+    }
     const LinkTail lt = tail ? *tail : LinkTail{};
     const bool two_halves = vectors > 8;
     constexpr unsigned lane_set[5] = {2u, 4u, 8u, 16u, 32u};
@@ -832,14 +1185,14 @@ void launch_gemv_q8_wmma(hipStream_t stream, const FixedGemv& list, const float*
         if (!sub.count) continue;
         #define SD_Q8_WMMA_DISPATCH(L) \
             if (m_tiles == 1) { \
-                if (two_halves) gemv_q8_wmma_kernel<kind, L, true, 1><<<tiles, (L == 32 ? 16u : L) * 32u, 0, stream>>>(sub, stage, vectors, output, lt); \
-                else gemv_q8_wmma_kernel<kind, L, false, 1><<<tiles, (L == 32 ? 16u : L) * 32u, 0, stream>>>(sub, stage, vectors, output, lt); \
+                if (two_halves) gemv_q8_wmma_kernel<kind, L, true, 1, SOA_LAYOUT><<<tiles, (L == 32 ? 16u : L) * 32u, 0, stream>>>(sub, stage, vectors, output, lt); \
+                else gemv_q8_wmma_kernel<kind, L, false, 1, SOA_LAYOUT><<<tiles, (L == 32 ? 16u : L) * 32u, 0, stream>>>(sub, stage, vectors, output, lt); \
             } else if (m_tiles == 2) { \
-                gemv_q8_wmma_kernel<kind, L, true, 2><<<tiles, (L == 32 ? 16u : L) * 32u, 0, stream>>>(sub, stage, vectors, output, lt); \
+                gemv_q8_wmma_kernel<kind, L, true, 2, SOA_LAYOUT><<<tiles, (L == 32 ? 16u : L) * 32u, 0, stream>>>(sub, stage, vectors, output, lt); \
             } else if (m_tiles == 3) { \
-                gemv_q8_wmma_kernel<kind, L, true, 3><<<tiles, (L == 32 ? 16u : L) * 32u, 0, stream>>>(sub, stage, vectors, output, lt); \
+                gemv_q8_wmma_kernel<kind, L, true, 3, SOA_LAYOUT><<<tiles, (L == 32 ? 16u : L) * 32u, 0, stream>>>(sub, stage, vectors, output, lt); \
             } else { \
-                gemv_q8_wmma_kernel<kind, L, true, 4><<<tiles, (L == 32 ? 16u : L) * 32u, 0, stream>>>(sub, stage, vectors, output, lt); \
+                gemv_q8_wmma_kernel<kind, L, true, 4, SOA_LAYOUT><<<tiles, (L == 32 ? 16u : L) * 32u, 0, stream>>>(sub, stage, vectors, output, lt); \
             }
         switch (target_lanes) {
             case 2u: SD_Q8_WMMA_DISPATCH(2u) break;
@@ -850,4 +1203,10 @@ void launch_gemv_q8_wmma(hipStream_t stream, const FixedGemv& list, const float*
         }
         #undef SD_Q8_WMMA_DISPATCH
     }
+}
+
+template<int kind>
+void launch_gemv_q8_wmma(hipStream_t stream, const FixedGemv& list, const float* input, size_t vectors,
+                         uint32_t* stage, float* output, const LinkTail* tail) {
+    launch_gemv_q8_wmma_soa<kind, 0>(stream, list, input, vectors, stage, output, tail);
 }
