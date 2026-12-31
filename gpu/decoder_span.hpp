@@ -165,16 +165,19 @@ void register_decoder_layer(Device& d,size_t layer,size_t context,void* const* p
         }
         room(states[2],256*(context/4+1)*4);
     }
-    // Repack Q8_0 dense projections (non-HC) in-place into 16-row SoA on RDNA4 (0 extra VRAM)
+    // Repack Q8_0 and K-quant (Q4_K/Q5_K/Q6_K) dense projections (non-HC) in-place into 16-row SoA (0 extra VRAM)
     // only after all operand and state validations pass, and only when Q8 decode kernels are enabled.
     if (d.q8_decode || d.q8_wide) {
         const size_t dense_slots = linear ? 5u : 6u;
         for (size_t slot = 0; slot < dense_slots; ++slot) {
             const size_t i = 4 + slot;
-            if (kinds[i] == 8 && pointers[i]) {
-                const size_t rows = linear ? gd_rows[slot] : qs_rows[slot];
-                const size_t cols = linear ? gd_cols[slot] : qs_cols[slot];
+            if (!pointers[i]) continue;
+            const size_t rows = linear ? gd_rows[slot] : qs_rows[slot];
+            const size_t cols = linear ? gd_cols[slot] : qs_cols[slot];
+            if (kinds[i] == 8) {
                 q8_maybe_repack_soa_min(d, static_cast<const uint8_t*>(pointers[i]), rows, cols, 16);
+            } else if (kquant_k16_kind(kinds[i])) {
+                kquant_k16_maybe_repack(d, static_cast<const uint8_t*>(pointers[i]), kinds[i], rows, cols, 16);
             }
         }
     }

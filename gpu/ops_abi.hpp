@@ -233,6 +233,16 @@ int sd_repack_q8_soa(void* handle, const void* weights, uint64_t rows, uint64_t 
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
+int sd_repack_kquant_soa(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols) {
+    try {
+        auto& value = device(handle);
+        if (!weights || !rows || !cols || !kquant_k16_kind(kind)) return 0;
+        const size_t row_bytes = matrix_row_bytes(kind, cols);
+        op_span(value, weights, checked_product({rows, row_bytes}), "a K-quant weight matrix");
+        return kquant_k16_maybe_repack(value, static_cast<const uint8_t*>(weights), kind, size_t(rows), size_t(cols), 16) ? 1 : 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
 // Fused Q8_0 SoA linear + clamped ReLU^2 activation for decode/verify rows (returns 0 if handled, 1 if fallback needed).
 int sd_op_linear_relu2(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols,
                        const float* input, uint64_t input_stride, uint64_t steps,
@@ -254,6 +264,7 @@ int sd_op_linear_relu2(void* handle, const void* weights, int kind, uint64_t row
         list.input_stride = uint32_t(in_stride);
         list.output_stride = uint32_t(out_stride);
         list.items[0].matrix = Matrix{static_cast<const uint8_t*>(weights), row_bytes, size_t(rows), size_t(cols), 0, 0, 0, kind, 0};
+        list.items[0].lanes = gemv_q8_lanes(value, list.items[0].matrix, gemv_lanes(list.items[0].matrix, input));
         if (q8_gemv_soa_try(value, list, input, size_t(steps), output, nullptr, clamp)) {
             return 0;
         }

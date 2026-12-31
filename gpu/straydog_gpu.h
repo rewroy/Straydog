@@ -211,8 +211,10 @@ int sd_op_linear(void* handle, const void* weights, int kind, uint64_t rows, uin
 /* The same shape and GEMV for up to four rows; larger products explicitly use F32(0) or
    FP16 inputs/weights with F32 accumulation/output(1), without changing the device policy. */
 int sd_op_linear_gemm(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, uint64_t first_row, const float* input, uint64_t input_stride, uint64_t steps, float* output, uint64_t output_stride, float* scratch, uint64_t scratch_bytes, int half_precision);
-/* In-place 16-row SoA repack of an uploaded Q8_0 weight matrix on RDNA4 (no-op returning 0 elsewhere). */
+/* In-place 16-row SoA repack of an uploaded Q8_0 weight matrix on RDNA4 and CUDA (no-op returning 0 if ineligible). */
 int sd_repack_q8_soa(void* handle, const void* weights, uint64_t rows, uint64_t cols);
+/* In-place 16-row Marlin-K16 SoA repack of an uploaded Q4_K (12), Q5_K (13), or Q6_K (14) dense matrix (no-op returning 0 if ineligible). */
+int sd_repack_kquant_soa(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols);
 /* Optional quality-only observers; start once before any graphs. Read synchronizes the stream.
    Eight counters: nonfinite F32 inputs, nonfinite half inputs, finite-input overflow, input
    underflow-to-zero, nonfinite half weights, input count, weight count, max finite input abs bits.

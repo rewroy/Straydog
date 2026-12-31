@@ -1068,9 +1068,460 @@ void q8_soa_gemv_prestaged(Device& d, const FixedGemv& list, size_t vectors, con
 
 #else
 
-bool q8_can_repack_soa(const Device&, const uint8_t*, size_t, size_t) { return false; }
-bool q8_maybe_repack_soa(Device&, const uint8_t*, size_t, size_t) { return false; }
-bool q8_maybe_repack_soa_min(Device&, const uint8_t*, size_t, size_t, size_t) { return false; }
-bool q8_gemv_soa_try(Device&, const FixedGemv&, const float*, size_t, float*, const LinkTail*, float) { return false; }
+// ---- CUDA 16-row SoA Q8_0 repacking + Tier 0 0-ULP __dp4a (V=1..4) / zero-LDS MMA (V=5..64) ----
+namespace {
+
+constexpr size_t Q8_SOA_CUDA_LDS_LIMIT = 24u * 1024u;
+
+__device__ __forceinline__ uint4 q8_cuda_load_u4_u2(const uint8_t* p) {
+    const uint16_t* h = reinterpret_cast<const uint16_t*>(p);
+    return make_uint4(
+        uint32_t(h[0]) | (uint32_t(h[1]) << 16),
+        uint32_t(h[2]) | (uint32_t(h[3]) << 16),
+        uint32_t(h[4]) | (uint32_t(h[5]) << 16),
+        uint32_t(h[6]) | (uint32_t(h[7]) << 16));
+}
+
+__global__ void __launch_bounds__(32) q8_repack_soa_strip_kernel_cuda(
+    const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, size_t units) {
+    const size_t blk = size_t(blockIdx.x);
+    const size_t t_local = blk / units;
+    const size_t u = blk % units;
+    const unsigned lane = threadIdx.x;
+    const unsigned r = lane & 15u;
+    const unsigned half = lane >> 4;
+    const size_t row_bytes = units * 68u;
+
+    const uint8_t* src_blk = src + (t_local * Q8_SOA_TILE_ROWS + size_t(r)) * row_bytes + (2 * u + size_t(half)) * 34u;
+    uint8_t* dst_tb = dst + (t_local * units + u) * Q8_SOA_UNIT_BYTES;
+
+    const uint32_t d_this = uint32_t(*reinterpret_cast<const uint16_t*>(src_blk));
+    const uint32_t d_other = __shfl_xor(d_this, 16, 32);
+    if (half == 0u) {
+        reinterpret_cast<uint32_t*>(dst_tb)[r] = d_this | (d_other << 16);
+    }
+    *reinterpret_cast<uint4*>(dst_tb + 64u + size_t(lane) * 16u) = q8_cuda_load_u4_u2(src_blk + 2u);
+    *reinterpret_cast<uint4*>(dst_tb + 576u + size_t(lane) * 16u) = q8_cuda_load_u4_u2(src_blk + 18u);
+}
+
+__global__ void __launch_bounds__(256) q8_soa_cuda_quantize_kernel(
+    const float* __restrict__ input, size_t input_offset, size_t input_stride,
+    size_t groups, size_t vectors, size_t stride_words, uint32_t* __restrict__ stage) {
+    SD_KERNEL_ACQUIRE;
+    const size_t vg = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (vg >= vectors * groups) return;
+    const size_t v = vg / groups;
+    const size_t g = vg % groups;
+    uint32_t* xq_v = stage + v * stride_words;
+    float* xd_v = reinterpret_cast<float*>(xq_v + groups * 8u);
+    gemv_q8_group(input + input_offset + v * input_stride + g * 32u, xq_v + g * 8u, xd_v + g, nullptr);
+}
+
+struct Q8CudaGemvItem {
+    Matrix matrix;
+    uint32_t first_tile;
+};
+
+struct Q8CudaGemvList {
+    Q8CudaGemvItem items[gemv_fixed_items];
+    uint32_t count;
+    uint32_t input_stride;
+    uint32_t output_stride;
+    GemvResidual residual;
+    float relu_clamp;
+};
+
+__device__ __forceinline__ void q8_soa_cuda_store(
+    const Matrix& m, size_t row, int v, float total, float* output,
+    uint32_t output_stride, const GemvResidual& residual, float relu_clamp) {
+    if (!residual.hidden) {
+        float value = residual.gate ? total * (1.0f / (1.0f + expf(-residual.gate[v]))) : total;
+        if (relu_clamp > 0.0f) {
+            if (value <= 0.0f) {
+                value = 0.0f;
+            } else {
+                const float c = relu_clamp * tanhf(value / relu_clamp);
+                value = c * c;
+            }
+        }
+        const size_t stride = output_stride ? size_t(output_stride) : m.rows;
+        const size_t idx = m.output_offset + row + size_t(v) * stride;
+        output[idx] = value;
+        if (residual.peer) link_send(residual.peer + idx, value);
+        return;
+    }
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        residual.hidden[size_t(v) * residual.hidden_stride + size_t(s) * m.rows + row] +=
+            residual.mix[size_t(v) * residual.mix_stride + m.rows + size_t(s)] * total;
+    }
+}
+
+template<int V>
+__device__ __forceinline__ void q8_soa_cuda_unit_dot(
+    const Matrix& m, size_t local_tile, size_t unit, size_t groups,
+    const uint32_t* __restrict__ stage, size_t stride_words, float (&sum)[V]) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned r = lane & 15u;
+    const unsigned half = lane >> 4;
+    const size_t n_sb = m.cols / 64u;
+    const size_t sb = unit / 2u;
+    const unsigned bh = unsigned(unit & 1u);
+    const uint8_t* tb = m.data + (local_tile * n_sb + sb) * Q8_SOA_UNIT_BYTES;
+    const uint4 qv = gemv_ldg(reinterpret_cast<const uint4*>(tb + (half ? 576u : 64u) + size_t(bh * 16u + r) * 16u));
+
+    int dots[V];
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        const uint4 xv = *reinterpret_cast<const uint4*>(stage + size_t(v) * stride_words + unit * 8u + half * 4u);
+        int d = __dp4a(int(qv.x), int(xv.x), 0);
+        d = __dp4a(int(qv.y), int(xv.y), d);
+        d = __dp4a(int(qv.z), int(xv.z), d);
+        d = __dp4a(int(qv.w), int(xv.w), d);
+        dots[v] = d + __shfl_xor(d, 16, 32);
+    }
+    if (half == 0u) {
+        const uint32_t dp = __ldg(reinterpret_cast<const uint32_t*>(tb) + r);
+        const float wd = gemv_half(bh ? (dp >> 16) : (dp & 0xffffu));
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            const float xd = reinterpret_cast<const float*>(stage + size_t(v) * stride_words + groups * 8u)[unit];
+            sum[v] = __fadd_rn(sum[v], __fmul_rn(__fmul_rn(wd, xd), float(dots[v])));
+        }
+    }
+}
+
+template<unsigned LANES, int V, bool USE_GLOBAL, bool LINKED>
+__global__ void __launch_bounds__((LANES == 32 ? 16 : LANES) * 32) q8_soa_cuda_gemv_kernel(
+    Q8CudaGemvList list, const float* __restrict__ input, size_t input_offset,
+    const uint32_t* __restrict__ global_stage, size_t stride_words, float* __restrict__ output, LinkTail tail) {
+    SD_KERNEL_ACQUIRE;
+    constexpr unsigned W = (LANES == 32u) ? 16u : LANES;
+    extern __shared__ __align__(16) uint32_t lds_stage[];
+    __shared__ float sh_red[W][16][V];
+
+    const size_t tile = size_t(blockIdx.x);
+    unsigned sel = 0u;
+    for (unsigned i = 1u; i < list.count; ++i)
+        if (list.items[i].first_tile <= tile) sel = i;
+    const Q8CudaGemvItem& item = list.items[sel];
+    const Matrix& m = item.matrix;
+    const size_t local_tile = tile - size_t(item.first_tile);
+    const size_t row0 = local_tile * Q8_SOA_TILE_ROWS;
+    const size_t groups = m.cols / 32u;
+
+    const uint32_t* stage = global_stage;
+    if constexpr (!USE_GLOBAL) {
+        for (size_t at = threadIdx.x; at < size_t(V) * groups; at += blockDim.x) {
+            const size_t v = at / groups;
+            const size_t g = at % groups;
+            uint32_t* xq_v = lds_stage + v * stride_words;
+            float* xd_v = reinterpret_cast<float*>(xq_v + groups * 8u);
+            gemv_q8_group(input + input_offset + v * size_t(list.input_stride) + g * 32u,
+                          xq_v + g * 8u, xd_v + g, nullptr);
+        }
+        __syncthreads();
+        stage = lds_stage;
+    }
+
+    const unsigned wave = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned r = lane & 15u;
+    const unsigned half = lane >> 4;
+
+    float sum_lo[V] = {};
+    if constexpr (LANES == 32u) {
+        float sum_hi[V] = {};
+        for (size_t u_base = 0; u_base < groups; u_base += 32u) {
+            if (u_base + wave < groups) q8_soa_cuda_unit_dot<V>(m, local_tile, u_base + wave, groups, stage, stride_words, sum_lo);
+            if (u_base + 16u + wave < groups) q8_soa_cuda_unit_dot<V>(m, local_tile, u_base + 16u + wave, groups, stage, stride_words, sum_hi);
+        }
+        if (half == 0u) {
+            #pragma unroll
+            for (int v = 0; v < V; ++v) sum_lo[v] = __fadd_rn(sum_lo[v], sum_hi[v]);
+        }
+    } else {
+        for (size_t u = wave; u < groups; u += LANES) {
+            q8_soa_cuda_unit_dot<V>(m, local_tile, u, groups, stage, stride_words, sum_lo);
+        }
+    }
+
+    if (half == 0u) {
+        #pragma unroll
+        for (int v = 0; v < V; ++v) sh_red[wave][r][v] = sum_lo[v];
+    }
+    __syncthreads();
+
+    GemvResidual res = list.residual;
+    if constexpr (LINKED) {
+        if (tail.state) res.peer = link_tail_slot(tail);
+    }
+    constexpr unsigned total_out = 16u * unsigned(V);
+    for (unsigned idx = threadIdx.x; idx < total_out; idx += blockDim.x) {
+        const unsigned r_out = idx / unsigned(V);
+        const unsigned v_out = idx % unsigned(V);
+        const size_t row = row0 + size_t(r_out);
+        if (row < m.rows) {
+            float p[W];
+            #pragma unroll
+            for (unsigned s = 0; s < W; ++s) p[s] = sh_red[s][r_out][v_out];
+            #pragma unroll
+            for (unsigned step = W / 2u; step >= 1u; step >>= 1) {
+                #pragma unroll
+                for (unsigned s = 0; s < step; ++s) p[s] = __fadd_rn(p[s], p[s + step]);
+            }
+            q8_soa_cuda_store(m, row, int(v_out), p[0], output, list.output_stride, res, list.relu_clamp);
+        }
+    }
+    if constexpr (LINKED) {
+        if (tail.state) link_tail(tail);
+    }
+}
+
+template<int V, bool USE_GLOBAL, bool LINKED>
+void launch_q8_cuda_by_lanes(hipStream_t stream, unsigned lanes, unsigned tiles, size_t lds_bytes,
+                             const Q8CudaGemvList& sub, const float* input, size_t input_offset,
+                             const uint32_t* global_stage, size_t stride_words, float* output, const LinkTail& lt) {
+    #define SD_Q8C_L(L) q8_soa_cuda_gemv_kernel<L, V, USE_GLOBAL, LINKED><<<tiles, (L == 32u ? 16u : L) * 32u, lds_bytes, stream>>>( \
+        sub, input, input_offset, global_stage, stride_words, output, lt)
+    switch (lanes) {
+        case 2u: SD_Q8C_L(2u); break;
+        case 4u: SD_Q8C_L(4u); break;
+        case 8u: SD_Q8C_L(8u); break;
+        case 16u: SD_Q8C_L(16u); break;
+        default: SD_Q8C_L(32u); break;
+    }
+    #undef SD_Q8C_L
+}
+
+void launch_q8_cuda_group_v14(Device& d, const FixedGemv& grp, const float* input, size_t vectors,
+                              const uint32_t* prestaged, float* output, const LinkTail* tail, float relu_clamp) {
+    const size_t cols = grp.items[0].matrix.cols;
+    const size_t input_offset = grp.items[0].matrix.input_offset;
+    const size_t groups = cols / 32u;
+    const size_t stride_words = (groups * 9u + 3u) & ~size_t(3u);
+    const bool linked = (tail != nullptr);
+    const LinkTail lt = tail ? *tail : LinkTail{};
+    const size_t per_vec_bytes = stride_words * sizeof(uint32_t);
+    const bool can_global = !prestaged && d.q8_stage && d.stream != d.side_stream && d.stream != d.helper_stream;
+    const size_t max_chunk = (prestaged || can_global)
+        ? 4u
+        : std::max<size_t>(1u, std::min<size_t>(4u, Q8_SOA_CUDA_LDS_LIMIT / per_vec_bytes));
+
+    for (size_t v0 = 0; v0 < vectors; v0 += max_chunk) {
+        const size_t chunk = std::min<size_t>(max_chunk, vectors - v0);
+        const float* in_ptr = input ? (input + v0 * size_t(grp.input_stride)) : nullptr;
+        float* out_ptr = output + v0 * size_t(grp.output_stride);
+        GemvResidual res = grp.residual;
+        if (v0 > 0) {
+            if (res.hidden) res.hidden += v0 * size_t(res.hidden_stride);
+            if (res.mix) res.mix += v0 * size_t(res.mix_stride);
+            if (res.gate) res.gate += v0;
+        }
+        const size_t lds_bytes = chunk * per_vec_bytes;
+        const bool use_global = (prestaged != nullptr) || (lds_bytes > Q8_SOA_CUDA_LDS_LIMIT && can_global && lds_bytes <= d.q8_stage_bytes);
+        if (!use_global && lds_bytes > Q8_SOA_CUDA_LDS_LIMIT) {
+            throw std::runtime_error("CUDA Q8_0 SoA GEMV staging exceeds LDS and q8_stage capacity");
+        }
+        const uint32_t* glb = nullptr;
+        if (prestaged) {
+            glb = prestaged + v0 * stride_words;
+        } else if (use_global) {
+            const unsigned qblocks = unsigned((chunk * groups + 255u) / 256u);
+            q8_soa_cuda_quantize_kernel<<<qblocks, 256, 0, d.stream>>>(
+                in_ptr, input_offset, size_t(grp.input_stride), groups, chunk, stride_words, d.q8_stage);
+            glb = d.q8_stage;
+        }
+        constexpr unsigned lane_set[5] = {2u, 4u, 8u, 16u, 32u};
+        for (unsigned target_lanes : lane_set) {
+            Q8CudaGemvList sub{};
+            sub.input_stride = grp.input_stride;
+            sub.output_stride = grp.output_stride;
+            sub.residual = res;
+            sub.relu_clamp = relu_clamp;
+            uint32_t tiles = 0u;
+            for (unsigned i = 0; i < grp.count; ++i) {
+                if (grp.items[i].lanes == target_lanes) {
+                    sub.items[sub.count++] = {grp.items[i].matrix, tiles};
+                    tiles += uint32_t(grp.items[i].matrix.rows / Q8_SOA_TILE_ROWS);
+                }
+            }
+            if (!sub.count) continue;
+            const size_t dyn_lds = use_global ? 0u : lds_bytes;
+            #define SD_Q8C_V(NV) \
+                if (use_global) { \
+                    if (linked) launch_q8_cuda_by_lanes<NV, true, true>(d.stream, target_lanes, tiles, 0u, sub, in_ptr, input_offset, glb, stride_words, out_ptr, lt); \
+                    else launch_q8_cuda_by_lanes<NV, true, false>(d.stream, target_lanes, tiles, 0u, sub, in_ptr, input_offset, glb, stride_words, out_ptr, lt); \
+                } else { \
+                    if (linked) launch_q8_cuda_by_lanes<NV, false, true>(d.stream, target_lanes, tiles, dyn_lds, sub, in_ptr, input_offset, nullptr, stride_words, out_ptr, lt); \
+                    else launch_q8_cuda_by_lanes<NV, false, false>(d.stream, target_lanes, tiles, dyn_lds, sub, in_ptr, input_offset, nullptr, stride_words, out_ptr, lt); \
+                }
+            switch (chunk) {
+                case 1u: SD_Q8C_V(1) break;
+                case 2u: SD_Q8C_V(2) break;
+                case 3u: SD_Q8C_V(3) break;
+                default: SD_Q8C_V(4) break;
+            }
+            #undef SD_Q8C_V
+        }
+    }
+    check(hipGetLastError());
+}
+
+} // namespace
+
+bool q8_can_repack_soa_min(const Device& d, const uint8_t* ptr, size_t rows, size_t cols, size_t min_rows) {
+    if (!d.cuda_q8_soa_enabled || !(d.q8_decode || d.q8_wide)) return false;
+    if (!ptr || rows < min_rows || (rows % Q8_SOA_TILE_ROWS) != 0 || !cols || (cols % 256u) != 0) return false;
+    if (q8_is_soa_exact(d, ptr, rows, cols)) return true;
+    if (d.op_recording || !d.q8_stage || d.q8_stage_bytes < 256u * 1024u ||
+        d.stream == d.side_stream || d.stream == d.helper_stream) {
+        return false;
+    }
+    if (d.q8_no_repack.find(ptr) != d.q8_no_repack.end()) return false;
+    const size_t units = cols / 64u;
+    const size_t num_tiles = rows / Q8_SOA_TILE_ROWS;
+    const size_t tile_bytes = units * Q8_SOA_UNIT_BYTES;
+    const size_t total_bytes = num_tiles * tile_bytes;
+    if (soa_range_overlaps_any(d, ptr, total_bytes)) return false;
+    if (tile_bytes > d.q8_stage_bytes) return false;
+    if (d.host_states.find(const_cast<uint8_t*>(ptr)) != d.host_states.end()) return false;
+    const auto alloc = d.allocations.find(const_cast<uint8_t*>(ptr));
+    if (alloc == d.allocations.end() || alloc->second < total_bytes) return false;
+    const auto up = d.uploaded.find(ptr);
+    return up != d.uploaded.end() && up->second >= total_bytes;
+}
+
+bool q8_can_repack_soa(const Device& d, const uint8_t* ptr, size_t rows, size_t cols) {
+    return q8_can_repack_soa_min(d, ptr, rows, cols, 512);
+}
+
+bool q8_maybe_repack_soa_min(Device& d, const uint8_t* ptr, size_t rows, size_t cols, size_t min_rows) {
+    if (!q8_can_repack_soa_min(d, ptr, rows, cols, min_rows)) return false;
+    if (q8_is_soa_exact(d, ptr, rows, cols)) return true;
+    const size_t units = cols / 64u;
+    const size_t num_tiles = rows / Q8_SOA_TILE_ROWS;
+    const size_t tile_bytes = units * Q8_SOA_UNIT_BYTES;
+    uint8_t* dst_mut = const_cast<uint8_t*>(ptr);
+    uint8_t* tmp = reinterpret_cast<uint8_t*>(d.q8_stage);
+    const size_t batch_tiles = std::min(num_tiles, d.q8_stage_bytes / tile_bytes);
+    for (size_t t0 = 0; t0 < num_tiles; t0 += batch_tiles) {
+        const size_t cnt = std::min(batch_tiles, num_tiles - t0);
+        const size_t off = t0 * tile_bytes;
+        q8_repack_soa_strip_kernel_cuda<<<unsigned(cnt * units), 32, 0, d.stream>>>(dst_mut + off, tmp, units);
+        check(hipGetLastError());
+        check(hipMemcpyAsync(dst_mut + off, tmp, cnt * tile_bytes, hipMemcpyDeviceToDevice, d.stream));
+    }
+    d.q8_soa.emplace(ptr, Device::Q4kSoaMeta{rows, cols});
+    soa_invalidate_graphs(d);
+    d.q4k_prepacked_input = nullptr;
+    d.q4k_prepacked_cols = 0;
+    return true;
+}
+
+bool q8_maybe_repack_soa(Device& d, const uint8_t* ptr, size_t rows, size_t cols) {
+    return q8_maybe_repack_soa_min(d, ptr, rows, cols, 512);
+}
+
+bool q8_repack_soa_16row(Device& d, uint8_t* data, size_t rows, size_t cols, void* tmp_scratch, size_t tmp_bytes) {
+    if (!d.cuda_q8_soa_enabled || !data || !tmp_scratch || !rows || (rows % Q8_SOA_TILE_ROWS) != 0 || !cols || (cols % 256u) != 0) {
+        return false;
+    }
+    const size_t units = cols / 64u;
+    const size_t num_tiles = rows / Q8_SOA_TILE_ROWS;
+    const size_t tile_bytes = units * Q8_SOA_UNIT_BYTES;
+    if (tmp_bytes < tile_bytes) return false;
+    uint8_t* tmp = static_cast<uint8_t*>(tmp_scratch);
+    const size_t batch_tiles = std::min(num_tiles, tmp_bytes / tile_bytes);
+    for (size_t t0 = 0; t0 < num_tiles; t0 += batch_tiles) {
+        const size_t cnt = std::min(batch_tiles, num_tiles - t0);
+        const size_t off = t0 * tile_bytes;
+        q8_repack_soa_strip_kernel_cuda<<<unsigned(cnt * units), 32, 0, d.stream>>>(data + off, tmp, units);
+        check(hipGetLastError());
+        check(hipMemcpyAsync(data + off, tmp, cnt * tile_bytes, hipMemcpyDeviceToDevice, d.stream));
+    }
+    return true;
+}
+
+bool q8_gemv_soa_try(Device& d, const FixedGemv& list_in, const float* input, size_t vectors,
+                     float* output, const LinkTail* tail, float relu_clamp) {
+    if (!d.cuda_q8_soa_enabled || !(d.q8_decode || d.q8_wide) || d.q8_soa.empty() || !list_in.count ||
+        !vectors || vectors > 64u || (tail && list_in.count != 1u)) {
+        return false;
+    }
+    if (list_in.items[0].matrix.kind != 8) return false;
+    if (vectors > 1u && (list_in.input_stride % 4u) != 0u) return false;
+
+    FixedGemv list = list_in;
+    for (unsigned i = 0; i < list.count; ++i) {
+        const Matrix& m = list.items[i].matrix;
+        if (m.kind != 8 || !m.rows || (m.rows % Q8_SOA_TILE_ROWS) != 0 || !m.cols || (m.cols % 256u) != 0) return false;
+        if ((reinterpret_cast<uintptr_t>(input + m.input_offset) % 16u) != 0u) return false;
+        if (!q8_is_soa_range(d, m.data, m.rows, m.cols)) return false;
+        if (list.items[i].lanes == 0u) {
+            unsigned l = gemv_lanes(m, input);
+            if (l && d.q8_wide) l = std::min(32u, 2u * l);
+            if (l && d.q8_decode && m.cols >= 1024u && m.cols < 2048u) l = 8u;
+            list.items[i].lanes = l;
+        }
+        const unsigned l = list.items[i].lanes;
+        if (l != 2u && l != 4u && l != 8u && l != 16u && l != 32u) return false;
+    }
+
+    bool done[gemv_fixed_items]{};
+    for (unsigned i = 0; i < list.count; ++i) {
+        if (done[i]) continue;
+        const size_t in_off = list.items[i].matrix.input_offset;
+        const size_t cols = list.items[i].matrix.cols;
+        FixedGemv grp{};
+        grp.input_stride = list.input_stride;
+        grp.output_stride = list.output_stride;
+        grp.residual = list.residual;
+        for (unsigned j = i; j < list.count; ++j) {
+            if (!done[j] && list.items[j].matrix.input_offset == in_off && list.items[j].matrix.cols == cols) {
+                grp.items[grp.count++] = list.items[j];
+                done[j] = true;
+            }
+        }
+        const size_t wmma_stride = cols / 4u + cols / 32u;
+        const size_t m_tiles = (vectors + 15u) / 16u;
+        const bool use_wmma = vectors >= 5u && relu_clamp == 0.0f && d.q8_wmma && d.q8_stage &&
+                              d.stream != d.side_stream && d.stream != d.helper_stream &&
+                              (m_tiles * size_t(16u) * wmma_stride * 4u <= d.q8_stage_bytes);
+        if (use_wmma) {
+            launch_gemv_q8_wmma_soa<8, int(MATRIX_LAYOUT_Q8_SOA16)>(d.stream, grp, input, vectors, d.q8_stage, output, tail, false);
+            check(hipGetLastError());
+        } else {
+            if (tail && vectors > 4u) return false;
+            launch_q8_cuda_group_v14(d, grp, input, vectors, nullptr, output, tail, relu_clamp);
+        }
+    }
+    return true;
+}
+
+void q8_soa_gemv_prestaged(Device& d, const FixedGemv& list_in, size_t vectors, const uint32_t* stage,
+                           float* output, const LinkTail* tail, float relu_clamp) {
+    if (!d.cuda_q8_soa_enabled || !list_in.count || !vectors || vectors > 64u || !stage) {
+        throw std::runtime_error("invalid prestaged CUDA Q8_0 SoA GEMV arguments");
+    }
+    FixedGemv list = list_in;
+    const size_t cols = list.items[0].matrix.cols;
+    for (unsigned i = 0; i < list.count; ++i) {
+        const Matrix& m = list.items[i].matrix;
+        if (m.kind != 8 || m.cols != cols || !m.rows || (m.rows % Q8_SOA_TILE_ROWS) != 0 || (cols % 256u) != 0) {
+            throw std::runtime_error("invalid prestaged CUDA Q8_0 SoA matrix geometry");
+        }
+        if (list.items[i].lanes == 0u) list.items[i].lanes = 8u;
+    }
+    if (vectors > 8u && relu_clamp == 0.0f && d.q8_wmma) {
+        launch_gemv_q8_wmma_soa<8, int(MATRIX_LAYOUT_Q8_SOA16)>(d.stream, list, nullptr, vectors, const_cast<uint32_t*>(stage), output, tail, true);
+        check(hipGetLastError());
+    } else {
+        if (vectors > 8u) {
+            throw std::runtime_error("prestaged CUDA Q8_0 SoA GEMV for >8 vectors requires INT8 MMA and relu_clamp==0");
+        }
+        launch_q8_cuda_group_v14(d, list, nullptr, vectors, stage, output, tail, relu_clamp);
+    }
+}
 
 #endif

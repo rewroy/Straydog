@@ -25,7 +25,8 @@ impl Random {
 
 fn main() -> Result<(), String> {
     let mut gpu = Backend::new(0, 2 << 30)?;
-    if std::env::args().nth(1).as_deref() != Some("f32") {
+    let mode = std::env::args().nth(1);
+    if mode.as_deref() != Some("f32") {
         gpu.wide_q8_decode()?;
     }
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
@@ -35,6 +36,10 @@ fn main() -> Result<(), String> {
         block[208..210].copy_from_slice(&0x2c00u16.to_le_bytes());
     }
     let matrix = gpu.upload_bytes(&bytes)?;
+    if mode.as_deref() == Some("k16") {
+        let ok = gpu.repack_kquant_soa(&matrix, 14, ROWS as u64, COLS as u64)?;
+        println!("repack_kquant_soa(Q6_K): {ok}");
+    }
     let gigabytes = bytes.len() as f64 / 1e9;
     drop(bytes);
     let x: Vec<f32> = (0..8 * COLS).map(|_| ((random.next() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0).collect();

@@ -1125,7 +1125,7 @@ struct Device {
     std::unordered_map<const uint8_t*, Q4kSoaMeta> f16_soa;
     std::unordered_set<const uint8_t*> f16_promoted;
     std::unordered_set<const uint8_t*> q8_no_repack;
-    bool cuda_q8_soa_enabled = false;
+    bool cuda_q8_soa_enabled = true;
     uint32_t* q4k_tile_done = nullptr;
     size_t q4k_tile_done_count = 0;
     const float* q4k_prepacked_input = nullptr;

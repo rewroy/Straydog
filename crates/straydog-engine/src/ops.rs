@@ -1621,9 +1621,18 @@ impl Backend {
         })
     }
 
-    /// In-place 16-row SoA repack of an uploaded Q8_0 weight matrix on RDNA4 (no-op elsewhere).
+    /// In-place 16-row SoA repack of an uploaded Q8_0 weight matrix on RDNA4 and CUDA (no-op if ineligible).
     pub fn repack_q8_soa(&mut self, weights: &Buffer, rows: u64, cols: u64) -> Result<bool> {
         let rc = unsafe { ffi::sd_repack_q8_soa(self.handle(), weights.pointer.cast_const(), rows, cols) };
+        check(rc.min(0))?;
+        Ok(rc == 1)
+    }
+
+    /// In-place 16-row Marlin-K16 SoA repack of an uploaded Q4_K (12), Q5_K (13), or Q6_K (14) dense matrix.
+    pub fn repack_kquant_soa(&mut self, weights: &Buffer, kind: u32, rows: u64, cols: u64) -> Result<bool> {
+        let rc = unsafe {
+            ffi::sd_repack_kquant_soa(self.handle(), weights.pointer.cast_const(), kind as c_int, rows, cols)
+        };
         check(rc.min(0))?;
         Ok(rc == 1)
     }
