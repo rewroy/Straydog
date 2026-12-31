@@ -19,21 +19,6 @@ __device__ __forceinline__ uint32_t moe_u16(const uint8_t* p) { return *reinterp
 __device__ __forceinline__ uint32_t moe_u32(const uint8_t* p) { return *reinterpret_cast<const moe_word_u*>(p); }
 __device__ __forceinline__ uint2 moe_u64(const uint8_t* p) { return *reinterpret_cast<const moe_word2_u*>(p); }
 __device__ __forceinline__ moe_word4 moe_u128(const uint8_t* p) { return *reinterpret_cast<const moe_word4_u*>(p); }
-__device__ __forceinline__ uint32_t moe_hmul(uint32_t a, uint32_t b) {
-    return __builtin_bit_cast(uint32_t, __builtin_bit_cast(moe_half2, a) * __builtin_bit_cast(moe_half2, b));
-}
-__device__ __forceinline__ uint32_t moe_hadd(uint32_t a, uint32_t b) {
-    return __builtin_bit_cast(uint32_t, __builtin_bit_cast(moe_half2, a) + __builtin_bit_cast(moe_half2, b));
-}
-__device__ __forceinline__ uint32_t moe_hfma(uint32_t a, uint32_t b, uint32_t c) {
-    return __builtin_bit_cast(uint32_t, __builtin_bit_cast(moe_half2, a) * __builtin_bit_cast(moe_half2, b) + __builtin_bit_cast(moe_half2, c));
-}
-__device__ __forceinline__ uint32_t moe_byte_pair(uint32_t bytes, int high) {
-    return __builtin_amdgcn_perm(0x64646464u, bytes, high ? 0x04030402u : 0x04010400u);
-}
-__device__ __forceinline__ uint32_t moe_byte_pair_4c(uint32_t bytes, int high) {
-    return __builtin_amdgcn_perm(0x4C4C4C4Cu, bytes, high ? 0x04030402u : 0x04010400u);
-}
 __device__ __forceinline__ void moe_store8(const float (&v)[8], uint32_t (&out)[4]) {
     #pragma unroll
     for (int i = 0; i < 4; ++i) out[i] = moe_pack(v[2 * i], v[2 * i + 1]);
@@ -90,6 +75,9 @@ __device__ __forceinline__ uint32_t moe_hmul(uint32_t a, uint32_t b) {
 __device__ __forceinline__ uint32_t moe_hadd(uint32_t a, uint32_t b) {
     return __builtin_bit_cast(uint32_t, __builtin_bit_cast(moe_half2, a) + __builtin_bit_cast(moe_half2, b));
 }
+__device__ __forceinline__ uint32_t moe_hfma(uint32_t a, uint32_t b, uint32_t c) {
+    return __builtin_bit_cast(uint32_t, __builtin_bit_cast(moe_half2, a) * __builtin_bit_cast(moe_half2, b) + __builtin_bit_cast(moe_half2, c));
+}
 __device__ __forceinline__ uint32_t moe_hpair(unsigned integer) {   // FP16 integer (below 2048) in both halves
     const uint32_t bits = __builtin_bit_cast(uint16_t, _Float16(uint16_t(integer)));
     return bits | (bits << 16);
@@ -97,6 +85,9 @@ __device__ __forceinline__ uint32_t moe_hpair(unsigned integer) {   // FP16 inte
 // Bytes 0-1 and 2-3 of `bytes` as FP16 pairs 1024 + byte; adding -1024 - bias gives byte - bias exactly.
 __device__ __forceinline__ uint32_t moe_byte_pair(uint32_t bytes, int high) {
     return __builtin_amdgcn_perm(0x64646464u, bytes, high ? 0x04030402u : 0x04010400u);
+}
+__device__ __forceinline__ uint32_t moe_byte_pair_4c(uint32_t bytes, int high) {
+    return __builtin_amdgcn_perm(0x4C4C4C4Cu, bytes, high ? 0x04030402u : 0x04010400u);
 }
 // Byte `byte` of `word` in both 16-bit halves: an IQ sign byte for moe_scaled8.
 __device__ __forceinline__ uint32_t moe_sign_byte(uint32_t word, int byte) {
