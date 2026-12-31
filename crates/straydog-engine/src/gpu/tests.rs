@@ -4888,7 +4888,13 @@ mod head_lora_gpu_tests {
         //     plus transitive atomic gate+up pair blocking across plans) AND M-1 (graph capture before finalize).
         {
             let small_e = 8usize;
-            let q4k_gu = make_kquant(&mut seed, 12, small_e * w, h, false);
+            let mut q4k_gu = make_kquant(&mut seed, 12, small_e * w, h, false);
+            // Clear bit 6 in Q4_K qs bytes so arbitrary 18B-strided slices also decode as finite FP16 scales when aliased as IQ4_NL.
+            for blk in q4k_gu.chunks_exact_mut(144) {
+                for b in &mut blk[16..] {
+                    *b &= 0xbf;
+                }
+            }
             let q6k_dn = make_kquant(&mut seed, 14, small_e * h, w, false);
             let rt_small_f32: Vec<f32> = (0..small_e * h).map(|i| (((i * 29 + 3) % 17) as f32 - 8.0) * 0.015625).collect();
             let rt_small = super::narrow_bf16(bytemuck_bytes(&rt_small_f32), "p22a.rt").unwrap();
