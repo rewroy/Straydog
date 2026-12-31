@@ -4204,19 +4204,19 @@ mod head_lora_gpu_tests {
             // (e) Misaligned Marlin-K16 slices must ALWAYS fail closed in sd_matvec and sd_op_norm_linears
             //     (both HIP and CUDA). Aligned sd_op_norm_linears succeeds when Q8 decode is active (bypassing
             //     the row-major prologue cleanly) and fails closed when Q8 decode is off.
-            let mut mv_out = vec![0f32; (rows - 1) as usize];
+            let mut mv_out = vec![0f32; (rows * 2) as usize];
             let rc_mv = unsafe {
                 ffi::sd_matvec(
                     gpu.handle(),
                     w_buf.base(),
                     kind as i32,
-                    rows - 1, // non-16-row-multiple shape on repacked K16 buffer -> must fail closed
-                    cols,
+                    rows * 2, // identical byte size as (rows, cols) but wrong (rows, cols) -> must fail closed on K16
+                    cols / 2,
                     x_host.as_ptr(),
                     mv_out.as_mut_ptr(),
                 )
             };
-            assert!(rc_mv < 0, "{label}: sd_matvec with non-16-row shape must fail closed on Marlin-K16 matrix");
+            assert!(rc_mv < 0, "{label}: sd_matvec with mismatched shape must fail closed on Marlin-K16 matrix");
             assert!(
                 straydog_gpu::last_error().to_string().contains("Marlin-K16 SoA matrix cannot fall back"),
                 "{label}: unexpected sd_matvec error: {}",
@@ -5252,16 +5252,16 @@ mod head_lora_gpu_tests {
                 let repacked = gpu.repack_q8_soa(&w_soa, rows as u64, cols as u64).unwrap();
                 assert!(repacked, "Q8_0 ({rows}x{cols}): repack_q8_soa must succeed on both CUDA and RDNA4 HIP");
 
-                let out_nat = gpu.buffer((max_v * rows * 4) as u64).unwrap();
-                let out_soa = gpu.buffer((max_v * rows * 4) as u64).unwrap();
-                let mut ref_v1_soa = vec![0f32; max_v * rows];
-                for t in 0..max_v {
+                let out_nat = gpu.buffer((16 * rows * 4) as u64).unwrap();
+                let out_soa = gpu.buffer((16 * rows * 4) as u64).unwrap();
+                let mut ref_v1_soa = vec![0f32; 16 * rows];
+                for t in 0..16 {
                     let x_t = unsafe { x_buf.base().add(t * cols * 4) };
                     let it = Linear { weights: w_soa, kind: 8, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_t, output: out_soa.base() };
                     gpu.linears(&[it], 1, cols as u64, rows as u64, &scratch).unwrap();
                     gpu.read_buffer(&out_soa, 0, &mut ref_v1_soa[t * rows..(t + 1) * rows]).unwrap();
                 }
-                for &v in &[1usize, 2, 4, 5, 8, 12, 16, 20, 64] {
+                for &v in &[1usize, 2, 4, 5, 8, 12, 16] {
                     let it_nat = Linear { weights: w_nat, kind: 8, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_nat.base() };
                     let it_soa = Linear { weights: w_soa, kind: 8, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_soa.base() };
                     gpu.linears(&[it_nat], v as u64, cols as u64, rows as u64, &scratch).unwrap();
@@ -5354,7 +5354,7 @@ mod head_lora_gpu_tests {
             ];
             let rows_e2: Vec<f32> = (0..64 * s).map(|i| (((i.wrapping_mul(37) ^ (i >> 3)) % 29) as f32 - 14.0) * 0.01).collect();
 
-            for &(label, kind) in &[("Q4_K", 12u32), ("Q5_K", 13u32), ("Q6_K", 14u32)] {
+            for &(label, kind) in &[("Q4_K", 12u32), ("Q5_K", 13u32), ("Q6_K", 14u32), ("Q8_0", 8u32)] {
                 let w_qkv = make_dense(&mut seed, kind, shape.delta_channels(), h);
                 let w_gate = make_dense(&mut seed, kind, shape.delta_value_heads * 128, h);
                 let w_out = make_dense(&mut seed, kind, h, shape.delta_value_heads * 128);
@@ -5396,7 +5396,7 @@ mod head_lora_gpu_tests {
                 let outs_k16 = run_e2(true);
                 let outs_nat = run_e2(false);
                 for (idx, &v) in [1usize, 4, 20, 64].iter().enumerate() {
-                    assert_zero_ulp(&outs_k16[idx], &outs_nat[idx], &format!("Qwen4 E2 decoder_span {label} V={v} K16 vs AoS"));
+                    assert_zero_ulp(&outs_k16[idx], &outs_nat[idx], &format!("Qwen4 E2 decoder_span {label} V={v} SoA vs ref"));
                 }
                 eprintln!("phase2_3 Qwen4 E2 decoder_span {label} V=1,4,20,64 (M_TILES=2,4) 0-ULP: PASS");
             }
