@@ -964,11 +964,9 @@ int sd_release(void* handle, void* pointer) {
             retained_tracked_free(value,pointer,found->second+allocation_tail);
         }
         value.expert_layouts.erase(static_cast<const uint8_t*>(pointer));
-        value.q4k_soa.erase(static_cast<const uint8_t*>(pointer));
-        value.q8_soa.erase(static_cast<const uint8_t*>(pointer));
+        soa_erase_all(value, static_cast<const uint8_t*>(pointer));
         value.f16_soa.erase(static_cast<const uint8_t*>(pointer));
         value.f16_promoted.erase(static_cast<const uint8_t*>(pointer));
-        value.q8_no_repack.erase(static_cast<const uint8_t*>(pointer));
         const uintptr_t base_addr = reinterpret_cast<uintptr_t>(pointer);
         const uintptr_t prepacked_addr = reinterpret_cast<uintptr_t>(value.q4k_prepacked_input);
         if (value.q4k_prepacked_input && prepacked_addr >= base_addr && prepacked_addr - base_addr < found->second) {

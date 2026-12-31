@@ -157,9 +157,11 @@ static int op_linear_checked(void* handle, const void* weights, int kind, uint64
         op_span(value, input, size_t((steps - 1) * input_stride + cols) * 4, "a linear input");
         op_span(value, output, size_t((steps - 1) * output_stride + rows) * 4, "a linear output");
         const uint64_t gemv_limit = (value.q8_wide && gemv_q8_wide_kind(kind)) ? uint64_t(gemv_wide_vectors) : uint64_t(gemv_verify_vectors);
+        const uint8_t* w_ptr = static_cast<const uint8_t*>(weights) + first_row * row_bytes;
         const bool is_soa_no_gemv =
-            (kind == 12 && q4k_is_soa_range(value, static_cast<const uint8_t*>(weights) + first_row * row_bytes, size_t(rows), size_t(cols))) ||
-            (kind == 8 && !(value.q8_decode || value.q8_wide) && q8_is_soa_range(value, static_cast<const uint8_t*>(weights) + first_row * row_bytes, size_t(rows), size_t(cols)));
+            (kind == 12 && q4k_is_soa_range(value, w_ptr, size_t(rows), size_t(cols))) ||
+            (kquant_k16_kind(kind) && kquant_k16_is_soa_range(value, kind, w_ptr, size_t(rows), size_t(cols))) ||
+            (kind == 8 && !(value.q8_decode || value.q8_wide) && q8_is_soa_range(value, w_ptr, size_t(rows), size_t(cols)));
         if (steps > gemv_limit || is_soa_no_gemv) op_span(value, scratch, size_t(scratch_bytes), "a linear scratch");
         op_linear(value, static_cast<const uint8_t*>(weights), kind, size_t(rows), size_t(cols), size_t(first_row), input,
                   size_t(input_stride), size_t(steps), output, size_t(output_stride), scratch, size_t(scratch_bytes), precision);
@@ -373,6 +375,7 @@ int sd_op_linears(void* handle, const sd_linear* items, uint64_t count, uint64_t
         for (size_t i = 0; i < count; ++i) {
             all_q8_wide &= gemv_q8_wide_kind(items[i].kind);
             if ((matrices[i].kind == 12 && q4k_is_soa_range(value, matrices[i].data, matrices[i].rows, matrices[i].cols)) ||
+                (kquant_k16_kind(matrices[i].kind) && kquant_k16_is_soa_range(value, matrices[i].kind, matrices[i].data, matrices[i].rows, matrices[i].cols)) ||
                 (matrices[i].kind == 8 && !(value.q8_decode || value.q8_wide) && q8_is_soa_range(value, matrices[i].data, matrices[i].rows, matrices[i].cols))) {
                 any_soa_no_gemv = true;
             }
@@ -1828,11 +1831,20 @@ int sd_op_experts(void* handle, const uint64_t* bases, uint64_t slot_bytes, cons
     if (!bases && (value.inline_routes_count ? value.inline_routes_count : value.slot_routes_count) != routes)
         throw std::runtime_error("no Straydog expert routes to reuse");
     bool uniform = bases != nullptr && top_k == 1;
+    std::unordered_set<uint64_t> checked_bases;
     for (size_t route = 0; bases && route < routes; ++route) {
         uniform &= bases[route] == bases[0];
         if (!bases[route]) continue;   // a route another device runs
         if (bases[route] % 256) throw std::runtime_error("an expert slot is not 256-byte aligned");
-        op_span(value, reinterpret_cast<const void*>(bases[route]), size_t(slot_bytes), "an expert slot");
+        if (!checked_bases.insert(bases[route]).second) continue;
+        const auto* slot_ptr = reinterpret_cast<const uint8_t*>(bases[route]);
+        op_span(value, slot_ptr, size_t(slot_bytes), "an expert slot");
+        if (soa_range_overlaps_any(value, slot_ptr, size_t(slot_bytes))) {
+            throw std::runtime_error("SoA matrix cannot be read by sd_op_experts");
+        }
+        if (value.allocations.find(const_cast<uint8_t*>(slot_ptr)) != value.allocations.end()) {
+            value.q8_no_repack.insert(slot_ptr);
+        }
     }
     if (part.stages & 1) {
         op_span(value, input, checked_floats({input_floats}), "an expert input");
@@ -1895,10 +1907,19 @@ int sd_expert_table(void* handle, uint64_t* table, const uint64_t* bases, uint64
     SD_OP_BEGIN
     if (!bases || !count || count > (uint64_t(1) << 24) || !slot_bytes) throw std::runtime_error("invalid Straydog expert table");
     op_span(value, table, size_t(count) * 8, "an expert table");
+    std::unordered_set<uint64_t> checked_tbl_bases;
     for (size_t index = 0; index < count; ++index) {
         if (!bases[index]) continue;   // no expert here: another device runs it
         if (bases[index] % 256) throw std::runtime_error("an expert slot is not 256-byte aligned");
-        op_span(value, reinterpret_cast<const void*>(bases[index]), size_t(slot_bytes), "an expert slot");
+        if (!checked_tbl_bases.insert(bases[index]).second) continue;
+        const auto* slot_ptr = reinterpret_cast<const uint8_t*>(bases[index]);
+        op_span(value, slot_ptr, size_t(slot_bytes), "an expert slot");
+        if (soa_range_overlaps_any(value, slot_ptr, size_t(slot_bytes))) {
+            throw std::runtime_error("SoA matrix cannot be registered in sd_expert_table");
+        }
+        if (value.allocations.find(const_cast<uint8_t*>(slot_ptr)) != value.allocations.end()) {
+            value.q8_no_repack.insert(slot_ptr);
+        }
     }
     upload(value, table, bases, size_t(count) * 8);
     SD_OP_END

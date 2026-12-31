@@ -3,6 +3,7 @@
 // declarations of the *_common.hpp headers, which also hold the types and device functions the two units share. A kernel is defined here and nowhere
 // else; the launches the other units make of these kernels are the functions at the end.
 #include "core.hpp"
+#include "q4k_soa_common.hpp"
 namespace sdgpu {
 #include "phase_profile_common.hpp"
 #include "host_io_common.hpp"
@@ -105,6 +106,8 @@ static unsigned slot_moe_tables(Device& d, const uint64_t* bases, const uint32_t
         if (!base || firsts[i] != next || !counts[i]) throw std::runtime_error("invalid Straydog slot expert routes");
         next += counts[i];
         op_span(d, base, size_t(2 * gate_bytes) + down_bytes, "a slot expert");
+        if (soa_range_overlaps_any(d, base, size_t(2 * gate_bytes) + down_bytes))
+            throw std::runtime_error("SoA-repacked buffer cannot be used in slot_moe_tables");
         list[i].weights[0] = {base, matrix_row_bytes(kinds[0], size_t(width)), size_t(ffn_share), size_t(width), 0, 0, 0, kinds[0]};
         list[i].weights[1] = {base + gate_bytes, matrix_row_bytes(kinds[1], size_t(width)), size_t(ffn_share), size_t(width), 0, 0, 0,
                               kinds[1]};
@@ -235,6 +238,8 @@ int sd_test_expert_expand(void* handle, const void* weights, int kind, uint64_t 
     if (!weights || !output || !rows || !cols || cols % 16 || (kind != 8 && kind != 12 && kind != 13 && kind != 14))
         throw std::runtime_error("invalid expert expansion test");
     const Matrix matrix{static_cast<const uint8_t*>(weights), matrix_row_bytes(kind, size_t(cols)), size_t(rows), size_t(cols), 0, 0, 0, kind};
+    if (soa_range_overlaps_any(value, matrix.data, size_t(rows) * matrix.row_bytes))
+        throw std::runtime_error("SoA-repacked buffer cannot be passed to sd_test_expert_expand");
     const unsigned blocks = unsigned(std::min<uint64_t>((rows * cols / 16 + 255) / 256, 4096));
     __half* out = static_cast<__half*>(output);
     switch (kind) {
@@ -246,6 +251,98 @@ int sd_test_expert_expand(void* handle, const void* weights, int kind, uint64_t 
     check(hipGetLastError());
     check(hipStreamSynchronize(value.stream));
 #endif
+    SD_OP_END
+}
+
+extern "C++" {
+__global__ void test_expert_soa_weight_k16_kernel(Matrix m, __half* out) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = m.rows * m.cols;
+    if (idx < total) {
+        out[idx] = __float2half_rn(expert_soa_weight(m, idx / m.cols, idx % m.cols));
+    }
+}
+#if !defined(__HIPCC__)
+__global__ void test_moe_store16_k16_kernel(Matrix m, __half* out) {
+    const size_t units = m.rows * (m.cols / 16);
+    for (size_t u = size_t(blockIdx.x) * blockDim.x + threadIdx.x; u < units; u += size_t(gridDim.x) * blockDim.x) {
+        const size_t row = u / (m.cols / 16), k0 = (u % (m.cols / 16)) * 16;
+        moe_store16<0, true>(m, row, k0, out + row * m.cols + k0);
+    }
+}
+#endif
+} // extern "C++"
+
+// Tests (Phase 2-1): verify all host-side MoE layout==3 fail-closed guards (expert_q8_taken,
+// resident_check_no_k16, resident_gate_up_q8_*, and CUDA resident_expert_kq8_fused_* / down_kq8_*)
+// and decode k16_weights via expert_soa_weight(layout=3) into out_soa_f16 (plus CUDA moe_store16<0, true>
+// into distinct out_store16_f16 when non-null) for independent 0-ULP comparisons.
+int sd_test_kquant_k16_moe_guards(void* handle, const void* k16_weights, int kind, uint64_t rows, uint64_t cols,
+                                  void* out_soa_f16, void* out_store16_f16) {
+    SD_OP_BEGIN
+    if (!k16_weights || !out_soa_f16 || !kquant_k16_kind(kind) || !rows || (rows % K16_TILE_ROWS) != 0 || !cols || (cols % 256) != 0)
+        throw std::runtime_error("invalid K16 MoE guard test parameters");
+    const auto* wptr = static_cast<const uint8_t*>(k16_weights);
+    if (!kquant_k16_is_soa_range(value, kind, wptr, size_t(rows), size_t(cols)))
+        throw std::runtime_error("k16_weights is not a registered Marlin-K16 SoA matrix");
+
+    const size_t rb = matrix_row_bytes(kind, size_t(cols));
+    Matrix mk16{wptr, rb, size_t(rows), size_t(cols), 0, 0, 0, kind, MATRIX_LAYOUT_KQUANT_K16};
+    if (expert_q8_taken(mk16, mk16))
+        throw std::runtime_error("expert_q8_taken must reject Marlin-K16 (layout=3)");
+
+    // Construct a synthetic Qwen4 ResidentMoe with layout==3 to exercise all MoE host guards.
+    ResidentMoe plan{};
+    plan.experts = 1;
+    plan.shared = false;
+    plan.weights.resize(3);
+    const size_t gu_rb = matrix_row_bytes(kind, Qwen4::hidden);
+    const size_t dn_rb = matrix_row_bytes(kind, Qwen4::ffn);
+    plan.weights[0] = Matrix{wptr, gu_rb, Qwen4::ffn, Qwen4::hidden, 0, 0, 0, kind, MATRIX_LAYOUT_KQUANT_K16};
+    plan.weights[1] = Matrix{wptr, gu_rb, Qwen4::ffn, Qwen4::hidden, 0, 0, 0, kind, MATRIX_LAYOUT_KQUANT_K16};
+    plan.weights[2] = Matrix{wptr, dn_rb, Qwen4::hidden, Qwen4::ffn, 0, 0, 0, kind, MATRIX_LAYOUT_KQUANT_K16};
+
+    auto expect_throw = [&](auto fn, const char* what) {
+        bool threw = false;
+        try { fn(); } catch (const std::runtime_error&) { threw = true; }
+        if (!threw) throw std::runtime_error(std::string("expected fail-closed throw in ") + what);
+    };
+
+    expect_throw([&]() { resident_check_no_k16(plan, true, false, "test_gu"); }, "resident_check_no_k16(gate_up)");
+    expect_throw([&]() { resident_check_no_k16(plan, false, true, "test_dn"); }, "resident_check_no_k16(down)");
+    const float* aligned_dummy_in = reinterpret_cast<const float*>(uintptr_t(256));
+    if (resident_gate_up_q8_takes<Qwen4>(value, plan, aligned_dummy_in, 1, Qwen4::hidden))
+        throw std::runtime_error("resident_gate_up_q8_takes must return false on layout=3");
+    expect_throw([&]() {
+        resident_gate_up_q8_launch<Qwen4>(value, plan, nullptr, nullptr, ExpertGemv{}, aligned_dummy_in, nullptr, 1, Qwen4::hidden, 0);
+    }, "resident_gate_up_q8_launch");
+#if !defined(__HIPCC__)
+    if (resident_expert_kq8_fused_takes<Qwen4>(value, plan, aligned_dummy_in, 1, Qwen4::hidden, false, nullptr, 0, 0))
+        throw std::runtime_error("resident_expert_kq8_fused_takes must return false on layout=3");
+    expect_throw([&]() {
+        resident_expert_kq8_fused_launch<Qwen4>(value, plan, nullptr, nullptr, aligned_dummy_in, nullptr, 1, Qwen4::hidden, 0, false, nullptr, 0, nullptr, 0);
+    }, "resident_expert_kq8_fused_launch");
+    if (resident_expert_down_kq8_takes<Qwen4>(value, plan, aligned_dummy_in, 1, (Qwen4::top_k + 1) * Qwen4::ffn, nullptr, 0, 0))
+        throw std::runtime_error("resident_expert_down_kq8_takes must return false on layout=3");
+    expect_throw([&]() {
+        resident_expert_down_kq8_launch<Qwen4>(value, plan, nullptr, nullptr, aligned_dummy_in, nullptr, 1, (Qwen4::top_k + 1) * Qwen4::ffn, 0, nullptr, 0, nullptr, 0);
+    }, "resident_expert_down_kq8_launch");
+#endif
+
+    // Verify expert_soa_weight(layout=3) -> kquant_k16_weight_dyn (and CUDA moe_store16<0, true> into separate output) on GPU.
+    const size_t total = size_t(rows) * size_t(cols);
+    test_expert_soa_weight_k16_kernel<<<unsigned((total + 255) / 256), 256, 0, value.stream>>>(mk16, static_cast<__half*>(out_soa_f16));
+    check(hipGetLastError());
+#if !defined(__HIPCC__)
+    if (out_store16_f16) {
+        const unsigned mblocks = unsigned(std::min<size_t>((total / 16 + 255) / 256, 4096));
+        test_moe_store16_k16_kernel<<<mblocks, 256, 0, value.stream>>>(mk16, static_cast<__half*>(out_store16_f16));
+        check(hipGetLastError());
+    }
+#else
+    (void)out_store16_f16;
+#endif
+    check(hipStreamSynchronize(value.stream));
     SD_OP_END
 }
 } // extern C

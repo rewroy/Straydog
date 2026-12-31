@@ -52,6 +52,12 @@ inline bool q4k_can_repack_soa(const Device& d, const uint8_t* ptr, size_t rows,
     const size_t num_tiles = rows / Q4K_SOA_TILE_ROWS;
     const size_t tile_bytes = units * Q4K_SOA_UNIT_BYTES;
     const size_t total_bytes = num_tiles * tile_bytes;
+    if (soa_range_overlaps_any(d, ptr, total_bytes)) {
+        return false;
+    }
+    if (d.q8_no_repack.find(ptr) != d.q8_no_repack.end()) {
+        return false;
+    }
     if (tile_bytes > d.q8_stage_bytes) {
         return false;
     }

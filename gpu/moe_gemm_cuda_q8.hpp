@@ -92,14 +92,14 @@ struct MoeQ8Source {
     const uint8_t* at;   // the row's first byte (native layout), or the matrix's (SoA)
     uint32_t rows;       // (SoA: the matrix's rows)
     uint32_t units;      // (SoA: a row's units of 32 values)
-    bool soa;
+    uint8_t layout;      // 0: native, 1: lattice SoA, 3: Marlin-K16
 };
 __device__ __forceinline__ MoeQ8Source moe_q8_source(const Matrix& m, uint32_t row) {
     MoeQ8Source s;
-    s.soa = m.layout != 0;
+    s.layout = uint8_t(m.layout);
     s.rows = uint32_t(m.rows);
     s.units = uint32_t(m.cols / 32);
-    s.at = s.soa ? m.data : m.data + size_t(row) * m.row_bytes;
+    s.at = s.layout != 0u ? m.data : m.data + size_t(row) * m.row_bytes;
     return s;
 }
 // A unit's fields as read. IQ kinds: h[0] the block's scale, then each 32-bit field as two 16-bit halves (low, high; in the SoA layout the
@@ -174,7 +174,7 @@ __device__ __forceinline__ MoeQ8Raw<Kind> moe_q8_fetch(const MoeQ8Source& s, uin
         for (int i = 0; i < 8; ++i) r.h[3 + i] = codes[i];
     } else {
         if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 21 || Kind == 22) {
-            if (s.soa) {
+            if (s.layout == 1u) {
                 // (expert_soa_fields' places; an SoA matrix has hidden columns, a unit to every 32: Qwen3.8 80 a row)
                 const size_t count = size_t(s.rows) * s.units, index = size_t(unit / 4) * s.rows * 4 + size_t(row) * 4 + unit % 4;
                 const uint32_t* fields = reinterpret_cast<const uint32_t*>(s.at);
@@ -457,7 +457,7 @@ __global__ void __launch_bounds__(256, 2) moe_gate_up_q8(const MoeGroup* groups,
     auto put_w = [&](uint32_t k, int stage) {
         uint32_t words[8];
         float low, high;
-        moe_q8_decode<Kind>(raw, wsrc.soa, k + wunit, lds.grid, lds.masks, words, low, high);
+        moe_q8_decode<Kind>(raw, wsrc.layout == 1u, k + wunit, lds.grid, lds.masks, words, low, high);
         uint4* to = reinterpret_cast<uint4*>(lds.w[stage] + wrow * moe_q8_stride + wunit * 32);
         to[0] = make_uint4(words[0], words[1], words[2], words[3]);
         to[1] = make_uint4(words[4], words[5], words[6], words[7]);
@@ -568,7 +568,7 @@ __global__ void __launch_bounds__(256, 2) moe_down_q8(const MoeGroup* groups, co
     auto put_w = [&](uint32_t k, int stage) {
         uint32_t words[8];
         float low, high;
-        moe_q8_decode<Kind>(raw, wsrc.soa, k + wunit, lds.grid, lds.masks, words, low, high);
+        moe_q8_decode<Kind>(raw, wsrc.layout == 1u, k + wunit, lds.grid, lds.masks, words, low, high);
         uint4* to = reinterpret_cast<uint4*>(lds.w[stage] + wrow * moe_q8_stride + wunit * 32);
         to[0] = make_uint4(words[0], words[1], words[2], words[3]);
         to[1] = make_uint4(words[4], words[5], words[6], words[7]);

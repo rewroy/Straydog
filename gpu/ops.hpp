@@ -211,8 +211,7 @@ void written(Device& d, const void* pointer) {
     if (next == d.uploaded.begin()) return;
     --next;
     if (size_t(at - next->first) < next->second) {
-        d.q4k_soa.erase(next->first);
-        d.q8_soa.erase(next->first);
+        soa_erase_maps(d, next->first);
         d.f16_soa.erase(next->first);
         d.f16_promoted.erase(next->first);
         d.uploaded.erase(next);
@@ -264,7 +263,13 @@ void op_linear_half(Device& d, const Matrix& matrix, const __half* half_input, s
         return;
     }
     const bool is_soa = (matrix.kind == 12 && q4k_is_soa_range(d, matrix.data, rows, cols)) ||
-                        (matrix.kind == 8 && q8_is_soa_range(d, matrix.data, rows, cols));
+                        (matrix.kind == 8 && q8_is_soa_range(d, matrix.data, rows, cols)) ||
+                        (kquant_k16_kind(matrix.kind) && kquant_k16_is_soa_range(d, matrix.kind, matrix.data, rows, cols));
+    if (!is_soa && ((matrix.kind == 12 && q4k_ptr_in_soa(d, matrix.data)) ||
+                    (matrix.kind == 8 && q8_ptr_in_soa(d, matrix.data)) ||
+                    (kquant_k16_kind(matrix.kind) && kquant_k16_ptr_in_soa(d, matrix.kind, matrix.data)))) {
+        throw std::runtime_error("SoA matrix slice misaligned for FP16 GEMM");
+    }
     size_t piece = std::min(rows, scratch_bytes / (cols * 2));
     if (piece < rows && piece >= 64) piece &= ~size_t(63);
     else if (is_soa && piece < rows && piece >= Q4K_SOA_TILE_ROWS) piece &= ~size_t(Q4K_SOA_TILE_ROWS - 1);
@@ -309,7 +314,14 @@ void op_linear(Device& d, const uint8_t* weights, int kind, size_t rows, size_t 
     const Matrix matrix{weights + first * row_bytes, row_bytes, rows, cols, 0, 0, 0, kind};
     const bool is_q4k_soa = kind == 12 && q4k_is_soa_range(d, matrix.data, rows, cols);
     const bool is_q8_soa = kind == 8 && q8_is_soa_range(d, matrix.data, rows, cols);
-    const bool skip_gemv = is_q4k_soa || (is_q8_soa && !(d.q8_decode || d.q8_wide));
+    const bool is_k16_soa = kquant_k16_kind(kind) && kquant_k16_is_soa_range(d, kind, matrix.data, rows, cols);
+    if (!is_q4k_soa && kind == 12 && q4k_ptr_in_soa(d, matrix.data))
+        throw std::runtime_error("Q4_K SoA matrix slice misaligned for op_linear");
+    if (!is_q8_soa && kind == 8 && q8_ptr_in_soa(d, matrix.data))
+        throw std::runtime_error("Q8_0 SoA matrix slice misaligned for op_linear");
+    if (!is_k16_soa && kquant_k16_kind(kind) && kquant_k16_ptr_in_soa(d, kind, matrix.data))
+        throw std::runtime_error("Marlin-K16 SoA matrix slice misaligned for op_linear");
+    const bool skip_gemv = is_q4k_soa || is_k16_soa || (is_q8_soa && !(d.q8_decode || d.q8_wide));
     const bool use_half = precision < 0 ? d.half_gemm : precision != 0;
     const bool q8_fast = d.q8_wide && gemv_q8_wide_kind(kind);
     const size_t gemv_limit = q8_fast ? size_t(gemv_wide_vectors) : size_t(gemv_verify_vectors);
@@ -330,7 +342,7 @@ void op_linear(Device& d, const uint8_t* weights, int kind, size_t rows, size_t 
         op_linear_half(d, matrix, half.rows, steps, output, output_stride, scratch, half.scratch_bytes);
         return;
     }
-    const bool is_soa = is_q4k_soa || is_q8_soa;
+    const bool is_soa = is_q4k_soa || is_q8_soa || is_k16_soa;
     size_t piece = std::min(rows, scratch_bytes / (cols * 4));
     if (piece < rows && piece >= 64) piece &= ~size_t(63);
     else if (is_soa && piece < rows && piece >= Q4K_SOA_TILE_ROWS) piece &= ~size_t(Q4K_SOA_TILE_ROWS - 1);

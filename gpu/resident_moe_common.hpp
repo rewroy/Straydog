@@ -47,9 +47,10 @@ __host__ __device__ constexpr bool expert_kq8_kind(int kind) { return kind == 12
 // Whether the INT8 kernels take an expert of these gate and up matrices, held in VRAM: in SoA slots (the lattice kinds), or a K-quant's rows
 // at 16-byte boundaries (GemvQ8<kind> loads a block's header and codes 16 bytes at a time).
 __host__ __device__ inline bool expert_q8_taken(const Matrix& gate, const Matrix& up) {
-    if (gate.layout && up.layout) return true;
-    return expert_kq8_kind(gate.kind) && up.kind == gate.kind && gate.data && up.data && reinterpret_cast<uintptr_t>(gate.data) % 16 == 0 &&
-           reinterpret_cast<uintptr_t>(up.data) % 16 == 0 && gate.row_bytes % 16 == 0 && up.row_bytes % 16 == 0;
+    if (gate.layout == 1u && up.layout == 1u) return true;
+    return gate.layout == 0u && up.layout == 0u && expert_kq8_kind(gate.kind) && up.kind == gate.kind && gate.data && up.data &&
+           reinterpret_cast<uintptr_t>(gate.data) % 16 == 0 && reinterpret_cast<uintptr_t>(up.data) % 16 == 0 &&
+           gate.row_bytes % 16 == 0 && up.row_bytes % 16 == 0;
 }
 // Whether the GPU evaluates `route` (of a row's M::top_k): resident, or among the first assisted absent routes.
 // (No array of the plan is read at an index the thread computes, here or in expert_wave, and the plan is not written: with either nvcc keeps

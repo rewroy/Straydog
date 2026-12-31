@@ -446,16 +446,34 @@ inline bool resident_gate_up_q8_takes(const Device& d, const ResidentMoe& plan, 
     // (the lattice kinds that have an SoA layout, expert_soa_eligible: the kernels read native rows as well, but a lane a row reads them a cache
     // line a lane, and they stay with the F32 kernel; the K-quants in their GGUF layout, whole 256-value blocks a row)
     const bool lattice = expert_q8_kind(kind) && expert_soa_eligible(kind, gate.rows, gate.cols);
-    return expert_q8_level() && (lattice || expert_kq8_kind(kind)) && up.kind == kind &&
-           gate.rows == up.rows && gate.cols == up.cols && gate.rows == M::ffn && gate.cols % 256 == 0 && gate.cols / 32 <= 256 &&
-           gate.cols <= expert_q8_scratch_cols && d.expert_q8_scratch && expert_q8_row_words(gate.cols) <= 4 * 256 &&
-           expert_q8_shared_bytes(kind, gate.cols, tokens) <= gemv_q8_lds_limit && tokens && tokens <= expert_q8_rows_most &&
-           reinterpret_cast<uintptr_t>(input) % 16 == 0 && (input_stride * 4) % 16 == 0;
+    if (!(expert_q8_level() && (lattice || expert_kq8_kind(kind)) && up.kind == kind &&
+          gate.rows == up.rows && gate.cols == up.cols && gate.rows == M::ffn && gate.cols % 256 == 0 && gate.cols / 32 <= 256 &&
+          gate.cols <= expert_q8_scratch_cols && d.expert_q8_scratch && expert_q8_row_words(gate.cols) <= 4 * 256 &&
+          expert_q8_shared_bytes(kind, gate.cols, tokens) <= gemv_q8_lds_limit && tokens && tokens <= expert_q8_rows_most &&
+          reinterpret_cast<uintptr_t>(input) % 16 == 0 && (input_stride * 4) % 16 == 0)) {
+        return false;
+    }
+    for (size_t e = 0; e < plan.experts; ++e) {
+        const Matrix &g = plan.weights[e * 3], &u = plan.weights[e * 3 + 1];
+        if (!g.data) continue;
+        if (lattice) {
+            if (g.layout > MATRIX_LAYOUT_LATTICE_SOA || (u.data && u.layout > MATRIX_LAYOUT_LATTICE_SOA)) return false;
+        } else {
+            if (g.layout != MATRIX_LAYOUT_NATIVE || (u.data && u.layout != MATRIX_LAYOUT_NATIVE)) return false;
+        }
+    }
+    return true;
 }
 // Launches them for the pass's rows (a stage resident_gate_up_q8_takes).
 template<class M>
 inline void resident_gate_up_q8_launch(Device& d, const ResidentMoe& plan, const MoeGroup* groups, const int32_t* selected, ExpertGemv geometry,
                                        const float* input, float* output, size_t tokens, size_t input_stride, size_t output_stride) {
+    for (size_t e = 0; e < plan.experts; ++e) {
+        const Matrix &g = plan.weights[e * 3], &u = plan.weights[e * 3 + 1];
+        if ((g.data && g.layout == MATRIX_LAYOUT_KQUANT_K16) || (u.data && u.layout == MATRIX_LAYOUT_KQUANT_K16)) {
+            throw std::runtime_error("resident_gate_up_q8_launch does not accept Marlin-K16 layout");
+        }
+    }
     const Matrix &gate = plan.weights[0];
     const int kind = gate.kind;
     const int level = expert_q8_level();
@@ -945,6 +963,7 @@ bool resident_expert_kq8_fused_takes(const Device& d, const ResidentMoe& plan, c
     if (with_shared) {
         const Matrix &sg = plan.weights[shared], &su = plan.weights[shared + 1];
         if (!sg.data || !su.data || sg.rows != F || su.rows != F || sg.cols != H || su.cols != H) return false;
+        if (sg.layout != MATRIX_LAYOUT_NATIVE || su.layout != MATRIX_LAYOUT_NATIVE) return false;
         if ((sg.kind != 8 && sg.kind != kind) || su.kind != sg.kind) return false;
         if (sg.kind != 8 && (!expert_kq8_matrix_aligned(sg) || !expert_kq8_matrix_aligned(su))) return false;
         if (sg.kind == 8 && (reinterpret_cast<uintptr_t>(sg.data) % 4 != 0 || reinterpret_cast<uintptr_t>(su.data) % 4 != 0)) return false;
@@ -957,9 +976,9 @@ bool resident_expert_kq8_fused_takes(const Device& d, const ResidentMoe& plan, c
     for (size_t e = 0; e < plan.experts; ++e) {
         const Matrix &g = plan.weights[e * 3], &u = plan.weights[e * 3 + 1];
         if (!g.data) continue;
-        if (!expert_kq8_matrix_aligned(g)) return false;
-        if (!plan.hybrid && (!u.data || !expert_kq8_matrix_aligned(u))) return false;
-        if (u.data && !expert_kq8_matrix_aligned(u)) return false;
+        if (g.layout != MATRIX_LAYOUT_NATIVE || !expert_kq8_matrix_aligned(g)) return false;
+        if (!plan.hybrid && (!u.data || u.layout != MATRIX_LAYOUT_NATIVE || !expert_kq8_matrix_aligned(u))) return false;
+        if (u.data && (u.layout != MATRIX_LAYOUT_NATIVE || !expert_kq8_matrix_aligned(u))) return false;
     }
     return true;
 }
@@ -969,6 +988,19 @@ bool resident_expert_kq8_fused_launch(Device& d, const ResidentMoe& plan, const 
                                       const float* input, float* output, size_t tokens, size_t input_stride,
                                       size_t output_stride, bool shared_done, const uint8_t* assist_stage,
                                       uint64_t assist_slot_bytes, const int32_t* assist_assign, unsigned only) {
+    for (size_t e = 0; e < plan.experts; ++e) {
+        const Matrix &g = plan.weights[e * 3], &u = plan.weights[e * 3 + 1];
+        if ((g.data && g.layout == MATRIX_LAYOUT_KQUANT_K16) || (u.data && u.layout == MATRIX_LAYOUT_KQUANT_K16)) {
+            throw std::runtime_error("resident_expert_kq8_fused_launch does not accept Marlin-K16 layout yet");
+        }
+    }
+    if (plan.shared && only != 2) {
+        const size_t sh = plan.experts * 3;
+        if ((plan.weights[sh].data && plan.weights[sh].layout == MATRIX_LAYOUT_KQUANT_K16) ||
+            (plan.weights[sh + 1].data && plan.weights[sh + 1].layout == MATRIX_LAYOUT_KQUANT_K16)) {
+            throw std::runtime_error("resident_expert_kq8_fused_launch does not accept shared Marlin-K16 layout");
+        }
+    }
     if (!resident_expert_kq8_fused_takes<M>(d, plan, input, tokens, input_stride, shared_done, assist_stage, assist_slot_bytes, only))
         return false;
     constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
@@ -1296,6 +1328,7 @@ bool resident_expert_down_kq8_takes(const Device& d, const ResidentMoe& plan, co
     if (with_shared) {
         const Matrix& sd = plan.weights[shared + 2];
         if (!sd.data || sd.rows != H || sd.cols != F) return false;
+        if (sd.layout != MATRIX_LAYOUT_NATIVE) return false;
         if (sd.kind != 8 && sd.kind != kind) return false;
         if (sd.kind != 8 && !aligned_matrix(sd)) return false;
         if (sd.kind == 8 && reinterpret_cast<uintptr_t>(sd.data) % 4 != 0) return false;
@@ -1307,7 +1340,7 @@ bool resident_expert_down_kq8_takes(const Device& d, const ResidentMoe& plan, co
     for (size_t e = 0; e < plan.experts; ++e) {
         const Matrix& dm = plan.weights[e * 3 + 2];
         if (!dm.data) continue;
-        if (!aligned_matrix(dm)) return false;
+        if (dm.layout != MATRIX_LAYOUT_NATIVE || !aligned_matrix(dm)) return false;
     }
     return true;
 }
@@ -1317,6 +1350,18 @@ bool resident_expert_down_kq8_launch(Device& d, const ResidentMoe& plan, const M
                                      const float* input, float* output, size_t tokens, size_t input_stride,
                                      size_t output_stride, const uint8_t* assist_stage, uint64_t assist_slot_bytes,
                                      const int32_t* assist_assign, unsigned only) {
+    for (size_t e = 0; e < plan.experts; ++e) {
+        const Matrix& dm = plan.weights[e * 3 + 2];
+        if (dm.data && dm.layout == MATRIX_LAYOUT_KQUANT_K16) {
+            throw std::runtime_error("resident_expert_down_kq8_launch does not accept Marlin-K16 layout yet");
+        }
+    }
+    if (plan.shared && only != 2) {
+        const Matrix& sd = plan.weights[plan.experts * 3 + 2];
+        if (sd.data && sd.layout == MATRIX_LAYOUT_KQUANT_K16) {
+            throw std::runtime_error("resident_expert_down_kq8_launch does not accept shared Marlin-K16 layout");
+        }
+    }
     if (!resident_expert_down_kq8_takes<M>(d, plan, input, tokens, input_stride, assist_stage, assist_slot_bytes, only))
         return false;
     if constexpr (M::ffn % 256 != 0 || M::ffn > Qwen4::ffn) return false;

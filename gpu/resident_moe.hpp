@@ -1724,12 +1724,33 @@ __global__ void __launch_bounds__(256) moe_qwen4_router_shared_wide(
     }
 }
 #endif
+inline void resident_check_no_k16(const ResidentMoe& plan, bool check_gate_up, bool check_down, const char* where) {
+    const size_t groups = plan.experts + (plan.shared ? 1u : 0u);
+    for (size_t g = 0; g < groups; ++g) {
+        if (check_gate_up) {
+            for (size_t role = 0; role < 2; ++role) {
+                const Matrix& m = plan.weights[g * 3 + role];
+                if (m.data && m.layout == MATRIX_LAYOUT_KQUANT_K16) {
+                    throw std::runtime_error(std::string(where) + ": Marlin-K16 gate/up layout not enabled on this path");
+                }
+            }
+        }
+        if (check_down) {
+            const Matrix& m = plan.weights[g * 3 + 2];
+            if (m.data && m.layout == MATRIX_LAYOUT_KQUANT_K16) {
+                throw std::runtime_error(std::string(where) + ": Marlin-K16 down layout not enabled on this path");
+            }
+        }
+    }
+}
+
 // shared_done: the shared expert's gate and up are in `output` already (moe_tokens_experts' router launch).
 template<class M>
 void resident_expert_launch(Device& d,const ResidentMoe& plan,const MoeGroup* groups,const int32_t* selected,
                             bool down,const float* input,float* output,
                             size_t tokens,size_t input_stride,size_t output_stride,bool shared_done,
                             const uint8_t* assist_stage,uint64_t assist_slot_bytes,const int32_t* assist_assign,unsigned only) {
+    resident_check_no_k16(plan, !down, down, "resident_expert_launch");
     constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
     const auto& weights=plan.weights;
     const size_t shared=plan.experts*3, roles=down ? 1 : 2;
@@ -1911,18 +1932,21 @@ void* create_resident_moe(Device& d,void* const* pointers,const int* kinds,size_
             auto found=d.allocations.find(pointers[i]);
             if (found==d.allocations.end() || found->second!=(i<3 ? count : 1)*rows[i]*row_bytes)
                 throw std::runtime_error("invalid resident MoE bank size");
+            if (soa_range_overlaps_any(d, static_cast<const uint8_t*>(pointers[i]), found->second))
+                throw std::runtime_error("cannot register an SoA-repacked buffer in resident MoE plan");
             plan->dependencies.push_back(pointers[i]);
-            if (i < 6 && kinds[i] == 8 && pointers[i]) d.q8_no_repack.insert(static_cast<const uint8_t*>(pointers[i]));
+            if (i < 6 && pointers[i]) soa_mark_no_repack(d, kinds[i], pointers[i]);
         }
         matrices[i]={static_cast<const uint8_t*>(pointers[i]),row_bytes,rows[i],cols[i],0,0,0,kinds[i]};
     }
     // The allocation may still be empty: the verified load fills it after placement.
     // Existing direct callers retain native banks unless they explicitly finalize.
-    for (size_t role=0;role<2;++role) {
+    for (size_t role=0;role<3;++role) {
         const auto layout=d.expert_layouts.find(matrices[role].data);
         if (layout!=d.expert_layouts.end() && (layout->second.layout || layout->second.packing))
             throw std::runtime_error("cannot create a native expert plan from an already converted bank");
-        plan->routed_banks[role]=matrices[role];
+        if (role < 2) plan->routed_banks[role]=matrices[role];
+        else plan->routed_down_bank=matrices[role];
     }
     plan->routed_count=count;
     plan->pack_routed=kinds[0]==kinds[1];
@@ -2209,6 +2233,7 @@ inline void download_side(Device& d,hipStream_t stream,void* host,const void* de
 template<class M>
 void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t experts,size_t steps,const int32_t* selected,
                             int32_t* positions,unsigned* cursors,const float* input,float* scratch,float* outputs) {
+    resident_check_no_k16(plan, true, true, "grouped_expert_prefill");
     constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
     const size_t routes=steps*(K+1), groups_count=experts+1;
     unsigned* counts=cursors+((experts+2)&~size_t(1));
@@ -2730,6 +2755,7 @@ template<class M>
 void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float* input,size_t input_stride,const E2BatchMeta* e2_meta) {
     constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
     const ResidentMoe& plan=*moe.plan;
+    resident_check_no_k16(plan, true, true, "moe_tokens_experts");
     const size_t experts=plan.experts,routes=tokens*(K+1);
     Matrix projections[2]={plan.weights[(experts+1)*3],plan.weights[(experts+1)*3+1]};
     projections[1].output_offset=experts;   // each token: router scores then mix
@@ -3194,6 +3220,7 @@ template<class M>
 void moe_steps_compute(Device& d,const StepMoe& moe,size_t steps,const float* source) {
     constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
     const ResidentMoe& plan=*moe.plan;
+    resident_check_no_k16(plan, true, true, "moe_steps_compute");
     const size_t experts=plan.experts,routes=steps*(K+1),max_tiles=moe.max_tiles;
     float* gate_up=moe.gate_up; float* product=gate_up+routes*2*F; float* outputs=moe.outputs;
     MoeGroup* groups=moe.groups; MoeTile* tiles=moe.tiles; unsigned* total=moe.total;

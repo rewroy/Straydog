@@ -1228,6 +1228,11 @@ void dflash2_maybe_repack(Device& d, DFlash2State& s) {
 void dflash2_project(Device& d, const Matrix* matrices, size_t count, const float* input, float* output,
                      size_t vectors, size_t cols, size_t output_stride, uint32_t* q8_xq, float* q8_xd,
                      bool skip_quantize = false) {
+    for (size_t i = 0; i < count; ++i) {
+        if (matrices[i].layout == MATRIX_LAYOUT_KQUANT_K16 || dense_ptr_in_any_k16_soa(d, matrices[i].data)) {
+            throw std::runtime_error("DFlash2 does not support Marlin-K16 layout (layout=3)");
+        }
+    }
 #if defined(__HIPCC__)
     if (q8_xq && count >= 1 && count <= 3 && vectors >= 1 && vectors <= dflash2_block_max &&
         (cols % 256 == 0) && (skip_quantize || (reinterpret_cast<uintptr_t>(input) % 16 == 0)) &&
@@ -2305,6 +2310,9 @@ void dflash2_create(Device& d, const sd_dflash2_weights& w, size_t parts = 1, si
 
 void dflash2_ingest_batch_project(Device& d, const Matrix& m, size_t steps, const float* in_f32, const __half* in_half,
                                   float* output, uint32_t* q8_xq, float* q8_xd) {
+    if (m.layout == MATRIX_LAYOUT_KQUANT_K16 || dense_ptr_in_any_k16_soa(d, m.data)) {
+        throw std::runtime_error("DFlash2 ingest does not support Marlin-K16 layout (layout=3)");
+    }
     if (m.layout != 1 && m.layout != 2) {
         batch_project(d, m, steps, in_f32, in_half, output);
         return;
@@ -3082,17 +3090,21 @@ void dflash2_head_slice(Device& d, const void* head_weight, int head_kind, size_
     HeadRows rows_of{split, split, vocabulary, 0, nullptr, nullptr};
     if (d.draft_rows && d.draft_rows < vocabulary) {
         size_t low = std::min({split, (d.draft_rows + d.draft_extra_count) / 2, d.draft_rows - 1});
-        const bool head_soa = head_kind == 8 && (
+        const bool head_q8_soa = head_kind == 8 && (
             q8_ptr_in_soa(d, static_cast<const uint8_t*>(head_weight)) ||
             q8_ptr_in_soa(*peer, static_cast<const uint8_t*>(peer_head)));
+        const bool head_k16_soa = kquant_k16_kind(head_kind) && (
+            kquant_k16_ptr_in_soa(d, head_kind, static_cast<const uint8_t*>(head_weight)) ||
+            kquant_k16_ptr_in_soa(*peer, head_kind, static_cast<const uint8_t*>(peer_head)));
+        const bool head_soa = head_q8_soa || head_k16_soa;
         if (head_soa) {
             if (d.draft_rows < 2 * Q8_SOA_TILE_ROWS || (d.draft_rows % Q8_SOA_TILE_ROWS) != 0 || split < Q8_SOA_TILE_ROWS) {
-                throw std::runtime_error("Q8_0 SoA split DFlash2 head requires 16-row-aligned draft_rows");
+                throw std::runtime_error("SoA split DFlash2 head requires 16-row-aligned draft_rows");
             }
             const size_t max_low = std::min(split & ~size_t(Q8_SOA_TILE_ROWS - 1), d.draft_rows - Q8_SOA_TILE_ROWS);
             low = std::clamp<size_t>(low & ~size_t(Q8_SOA_TILE_ROWS - 1), Q8_SOA_TILE_ROWS, max_low);
             if ((low % Q8_SOA_TILE_ROWS) != 0 || ((d.draft_rows - low) % Q8_SOA_TILE_ROWS) != 0) {
-                throw std::runtime_error("Q8_0 SoA split DFlash2 head alignment invariant violated");
+                throw std::runtime_error("SoA split DFlash2 head alignment invariant violated");
             }
         }
         rows_of = {low, low, d.draft_rows, d.draft_extra_count, d.draft_extras, d.draft_extra_tokens};

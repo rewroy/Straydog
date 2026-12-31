@@ -449,7 +449,7 @@ __device__ __forceinline__ void moe_store16(const Matrix& m, size_t row, size_t 
                                             const uint32_t* pairs = nullptr) {
     uint32_t words[8];
     if constexpr (allow_soa) {
-        if (m.layout == 1) {
+        if (m.layout == MATRIX_LAYOUT_LATTICE_SOA) {
             if constexpr (Mode == 16 || Mode == 18 || Mode == 21 || Mode == 22) {
                 moe_soa16<Mode>(m, row, k0, words, table, pairs);
             } else {
@@ -461,6 +461,19 @@ __device__ __forceinline__ void moe_store16(const Matrix& m, size_t row, size_t 
                     union { __half2 h; uint32_t u; } pair = {__floats2half2_rn(values[2 * i], values[2 * i + 1])};
                     words[i] = pair.u;
                 }
+            }
+            reinterpret_cast<uint4*>(out)[0] = make_uint4(words[0], words[1], words[2], words[3]);
+            reinterpret_cast<uint4*>(out)[1] = make_uint4(words[4], words[5], words[6], words[7]);
+            return;
+        }
+        if (m.layout == MATRIX_LAYOUT_KQUANT_K16) {
+            float values[16];
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) values[i] = kquant_k16_weight_dyn(m.kind, m.data, m.cols, row, k0 + i);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                union { __half2 h; uint32_t u; } pair = {__floats2half2_rn(values[2 * i], values[2 * i + 1])};
+                words[i] = pair.u;
             }
             reinterpret_cast<uint4*>(out)[0] = make_uint4(words[0], words[1], words[2], words[3]);
             reinterpret_cast<uint4*>(out)[1] = make_uint4(words[4], words[5], words[6], words[7]);
