@@ -2694,12 +2694,14 @@ void finalize_resident_experts(Device& d) {
         for (size_t role=0;role<2;++role) {
             const Matrix& matrix=plan.routed_banks[role];
             const size_t mat_bytes=matrix.rows*matrix.row_bytes;
-            const bool allowed=plan.pack_routed && expert_soa_eligible(matrix.kind,matrix.rows,matrix.cols) &&
-                scratch!=d.allocations.end() && scratch->second>=mat_bytes;
-            const auto inserted=banks.emplace(matrix.data,Bank{matrix,plan.routed_count,!allowed});
-            Bank& bank=inserted.first->second;
-            bank.blocked|=!allowed || bank.matrix.kind!=matrix.kind || bank.matrix.rows!=matrix.rows ||
-                bank.matrix.cols!=matrix.cols || bank.matrix.row_bytes!=matrix.row_bytes || bank.count!=plan.routed_count;
+            if (expert_soa_eligible(matrix.kind,matrix.rows,matrix.cols)) {
+                const bool allowed=plan.pack_routed &&
+                    scratch!=d.allocations.end() && scratch->second>=mat_bytes;
+                const auto inserted=banks.emplace(matrix.data,Bank{matrix,plan.routed_count,!allowed});
+                Bank& bank=inserted.first->second;
+                bank.blocked|=!allowed || bank.matrix.kind!=matrix.kind || bank.matrix.rows!=matrix.rows ||
+                    bank.matrix.cols!=matrix.cols || bank.matrix.row_bytes!=matrix.row_bytes || bank.count!=plan.routed_count;
+            }
 
             if (expert_kquant_k16_eligible(matrix.kind,role,matrix.rows,matrix.cols)) {
                 const bool k16_allowed=k16_on && plan.pack_kquant_pairs &&
@@ -2727,22 +2729,37 @@ void finalize_resident_experts(Device& d) {
                 kb.matrix.row_bytes!=down_mat.row_bytes || kb.count!=plan.routed_count;
         }
     }
-    // Down and shared weights keep their native readers for lattice IQ banks; for K16 banks, block
-    // any alias from shared experts, hybrid plans, or cross-role (gate/up vs down) references.
+    // Down and shared weights keep their native readers for lattice IQ banks; for both lattice IQ
+    // and K16 banks, block any incompatible alias (shared experts, hybrid plans, cross-role,
+    // mismatched kind/shape/stride, or misaligned sub-range overlap).
     for (const auto& item:d.resident) {
         const ResidentMoe& plan=*item.second;
         for (size_t index=0;index<plan.weights.size();++index) {
             const uint8_t* ptr=plan.weights[index].data;
             if (!ptr) continue;
-            if (index>=plan.experts*3 || index%3==2) {
-                const auto bank=banks.find(ptr);
-                if (bank!=banks.end()) bank->second.blocked=true;
-            }
             const Matrix& wm = plan.weights[index];
             const bool is_shared_or_other = plan.hybrid || index>=plan.experts*3;
             const size_t expected_rg = (index%3==2) ? 1u : 0u;
             const size_t wbytes = wm.rows * wm.row_bytes;
             const uintptr_t p0 = reinterpret_cast<uintptr_t>(ptr), p1 = p0 + wbytes;
+            for (auto& bv : banks) {
+                const size_t bv_mat_bytes = bv.second.matrix.rows * bv.second.matrix.row_bytes;
+                const uintptr_t b0 = reinterpret_cast<uintptr_t>(bv.first);
+                const uintptr_t b1 = b0 + bv.second.count * bv_mat_bytes;
+                if (p0 < b1 && b0 < p1) {
+                    const bool compatible_slice =
+                        !is_shared_or_other &&
+                        expected_rg == 0u &&
+                        wm.kind == bv.second.matrix.kind &&
+                        wm.rows == bv.second.matrix.rows &&
+                        wm.cols == bv.second.matrix.cols &&
+                        wm.row_bytes == bv.second.matrix.row_bytes &&
+                        p0 >= b0 && p1 <= b1 && ((p0 - b0) % bv_mat_bytes) == 0;
+                    if (!compatible_slice) {
+                        bv.second.blocked = true;
+                    }
+                }
+            }
             for (auto& kv : k16_banks) {
                 const size_t kb_mat_bytes = kv.second.matrix.rows * kv.second.matrix.row_bytes;
                 const uintptr_t b0 = reinterpret_cast<uintptr_t>(kv.first);
@@ -2765,10 +2782,13 @@ void finalize_resident_experts(Device& d) {
         for (size_t hr = 0; hr < 3; ++hr) {
             const uint8_t* ptr = plan.half[hr].data;
             if (!ptr) continue;
-            const auto bank = banks.find(ptr);
-            if (bank != banks.end()) bank->second.blocked = true;
             const uintptr_t p0 = reinterpret_cast<uintptr_t>(ptr);
             const uintptr_t p1 = p0 + plan.half[hr].rows * plan.half[hr].row_bytes;
+            for (auto& bv : banks) {
+                const uintptr_t b0 = reinterpret_cast<uintptr_t>(bv.first);
+                const uintptr_t b1 = b0 + bv.second.count * bv.second.matrix.rows * bv.second.matrix.row_bytes;
+                if (p0 < b1 && b0 < p1) bv.second.blocked = true;
+            }
             for (auto& kv : k16_banks) {
                 const uintptr_t b0 = reinterpret_cast<uintptr_t>(kv.first);
                 const uintptr_t b1 = b0 + kv.second.count * kv.second.matrix.rows * kv.second.matrix.row_bytes;
