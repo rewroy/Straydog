@@ -4265,6 +4265,13 @@ mod e2_unit_tests {
         assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN4, 24, false, true), 16);
         assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN4, 32, false, true), 32);
         assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN4, 64, false, true), 64);
+
+        // `e2_batch_supported_for` rejects `--batch-size < 8` (falls back cleanly to E1 instead of failing E2).
+        assert!(!super::e2_batch_supported_for(false, false, 1, false, 4096, 4096, 2, 4));
+        assert!(!super::e2_batch_supported_for(false, false, 1, false, 4096, 4096, 2, 7));
+        assert!(super::e2_batch_supported_for(false, false, 1, false, 4096, 4096, 2, 8));
+        assert!(!super::e2_batch_supported_for(false, false, 2, true, 4096, 4096, 2, 7));
+        assert!(super::e2_batch_supported_for(false, false, 2, true, 4096, 4096, 2, 8));
     }
 
     #[test]

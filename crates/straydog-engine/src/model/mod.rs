@@ -2293,6 +2293,27 @@ pub(crate) fn e2_verify_rows_for(shape: Shape, prefill_batch_size: usize, partia
     VERIFY_ROWS
 }
 
+/// Pure eligibility predicate for E2 Continuous Slot Batching (`Model::supports_e2_batch`).
+/// Requires `prefill_batch_size >= VERIFY_ROWS` (8) so both `qwen_verify_extent` and the minimum
+/// 8-row padded E2 bucket fit the decoder/MoE workspaces; smaller `--batch-size` falls back cleanly to E1.
+pub(crate) fn e2_batch_supported_for(
+    partial: bool,
+    host_kv: bool,
+    backends_len: usize,
+    parts: bool,
+    kv_capacity: usize,
+    context: usize,
+    vram_slots: usize,
+    prefill_batch_size: usize,
+) -> bool {
+    !partial
+        && !host_kv
+        && (backends_len == 1 || parts)
+        && kv_capacity == context
+        && vram_slots >= 2
+        && prefill_batch_size >= VERIFY_ROWS
+}
+
 impl Model {
     /// The model's sizes.
     pub fn shape(&self) -> Shape {
@@ -2314,12 +2335,16 @@ impl Model {
 
     /// Whether E2 Continuous Slot Batching is active on this model (Design §2.2).
     pub fn supports_e2_batch(&self) -> bool {
-        !self.partial
-            && !self.host_kv
-            && (self.group.backends.len() == 1 || self.group.parts())
-            && self.kv_capacity == self.context
-            && self.vram_slots >= 2
-            && crate::arch::common::e2_batch_enabled()
+        e2_batch_supported_for(
+            self.partial,
+            self.host_kv,
+            self.group.backends.len(),
+            self.group.parts(),
+            self.kv_capacity,
+            self.context,
+            self.vram_slots,
+            self.prefill_batch_size,
+        ) && crate::arch::common::e2_batch_enabled()
     }
 
     /// Hidden rows (HyperConnection's width of values each) in `values`.
