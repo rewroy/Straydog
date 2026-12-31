@@ -745,15 +745,12 @@ __device__ __forceinline__ float moe_kq8_block_dot(const uint8_t* block, uint32_
 // - `STRAYDOG_MOE_GROUPED_DECODE=1`: `2` (explicitly activates grouped MoE at 2..=16 rows for 0-ULP parity testing).
 // - `STRAYDOG_MOE_GROUPED_DECODE=0`: `SIZE_MAX` (disabled).
 inline size_t moe_grouped_decode_min_tokens() {
-    static const size_t min_tok = []() -> size_t {
-        const char* v = std::getenv("STRAYDOG_MOE_GROUPED_DECODE");
-        if (!v || !*v) return 17;
-        const std::string s(v);
-        if (s == "0" || s == "off" || s == "false") return SIZE_MAX;
-        if (s == "1" || s == "on" || s == "true") return 2;
-        return 17;
-    }();
-    return min_tok;
+    const char* v = std::getenv("STRAYDOG_MOE_GROUPED_DECODE");
+    if (!v || !*v) return 17;
+    const std::string s(v);
+    if (s == "0" || s == "off" || s == "false") return SIZE_MAX;
+    if (s == "1" || s == "on" || s == "true") return 2;
+    return 17;
 }
 
 __device__ __forceinline__ uint32_t moe_q6k_realign4(uint32_t lo, uint32_t hi, uint32_t bs) {

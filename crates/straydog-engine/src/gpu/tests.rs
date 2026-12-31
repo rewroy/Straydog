@@ -4723,24 +4723,33 @@ mod head_lora_gpu_tests {
                 assert!(err_fb < 1e-5, "{label} Q8=0 fallback K16 vs native drift: {err_fb:.4e}");
             }
 
-            // 3) HIP Grouped E2 (V=20 >= 17): Tier 0 strict 0-ULP V=1 == V=20 on token 0, plus K16 vs native parity on all 20 rows.
+            // 3) HIP Grouped E2 (V=20 >= 17): Tier 0 strict 0-ULP across ALL 20 tokens between ungrouped
+            //    V=1..16 K16 kernels (STRAYDOG_MOE_GROUPED_DECODE=0) and grouped V=17..64 K16 kernels
+            //    (STRAYDOG_MOE_GROUPED_DECODE=1), plus K16 vs native parity on all 20 rows.
             #[cfg(feature = "hip")]
             if dn_kind != 12 {
-                let k16_v20 = {
+                let k16_v20_grouped = {
+                    let _gm = EnvGuard::set("STRAYDOG_MOE_GROUPED_DECODE", "1");
+                    let mut b = make_backend(true, true);
+                    b.verify_span(0, 1, &rows_in[..20 * s], 0).unwrap()
+                };
+                let k16_v20_ungrouped = {
+                    let _gm = EnvGuard::set("STRAYDOG_MOE_GROUPED_DECODE", "0");
                     let mut b = make_backend(true, true);
                     b.verify_span(0, 1, &rows_in[..20 * s], 0).unwrap()
                 };
                 let nat_v20 = {
+                    let _gm = EnvGuard::set("STRAYDOG_MOE_GROUPED_DECODE", "1");
                     let mut b = make_backend(true, false);
                     b.verify_span(0, 1, &rows_in[..20 * s], 0).unwrap()
                 };
-                let err_v20 = rel_rms(&k16_v20, &nat_v20, &format!("{label} grouped V=20"));
-                eprintln!("phase2_2 {label}: HIP grouped V=20 rel_rms={err_v20:.4e}");
+                let err_v20 = rel_rms(&k16_v20_grouped, &nat_v20, &format!("{label} grouped V=20"));
+                eprintln!("phase2_2 {label}: HIP grouped V=20 rel_rms={err_v20:.4e} (checking 163840 floats 0-ULP grouped vs ungrouped)");
                 assert!(err_v20 < 1e-4, "{label} grouped V=20 K16 vs native drift: {err_v20:.4e}");
                 assert_eq!(
-                    k16_v20[..s].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    k16_v1[..s].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    "{label}: HIP Marlin-K16 grouped E2 V=20 token 0 must be Tier 0 0-ULP identical to V=1"
+                    k16_v20_grouped.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    k16_v20_ungrouped.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{label}: HIP Marlin-K16 grouped E2 V=20 must be Tier 0 0-ULP identical to V=1..16 K16 across all 20 tokens"
                 );
             }
 
