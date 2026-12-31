@@ -5190,13 +5190,14 @@ mod head_lora_gpu_tests {
             // Run dflash2_head on Q6_K K16 head + gathered native extras vs native Q6_K head + extras -> exact 0-ULP!
             {
                 let shape = crate::shape::QWEN4;
-                let hidden = shape.hidden;
+                let dr = crate::dflash2::QWEN4;
+                let hidden = dr.hidden;
                 let vocab = 256usize;
-                let feat = crate::dflash2::TARGET_LAYERS * hidden;
-                let q_dim = crate::dflash2::HEADS * crate::dflash2::HEAD_DIM;
-                let kv_dim = crate::dflash2::KV_HEADS * crate::dflash2::HEAD_DIM;
-                let inter = crate::dflash2::INTERMEDIATE;
-                let conv_proj = hidden * 4;
+                let feat = dr.target_feature_dim();
+                let q_dim = dr.q_dim();
+                let kv_dim = dr.kv_dim();
+                let inter = dr.intermediate;
+                let conv_proj = dr.conv_proj_dim();
                 let b_fc = make_dense(&mut seed, 8, hidden, feat);
                 let b_hnorm = bytemuck_bytes(&vec![1.0f32; hidden]).to_vec();
                 let b_norm = bytemuck_bytes(&vec![1.0f32; hidden]).to_vec();
@@ -5249,17 +5250,23 @@ mod head_lora_gpu_tests {
                     if repack_head {
                         assert_eq!(b.repack_kquant_soa_key("p23dv.head").unwrap(), Some(true));
                     }
-                    b.draft_vocabulary(&head_op, 64, &extras, true).unwrap();
+                    b.draft_vocabulary(&head_op, 48, &extras, true).unwrap();
                     let (vr, ve, _) = b.draft_vocabulary_info(vocab as u64, 32).unwrap();
-                    assert_eq!((vr, ve), (64, extras.len() as u64));
+                    assert_eq!((vr, ve), (48, extras.len() as u64));
                     b.dflash2_ingest_host(&tap, 0, 4).unwrap();
                     b.dflash2_draft(4, 4, &noise, false).unwrap();
-                    let top = b.dflash2_head(&head_op, 3, 8, None).unwrap();
+                    // top=52 covers ALL 48 K16 prefix rows + ALL 4 gathered native extra rows!
+                    let top = b.dflash2_head(&head_op, 3, 52, None).unwrap();
                     top.into_iter().map(|row| row.into_iter().map(|(s, t)| (s.to_bits(), t)).collect()).collect()
                 };
                 let got_k16 = run_dv(true);
                 let ref_nat = run_dv(false);
                 assert_eq!(got_k16, ref_nat, "Q6_K K16 draft_vocabulary + dflash2_head must match native 0-ULP");
+                for row in &got_k16 {
+                    for &tok in &extras {
+                        assert!(row.iter().any(|&(_, t)| t == tok), "extra token {tok} missing from dflash2_head output");
+                    }
+                }
                 eprintln!("phase2_3 Q6_K Marlin-K16 draft_vocabulary + dflash2_head 0-ULP: PASS");
             }
 
