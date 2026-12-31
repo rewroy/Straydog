@@ -77,8 +77,8 @@ pub fn paged_fixed_slot_bytes_per_gpu(
 }
 
 /// Pure shape-based computation of the per-GPU VRAM bytes `sd_verify_reserve` will allocate for
-/// slot 0's DeltaNet layers (snapshots + 64-row verify projection buffers on Qwen4), matching
-/// `Backend::slot0_verify_reserve_bytes` before state tensors have been allocated.
+/// slot 0's DeltaNet layers (snapshots + 64-row verify projection buffers for Qwen4 / Qwen3.8),
+/// matching `Backend::slot0_verify_reserve_bytes` before state tensors have been allocated.
 pub fn shape_slot0_verify_reserve_bytes(shape: crate::shape::Shape, parts: bool) -> u64 {
     let denom: u64 = if parts { 2 } else { 1 };
     let head = crate::shape::DELTA_HEAD as u64;
@@ -92,11 +92,7 @@ pub fn shape_slot0_verify_reserve_bytes(shape: crate::shape::Shape, parts: bool)
         .saturating_mul(4);
     let proj_floats =
         (shape.delta_channels() as u64 + shape.delta_value_heads as u64 * (head + 2)) / denom;
-    let vmax = if shape.model == crate::bundle::QWEN4 {
-        crate::gpu::QWEN_VERIFY_MAX.max(64) as u64
-    } else {
-        crate::gpu::VERIFY_MAX as u64
-    };
+    let vmax = shape.verify_max_rows() as u64;
     let proj_bytes = vmax.saturating_mul(proj_floats).saturating_mul(4);
     let per_layer = conv_b
         .saturating_add(delta_b)

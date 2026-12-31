@@ -4,7 +4,7 @@ use straydog_gpu::ffi;
 
 use crate::dflash2::{LAYERS, SELECTOR_RANK, SLIDING_WINDOW};
 
-use super::{check, top_pairs, Backend, Operand, Result, QWEN_VERIFY_MAX, VERIFY_MAX, VOCABULARY};
+use super::{check, top_pairs, Backend, Operand, Result, VOCABULARY};
 
 pub use straydog_gpu::ffi::sd_dflash2_batch_slot as DFlash2BatchSlot;
 pub use straydog_gpu::ffi::sd_dflash2_ingest_slot as DFlash2IngestSlot;
@@ -221,7 +221,7 @@ impl Backend {
     }
 
     fn dflash2_block_limit(&self) -> usize {
-        if self.shape.model == crate::bundle::QWEN4 { QWEN_VERIFY_MAX } else { VERIFY_MAX }
+        self.shape.verify_max_rows()
     }
 
     /// Ingest `rows` (`1..=16`) committed verify-pass target features directly from this GPU's

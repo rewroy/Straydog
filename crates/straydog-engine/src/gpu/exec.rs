@@ -636,7 +636,7 @@ impl Backend {
     }
 
     pub(super) fn verify_max(&self) -> usize {
-        if self.shape.model == crate::bundle::QWEN4 { QWEN_VERIFY_MAX } else { VERIFY_MAX }
+        self.shape.verify_max_rows()
     }
 
     pub(super) fn rows_for(values: &[f32], width: usize, max_rows: usize) -> Result<usize> {

@@ -2332,14 +2332,16 @@ pub(crate) fn select_e2_participants(
     }
     let k = ordered.len();
     if max_rows >= QWEN_VERIFY_MAX {
-        return ordered.into_iter().map(|idx| (idx, 8)).collect();
+        return ordered.into_iter().map(|idx| (idx, VERIFY_ROWS)).collect();
     }
+    // Cap per-seat allocation to `VERIFY_ROWS` (8, strictly <= `qwen_per_slot_max = 14` so
+    // `qwen_per_slot_max + 2 <= qsa_history (16)` is never violated for intermediate buckets like 32 with k=2).
     let base = max_rows / k;
     let rem = max_rows % k;
     ordered
         .into_iter()
         .enumerate()
-        .map(|(i, idx)| (idx, base + usize::from(i < rem)))
+        .map(|(i, idx)| (idx, (base + usize::from(i < rem)).min(VERIFY_ROWS)))
         .collect()
 }
 
@@ -4236,6 +4238,40 @@ mod e2_unit_tests {
             select_e2_participants(&ten, 6, QWEN_VERIFY_MAX),
             vec![(6, 8), (7, 8), (8, 8), (9, 8), (0, 8), (1, 8), (2, 8), (3, 8)]
         );
+        // Intermediate E2 buckets (16, 24, 32, 48) MUST keep every slot <= 8 rows (<= qwen_per_slot_max=14).
+        for max_rows in [16usize, 24, 32, 48] {
+            for k in 2..=8 {
+                let ids: Vec<usize> = (0..k).collect();
+                let res = select_e2_participants(&ids, 0, max_rows);
+                assert_eq!(res.len(), k);
+                assert!(res.iter().all(|&(_, rows)| rows <= VERIFY_ROWS && rows >= 1), "max_rows={max_rows}, k={k}, res={res:?}");
+                assert!(res.iter().map(|&(_, rows)| rows).sum::<usize>() <= max_rows);
+            }
+        }
+
+        // `e2_verify_rows_for` workspace-fit boundary checks (prevents silent `together=false` / `down_q8` drop on TP=2).
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 16, false, true), 8);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 19, false, true), 8);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 20, false, true), 16);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 39, false, true), 16);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 40, false, true), 32);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 64, false, true), 32);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 121, false, true), 32);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 122, false, true), 64);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 256, false, true), 64);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 64, false, false), 64);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN38, 256, true, true), 8);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN4, 16, false, true), 16);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN4, 24, false, true), 16);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN4, 32, false, true), 32);
+        assert_eq!(super::e2_verify_rows_for(crate::shape::QWEN4, 64, false, true), 64);
+
+        // `e2_batch_supported_for` rejects `--batch-size < 8` (falls back cleanly to E1 instead of failing E2).
+        assert!(!super::e2_batch_supported_for(false, false, 1, false, 4096, 4096, 2, 4));
+        assert!(!super::e2_batch_supported_for(false, false, 1, false, 4096, 4096, 2, 7));
+        assert!(super::e2_batch_supported_for(false, false, 1, false, 4096, 4096, 2, 8));
+        assert!(!super::e2_batch_supported_for(false, false, 2, true, 4096, 4096, 2, 7));
+        assert!(super::e2_batch_supported_for(false, false, 2, true, 4096, 4096, 2, 8));
     }
 
     #[test]

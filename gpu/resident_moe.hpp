@@ -2713,7 +2713,7 @@ TokenMoe token_moe(Device& d,void* handle,size_t tokens) {
         hybrid_ok = p.experts > 0;
         for (size_t e = 0; hybrid_ok && e < p.experts; ++e) hybrid_ok = p.slot_of[e] >= 0;
     }
-    constexpr size_t max_tokens = M::id == Qwen4::id ? size_t(64) : size_t(gemv_wide_vectors);
+    constexpr size_t max_tokens = size_t(64);
     if (found==d.resident.end() || !tokens || tokens>max_tokens || tokens>found->second->capacity || !hybrid_ok)
         throw std::runtime_error("invalid resident MoE token batch");
     ResidentMoe& plan=*found->second;
@@ -2879,8 +2879,8 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
                              sh_down.cols % 256 == 0 && sh_down.row_bytes % 16 == 0 &&
                              (!sh_down.data || reinterpret_cast<uintptr_t>(sh_down.data) % 16 == 0))) &&
                             sh_down.rows == H && (sh_down.cols == F / 2 || sh_down.cols == F);
-    // Defensive bound matching token_moe's decode/verify limit (64 for Qwen4, 8 for Qwen3.8).
-    constexpr size_t down_q8_max = M::id == Qwen4::id ? size_t(64) : size_t(8);
+    // Defensive bound matching token_moe's decode/verify limit (64 total rows for Qwen4 and Qwen3.8).
+    constexpr size_t down_q8_max = size_t(64);
     const bool down_q8 = together && d.rdna4 && d.q8_wide && expert_down_q8_enabled() &&
         tokens >= 1 && tokens <= down_q8_max &&
         !plan.mapped[2] && (down_kind == 20 || down_kind == 42 ||
