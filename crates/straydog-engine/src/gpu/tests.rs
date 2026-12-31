@@ -3717,4 +3717,327 @@ mod head_lora_gpu_tests {
             );
         }
     }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn phase1_kquant_and_iq4_moe_gemm_parity_and_extreme_scale_non_nan() {
+        crate::gpu::load_iq_tables().unwrap();
+        let dev = straydog_gpu::Device::new(0, 2 << 30).unwrap();
+        const HIDDEN: usize = 512;
+        const FFN: usize = 256;
+        const BANK: usize = 4;
+        const TOP_K: usize = 2;
+        const STEPS: usize = 16;
+
+        let mut seed = 0x2027_0101_cafe_babe_u64;
+        let next = |s: &mut u64| -> u64 {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            *s
+        };
+
+        let make_blocks = |s: &mut u64, kind: u32, rows: usize, cols: usize, extreme: bool| -> Vec<u8> {
+            let (blk_elems, blk_bytes): (usize, usize) = match kind {
+                12 => (256, 144),
+                13 => (256, 176),
+                14 => (256, 210),
+                20 => (32, 18),
+                23 => (256, 136),
+                _ => unreachable!(),
+            };
+            let n_blocks = BANK * rows * (cols / blk_elems);
+            let mut buf = vec![0u8; n_blocks * blk_bytes];
+            for (bi, blk) in buf.chunks_exact_mut(blk_bytes).enumerate() {
+                for (i, b) in blk.iter_mut().enumerate() {
+                    *b = if kind == 20 || kind == 23 {
+                        // Exercise all 16 nibble values systematically across bytes.
+                        let lo = ((bi + i) & 15) as u8;
+                        let hi = ((bi + i + 7) & 15) as u8;
+                        lo | (hi << 4)
+                    } else {
+                        (next(s) >> 56) as u8
+                    };
+                }
+                match kind {
+                    12 | 13 => {
+                        let d_bits: u16 = if extreme { 0x6c00 } else { 0x1c00 }; // 4096.0 or 0.00390625
+                        let dm_bits: u16 = if extreme { 0x6c00 } else { 0x1800 };
+                        blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                        blk[2..4].copy_from_slice(&dm_bits.to_le_bytes());
+                        if extreme {
+                            for s in &mut blk[4..16] {
+                                *s = 0x3f;
+                            }
+                            if kind == 12 {
+                                blk[16] = 0x00; // code = 0 exercises 0 * inf hazard
+                            } else {
+                                blk[16] = 0x00;
+                                blk[48] = 0x00;
+                            }
+                        }
+                    }
+                    14 => {
+                        let d_bits: u16 = if extreme { 0x5c00 } else { 0x1c00 }; // 256.0 -> ds64 = 256*127*64 > 65504
+                        blk[208..210].copy_from_slice(&d_bits.to_le_bytes());
+                        if extreme {
+                            for s in &mut blk[192..208] {
+                                *s = 127u8;
+                            }
+                            // Force q = 32 (lo = 0, hi = 2) to exercise inf * 0 = NaN hazard.
+                            blk[0] = 0x00;
+                            blk[128] = 0xaa;
+                        }
+                    }
+                    20 => {
+                        let d_bits: u16 = 0x1c00;
+                        blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                    }
+                    23 => {
+                        let d_bits: u16 = 0x1c00;
+                        blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            buf
+        };
+
+        let input: Vec<f32> = (0..STEPS * HIDDEN)
+            .map(|_| (((next(&mut seed) >> 40) as f32 / (1u64 << 24) as f32) - 0.5) * 0.5)
+            .collect();
+        let selected: Vec<i32> = (0..STEPS)
+            .flat_map(|s| [(s % BANK) as i32, ((s + 1) % BANK) as i32])
+            .collect();
+
+        for (label, kinds, extreme) in [
+            ("Q4_K/Q5_K", [12i32, 12, 13], false),
+            ("Q5_K/Q6_K", [13i32, 13, 14], false),
+            ("Q6_K/Q4_K", [14i32, 14, 12], false),
+            ("Q4_K/Q5_K extreme", [12i32, 12, 13], true),
+            ("Q5_K/Q6_K extreme", [13i32, 13, 14], true),
+            ("Q6_K/Q4_K extreme", [14i32, 14, 12], true),
+            ("IQ4_NL/IQ4_XS", [20i32, 20, 23], false),
+        ] {
+            let b_gate = make_blocks(&mut seed, kinds[0] as u32, FFN, HIDDEN, extreme);
+            let b_up = make_blocks(&mut seed, kinds[1] as u32, FFN, HIDDEN, extreme);
+            let b_down = make_blocks(&mut seed, kinds[2] as u32, HIDDEN, FFN, extreme);
+            let a_gate = dev.upload(&b_gate).unwrap();
+            let a_up = dev.upload(&b_up).unwrap();
+            let a_down = dev.upload(&b_down).unwrap();
+            let ptrs = [a_gate.pointer(), a_up.pointer(), a_down.pointer()];
+
+            let mut out_gemm = vec![0f32; STEPS * TOP_K * HIDDEN];
+            let mut timings = [0f64; 2];
+            let rc = unsafe {
+                straydog_gpu::ffi::sd_expert_rows(
+                    dev.handle(),
+                    ptrs.as_ptr(),
+                    kinds.as_ptr(),
+                    BANK as u64,
+                    HIDDEN as u64,
+                    FFN as u64,
+                    STEPS as u64,
+                    TOP_K as u64,
+                    selected.as_ptr(),
+                    1,
+                    input.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    out_gemm.as_mut_ptr(),
+                    timings.as_mut_ptr(),
+                )
+            };
+            assert_eq!(rc, 0, "{label} path=1 failed: {}", straydog_gpu::last_error().0);
+            let mut non_zero = 0usize;
+            for (i, &v) in out_gemm.iter().enumerate() {
+                assert!(v.is_finite(), "{label} path=1 produced non-finite value {v} at {i}");
+                if v != 0.0 {
+                    non_zero += 1;
+                }
+            }
+            assert!(non_zero > 0, "{label} path=1 produced all-zero output");
+
+            if !extreme {
+                let mut out_ref = vec![0f32; STEPS * TOP_K * HIDDEN];
+                let rc0 = unsafe {
+                    straydog_gpu::ffi::sd_expert_rows(
+                        dev.handle(),
+                        ptrs.as_ptr(),
+                        kinds.as_ptr(),
+                        BANK as u64,
+                        HIDDEN as u64,
+                        FFN as u64,
+                        STEPS as u64,
+                        TOP_K as u64,
+                        selected.as_ptr(),
+                        0,
+                        input.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        out_ref.as_mut_ptr(),
+                        timings.as_mut_ptr(),
+                    )
+                };
+                assert_eq!(rc0, 0, "{label} path=0 failed: {}", straydog_gpu::last_error().0);
+                let (mut sq_err, mut sq_ref) = (0.0f64, 0.0f64);
+                for (&a, &b) in out_gemm.iter().zip(&out_ref) {
+                    assert!(b.is_finite());
+                    sq_err += f64::from(a - b).powi(2);
+                    sq_ref += f64::from(b).powi(2);
+                }
+                let rel_rms = (sq_err / sq_ref.max(1e-12)).sqrt();
+                eprintln!("phase1 {label}: rel_rms={rel_rms:.4e}");
+                assert!(rel_rms < 5e-3, "phase1 {label}: rel_rms={rel_rms:.4e} exceeded tolerance");
+            }
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn phase1_cuda_iq4_moe_prefill_matches_f32_reference() {
+        // Exercises CUDA moe_gemm_cuda.hpp (moe_values16_of<20/23>) and moe_gemm_cuda_q8.hpp
+        // (IQ4_NL / IQ4_XS branchless gemv_iq4() ^ 0x80808080u) on all 16 nibble values vs F32 prefill.
+        crate::gpu::load_iq_tables().unwrap();
+        let shape = crate::shape::QWEN4;
+        let h = shape.hidden;
+        let s = 4 * h;
+        let r = shape.hc_rank;
+        let w = shape.expert_width;
+        let experts = 16usize;
+        let steps = 16usize;
+
+        let make_iq4 = |kind: u32, rows: usize, cols: usize| -> Vec<u8> {
+            let (blk_elems, blk_bytes): (usize, usize) = if kind == 20 { (32, 18) } else { (256, 136) };
+            let n_blocks = rows * (cols / blk_elems);
+            let mut buf = vec![0u8; n_blocks * blk_bytes];
+            for (bi, blk) in buf.chunks_exact_mut(blk_bytes).enumerate() {
+                for (i, b) in blk.iter_mut().enumerate() {
+                    let lo = ((bi + i) & 15) as u8;
+                    let hi = ((bi + i + 7) & 15) as u8;
+                    *b = lo | (hi << 4);
+                }
+                blk[0..2].copy_from_slice(&0x1c00u16.to_le_bytes()); // 0.00390625
+            }
+            buf
+        };
+
+        let make_q8 = |seed: &mut u64, values: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; (values / 32) * 34];
+            for blk in buf.chunks_exact_mut(34) {
+                blk[0..2].copy_from_slice(&0x1c00u16.to_le_bytes());
+                for b in &mut blk[2..34] {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *b = (*seed >> 56) as u8;
+                }
+            }
+            buf
+        };
+
+        let mut seed = 0x51a7_c0da_2027_0001u64;
+        let sh_gu = make_q8(&mut seed, w * h);
+        let sh_dn = make_q8(&mut seed, h * w);
+        let router_f32: Vec<f32> = (0..experts * h).map(|i| (((i * 29 + 3) % 17) as f32 - 8.0) * 0.03125).collect();
+        let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "p1iq4.router").unwrap();
+        let mix_f32 = vec![0.25f32; h];
+        let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "p1iq4.mix").unwrap();
+        let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+        let hc_down_q = make_q8(&mut seed, r * s);
+        let hc_up_q = make_q8(&mut seed, s * r);
+        let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
+        let w_qkv = make_q8(&mut seed, shape.delta_channels() * h);
+        let w_gate = make_q8(&mut seed, (shape.delta_value_heads * 128) * h);
+        let w_beta = vec![0u8; shape.delta_value_heads * h * 2];
+        let w_alpha = vec![0u8; shape.delta_value_heads * h * 2];
+        let w_out = make_q8(&mut seed, h * (shape.delta_value_heads * 128));
+        let conv_w = bytemuck_bytes(&vec![0.1f32; shape.delta_channels() * 4]).to_vec();
+        let a_log = bytemuck_bytes(&vec![-1.0f32; shape.delta_value_heads]).to_vec();
+        let dt_bias = bytemuck_bytes(&vec![0.0f32; shape.delta_value_heads]).to_vec();
+        let d_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+        let layer_ops = [
+            Operand::bytes("p1iq4.hc_norm0", &ones_s, 0, 1, s as u64),
+            Operand::bytes("p1iq4.hc_down0", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("p1iq4.hc_up0", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("p1iq4.hc_bias0", &hc_bias, 0, 4, s as u64),
+            Operand::bytes("p1iq4.qkv", &w_qkv, 8, shape.delta_channels() as u64, h as u64),
+            Operand::bytes("p1iq4.gate", &w_gate, 8, (shape.delta_value_heads * 128) as u64, h as u64),
+            Operand::bytes("p1iq4.beta", &w_beta, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("p1iq4.alpha", &w_alpha, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("p1iq4.out", &w_out, 8, h as u64, (shape.delta_value_heads * 128) as u64),
+            Operand::bytes("p1iq4.conv", &conv_w, 0, shape.delta_channels() as u64, 4),
+            Operand::bytes("p1iq4.alog", &a_log, 0, 1, shape.delta_value_heads as u64),
+            Operand::bytes("p1iq4.dtbias", &dt_bias, 0, 1, shape.delta_value_heads as u64),
+            Operand::bytes("p1iq4.dnorm", &d_norm, 0, 1, 128),
+            Operand::bytes("p1iq4.hc_norm1", &ones_s, 0, 1, s as u64),
+            Operand::bytes("p1iq4.hc_down1", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("p1iq4.hc_up1", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("p1iq4.hc_bias1", &hc_bias, 0, 4, s as u64),
+        ];
+
+        let make_q4k = |seed: &mut u64, rows: usize, cols: usize| -> Vec<u8> {
+            let n_blocks = rows * (cols / 256);
+            let mut buf = vec![0u8; n_blocks * 144];
+            for blk in buf.chunks_exact_mut(144) {
+                for b in blk.iter_mut() {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *b = (*seed >> 56) as u8;
+                }
+                blk[0..2].copy_from_slice(&0x1c00u16.to_le_bytes());
+                blk[2..4].copy_from_slice(&0x1800u16.to_le_bytes());
+            }
+            buf
+        };
+
+        let rows_in: Vec<f32> = (0..steps * s)
+            .map(|i| (((i.wrapping_mul(37) ^ (i >> 3)) % 29) as f32 - 14.0) * 0.02)
+            .collect();
+
+        // Cover BOTH CUDA IQ4 paths:
+        // - gate_kind=20/23 exercises moe_gemm_cuda.hpp (moe_values16_of<20/23>)
+        // - gate_kind=12 + down_kind=20/23 exercises moe_gemm_cuda_q8.hpp (INT8 mma.sync IQ4_NL/IQ4_XS)
+        for (label, gate_kind, down_kind) in [
+            ("IQ4_NL/IQ4_XS (fp16)", 20u32, 23u32),
+            ("IQ4_XS/IQ4_NL (fp16)", 23u32, 20u32),
+            ("Q4_K/IQ4_NL (q8)", 12u32, 20u32),
+            ("Q4_K/IQ4_XS (q8)", 12u32, 23u32),
+        ] {
+            let bank_gate = if gate_kind == 12 { make_q4k(&mut seed, experts * w, h) } else { make_iq4(gate_kind, experts * w, h) };
+            let bank_up = if gate_kind == 12 { make_q4k(&mut seed, experts * w, h) } else { make_iq4(gate_kind, experts * w, h) };
+            let bank_down = make_iq4(down_kind, experts * h, w);
+            let moe_ops = [
+                Operand::bytes("p1iq4.bg", &bank_gate, gate_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("p1iq4.bu", &bank_up, gate_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("p1iq4.bd", &bank_down, down_kind, (experts * h) as u64, w as u64),
+                Operand::bytes("p1iq4.sg", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p1iq4.su", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p1iq4.sd", &sh_dn, 8, h as u64, w as u64),
+                Operand::bytes("p1iq4.rt", &router_bf16, 30, experts as u64, h as u64),
+                Operand::bytes("p1iq4.mx", &mix_bf16, 30, 1, h as u64),
+            ];
+            let run = |half_gemm: bool| -> Vec<f32> {
+                let mut b = Backend::new(0, 512 << 20).unwrap();
+                b.set_shape(shape).unwrap();
+                b.configure_gemm(2, half_gemm).unwrap();
+                b.reserve_model_state_ex(256, &[0], steps as u64, false, false).unwrap();
+                b.register_resident_moe("blk.0.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+                b.experts_finalize().unwrap();
+                b.register_decoder_layer(0, &layer_ops, 256).unwrap();
+                b.prefill_layers(0, 1, Some(&rows_in), 0, steps as u64, steps as u64).unwrap()
+            };
+            let got = run(true);
+            let reference = run(false);
+            let (mut sq_err, mut sq_ref) = (0.0f64, 0.0f64);
+            for (&a, &b) in got.iter().zip(&reference) {
+                assert!(a.is_finite() && b.is_finite(), "CUDA {label} non-finite output");
+                sq_err += f64::from(a - b).powi(2);
+                sq_ref += f64::from(b).powi(2);
+            }
+            let rel_rms = (sq_err / sq_ref.max(1e-12)).sqrt();
+            eprintln!("phase1 CUDA {label} prefill vs F32: rel_rms={rel_rms:.4e}");
+            let tol = if gate_kind == 12 { 2.5e-2 } else { 5e-3 };
+            assert!(rel_rms < tol, "CUDA {label} prefill diverged from F32: rel_rms={rel_rms:.4e} (tol={tol:.1e})");
+        }
+    }
 }

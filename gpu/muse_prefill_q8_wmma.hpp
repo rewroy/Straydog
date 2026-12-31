@@ -43,18 +43,16 @@ __device__ __forceinline__ void muse_pq8_mma16(int (&c)[4], uint32_t a0, uint32_
 #endif
 }
 
-// Register-only IQ4_XS 16-entry signed LUT (zero stack / constant memory indexing).
+// Branchless 4-byte vectorized IQ4_XS 16-entry signed LUT via 2x __byte_perm (0-ULP bit-identical).
 __device__ __forceinline__ uint32_t muse_pq8_iq4_lut(uint32_t nibble4) {
-    constexpr uint64_t LO = 0xF6EADDCFBFAD9881ull; // {-127,-104,-83,-65,-49,-35,-22,-10}
-    constexpr uint64_t HI = 0x7159453526190D01ull; // {   1,  13, 25, 38, 53, 69, 89,113}
-    auto map = [](uint32_t n) -> uint32_t {
-        const uint64_t tbl = (n & 8u) ? HI : LO;
-        return uint32_t((tbl >> ((n & 7u) * 8u)) & 0xFFu);
-    };
-    return map(nibble4 & 15u)
-         | (map((nibble4 >> 8) & 15u) << 8)
-         | (map((nibble4 >> 16) & 15u) << 16)
-         | (map((nibble4 >> 24) & 15u) << 24);
+    const uint32_t select = (nibble4 & 0x7u)
+                          | ((nibble4 >> 4) & 0x70u)
+                          | ((nibble4 >> 8) & 0x700u)
+                          | ((nibble4 >> 12) & 0x7000u);
+    const uint32_t low = __byte_perm(0xBFAD9881u, 0xF6EADDCFu, select);  // {-127,-104,-83,-65,-49,-35,-22,-10}
+    const uint32_t high = __byte_perm(0x26190D01u, 0x71594535u, select); // {   1,  13, 25, 38, 53, 69, 89,113}
+    const uint32_t mask = ((nibble4 >> 3) & 0x01010101u) * 0xFFu;
+    return (low & ~mask) | (high & mask);
 }
 
 __device__ __forceinline__ uint32_t muse_pq8_q6_signed(uint32_t codes) {

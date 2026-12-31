@@ -120,33 +120,35 @@ __device__ __forceinline__ void moe_values16_of(const uint8_t* data, size_t k0, 
         #pragma unroll
         for (int i = 0; i < 8; ++i) { values[i] = first[i]; values[8 + i] = second[i]; }
     } else if constexpr (Format == 20) {
-        // IQ4_NL's sixteen levels (nonlinear's table) as int8 bytes in four words, looked up with byte permutes in
-        // registers: nonlinear builds its table in a local array for every call, which a CUDA thread keeps in local
-        // memory, and the IQ4_NL layers' experts took 77 us a row against 12-17 us for Q2_0's.
-        constexpr uint32_t low0 = 0xBFAD9881u, low1 = 0xF6EADDCFu, high0 = 0x26190D01u, high1 = 0x71594535u;
+        // IQ4_NL: 18-byte blocks (2-byte aligned); moe_bytes16 loads 16 code bytes safely across alignment,
+        // and gemv_iq4() ^ 0x80808080u maps four nibbles at once branchlessly (0-ULP bit-identical).
         const uint8_t* b = data + (k0 / 32) * 18;
         const float d = half_at(b);
         const unsigned shift = unsigned(k0 % 32) / 16 * 4;
+        uint32_t codes[4];
+        moe_bytes16(b + 2, codes);
         #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const unsigned code = (b[2 + i] >> shift) & 15;
-            const unsigned byte = code < 8 ? __byte_perm(low0, low1, code) : __byte_perm(high0, high1, code - 8);
-            values[i] = d * float(int(int8_t(byte & 0xFFu)));
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t bytes = gemv_iq4((codes[w] >> shift) & 0x0F0F0F0Fu) ^ 0x80808080u;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                values[4 * w + j] = d * float(int(int8_t((bytes >> (8 * j)) & 0xFFu)));
         }
     } else if constexpr (Format == 23) {
-        // IQ4_XS: a 136-byte block of eight 32-value groups; the group's signed six-bit scale and its sixteen code bytes are read once
-        // for the sixteen values, which weight<23> forms as (d * scale) * value, with the nonlinear table by byte permutes as IQ4_NL's.
-        constexpr uint32_t low0 = 0xBFAD9881u, low1 = 0xF6EADDCFu, high0 = 0x26190D01u, high1 = 0x71594535u;
+        // IQ4_XS: 136-byte block of eight 32-value groups; branchless 4-byte vectorized gemv_iq4() ^ 0x80808080u (0-ULP).
         const uint8_t* b = data + (k0 / 256) * 136;
         const unsigned group = unsigned(k0 % 256) / 32, shift = unsigned(k0 % 32) / 16 * 4;
         const unsigned head = unsigned(b[2]) | (unsigned(b[3]) << 8);
         const int scale = int(((b[4 + group / 2] >> ((group % 2) * 4)) & 15) | (((head >> (2 * group)) & 3) << 4)) - 32;
         const float step = half_at(b) * scale;
+        uint32_t codes[4];
+        moe_bytes16(b + 8 + group * 16, codes);
         #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const unsigned code = (b[8 + group * 16 + i] >> shift) & 15;
-            const unsigned byte = code < 8 ? __byte_perm(low0, low1, code) : __byte_perm(high0, high1, code - 8);
-            values[i] = step * float(int(int8_t(byte & 0xFFu)));
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t bytes = gemv_iq4((codes[w] >> shift) & 0x0F0F0F0Fu) ^ 0x80808080u;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                values[4 * w + j] = step * float(int(int8_t((bytes >> (8 * j)) & 0xFFu)));
         }
     } else if constexpr (Format == 8) {
         // Q8_0 (a shared expert's matrices): a 34-byte block of 32 values, its FP16 scale read once for the sixteen, each value
