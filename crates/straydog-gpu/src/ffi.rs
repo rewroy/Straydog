@@ -2699,17 +2699,6 @@ unsafe extern "C" {
         embeddings: *const f32,
     ) -> ::std::os::raw::c_int;
 }
-unsafe extern "C" {
-    pub fn sd_verify_batch_commit(
-        handle: *mut ::std::os::raw::c_void,
-        begin: u64,
-        end: u64,
-        slot: u64,
-        row_off: u64,
-        rows_fed: u64,
-        kept: u64,
-    ) -> ::std::os::raw::c_int;
-}
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct sd_verify_commit_slot {
@@ -2725,6 +2714,17 @@ pub struct sd_dflash2_ingest_slot {
     pub row_off: u64,
     pub base_pos: u64,
     pub rows: u64,
+}
+unsafe extern "C" {
+    pub fn sd_verify_batch_commit(
+        handle: *mut ::std::os::raw::c_void,
+        begin: u64,
+        end: u64,
+        slot: u64,
+        row_off: u64,
+        rows_fed: u64,
+        kept: u64,
+    ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn sd_verify_batch_commit_many(
@@ -5587,9 +5587,7 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
-    pub fn sd_paged_kv_destroy(
-        handle: *mut ::std::os::raw::c_void,
-    ) -> ::std::os::raw::c_int;
+    pub fn sd_paged_kv_destroy(handle: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn sd_paged_kv_set_table(
