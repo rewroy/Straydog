@@ -214,13 +214,18 @@ inline bool soa_range_overlaps_any(const Device& d, const uint8_t* ptr, size_t b
         || soa_range_overlaps_map(d.q6k_k16_soa, 256, 210, ptr, bytes);
 }
 
-inline void soa_erase_all(Device& d, const uint8_t* ptr) {
+inline void soa_erase_maps(Device& d, const uint8_t* ptr) {
     if (!ptr) return;
     d.q4k_soa.erase(ptr);
     d.q8_soa.erase(ptr);
     d.q4k_k16_soa.erase(ptr);
     d.q5k_k16_soa.erase(ptr);
     d.q6k_k16_soa.erase(ptr);
+}
+
+inline void soa_erase_all(Device& d, const uint8_t* ptr) {
+    if (!ptr) return;
+    soa_erase_maps(d, ptr);
     d.q8_no_repack.erase(ptr);
 }
 

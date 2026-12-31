@@ -1831,18 +1831,19 @@ int sd_op_experts(void* handle, const uint64_t* bases, uint64_t slot_bytes, cons
     if (!bases && (value.inline_routes_count ? value.inline_routes_count : value.slot_routes_count) != routes)
         throw std::runtime_error("no Straydog expert routes to reuse");
     bool uniform = bases != nullptr && top_k == 1;
+    std::unordered_set<uint64_t> checked_bases;
     for (size_t route = 0; bases && route < routes; ++route) {
         uniform &= bases[route] == bases[0];
         if (!bases[route]) continue;   // a route another device runs
         if (bases[route] % 256) throw std::runtime_error("an expert slot is not 256-byte aligned");
-        op_span(value, reinterpret_cast<const void*>(bases[route]), size_t(slot_bytes), "an expert slot");
-        for (int role = 0; role < 3; ++role) {
-            const uint8_t* real_ptr = reinterpret_cast<const uint8_t*>(bases[route] + offsets[role]);
-            const size_t role_bytes = plan.role[role].rows * plan.role[role].row_bytes;
-            if (soa_range_overlaps_any(value, real_ptr, role_bytes)) {
-                throw std::runtime_error("SoA matrix cannot be read by sd_op_experts");
-            }
-            soa_mark_no_repack(value, kinds[role], real_ptr);
+        if (!checked_bases.insert(bases[route]).second) continue;
+        const auto* slot_ptr = reinterpret_cast<const uint8_t*>(bases[route]);
+        op_span(value, slot_ptr, size_t(slot_bytes), "an expert slot");
+        if (soa_range_overlaps_any(value, slot_ptr, size_t(slot_bytes))) {
+            throw std::runtime_error("SoA matrix cannot be read by sd_op_experts");
+        }
+        if (value.allocations.find(const_cast<uint8_t*>(slot_ptr)) != value.allocations.end()) {
+            value.q8_no_repack.insert(slot_ptr);
         }
     }
     if (part.stages & 1) {
@@ -1906,15 +1907,19 @@ int sd_expert_table(void* handle, uint64_t* table, const uint64_t* bases, uint64
     SD_OP_BEGIN
     if (!bases || !count || count > (uint64_t(1) << 24) || !slot_bytes) throw std::runtime_error("invalid Straydog expert table");
     op_span(value, table, size_t(count) * 8, "an expert table");
+    std::unordered_set<uint64_t> checked_tbl_bases;
     for (size_t index = 0; index < count; ++index) {
         if (!bases[index]) continue;   // no expert here: another device runs it
         if (bases[index] % 256) throw std::runtime_error("an expert slot is not 256-byte aligned");
+        if (!checked_tbl_bases.insert(bases[index]).second) continue;
         const auto* slot_ptr = reinterpret_cast<const uint8_t*>(bases[index]);
         op_span(value, slot_ptr, size_t(slot_bytes), "an expert slot");
         if (soa_range_overlaps_any(value, slot_ptr, size_t(slot_bytes))) {
             throw std::runtime_error("SoA matrix cannot be registered in sd_expert_table");
         }
-        value.q8_no_repack.insert(slot_ptr);
+        if (value.allocations.find(const_cast<uint8_t*>(slot_ptr)) != value.allocations.end()) {
+            value.q8_no_repack.insert(slot_ptr);
+        }
     }
     upload(value, table, bases, size_t(count) * 8);
     SD_OP_END

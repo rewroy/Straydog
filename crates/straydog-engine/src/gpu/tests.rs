@@ -4148,19 +4148,37 @@ mod head_lora_gpu_tests {
                 }
             }
 
-            // 5. Fail-closed host-side throw guards:
-            // (a) Misaligned slice (first_row=1) in linear_gemm must fail.
+            // 5. Fail-closed host-side throw guards (with exact error-message assertions):
+            // (a) Double-repack with mismatched shape or different kind must fail closed (H-2).
+            let err_shape = gpu.test_repack_kquant_k16(&w_buf, kind, rows / 2, cols).unwrap_err();
             assert!(
-                gpu.linear_gemm(&w_buf, kind, 16, cols, 1, x_buf.at(0), 0, steps, out_f32_slice.at(0), 0, &scratch, false).is_err(),
-                "{label}: misaligned first_row=1 slice must fail closed"
+                err_shape.contains("cannot double-repack"),
+                "{label}: unexpected shape double-repack error: {err_shape}"
             );
-            // (b) Cross-kind mismatch in test_expand must fail.
+            let other_kind = if kind == 12 { 13 } else { 12 };
+            let other_rows = if kind == 12 { 48u64 } else { 64u64 }; // fits within allocation bytes
+            let err_kind = gpu.test_repack_kquant_k16(&w_buf, other_kind, other_rows, cols).unwrap_err();
+            assert!(
+                err_kind.contains("cannot double-repack"),
+                "{label}: unexpected kind double-repack error: {err_kind}"
+            );
+
+            // (b) Misaligned slice (first_row=1) in linear_gemm must fail closed.
+            let err_slice = gpu
+                .linear_gemm(&w_buf, kind, 16, cols, 1, x_buf.at(0), 0, steps, out_f32_slice.at(0), 0, &scratch, false)
+                .unwrap_err();
+            assert!(
+                err_slice.contains("misaligned"),
+                "{label}: unexpected misaligned slice error: {err_slice}"
+            );
+            // (c) Cross-kind mismatch in test_expand must fail closed.
             let wrong_kind = if kind == 12 { 13 } else { 12 };
+            let err_xkind = gpu.test_expand(&w_buf, wrong_kind, rows, cols, &out_f16_k16, false).unwrap_err();
             assert!(
-                gpu.test_expand(&w_buf, wrong_kind, rows, cols, &out_f16_k16, false).is_err(),
-                "{label}: cross-kind test_expand must fail closed"
+                err_xkind.contains("Marlin-K16 SoA matrix cannot fall back"),
+                "{label}: unexpected cross-kind test_expand error: {err_xkind}"
             );
-            // (c) Misaligned pointer in sd_test_expand must fail.
+            // (d) Misaligned pointer in sd_test_expand must fail closed.
             let row_bytes = (cols as usize / 256) * blk_bytes;
             let rc_misaligned = unsafe {
                 ffi::sd_test_expand(
@@ -4174,8 +4192,13 @@ mod head_lora_gpu_tests {
                 )
             };
             assert!(rc_misaligned < 0, "{label}: misaligned pointer in sd_test_expand must fail closed");
+            assert!(
+                straydog_gpu::last_error().to_string().contains("Marlin-K16 SoA matrix cannot fall back"),
+                "{label}: unexpected misaligned sd_test_expand error: {}",
+                straydog_gpu::last_error()
+            );
 
-            // (d) Row-major GEMV via sd_matvec and sd_op_norm_linears (both aligned & misaligned) must fail closed in Phase 2-1.
+            // (e) Row-major GEMV via sd_matvec and sd_op_norm_linears (both aligned & misaligned) must fail closed in Phase 2-1.
             let mut mv_out = vec![0f32; rows as usize];
             let rc_mv = unsafe {
                 ffi::sd_matvec(
@@ -4189,6 +4212,11 @@ mod head_lora_gpu_tests {
                 )
             };
             assert!(rc_mv < 0, "{label}: sd_matvec must fail closed on Marlin-K16 matrix in Phase 2-1");
+            assert!(
+                straydog_gpu::last_error().to_string().contains("Marlin-K16 SoA matrix cannot fall back"),
+                "{label}: unexpected sd_matvec error: {}",
+                straydog_gpu::last_error()
+            );
 
             for first_row in [0u64, 1u64] {
                 let item = ffi::sd_linear {
@@ -4213,23 +4241,19 @@ mod head_lora_gpu_tests {
                     )
                 };
                 assert!(rc_nl < 0, "{label}: sd_op_norm_linears(first_row={first_row}) must fail closed");
+                let msg = straydog_gpu::last_error().to_string();
+                if first_row == 1 {
+                    assert!(
+                        msg.contains("misaligned or mismatched Marlin-K16"),
+                        "{label}: unexpected misaligned norm_linears error: {msg}"
+                    );
+                } else {
+                    assert!(
+                        msg.contains("Marlin-K16 SoA matrix cannot fall back"),
+                        "{label}: unexpected aligned norm_linears error: {msg}"
+                    );
+                }
             }
-
-            // (e) sd_draft_vocabulary must fail closed on Marlin-K16 head in Phase 2-1.
-            let extras = [32i32, 48i32];
-            let rc_dv = unsafe {
-                ffi::sd_draft_vocabulary(
-                    gpu.handle(),
-                    w_buf.base(),
-                    kind as i32,
-                    rows,
-                    32,
-                    extras.as_ptr(),
-                    extras.len() as u64,
-                    1,
-                )
-            };
-            assert!(rc_dv < 0, "{label}: sd_draft_vocabulary must fail closed on Marlin-K16 matrix in Phase 2-1");
 
             // (f) sd_expert_table must reject a slot overlapping a repacked Marlin-K16 buffer.
             let tbl_buf = gpu.buffer(64).unwrap();
@@ -4244,7 +4268,21 @@ mod head_lora_gpu_tests {
                 )
             };
             assert!(rc_tbl < 0, "{label}: sd_expert_table must fail closed on overlapping Marlin-K16 buffer");
+            assert!(
+                straydog_gpu::last_error().to_string().contains("SoA matrix cannot be registered in sd_expert_table"),
+                "{label}: unexpected sd_expert_table error: {}",
+                straydog_gpu::last_error()
+            );
             gpu.release_buffer(tbl_buf).unwrap();
+
+            // (g) MoE layout==3 host guards + expert_soa_weight(layout=3) / CUDA moe_store16 0-ULP verification (M-4).
+            gpu.test_kquant_k16_moe_guards(&w_buf, kind, rows, cols, &out_f16_k16).unwrap();
+            let mut got_moe_f16 = vec![0u16; (rows * cols) as usize];
+            gpu.read_buffer(&out_f16_k16, 0, &mut got_moe_f16).unwrap();
+            assert_eq!(
+                got_moe_f16, ref_f16,
+                "{label}: expert_soa_weight(layout=3) / moe_store16 must match native 0-ULP"
+            );
 
             // 6. sd_release cleanup: freeing the repacked buffer removes its SoA entry cleanly.
             gpu.release_buffer(w_buf).unwrap();
@@ -4254,6 +4292,89 @@ mod head_lora_gpu_tests {
             assert_eq!(got_f16, ref_f16, "{label}: fresh upload after sd_release must decode as native 0-ULP");
             gpu.release_buffer(w_fresh).unwrap();
         }
-        eprintln!("phase2_1_kquant_marlin_k16_repack_expand_zero_ulp_and_fail_closed_guards: Q4_K, Q5_K, Q6_K all PASS (0-ULP + guards)");
+
+        // 7. M-3 + L-1: sd_draft_vocabulary must hit the Marlin-K16 guard (matching exact Qwen4 hidden=2048)
+        //    and must not mutate d.draft_rows when it fails.
+        {
+            gpu.set_shape(crate::shape::QWEN4).unwrap();
+            let head_rows: u64 = 64;
+            let head_cols: u64 = crate::shape::QWEN4.hidden as u64; // 2048
+            let head_blocks = (head_rows as usize) * (head_cols as usize / 256);
+            let mut head_raw = vec![0u8; head_blocks * 210];
+            for blk in head_raw.chunks_exact_mut(210) {
+                blk[208..210].copy_from_slice(&0x1c00u16.to_le_bytes());
+            }
+            let head_buf = gpu.upload_bytes(&head_raw).unwrap();
+            assert!(gpu.test_repack_kquant_k16(&head_buf, 14, head_rows, head_cols).unwrap());
+            let extras = [32i32, 48i32];
+            let rc_dv = unsafe {
+                ffi::sd_draft_vocabulary(
+                    gpu.handle(),
+                    head_buf.base(),
+                    14,
+                    head_rows,
+                    32,
+                    extras.as_ptr(),
+                    extras.len() as u64,
+                    1,
+                )
+            };
+            assert!(rc_dv < 0, "Q6_K: sd_draft_vocabulary must fail closed on Marlin-K16 head");
+            let dv_err = straydog_gpu::last_error().to_string();
+            assert!(
+                dv_err.contains("Marlin-K16 SoA draft vocabulary"),
+                "Q6_K: sd_draft_vocabulary must hit Marlin-K16 guard (not size check), got: {dv_err}"
+            );
+            let (v_rows, v_extras, _) = gpu.draft_vocabulary_info(head_rows, 0).unwrap();
+            assert_eq!((v_rows, v_extras), (0, 0), "failed sd_draft_vocabulary must leave d.draft_rows untouched");
+
+            // H-1: registering a K16-repacked buffer into create_resident_moe must fail closed before execution.
+            let shape = crate::shape::QWEN4;
+            let (h, w) = (shape.hidden, shape.expert_width);
+            let experts = 8usize;
+            let g_bytes = experts * w * (h / 256) * 144;
+            let d_bytes = experts * h * (w / 256) * 210;
+            let sh_g_bytes = w * (h / 256) * 144;
+            let sh_d_bytes = h * (w / 256) * 210;
+            let rt_bytes = experts * h * 2;
+            let mx_bytes = h * 2;
+            let b_g = gpu.upload_bytes(&vec![0u8; g_bytes]).unwrap();
+            let b_u = gpu.upload_bytes(&vec![0u8; g_bytes]).unwrap();
+            let b_d = gpu.upload_bytes(&vec![0u8; d_bytes]).unwrap();
+            let s_g = gpu.upload_bytes(&vec![0u8; sh_g_bytes]).unwrap();
+            let s_u = gpu.upload_bytes(&vec![0u8; sh_g_bytes]).unwrap();
+            let s_d = gpu.upload_bytes(&vec![0u8; sh_d_bytes]).unwrap();
+            let rt = gpu.upload_bytes(&vec![0u8; rt_bytes]).unwrap();
+            let mx = gpu.upload_bytes(&vec![0u8; mx_bytes]).unwrap();
+            let ws = gpu.buffer((16 * super::MOE_ROW + 65536) * 4).unwrap();
+            // Repack routed gate bank into K16 first, then attempt to register it in a resident MoE plan.
+            assert!(gpu.test_repack_kquant_k16(&b_g, 12, (experts * w) as u64, h as u64).unwrap());
+            let mut ptrs = [
+                b_g.base(), b_u.base(), b_d.base(),
+                s_g.base(), s_u.base(), s_d.base(),
+                rt.base(), mx.base(),
+            ];
+            let kinds = [12i32, 12, 14, 12, 12, 14, 30, 30];
+            let moe_handle = unsafe {
+                ffi::sd_resident_moe_create(
+                    gpu.handle(),
+                    ptrs.as_mut_ptr(),
+                    kinds.as_ptr(),
+                    experts as u64,
+                    ws.base(),
+                    16,
+                )
+            };
+            assert!(moe_handle.is_null(), "sd_resident_moe_create must reject an already K16-repacked bank");
+            let moe_err = straydog_gpu::last_error().to_string();
+            assert!(
+                moe_err.contains("SoA-repacked buffer"),
+                "unexpected sd_resident_moe_create error on K16 bank: {moe_err}"
+            );
+            for buf in [b_g, b_u, b_d, s_g, s_u, s_d, rt, mx, ws, head_buf] {
+                gpu.release_buffer(buf).unwrap();
+            }
+        }
+        eprintln!("phase2_1_kquant_marlin_k16_repack_expand_zero_ulp_and_fail_closed_guards: Q4_K, Q5_K, Q6_K all PASS (0-ULP + dense/MoE/draft/double-repack guards)");
     }
 }

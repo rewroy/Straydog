@@ -125,6 +125,8 @@ void* create_hybrid_moe(Device& d, void* const* pointers, const int* kinds, cons
         auto found = d.allocations.find(pointers[i]);
         if (found == d.allocations.end() || found->second != rows[i + 3] * row_bytes)
             throw std::runtime_error("invalid hybrid MoE dense operand size");
+        if (soa_range_overlaps_any(d, static_cast<const uint8_t*>(pointers[i]), found->second))
+            throw std::runtime_error("cannot register an SoA-repacked buffer in hybrid MoE plan");
         dense[i] = {static_cast<const uint8_t*>(pointers[i]), row_bytes, rows[i + 3], cols[i + 3], 0, 0, 0, kinds[i]};
         if (i < 3 && pointers[i]) soa_mark_no_repack(d, kinds[i], pointers[i]);
     }

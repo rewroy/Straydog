@@ -211,7 +211,7 @@ void written(Device& d, const void* pointer) {
     if (next == d.uploaded.begin()) return;
     --next;
     if (size_t(at - next->first) < next->second) {
-        soa_erase_all(d, next->first);
+        soa_erase_maps(d, next->first);
         d.f16_soa.erase(next->first);
         d.f16_promoted.erase(next->first);
         d.uploaded.erase(next);

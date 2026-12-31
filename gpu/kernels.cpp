@@ -1431,11 +1431,24 @@ int sd_draft_vocabulary(void* handle, void* head, int kind, uint64_t vocabulary,
                         uint64_t count, int reset) {
     try {
         Device& d = device(handle);
-        const size_t row_bytes = matrix_row_bytes(kind, with_qwen_model(d.qwen_model, [](auto m) { return decltype(m)::hidden; }));
+        const size_t hidden = with_qwen_model(d.qwen_model, [](auto m) { return decltype(m)::hidden; });
+        const size_t row_bytes = matrix_row_bytes(kind, hidden);
         auto found = d.allocations.find(head);
         if (found == d.allocations.end() || found->second != vocabulary * row_bytes || rows > vocabulary || (count && !tokens) ||
             (d.draft_extras && d.draft_extra_row_bytes != row_bytes))
             throw std::runtime_error("invalid Straydog draft vocabulary");
+        // Validate SoA compatibility BEFORE mutating d.draft_rows / d.draft_extra_count or allocating extras.
+        const auto* head_bytes = static_cast<const uint8_t*>(head);
+        const bool head_q8_soa = (kind == 8 && q8_ptr_in_soa(d, head_bytes));
+        if (head_q8_soa) {
+            if (!q8_is_soa_range(d, head_bytes, size_t(vocabulary), hidden)) {
+                throw std::runtime_error("Q8_0 SoA draft vocabulary head requires exact SoA range");
+            }
+        } else if (dense_ptr_in_any_k16_soa(d, head_bytes)) {
+            throw std::runtime_error("Marlin-K16 SoA draft vocabulary head gather is not yet enabled");
+        } else if (q8_ptr_in_soa(d, head_bytes) || q4k_ptr_in_soa(d, head_bytes)) {
+            throw std::runtime_error("SoA draft vocabulary head format mismatch");
+        }
         for (uint64_t i = 0; i < count; ++i)
             if (uint64_t(tokens[i]) < rows || uint64_t(tokens[i]) >= vocabulary) throw std::runtime_error("invalid Straydog draft token");
         const size_t base_count = reset ? 0 : d.draft_extra_count;
@@ -1472,17 +1485,10 @@ int sd_draft_vocabulary(void* handle, void* head, int kind, uint64_t vocabulary,
         }
         if (!count) return 0;
         upload(d, d.draft_extra_tokens + d.draft_extra_count, tokens, size_t(count) * 4);
-        const size_t hidden = with_qwen_model(d.qwen_model, [](auto m) { return decltype(m)::hidden; });
-        const auto* head_bytes = static_cast<const uint8_t*>(head);
-        if (kind == 8 && q8_ptr_in_soa(d, head_bytes)) {
-            if (!q8_is_soa_range(d, head_bytes, size_t(vocabulary), hidden)) {
-                throw std::runtime_error("Q8_0 SoA draft vocabulary head requires exact SoA range");
-            }
+        if (head_q8_soa) {
             draft_gather_rows_q8_soa<<<unsigned(count), 64, 0, d.stream>>>(
                 head_bytes, hidden, d.draft_extra_tokens + d.draft_extra_count,
                 d.draft_extras + d.draft_extra_count * row_bytes);
-        } else if (kquant_k16_kind(kind) && kquant_k16_ptr_in_soa(d, kind, head_bytes)) {
-            throw std::runtime_error("Marlin-K16 SoA draft vocabulary head gather is not yet enabled");
         } else {
             draft_gather_rows<<<unsigned(count), 256, 0, d.stream>>>(head_bytes, row_bytes,
                                                                       d.draft_extra_tokens + d.draft_extra_count,

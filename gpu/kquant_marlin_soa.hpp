@@ -251,15 +251,22 @@ void launch_expand_kquant_k16_soa(const Matrix& item, float* output, hipStream_t
 bool kquant_k16_repack_dense(Device& d, const uint8_t* ptr, int kind, size_t rows, size_t cols) {
     if (!dense_kquant_k16_eligible(kind, rows, cols) || !ptr) return false;
     if (kquant_k16_is_soa_exact(d, kind, ptr, rows, cols)) return true;
-    if (d.op_recording || !d.q8_stage || d.q8_stage_bytes < 256u * 1024u) return false;
-    if (d.q8_no_repack.find(ptr) != d.q8_no_repack.end()) return false;
-    if (kind == 12 && q4k_ptr_in_soa(d, ptr)) return false;
-    if (d.host_states.find(const_cast<uint8_t*>(ptr)) != d.host_states.end()) return false;
 
     const size_t units = cols / 256;
     const size_t num_tiles = rows / K16_TILE_ROWS;
     const size_t tile_bytes = units * kquant_k16_unit_bytes(kind);
     const size_t total_bytes = num_tiles * tile_bytes;
+
+    // Never double-repack an already SoA-repacked buffer with different shape or format.
+    if (soa_range_overlaps_any(d, ptr, total_bytes)) {
+        throw std::runtime_error("cannot double-repack an already SoA-repacked buffer with different shape or format");
+    }
+    if (d.op_recording || !d.q8_stage || d.q8_stage_bytes < 256u * 1024u ||
+        d.stream == d.side_stream || d.stream == d.helper_stream) {
+        return false;
+    }
+    if (d.q8_no_repack.find(ptr) != d.q8_no_repack.end()) return false;
+    if (d.host_states.find(const_cast<uint8_t*>(ptr)) != d.host_states.end()) return false;
     if (tile_bytes > d.q8_stage_bytes) return false;
 
     const auto alloc = d.allocations.find(const_cast<uint8_t*>(ptr));
@@ -279,5 +286,7 @@ bool kquant_k16_repack_dense(Device& d, const uint8_t* ptr, int kind, size_t row
     auto* mp = kquant_k16_map_mut(d, kind);
     mp->emplace(ptr, Device::Q4kSoaMeta{rows, cols});
     soa_invalidate_graphs(d);
+    d.q4k_prepacked_input = nullptr;
+    d.q4k_prepacked_cols = 0;
     return true;
 }

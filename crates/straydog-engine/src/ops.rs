@@ -361,6 +361,14 @@ impl Backend {
         Ok(rc > 0)
     }
 
+    /// Tests: verify all MoE layout==3 host-side fail-closed guards and decode `k16_weights` via
+    /// `expert_soa_weight(layout=3)` into FP16 `out_f16`.
+    pub fn test_kquant_k16_moe_guards(&mut self, k16_weights: &Buffer, kind: u32, rows: u64, cols: u64, out_f16: &Buffer) -> Result<()> {
+        check(unsafe {
+            ffi::sd_test_kquant_k16_moe_guards(self.handle(), k16_weights.pointer.cast(), kind as i32, rows, cols, out_f16.pointer)
+        })
+    }
+
     /// Tests: the decode selection of `steps` rows of `pool` block scores (row t at position base + t) by the one-workgroup kernel and
     /// by the two launches (HIP): each one's indices and counts.
     pub fn test_qsa_select(&mut self, scores: &[f32], pool: u64, steps: u64, base: u64) -> Result<(Vec<f32>, Vec<f32>)> {

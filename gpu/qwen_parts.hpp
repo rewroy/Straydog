@@ -1249,6 +1249,8 @@ int sd_moe_shared_half(void* handle, void* plan, void* const* pointers, const in
             auto allocation = d.allocations.find(pointers[i]);
             if (allocation == d.allocations.end() || allocation->second != rows[i] * row_bytes)
                 throw std::runtime_error("invalid Straydog shared expert half");
+            if (soa_range_overlaps_any(d, static_cast<const uint8_t*>(pointers[i]), allocation->second))
+                throw std::runtime_error("cannot register an SoA-repacked buffer as shared expert half");
             moe.half[i] = {static_cast<const uint8_t*>(pointers[i]), row_bytes, rows[i], cols[i], 0, 0, 0, kinds[i]};
             moe.dependencies.push_back(pointers[i]);
             if (pointers[i]) soa_mark_no_repack(d, kinds[i], pointers[i]);

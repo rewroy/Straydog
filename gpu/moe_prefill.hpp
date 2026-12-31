@@ -87,7 +87,11 @@ int sd_moe_groups(void* handle, void* groups, const uint64_t* bases, uint64_t ex
             const size_t rows = role == 2 ? hidden : ffn, cols = role == 2 ? ffn : hidden;
             const size_t row_bytes = matrix_row_bytes(kinds[role], cols);
             const uint8_t* data = bases[expert] ? reinterpret_cast<const uint8_t*>(bases[expert] + offsets[role]) : nullptr;
-            if (data) op_span(value, data, rows * row_bytes, "an expert matrix");
+            if (data) {
+                op_span(value, data, rows * row_bytes, "an expert matrix");
+                if (soa_range_overlaps_any(value, data, rows * row_bytes))
+                    throw std::runtime_error("SoA-repacked buffer cannot be registered in sd_moe_groups");
+            }
             group.weights[role] = {data, row_bytes, rows, cols, 0, 0, 0, kinds[role]};
         }
     }

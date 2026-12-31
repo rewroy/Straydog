@@ -303,20 +303,22 @@ template<int V>
 void gemv_launch(Device& d, const FixedGemv& list, unsigned blocks, bool uniform, const float* input, float* output) {
     // (the wide kinds take the Q8 kernels ahead of the F32 kernels' special shapes)
     if (d.q8_wide && ((uniform && gemv_q8_launch<V>(d, list, input, output, nullptr)) || gemv_q8_mixed_launch<V>(d, list, input, output))) return;
-#if defined(__HIPCC__)
-    if (uniform && gemv_q8_launch<V>(d, list, input, output, nullptr)) return;
-    // A list of one Q8 decode kind but Q8_0 whose matrices read different inputs (DeepSeek-V4.1's wo_a: a device's four groups, each its
-    // own 4096 of the attention's output) took the F32 kernel, which gemv_q8_kind's one staged input cannot replace: gemv_q8_mixed stages
-    // each block's own matrix's input. A row's sum is gemv_q8_kind's (the same staging, lanes and dots), whatever shares the launch.
-    if (uniform && gemv_q8_mixed_launch<V>(d, list, input, output, true)) return;
-#endif
+    // Fail closed before any F32 / shared-input / mixed-shared kernel reads an unsupported SoA buffer.
+    // On RDNA4 HIP, Q8_0 SoA (kind == 8) falls through to gemv_q8_launch below (not matched by kind 30/11/14).
     for (unsigned i = 0; i < list.count; ++i) {
-        const uint8_t* ptr = list.items[i].matrix.data;
-        if ((!d.q8_soa.empty() && q8_ptr_in_soa(d, ptr)) ||
-            dense_ptr_in_any_k16_soa(d, ptr) ||
-            (!d.q4k_soa.empty() && q4k_ptr_in_soa(d, ptr))) {
+        const Matrix& m = list.items[i].matrix;
+        if (dense_ptr_in_any_k16_soa(d, m.data) || (!d.q4k_soa.empty() && q4k_ptr_in_soa(d, m.data))) {
             throw std::runtime_error("SoA matrix cannot fall back to row-major F32/shared GEMV");
         }
+#if !defined(__HIPCC__)
+        if (!d.q8_soa.empty() && q8_ptr_in_soa(d, m.data)) {
+            throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major F32/shared GEMV");
+        }
+#else
+        if (!d.q8_soa.empty() && q8_ptr_in_soa(d, m.data) && m.kind != 8) {
+            throw std::runtime_error("Q8_0 SoA matrix kind mismatch in GEMV");
+        }
+#endif
     }
 #if !defined(__HIPCC__)
     if constexpr (V <= 2) {
@@ -361,6 +363,16 @@ void gemv_launch(Device& d, const FixedGemv& list, unsigned blocks, bool uniform
                 default: break;
             }
             #undef SD_RDNA4_SHARED
+        }
+    }
+    if (uniform && gemv_q8_launch<V>(d, list, input, output, nullptr)) return;
+    // A list of one Q8 decode kind but Q8_0 whose matrices read different inputs (DeepSeek-V4.1's wo_a: a device's four groups, each its
+    // own 4096 of the attention's output) took the F32 kernel, which gemv_q8_kind's one staged input cannot replace: gemv_q8_mixed stages
+    // each block's own matrix's input. A row's sum is gemv_q8_kind's (the same staging, lanes and dots), whatever shares the launch.
+    if (uniform && gemv_q8_mixed_launch<V>(d, list, input, output, true)) return;
+    for (unsigned i = 0; i < list.count; ++i) {
+        if (!d.q8_soa.empty() && q8_ptr_in_soa(d, list.items[i].matrix.data)) {
+            throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major F32 GEMV");
         }
     }
 #endif

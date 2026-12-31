@@ -1932,6 +1932,8 @@ void* create_resident_moe(Device& d,void* const* pointers,const int* kinds,size_
             auto found=d.allocations.find(pointers[i]);
             if (found==d.allocations.end() || found->second!=(i<3 ? count : 1)*rows[i]*row_bytes)
                 throw std::runtime_error("invalid resident MoE bank size");
+            if (soa_range_overlaps_any(d, static_cast<const uint8_t*>(pointers[i]), found->second))
+                throw std::runtime_error("cannot register an SoA-repacked buffer in resident MoE plan");
             plan->dependencies.push_back(pointers[i]);
             if (i < 6 && pointers[i]) soa_mark_no_repack(d, kinds[i], pointers[i]);
         }

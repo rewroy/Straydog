@@ -181,6 +181,8 @@ void expert_rows(Device& d, void* const* pointers, const int* kinds, size_t expe
         auto found = d.allocations.find(pointers[role]);
         if (found == d.allocations.end() || found->second != experts * rows * row_bytes)
             throw std::runtime_error("invalid Straydog expert bank size");
+        if (soa_range_overlaps_any(d, static_cast<const uint8_t*>(pointers[role]), found->second))
+            throw std::runtime_error("SoA-repacked buffer cannot be passed to expert_rows");
         banks.role[role] = {static_cast<const uint8_t*>(pointers[role]), row_bytes, rows, cols, 0, 0, 0, kinds[role]};
         banks.stride[role] = rows * row_bytes;
     }
@@ -1098,7 +1100,13 @@ bool slot_experts(Device& d, SlotExperts plan, int stages, const uint64_t* bases
         }
     };
     if (plan.uniform) check_slot_base(plan.uniform);
-    for (uint32_t i = 0; i < plan.inline_count; ++i) check_slot_base(plan.inline_bases[i]);
+    for (uint32_t i = 0; i < plan.inline_count; ++i) {
+        const uint64_t b = plan.inline_bases[i];
+        if (!b) continue;
+        bool seen = (b == plan.uniform);
+        for (uint32_t j = 0; !seen && j < i; ++j) seen = (plan.inline_bases[j] == b);
+        if (!seen) check_slot_base(b);
+    }
     const Matrix &gate = plan.role[0], &up = plan.role[1], &down = plan.role[2];
     auto fast = [](int kind) {
         switch (kind) {

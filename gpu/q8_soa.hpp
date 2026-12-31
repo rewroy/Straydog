@@ -849,6 +849,9 @@ bool q8_can_repack_soa_min(const Device& d, const uint8_t* ptr, size_t rows, siz
     const size_t num_tiles = rows / Q8_SOA_TILE_ROWS;
     const size_t tile_bytes = units * Q8_SOA_UNIT_BYTES;
     const size_t total_bytes = num_tiles * tile_bytes;
+    if (soa_range_overlaps_any(d, ptr, total_bytes)) {
+        return false;
+    }
     if (tile_bytes > d.q8_stage_bytes) {
         return false;
     }
