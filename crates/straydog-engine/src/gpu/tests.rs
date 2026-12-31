@@ -3995,14 +3995,14 @@ mod head_lora_gpu_tests {
                 Operand::bytes("p1iq4.mx", &mix_bf16, 30, 1, h as u64),
             ];
             let run = |half_gemm: bool| -> Vec<f32> {
-                let mut b = Backend::new(0, 1024 << 20).unwrap();
+                let mut b = Backend::new(0, 512 << 20).unwrap();
                 b.set_shape(shape).unwrap();
                 b.configure_gemm(2, half_gemm).unwrap();
                 b.reserve_model_state_ex(256, &[], steps as u64, false, false).unwrap();
                 b.register_resident_moe("blk.0.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
                 b.experts_finalize().unwrap();
                 b.register_decoder_layer(0, &layer_ops, 256).unwrap();
-                b.prefill_span(0, 1, &rows_in, 0).unwrap()
+                b.prefill_layers(0, 1, Some(&rows_in), 0, steps as u64, steps as u64).unwrap()
             };
             let got = run(true);
             let reference = run(false);
