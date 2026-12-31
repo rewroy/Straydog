@@ -92,11 +92,7 @@ pub fn shape_slot0_verify_reserve_bytes(shape: crate::shape::Shape, parts: bool)
         .saturating_mul(4);
     let proj_floats =
         (shape.delta_channels() as u64 + shape.delta_value_heads as u64 * (head + 2)) / denom;
-    let vmax = if shape.model == crate::bundle::QWEN4 {
-        crate::gpu::QWEN_VERIFY_MAX.max(64) as u64
-    } else {
-        crate::gpu::VERIFY_MAX as u64
-    };
+    let vmax = shape.verify_max_rows() as u64;
     let proj_bytes = vmax.saturating_mul(proj_floats).saturating_mul(4);
     let per_layer = conv_b
         .saturating_add(delta_b)

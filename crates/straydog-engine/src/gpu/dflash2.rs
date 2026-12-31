@@ -221,7 +221,7 @@ impl Backend {
     }
 
     fn dflash2_block_limit(&self) -> usize {
-        if self.shape.model == crate::bundle::QWEN4 { QWEN_VERIFY_MAX } else { VERIFY_MAX }
+        self.shape.verify_max_rows()
     }
 
     /// Ingest `rows` (`1..=16`) committed verify-pass target features directly from this GPU's

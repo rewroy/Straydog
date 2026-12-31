@@ -81,12 +81,8 @@ impl Backend {
         let proj_floats = (self.shape.delta_channels() as u64
             + self.shape.delta_value_heads as u64 * (crate::shape::DELTA_HEAD as u64 + 2))
             / denom;
-        // Reserve full 64-row DeltaNet projection capacity on Qwen4 (TP=2: 45.23 MiB, TP=1: 90.47 MiB).
-        let vmax = if self.shape.model == crate::bundle::QWEN4 {
-            QWEN_VERIFY_MAX.max(64)
-        } else {
-            VERIFY_MAX
-        };
+        // Reserve full 64-row DeltaNet projection capacity for Qwen4 and Qwen3.8.
+        let vmax = self.shape.verify_max_rows();
         let proj_bytes = (vmax as u64)
             .saturating_mul(proj_floats)
             .saturating_mul(4);

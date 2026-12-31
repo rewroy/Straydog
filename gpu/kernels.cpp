@@ -1165,7 +1165,7 @@ int sd_ple_replay(void* handle,void* const* pointers,const int* kinds,void* hist
                   const float* embeddings) {
     try {
         Device& d=device(handle);
-        const size_t vmax = d.qwen_model == Qwen4::id ? qwen_verify_max : verify_max;
+        const size_t vmax = qwen_verify_max;
         if (!pointers || !kinds || !embeddings || !steps || steps > vmax) throw std::runtime_error("invalid PLE replay");
         with_qwen_model(d.qwen_model,[&](auto m) { ple_replay(d,pointers,kinds,history,snapshot,kept,size_t(steps),embeddings); });
         return 0;
@@ -1507,7 +1507,7 @@ int sd_draft_rows(void* handle,uint64_t layer,uint64_t first,uint64_t count,floa
     try {
         Device& d=device(handle);
         auto found=d.decoder.find(size_t(layer));
-        const size_t vmax = d.qwen_model == Qwen4::id ? qwen_verify_max : verify_max;
+        const size_t vmax = qwen_verify_max;
         // (only rows the layer's last step wrote: `verified` is that step's row count)
         if (!out || found==d.decoder.end() || !count || first>vmax || count>vmax-first || first+count>found->second.verified)
             throw std::runtime_error("invalid drafting rows");
@@ -1547,7 +1547,7 @@ int sd_draft_head(void* handle,void* const* head,const int* head_kinds,uint64_t 
     try {
         Device& d=device(handle); active = &d;
         auto found=d.decoder.find(size_t(layer));
-        const size_t vmax = d.qwen_model == Qwen4::id ? qwen_verify_max : verify_max;
+        const size_t vmax = qwen_verify_max;
         if (found==d.decoder.end() || row>=vmax || found->second.verified<=row)
             throw std::runtime_error("invalid drafting head row");
         with_qwen_model(d.qwen_model,[&](auto m) {

@@ -747,6 +747,7 @@ mod wave4_gpu_tests {
             14 => (256, 210),
             17 => (256, 74),
             18 => (256, 98),
+            20 => (32, 18),
             22 => (256, 82),
             _ => panic!("unsupported test block kind {kind}"),
         };
@@ -3096,5 +3097,435 @@ mod head_lora_gpu_tests {
     #[test]
     fn qwen38_tp2_prefill_127_128_imbalanced_no_deadlock() {
         tp2_prefill_127_128_imbalanced_no_deadlock_for(crate::shape::QWEN38);
+    }
+
+    #[test]
+    fn qwen38_e2_verify_8_16_32_64_rows_matches_single_slot_bit_for_bit() {
+        use super::wave4_gpu_tests::random_blocks;
+        let shape = crate::shape::QWEN38;
+        let h = shape.hidden;
+        let s = 4 * h;
+        let r = shape.hc_rank;
+        let q_heads = shape.heads;
+        let kv_heads = 2usize;
+        let w = shape.expert_width;
+        let vocab = 2048usize;
+        let context = 4096u64;
+        let pages_per_slot = (context as usize) / 256;
+        let total_slots = 8usize;
+        let total_pages = (total_slots * pages_per_slot) as u32;
+        let prefill_cap = 256u64;
+        let experts = 16usize;
+
+        let mut seed = 0x38e2_6400_cafe_babeu64;
+        let bank_gate = random_blocks(&mut seed, 8, experts * w * h);
+        let bank_up = random_blocks(&mut seed, 8, experts * w * h);
+        let bank_down = random_blocks(&mut seed, 20, experts * h * w);
+        let sh_gate = random_blocks(&mut seed, 8, w * h);
+        let sh_up = random_blocks(&mut seed, 8, w * h);
+        let sh_down = random_blocks(&mut seed, 8, h * w);
+        let router_f32: Vec<f32> = (0..experts * h).map(|i| (((i * 29 + 3) % 17) as f32 - 8.0) * 0.03125).collect();
+        let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "q38v.router").unwrap();
+        let mix_f32 = vec![0.25f32; h];
+        let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "q38v.mix").unwrap();
+
+        let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+        let hc_down_q = random_blocks(&mut seed, 8, r * s);
+        let hc_up_q = random_blocks(&mut seed, 8, s * r);
+        let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
+
+        let gd_qkv = random_blocks(&mut seed, 8, shape.delta_channels() * h);
+        let gd_gate = random_blocks(&mut seed, 8, shape.delta_value_heads * 128 * h);
+        let gd_beta_f32: Vec<f32> = (0..shape.delta_value_heads * h).map(|i| (((i * 13 + 7) % 19) as f32 - 9.0) * 0.0078125).collect();
+        let gd_beta = super::narrow_bf16(bytemuck_bytes(&gd_beta_f32), "q38v.beta").unwrap();
+        let gd_alpha_f32: Vec<f32> = (0..shape.delta_value_heads * h).map(|i| (((i * 17 + 5) % 23) as f32 - 11.0) * 0.0078125).collect();
+        let gd_alpha = super::narrow_bf16(bytemuck_bytes(&gd_alpha_f32), "q38v.alpha").unwrap();
+        let gd_out = random_blocks(&mut seed, 8, h * shape.delta_value_heads * 128);
+        let gd_conv_f32: Vec<f32> = (0..shape.delta_channels() * 4).map(|i| (((i * 11 + 1) % 15) as f32 - 7.0) * 0.01).collect();
+        let gd_conv = bytemuck_bytes(&gd_conv_f32).to_vec();
+        let gd_a = bytemuck_bytes(&vec![-4.0f32; shape.delta_value_heads]).to_vec();
+        let gd_dt = bytemuck_bytes(&vec![0.5f32; shape.delta_value_heads]).to_vec();
+        let gd_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+
+        let w_q = random_blocks(&mut seed, 8, q_heads * 512 * h);
+        let w_k = random_blocks(&mut seed, 8, kv_heads * 256 * h);
+        let w_v = random_blocks(&mut seed, 8, kv_heads * 256 * h);
+        let w_iq = random_blocks(&mut seed, 8, 512 * h);
+        let w_ik = random_blocks(&mut seed, 8, 128 * h);
+        let w_o = random_blocks(&mut seed, 8, h * q_heads * 256);
+        let norm256 = bytemuck_bytes(&vec![1.0f32; 256]).to_vec();
+        let norm128 = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+        let w_head = random_blocks(&mut seed, 8, vocab * h);
+
+        let moe_ops = [
+            Operand::bytes("q38v.gate", &bank_gate, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("q38v.up", &bank_up, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("q38v.down", &bank_down, 20, (experts * h) as u64, w as u64),
+            Operand::bytes("q38v.sh_gate", &sh_gate, 8, w as u64, h as u64),
+            Operand::bytes("q38v.sh_up", &sh_up, 8, w as u64, h as u64),
+            Operand::bytes("q38v.sh_down", &sh_down, 8, h as u64, w as u64),
+            Operand::bytes("q38v.router", &router_bf16, 30, experts as u64, h as u64),
+            Operand::bytes("q38v.mix", &mix_bf16, 30, 1, h as u64),
+        ];
+        let hc_ops = [
+            Operand::bytes("q38v.hc_norm", &ones_s, 0, 1, s as u64),
+            Operand::bytes("q38v.hc_down", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("q38v.hc_up", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("q38v.hc_bias", &hc_bias, 0, 4, s as u64),
+        ];
+        let linear_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("q38v.qkv", &gd_qkv, 8, shape.delta_channels() as u64, h as u64),
+            Operand::bytes("q38v.z", &gd_gate, 8, (shape.delta_value_heads * 128) as u64, h as u64),
+            Operand::bytes("q38v.beta", &gd_beta, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("q38v.alpha", &gd_alpha, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("q38v.out", &gd_out, 8, h as u64, (shape.delta_value_heads * 128) as u64),
+            Operand::bytes("q38v.conv", &gd_conv, 0, shape.delta_channels() as u64, 4),
+            Operand::bytes("q38v.dt", &gd_dt, 0, 1, shape.delta_value_heads as u64),
+            Operand::bytes("q38v.a", &gd_a, 0, 1, shape.delta_value_heads as u64),
+            Operand::bytes("q38v.gnorm", &gd_norm, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+        let qsa_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("q38v.q", &w_q, 8, (q_heads * 512) as u64, h as u64),
+            Operand::bytes("q38v.k", &w_k, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("q38v.v", &w_v, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("q38v.iq", &w_iq, 8, 512, h as u64),
+            Operand::bytes("q38v.ik", &w_ik, 8, 128, h as u64),
+            Operand::bytes("q38v.o", &w_o, 8, h as u64, (q_heads * 256) as u64),
+            Operand::bytes("q38v.qnorm", &norm256, 0, 1, 256),
+            Operand::bytes("q38v.knorm", &norm256, 0, 1, 256),
+            Operand::bytes("q38v.iqnorm", &norm128, 0, 1, 128),
+            Operand::bytes("q38v.iknorm", &norm128, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+        let head_ops = [
+            hc_ops[0].clone(),
+            hc_ops[1].clone(),
+            hc_ops[2].clone(),
+            Operand::bytes("q38v.head", &w_head, 8, vocab as u64, h as u64),
+        ];
+
+        let make_backend = || -> Backend {
+            let mut b = Backend::new(0, 6 << 30).unwrap();
+            b.set_shape(shape).unwrap();
+            b.wide_q8_decode().unwrap();
+            b.configure_gemm(2, true).unwrap();
+            b.reserve_model_state_ex(context, &[0, 1, 2, 3], prefill_cap, false, true).unwrap();
+            for l in 0..4 {
+                b.register_resident_moe(&format!("blk.{l}."), &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+            }
+            b.experts_finalize().unwrap();
+            b.create_paged_kv(context, &[3], total_pages, total_slots as u32).unwrap();
+            for l in 0..3 {
+                b.register_decoder_layer(l, &linear_ops, context).unwrap();
+            }
+            b.register_decoder_layer(3, &qsa_ops, context).unwrap();
+            b.verify_reserve().unwrap();
+            b.configure_paged_vram_slots(total_slots).unwrap();
+            for slot in 0..total_slots {
+                let table: Vec<i32> = (0..pages_per_slot)
+                    .map(|p| (slot * pages_per_slot + p) as i32)
+                    .collect();
+                b.paged_kv_set_table(slot, 0, &table).unwrap();
+            }
+            b
+        };
+
+        let mut gpu_batch = make_backend();
+        let mut gpu_single = make_backend();
+        // Verify VRAM estimator parity (`paged_kv::shape_slot0_verify_reserve_bytes` vs `Backend::slot0_verify_reserve_bytes`).
+        let est_full = crate::paged_kv::shape_slot0_verify_reserve_bytes(shape, false);
+        let actual_3_delta = gpu_batch.slot0_verify_reserve_bytes(&[0, 1, 2, 3]);
+        assert_eq!(actual_3_delta * (shape.delta_layers() as u64 / 3), est_full, "Qwen3.8 slot0 verify reserve mismatch");
+
+        let make_rows = |slot: usize, start: usize, count: usize| -> Vec<f32> {
+            (0..count * s)
+                .map(|i| {
+                    let pos = start + i / s;
+                    let col = i % s;
+                    (((pos.wrapping_mul(83) ^ col.wrapping_mul(17) ^ slot.wrapping_mul(47)) % 31) as f32 - 15.0) * 0.01
+                })
+                .collect()
+        };
+
+        let mut slot_pos = [12usize; 8];
+        for slot in 0..total_slots {
+            gpu_batch.select_vram_slot(slot).unwrap();
+            gpu_single.select_vram_slot(slot).unwrap();
+            let rows = make_rows(slot, 0, slot_pos[slot]);
+            gpu_batch.prefill_layers(0, 4, Some(&rows), 0, slot_pos[slot] as u64, 1).unwrap();
+            gpu_single.prefill_layers(0, 4, Some(&rows), 0, slot_pos[slot] as u64, 1).unwrap();
+        }
+
+        // Staged verification across 8 (8x1), 16 (8x2), 32 (8x4), and 64 (8x8) total rows.
+        for rows_per_slot in [1usize, 2, 4, 8] {
+            let mut batch_slots = Vec::with_capacity(total_slots);
+            let mut batch_in = Vec::new();
+            let mut single_out = Vec::new();
+            let mut row_off = 0usize;
+            for slot in 0..total_slots {
+                let pos = slot_pos[slot];
+                let rows = make_rows(slot, pos, rows_per_slot);
+                let kept = (rows_per_slot.saturating_sub(slot % 2)).max(1);
+                batch_slots.push(BatchSlot {
+                    slot: slot as u32,
+                    row_off: row_off as u32,
+                    rows: rows_per_slot as u32,
+                    position: pos as u32,
+                    rope_delta: 0,
+                });
+                batch_in.extend_from_slice(&rows);
+                row_off += rows_per_slot;
+
+                gpu_single.select_vram_slot(slot).unwrap();
+                let out = gpu_single.verify_span(0, 4, &rows, pos as u64).unwrap();
+                gpu_single.verify_commit(0, 4, kept as u64).unwrap();
+                single_out.extend_from_slice(&out);
+            }
+            gpu_batch.verify_batch_queue(0, 4, &batch_slots, Some(&batch_in)).unwrap();
+            let (_head, batch_out) = gpu_batch
+                .output_head_rows(&head_ops, Rows::Layer(3), row_off, false, 0, false, None, None, None)
+                .unwrap();
+            for (slot, bs) in batch_slots.iter().enumerate() {
+                let kept = (rows_per_slot.saturating_sub(slot % 2)).max(1);
+                gpu_batch.verify_batch_commit(0, 4, slot, bs.row_off as usize, rows_per_slot, kept).unwrap();
+                slot_pos[slot] += kept;
+            }
+            assert_eq!(
+                batch_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                single_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "Qwen3.8 E2 verify ({row_off} total rows = 8x{rows_per_slot}) must match single-slot verify_span bit-for-bit (0-ULP)"
+            );
+        }
+        assert_eq!(gpu_batch.paged_kv_oob_check().unwrap(), 0);
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn qwen38_tp2_down_q8_8_16_32_64_rows_parity() {
+        use super::wave4_gpu_tests::random_blocks;
+        if straydog_gpu::device_count().unwrap_or(0) < 2 {
+            eprintln!("SKIPPED: qwen38_tp2_down_q8_8_16_32_64_rows_parity requires >= 2 GPUs");
+            return;
+        }
+        let shape = crate::shape::QWEN38;
+        let h = shape.hidden;
+        let s = 4 * h;
+        let r = shape.hc_rank;
+        let q_heads = shape.heads / 2;
+        let kv_heads = 1usize;
+        let delta_ch = shape.delta_channels() / 2;
+        let delta_vh = shape.delta_value_heads / 2;
+        let w = shape.expert_width;
+        let context = 4096u64;
+        let pages_per_slot = (context as usize) / 256;
+        let total_slots = 8usize;
+        let total_pages = (total_slots * pages_per_slot) as u32;
+        let prefill_cap = 256u64;
+        let experts = 16usize;
+
+        let mut seed = 0x38d8_2026_1231_9999u64;
+        let bank_gate = random_blocks(&mut seed, 8, experts * w * h);
+        let bank_up = random_blocks(&mut seed, 8, experts * w * h);
+        // IQ4_NL (`kind = 20`) routed down + Q8_0 (`kind = 8`) shared down exercises `down_q8` on RDNA4 TP=2
+        // across the `8` vs `9+` (`16/32/64`) `down_q8_max` boundary for Qwen3.8 (`ffn = 640`).
+        let bank_down = random_blocks(&mut seed, 20, experts * h * w);
+        let sh_gate = random_blocks(&mut seed, 8, w * h);
+        let sh_up = random_blocks(&mut seed, 8, w * h);
+        let sh_down = random_blocks(&mut seed, 8, h * w);
+        let router_f32: Vec<f32> = (0..experts * h).map(|i| (((i * 29 + 3) % 17) as f32 - 8.0) * 0.03125).collect();
+        let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "q38tp2.router").unwrap();
+        let mix_f32 = vec![0.25f32; h];
+        let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "q38tp2.mix").unwrap();
+
+        let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+        let hc_down_q = random_blocks(&mut seed, 8, r * s);
+        let hc_up_q = random_blocks(&mut seed, 8, s * r);
+        let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
+
+        let gd_qkv = random_blocks(&mut seed, 8, delta_ch * h);
+        let gd_gate = random_blocks(&mut seed, 8, delta_vh * 128 * h);
+        let gd_beta_f32: Vec<f32> = (0..delta_vh * h).map(|i| (((i * 13 + 7) % 19) as f32 - 9.0) * 0.0078125).collect();
+        let gd_beta = super::narrow_bf16(bytemuck_bytes(&gd_beta_f32), "q38tp2.beta").unwrap();
+        let gd_alpha_f32: Vec<f32> = (0..delta_vh * h).map(|i| (((i * 17 + 5) % 23) as f32 - 11.0) * 0.0078125).collect();
+        let gd_alpha = super::narrow_bf16(bytemuck_bytes(&gd_alpha_f32), "q38tp2.alpha").unwrap();
+        let gd_out = random_blocks(&mut seed, 8, h * delta_vh * 128);
+        let gd_conv_f32: Vec<f32> = (0..delta_ch * 4).map(|i| (((i * 11 + 1) % 15) as f32 - 7.0) * 0.01).collect();
+        let gd_conv = bytemuck_bytes(&gd_conv_f32).to_vec();
+        let gd_a = bytemuck_bytes(&vec![-4.0f32; delta_vh]).to_vec();
+        let gd_dt = bytemuck_bytes(&vec![0.5f32; delta_vh]).to_vec();
+        let gd_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+
+        let w_q = random_blocks(&mut seed, 8, q_heads * 512 * h);
+        let w_k = random_blocks(&mut seed, 8, kv_heads * 256 * h);
+        let w_v = random_blocks(&mut seed, 8, kv_heads * 256 * h);
+        let w_iq = random_blocks(&mut seed, 8, 512 * h);
+        let w_ik = random_blocks(&mut seed, 8, 128 * h);
+        let w_o = random_blocks(&mut seed, 8, h * q_heads * 256);
+        let norm256 = bytemuck_bytes(&vec![1.0f32; 256]).to_vec();
+        let norm128 = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+        let vocab = 2048usize;
+        let w_head = random_blocks(&mut seed, 8, vocab * h);
+
+        let moe_ops = [
+            Operand::bytes("q38tp2.gate", &bank_gate, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("q38tp2.up", &bank_up, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("q38tp2.down", &bank_down, 20, (experts * h) as u64, w as u64),
+            Operand::bytes("q38tp2.sh_gate", &sh_gate, 8, w as u64, h as u64),
+            Operand::bytes("q38tp2.sh_up", &sh_up, 8, w as u64, h as u64),
+            Operand::bytes("q38tp2.sh_down", &sh_down, 8, h as u64, w as u64),
+            Operand::bytes("q38tp2.router", &router_bf16, 30, experts as u64, h as u64),
+            Operand::bytes("q38tp2.mix", &mix_bf16, 30, 1, h as u64),
+        ];
+        let hc_ops = [
+            Operand::bytes("q38tp2.hc_norm", &ones_s, 0, 1, s as u64),
+            Operand::bytes("q38tp2.hc_down", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("q38tp2.hc_up", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("q38tp2.hc_bias", &hc_bias, 0, 4, s as u64),
+        ];
+        let linear_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("q38tp2.qkv", &gd_qkv, 8, delta_ch as u64, h as u64),
+            Operand::bytes("q38tp2.z", &gd_gate, 8, (delta_vh * 128) as u64, h as u64),
+            Operand::bytes("q38tp2.beta", &gd_beta, 30, delta_vh as u64, h as u64),
+            Operand::bytes("q38tp2.alpha", &gd_alpha, 30, delta_vh as u64, h as u64),
+            Operand::bytes("q38tp2.out", &gd_out, 8, h as u64, (delta_vh * 128) as u64),
+            Operand::bytes("q38tp2.conv", &gd_conv, 0, delta_ch as u64, 4),
+            Operand::bytes("q38tp2.dt", &gd_dt, 0, 1, delta_vh as u64),
+            Operand::bytes("q38tp2.a", &gd_a, 0, 1, delta_vh as u64),
+            Operand::bytes("q38tp2.gnorm", &gd_norm, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+        let qsa_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("q38tp2.q", &w_q, 8, (q_heads * 512) as u64, h as u64),
+            Operand::bytes("q38tp2.k", &w_k, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("q38tp2.v", &w_v, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("q38tp2.iq", &w_iq, 8, 512, h as u64),
+            Operand::bytes("q38tp2.ik", &w_ik, 8, 128, h as u64),
+            Operand::bytes("q38tp2.o", &w_o, 8, h as u64, (q_heads * 256) as u64),
+            Operand::bytes("q38tp2.qnorm", &norm256, 0, 1, 256),
+            Operand::bytes("q38tp2.knorm", &norm256, 0, 1, 256),
+            Operand::bytes("q38tp2.iqnorm", &norm128, 0, 1, 128),
+            Operand::bytes("q38tp2.iknorm", &norm128, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+        let head_ops = [
+            hc_ops[0].clone(),
+            hc_ops[1].clone(),
+            hc_ops[2].clone(),
+            Operand::bytes("q38tp2.head", &w_head, 8, vocab as u64, h as u64),
+        ];
+
+        let make_group = || -> crate::group::Group {
+            let mut g = crate::group::Group::new(&[0, 1], &[10 << 30, 10 << 30], crate::group::SplitMode::Experts, shape).unwrap();
+            for b in &mut g.backends {
+                b.wide_q8_decode().unwrap();
+            }
+            g.configure_gemm(2, true).unwrap();
+            assert!(g.enable_parts().unwrap(), "TP=2 enable_parts() must succeed on 2 HIP GPUs");
+            g.reserve_model_state_ex(context, prefill_cap, false, false, true).unwrap();
+            for l in 0..4 {
+                g.register_resident_moe(&format!("blk.{l}."), &moe_ops, experts as u64).unwrap();
+            }
+            g.experts_finalize().unwrap();
+            g.create_paged_kv(context, false, total_pages, total_slots as u32).unwrap();
+            for part in 0..2 {
+                for l in 0..3 {
+                    g.register_decoder_part(l, part, &linear_ops, context).unwrap();
+                }
+                g.register_decoder_part(3, part, &qsa_ops, context).unwrap();
+            }
+            g.verify_reserve().unwrap();
+            g.configure_paged_vram_slots(total_slots).unwrap();
+            for slot in 0..total_slots {
+                let table: Vec<i32> = (0..pages_per_slot)
+                    .map(|p| (slot * pages_per_slot + p) as i32)
+                    .collect();
+                for b in &mut g.backends {
+                    b.paged_kv_set_table(slot, 0, &table).unwrap();
+                }
+            }
+            g
+        };
+
+        let make_rows = |slot: usize, start: usize, count: usize| -> Vec<f32> {
+            (0..count * s)
+                .map(|i| {
+                    let pos = start + i / s;
+                    let col = i % s;
+                    (((pos.wrapping_mul(71) ^ col.wrapping_mul(29) ^ slot.wrapping_mul(31)) % 31) as f32 - 15.0) * 0.01
+                })
+                .collect()
+        };
+
+        // Run single-slot reference first, then drop `g_single` before allocating `g_batch` to stay well within VRAM.
+        let mut ref_rounds: Vec<Vec<u32>> = Vec::new();
+        {
+            let mut g_single = make_group();
+            let mut slot_pos = [12usize; 8];
+            for slot in 0..total_slots {
+                g_single.select_vram_slot(slot).unwrap();
+                let rows = make_rows(slot, 0, slot_pos[slot]);
+                g_single.prefill_layers(0, 4, Some(&rows), 0, slot_pos[slot] as u64, 1).unwrap();
+            }
+            for rows_per_slot in [1usize, 2, 4, 8] {
+                let mut single_out = Vec::new();
+                for slot in 0..total_slots {
+                    let pos = slot_pos[slot];
+                    let rows = make_rows(slot, pos, rows_per_slot);
+                    let kept = (rows_per_slot.saturating_sub(slot % 2)).max(1);
+                    g_single.select_vram_slot(slot).unwrap();
+                    let out = g_single.verify_span(0, 4, &rows, pos as u64).unwrap();
+                    g_single.verify_commit(0, 4, kept as u64).unwrap();
+                    single_out.extend(out.iter().map(|v| v.to_bits()));
+                    slot_pos[slot] += kept;
+                }
+                ref_rounds.push(single_out);
+            }
+        }
+
+        let mut g_batch = make_group();
+        let mut slot_pos = [12usize; 8];
+        for slot in 0..total_slots {
+            g_batch.select_vram_slot(slot).unwrap();
+            let rows = make_rows(slot, 0, slot_pos[slot]);
+            g_batch.prefill_layers(0, 4, Some(&rows), 0, slot_pos[slot] as u64, 1).unwrap();
+        }
+        for (round_idx, rows_per_slot) in [1usize, 2, 4, 8].into_iter().enumerate() {
+            let mut batch_slots = Vec::with_capacity(total_slots);
+            let mut batch_in = Vec::new();
+            let mut row_off = 0usize;
+            for slot in 0..total_slots {
+                let pos = slot_pos[slot];
+                let rows = make_rows(slot, pos, rows_per_slot);
+                batch_slots.push(BatchSlot {
+                    slot: slot as u32,
+                    row_off: row_off as u32,
+                    rows: rows_per_slot as u32,
+                    position: pos as u32,
+                    rope_delta: 0,
+                });
+                batch_in.extend_from_slice(&rows);
+                row_off += rows_per_slot;
+            }
+            g_batch.verify_batch_queue(0, 4, &batch_slots, Some(&batch_in)).unwrap();
+            let (_head, batch_out) = g_batch.backends[1]
+                .output_head_rows(&head_ops, Rows::Layer(3), row_off, false, 0, false, None, None, None)
+                .unwrap();
+            for (slot, bs) in batch_slots.iter().enumerate() {
+                let kept = (rows_per_slot.saturating_sub(slot % 2)).max(1);
+                g_batch.verify_batch_commit(0, 4, slot, bs.row_off as usize, rows_per_slot, kept).unwrap();
+                slot_pos[slot] += kept;
+            }
+            assert_eq!(
+                batch_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_rounds[round_idx],
+                "Qwen3.8 TP=2 down_q8 (IQ4_NL kind=20) E2 verify ({row_off} total rows = 8x{rows_per_slot}) must match single-slot verify_span bit-for-bit (0-ULP)"
+            );
+        }
+        assert_eq!(g_batch.paged_kv_oob_check().unwrap(), 0);
     }
 }

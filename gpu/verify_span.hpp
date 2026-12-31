@@ -29,7 +29,7 @@ static_assert(qwen_per_slot_max + 2 <= qsa_history, "Qwen4 per-slot rows must pr
 constexpr size_t verify_ropes = verify_max;
 constexpr size_t qwen_verify_ropes = qwen_verify_max;
 
-template<class M> constexpr size_t verify_max_for() { return M::id == Qwen4::id ? qwen_verify_max : verify_max; }
+template<class M> constexpr size_t verify_max_for() { return qwen_verify_max; }
 template<class M> constexpr size_t verify_ropes_for() { return verify_max_for<M>(); }
 
 struct VerifyLayout {
@@ -43,15 +43,15 @@ static_assert(qwen_verify_max * (10240 + 2564 + 2560) + qwen_verify_max * 2 <= q
 // (Qwen3.8's, the widest model's: the decoder workspace a verification needs for every model)
 constexpr size_t verify_extent = verify_front + verify_max * (6144 + verify_qsa<Qwen38> + 6144);
 constexpr size_t qwen_verify_extent = qwen_verify_front + qwen_verify_max * (6144 + verify_qsa<Qwen38> + 6144);
-template<class M> constexpr size_t verify_extent_for() { return M::id == Qwen4::id ? qwen_verify_extent : verify_extent; }
+template<class M> constexpr size_t verify_extent_for() { return qwen_verify_extent; }
 // The rows of a model's verification in a decoder workspace: hidden rows of 4 x hidden, mixed rows of hidden + 4, branch rows of hidden;
-// from verify_front (or qwen_verify_front for Qwen4) on, the DeltaNet outputs, the attention projections and the attended rows.
+// from qwen_verify_front on, the DeltaNet outputs, the attention projections and the attended rows.
 template<class M>
 VerifyLayout verify_layout(float* workspace) {
     using L = QwenLayer<M>;
     constexpr size_t H = M::hidden;
     constexpr size_t VMAX = verify_max_for<M>();
-    constexpr size_t FRONT = M::id == Qwen4::id ? qwen_verify_front : verify_front;
+    constexpr size_t FRONT = qwen_verify_front;
     VerifyLayout v{};
     v.hidden = workspace; v.mixed = v.hidden + VMAX * 4 * H; v.branch = v.mixed + VMAX * (H + 4);
     v.positions = reinterpret_cast<uint32_t*>(v.branch + VMAX * H);
@@ -2151,7 +2151,7 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
                  float inv_temp = 0.0f, float* z_out = nullptr) {
     constexpr size_t H = M::hidden, S = 4 * M::hidden;
     constexpr size_t VMAX = verify_max_for<M>();
-    constexpr size_t TOP_FLOATS = M::id == Qwen4::id ? qwen_head_top_floats : head_top_floats;
+    constexpr size_t TOP_FLOATS = qwen_head_top_floats;
 #if !defined(__HIPCC__)
     // Bucket extra rows to 1024-row steps on CUDA so growing dynamic draft vocabulary tokens does not
     // invalidate and re-capture the output-head CUDA graph on every new token. Unused trailing slots hold -1
@@ -2384,7 +2384,7 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
         (!want_z && inv_temp != 0.0f))
         throw std::runtime_error("invalid Straydog split output head rows");
     constexpr size_t VMAX = verify_max_for<M>();
-    constexpr size_t TOP_FLOATS = M::id == Qwen4::id ? qwen_head_top_floats : head_top_floats;
+    constexpr size_t TOP_FLOATS = qwen_head_top_floats;
     const size_t low_rows = rows_of.low, high_rows = rows_of.end - rows_of.first, own_rows = high_rows + rows_of.extra_count;
     if (!peer || !steps || steps > VMAX || (!input && !source) || !tokens || !split || split >= vocabulary)
         throw std::runtime_error("invalid Straydog split output head");

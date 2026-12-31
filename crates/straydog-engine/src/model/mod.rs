@@ -2268,13 +2268,13 @@ impl Model {
         self.weights.shape
     }
 
-    /// Maximum total rows in one E2 batched verification/DFlash2 pass: up to `QWEN_VERIFY_MAX` (64)
-    /// for full-resident Qwen4, clamped to the largest E2 fixed-grid bucket `{8, 16, 24, 32, 48, 64}`
-    /// that fits `self.prefill_batch_size` (so small `--batch-size < 64` never exceeds MoE plan capacity),
-    /// and `VERIFY_ROWS` (8) otherwise.
+    /// Maximum total rows in one E2 batched verification/DFlash2 pass: up to `shape.verify_max_rows()`
+    /// (64) for full-resident Qwen4 / Qwen3.8, clamped to the largest E2 fixed-grid bucket
+    /// `{8, 16, 24, 32, 48, 64}` that fits `self.prefill_batch_size` (so small `--batch-size < 64`
+    /// never exceeds MoE plan capacity), and `VERIFY_ROWS` (8) when partially resident.
     pub(super) fn e2_verify_rows(&self) -> usize {
-        if self.weights.shape.model == crate::bundle::QWEN4 && !self.partial {
-            let cap = self.prefill_batch_size.min(QWEN_VERIFY_MAX);
+        if !self.partial {
+            let cap = self.prefill_batch_size.min(self.weights.shape.verify_max_rows());
             for &bucket in &[64usize, 48, 32, 24, 16, 8] {
                 if bucket <= cap {
                     return bucket;
