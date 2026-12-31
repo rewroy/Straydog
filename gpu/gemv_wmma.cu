@@ -2,6 +2,7 @@
 // compiled as its own translation unit in parallel with gemv_a.cu and gemv_b.cu so existing scalar
 // Q8 decode kernels keep their exact register allocation and compile time stays flat.
 #include "core.hpp"
+#include "q4k_soa_common.hpp"
 namespace sdgpu {
 #include "gemv_common.hpp"
 #include "gemv_q8_wmma.hpp"
