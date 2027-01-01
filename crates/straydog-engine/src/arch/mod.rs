@@ -4,6 +4,7 @@
 pub mod checkpoints;
 pub(crate) mod common;
 pub mod deepseek41;
+pub(crate) mod graph_cache;
 pub mod inkling2;
 pub mod muse_glimmer;
 pub mod nemochonk;

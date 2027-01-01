@@ -943,59 +943,41 @@ impl Group {
     }
 
     /// Apply a `PageTablePatch` across all GPUs with two-phase TP=2 rollback if a peer GPU fails.
+    /// Surfaces any peer restore failure in the returned error rather than silently discarding it
+    /// (callers also raise sticky `slot_table_dirty` on any error).
     pub fn paged_kv_apply_patch(
         &mut self,
         patch: &crate::paged_kv::PageTablePatch,
         prev_table: &[i32],
     ) -> Result<()> {
-        let mut applied = 0usize;
-        for backend in &mut self.backends {
-            if let Err(err) = backend.paged_kv_set_table(patch.slot, patch.first_page, &patch.phys_pages) {
-                let end = (patch.first_page + patch.phys_pages.len()).min(prev_table.len());
-                if patch.first_page < end {
-                    let restore = &prev_table[patch.first_page..end];
-                    for prev in &mut self.backends[..applied] {
-                        let _ = prev.paged_kv_set_table(patch.slot, patch.first_page, restore);
-                    }
-                }
-                return Err(err);
-            }
-            applied += 1;
-        }
-        Ok(())
+        let backends = &mut self.backends;
+        apply_patch_with(backends.len(), patch, prev_table, |gpu, slot, first_page, pages| {
+            backends[gpu].paged_kv_set_table(slot, first_page, pages)
+        })
     }
 
     /// Execute a [`WritePlan`](crate::paged_kv::WritePlan) (CoW D2D prefix copies followed by
     /// page-table patches) across all GPUs with two-phase rollback on any GPU failure.
+    ///
+    /// If any CoW D2D copy was submitted before an error occurs (on a peer GPU copy or subsequent
+    /// page-table upload), synchronizes every GPU's primary stream (`Backend::stream_synchronize`,
+    /// i.e. host-blocking `hipStreamSynchronize` / `cudaStreamSynchronize`) before returning `Err`
+    /// so no async kernel is still writing `dst_phys` when the caller rolls back the allocator.
     pub fn paged_kv_apply_write_plan(
         &mut self,
         plan: &crate::paged_kv::WritePlan,
         prev_tables: &[Vec<i32>],
     ) -> Result<()> {
-        for cow in &plan.cow_copies {
-            for backend in &self.backends {
-                backend.paged_kv_cow_copy(cow.src_phys, cow.dst_phys, cow.prefix_tokens as u32)?;
-            }
-        }
-        let mut applied_patches: Vec<&crate::paged_kv::PageTablePatch> = Vec::with_capacity(plan.table_patches.len());
-        for patch in &plan.table_patches {
-            let prev = prev_tables.get(patch.slot).map(Vec::as_slice).unwrap_or(&[]);
-            if let Err(err) = self.paged_kv_apply_patch(patch, prev) {
-                for done in applied_patches.into_iter().rev() {
-                    let p = prev_tables.get(done.slot).map(Vec::as_slice).unwrap_or(&[]);
-                    let end = (done.first_page + done.phys_pages.len()).min(p.len());
-                    if done.first_page < end {
-                        let restore = &p[done.first_page..end];
-                        for backend in &mut self.backends {
-                            let _ = backend.paged_kv_set_table(done.slot, done.first_page, restore);
-                        }
-                    }
-                }
-                return Err(err);
-            }
-            applied_patches.push(patch);
-        }
-        Ok(())
+        let n = self.backends.len();
+        apply_write_plan_with(
+            &mut self.backends,
+            n,
+            plan,
+            prev_tables,
+            |backends, gpu, src, dst, prefix| backends[gpu].paged_kv_cow_copy(src, dst, prefix),
+            |backends, gpu, slot, first_page, pages| backends[gpu].paged_kv_set_table(slot, first_page, pages),
+            |backends, gpu| backends[gpu].stream_synchronize(),
+        )
     }
 
     /// Check the latched Paged KV OOB sentinel across all GPUs (`0` = clean).
@@ -1670,22 +1652,37 @@ impl Group {
         Ok(())
     }
 
-    /// In-place 16-row SoA repack of `Q8_0` vocabulary heads (`head_key` on the last GPU and,
-    /// in two-GPU split mode, `{head_key}:rows0` on GPU 0) on RDNA4 when Q8 decode is enabled.
+    /// In-place 16-row SoA repack of `Q8_0` (kind 8) and `Q6_K` (kind 14, Marlin-K16) vocabulary heads
+    /// (`head_key` on the last GPU and, in two-GPU split mode, `{head_key}:rows0` on GPU 0) on both RDNA4 and CUDA.
     pub fn repack_head_q8_soa(&mut self, head_key: &str, head_kind: u32) -> Result<()> {
-        if !cfg!(feature = "hip") || !self.q8_enabled || head_kind != 8 {
+        if !self.q8_enabled || !matches!(head_kind, 8 | 14) {
             return Ok(());
         }
+        let repack_key = |backend: &mut Backend, key: &str| -> Result<Option<bool>> {
+            if head_kind == 8 {
+                backend.repack_q8_soa_key(key)
+            } else {
+                backend.repack_kquant_soa_key(key)
+            }
+        };
+        let label = if head_kind == 8 { "Q8_0 SoA" } else { "Q6_K Marlin-K16 SoA" };
+        let k16_disabled = head_kind != 8 && std::env::var("STRAYDOG_DENSE_K16").as_deref() == Ok("0");
         let last = self.backends.len() - 1;
-        let repacked_main = self.backends[last].repack_q8_soa_key(head_key)?;
-        if !matches!(repacked_main, Some(true)) && self.backends[last].hybrid_supported().unwrap_or(false) {
-            eprintln!("Straydog warning: {head_key} Q8_0 SoA repack was not applied ({repacked_main:?}) on GPU {last}");
+        let repacked_main = repack_key(&mut self.backends[last], head_key)?;
+        if !matches!(repacked_main, Some(true))
+            && !k16_disabled
+            && (cfg!(feature = "cuda") || self.backends[last].hybrid_supported().unwrap_or(false))
+        {
+            eprintln!("Straydog warning: {head_key} {label} repack was not applied ({repacked_main:?}) on GPU {last}");
         }
         if self.backends.len() >= 2 && self.expert_parallel()? && self.linked {
             let low_key = format!("{head_key}:rows0");
-            let repacked_low = self.backends[0].repack_q8_soa_key(&low_key)?;
-            if !matches!(repacked_low, Some(true)) && self.backends[0].hybrid_supported().unwrap_or(false) {
-                eprintln!("Straydog warning: {low_key} Q8_0 SoA repack was not applied ({repacked_low:?}) on GPU 0");
+            let repacked_low = repack_key(&mut self.backends[0], &low_key)?;
+            if !matches!(repacked_low, Some(true))
+                && !k16_disabled
+                && (cfg!(feature = "cuda") || self.backends[0].hybrid_supported().unwrap_or(false))
+            {
+                eprintln!("Straydog warning: {low_key} {label} repack was not applied ({repacked_low:?}) on GPU 0");
             }
         }
         Ok(())
@@ -3088,7 +3085,7 @@ mod wide_batch_link_tests {
         let mut pairs = std::collections::BTreeMap::new();
         pairs.insert(
             crate::head_lora::SITE.to_string(),
-            crate::arch::muse_glimmer::lora::Pair {
+            crate::lora::Pair {
                 rank: 2,
                 a: vec![0.125; 2 * hidden],
                 a_dims: [hidden, 2],
@@ -3098,7 +3095,7 @@ mod wide_batch_link_tests {
                 scale: 1.0,
             },
         );
-        let adapter = crate::arch::muse_glimmer::lora::Adapter {
+        let adapter = crate::lora::Adapter {
             name: "test.gguf".into(),
             sha256: "00".into(),
             alpha: 2.0,
@@ -3154,4 +3151,183 @@ mod wide_batch_link_tests {
             assert!(lack2_at > 0, "2-GPU pin_lack_model_for must account for @head_lora:at on GPU 0");
         }
     }
+
+    #[test]
+    fn tp2_write_plan_fault_injection_syncs_streams_and_surfaces_restore_errors() {
+        use crate::paged_kv::{CowCopy, EvictionPlan, PageTablePatch, WritePlan};
+
+        let plan = WritePlan {
+            cow_copies: vec![CowCopy {
+                slot: 0,
+                logical_page: 1,
+                src_phys: 2,
+                dst_phys: 5,
+                prefix_tokens: 64,
+            }],
+            table_patches: vec![
+                PageTablePatch { slot: 0, first_page: 0, phys_pages: vec![1, 5] },
+                PageTablePatch { slot: 1, first_page: 0, phys_pages: vec![3] },
+            ],
+            evictions: EvictionPlan::default(),
+        };
+        let prev = vec![vec![1, 2], vec![-1]];
+
+        // Case 1: GPU 0 CoW copy succeeds, GPU 1 CoW copy fails -> BOTH GPUs must stream-synchronize.
+        let mut synced = Vec::new();
+        let err = apply_write_plan_with(
+            &mut synced,
+            2,
+            &plan,
+            &prev,
+            |_s, gpu, _src, _dst, _p| if gpu == 1 { Err("gpu1 cow fault".into()) } else { Ok(()) },
+            |_s, _gpu, _slot, _fp, _pages| Ok(()),
+            |synced, gpu| {
+                synced.push(gpu);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("gpu1 cow fault"), "unexpected err: {err}");
+        assert_eq!(synced, vec![0, 1], "both GPUs must host-sync after partial CoW launch");
+
+        // Case 2: Both CoW copies succeed, patch 0 succeeds on both GPUs, patch 1 fails on GPU 1 ->
+        // patch 1 GPU 0 restored, patch 0 GPU 0+1 restored, AND both GPUs host-synced!
+        let mut state2 = (vec![prev.clone(), prev.clone()], Vec::new());
+        let err2 = apply_write_plan_with(
+            &mut state2,
+            2,
+            &plan,
+            &prev,
+            |_st, _gpu, _s, _d, _p| Ok(()),
+            |(gpu_tables, _), gpu, slot, fp, pages| {
+                if slot == 1 && gpu == 1 && pages[0] == 3 {
+                    return Err("gpu1 table upload fault".into());
+                }
+                gpu_tables[gpu][slot][fp..fp + pages.len()].copy_from_slice(pages);
+                Ok(())
+            },
+            |(_, synced2), gpu| {
+                synced2.push(gpu);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err2.contains("gpu1 table upload fault"), "unexpected err: {err2}");
+        assert_eq!(state2.0[0], prev, "GPU 0 tables must be restored on rollback");
+        assert_eq!(state2.0[1], prev, "GPU 1 tables must be restored on rollback");
+        assert_eq!(state2.1, vec![0, 1], "both GPUs must host-sync after CoW + table rollback");
+
+        // Case 3: Peer GPU 0 restore ALSO fails -> restore error is surfaced (never swallowed).
+        let err3 = apply_patch_with(2, &plan.table_patches[0], &prev[0], |gpu, _slot, _fp, pages| {
+            if gpu == 1 {
+                return Err("gpu1 set failed".into());
+            }
+            if pages == prev[0].as_slice() {
+                return Err("gpu0 restore failed".into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err3.contains("gpu1 set failed") && err3.contains("gpu0 restore failed"), "err3={err3}");
+    }
+}
+
+fn apply_patch_with<G>(
+    num_gpus: usize,
+    patch: &crate::paged_kv::PageTablePatch,
+    prev_table: &[i32],
+    mut set_table: G,
+) -> Result<()>
+where
+    G: FnMut(usize, usize, usize, &[i32]) -> Result<()>,
+{
+    for gpu in 0..num_gpus {
+        if let Err(err) = set_table(gpu, patch.slot, patch.first_page, &patch.phys_pages) {
+            let mut restore_errs = Vec::new();
+            let end = (patch.first_page + patch.phys_pages.len()).min(prev_table.len());
+            if patch.first_page < end {
+                let restore = &prev_table[patch.first_page..end];
+                for prev_gpu in 0..gpu {
+                    if let Err(rerr) = set_table(prev_gpu, patch.slot, patch.first_page, restore) {
+                        restore_errs.push(format!("gpu{prev_gpu}: {rerr}"));
+                    }
+                }
+            }
+            if restore_errs.is_empty() {
+                return Err(err);
+            }
+            return Err(format!("{err} (peer page-table restore failed: {})", restore_errs.join("; ")));
+        }
+    }
+    Ok(())
+}
+
+fn apply_write_plan_with<C, F, G, S>(
+    ctx: &mut C,
+    num_gpus: usize,
+    plan: &crate::paged_kv::WritePlan,
+    prev_tables: &[Vec<i32>],
+    mut cow_copy: F,
+    mut set_table: G,
+    mut sync_gpu: S,
+) -> Result<()>
+where
+    F: FnMut(&mut C, usize, u32, u32, u32) -> Result<()>,
+    G: FnMut(&mut C, usize, usize, usize, &[i32]) -> Result<()>,
+    S: FnMut(&mut C, usize) -> Result<()>,
+{
+    let mut launched_cow = false;
+    for cow in &plan.cow_copies {
+        for gpu in 0..num_gpus {
+            if let Err(err) = cow_copy(ctx, gpu, cow.src_phys, cow.dst_phys, cow.prefix_tokens as u32) {
+                // Always host-sync all GPUs on any CoW failure (even GPU 0, in case a kernel was
+                // queued before `hipGetLastError` surfaced an error).
+                let mut sync_errs = Vec::new();
+                for g in 0..num_gpus {
+                    if let Err(serr) = sync_gpu(ctx, g) {
+                        sync_errs.push(format!("gpu{g}: {serr}"));
+                    }
+                }
+                if !sync_errs.is_empty() {
+                    return Err(format!("{err} (stream sync failed: {})", sync_errs.join("; ")));
+                }
+                return Err(err);
+            }
+            launched_cow = true;
+        }
+    }
+    let mut applied_patches: Vec<&crate::paged_kv::PageTablePatch> = Vec::with_capacity(plan.table_patches.len());
+    for patch in &plan.table_patches {
+        let prev = prev_tables.get(patch.slot).map(Vec::as_slice).unwrap_or(&[]);
+        if let Err(err) = apply_patch_with(num_gpus, patch, prev, |gpu, slot, fp, pages| {
+            set_table(ctx, gpu, slot, fp, pages)
+        }) {
+            let mut rollback_errs = Vec::new();
+            for done in applied_patches.into_iter().rev() {
+                let p = prev_tables.get(done.slot).map(Vec::as_slice).unwrap_or(&[]);
+                let end = (done.first_page + done.phys_pages.len()).min(p.len());
+                if done.first_page < end {
+                    let restore = &p[done.first_page..end];
+                    for gpu in 0..num_gpus {
+                        if let Err(rerr) = set_table(ctx, gpu, done.slot, done.first_page, restore) {
+                            rollback_errs.push(format!("slot{} gpu{gpu}: {rerr}", done.slot));
+                        }
+                    }
+                }
+            }
+            if launched_cow {
+                for gpu in 0..num_gpus {
+                    if let Err(serr) = sync_gpu(ctx, gpu) {
+                        rollback_errs.push(format!("stream sync gpu{gpu}: {serr}"));
+                    }
+                }
+            }
+            if rollback_errs.is_empty() {
+                return Err(err);
+            }
+            return Err(format!("{err} (write-plan rollback issues: {})", rollback_errs.join("; ")));
+        }
+        applied_patches.push(patch);
+    }
+    Ok(())
 }

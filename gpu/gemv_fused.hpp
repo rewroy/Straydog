@@ -233,14 +233,22 @@ bool gemv_prologue_plan(const Device& d, const Matrix* matrices, size_t count, c
     list = FixedGemv{};
     waves = 0;
     for (size_t i = 0; i < count; ++i) {
-#if defined(__HIPCC__)
-        // Route already-repacked 16-row SoA Q8_0 matrices through gemv()'s coalesced sdot4 kernel
-        // instead of row-major fused prologue/norm-tail kernels.
-        if (d.rdna4 && (d.q8_decode || d.q8_wide) && matrices[i].kind == 8 &&
-            q8_is_soa_range(d, matrices[i].data, matrices[i].rows, matrices[i].cols)) {
-            return false;
+        // Route already-repacked 16-row SoA matrices through gemv()'s dedicated SoA kernels
+        // instead of row-major fused prologue/norm-tail kernels (HIP and CUDA common).
+        // Fail closed immediately if a pointer aliases an SoA buffer with misaligned offset/range or mismatched kind.
+        const Matrix& m = matrices[i];
+        if (!d.q8_soa.empty() && q8_ptr_in_soa(d, m.data)) {
+            if (m.kind == 8 && q8_is_soa_range(d, m.data, m.rows, m.cols)) return false;
+            throw std::runtime_error("misaligned or mismatched Q8_0 SoA matrix in fused GEMV prologue");
         }
-#endif
+        if (dense_ptr_in_any_k16_soa(d, m.data)) {
+            if (kquant_k16_kind(m.kind) && kquant_k16_is_soa_range(d, m.kind, m.data, m.rows, m.cols)) return false;
+            throw std::runtime_error("misaligned or mismatched Marlin-K16 SoA matrix in fused GEMV prologue");
+        }
+        if (!d.q4k_soa.empty() && q4k_ptr_in_soa(d, m.data)) {
+            if (m.kind == 12 && q4k_is_soa_range(d, m.data, m.rows, m.cols)) return false;
+            throw std::runtime_error("misaligned or mismatched Q4_K SoA matrix in fused GEMV prologue");
+        }
         unsigned lanes = gemv_lanes(matrices[i], input);
         size_t alignment = 0;
         if (lanes == 2 && min_lanes > 2 && matrices[i].cols / gemv_unit(matrices[i].kind, alignment) >= 32)

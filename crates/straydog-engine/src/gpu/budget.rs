@@ -130,14 +130,14 @@ pub(super) const MOE_GROUPED_ROW: u64 = 5520 + 11 * 2560 + 22;
 /// The floats of a resident MoE workspace for batches of up to `rows` rows (the native `moe_workspace_floats`): the experts' of a chunk and their
 /// tables, the row scratch of the batch's other stages, and what a decode pass reads (49302 floats a row of up to sixteen, which keeps what every batch
 /// had). `rows` * MOE_ROW + 65536 up to a chunk, where the layers are whole.
-pub(super) fn moe_workspace_floats(rows: u64, parts: bool) -> u64 {
+pub(crate) fn moe_workspace_floats(rows: u64, parts: bool) -> u64 {
     let (row, scratch) = if parts { (MOE_PART_ROW, PART_SCRATCH_ROW) } else { (MOE_ROW, BATCH_SCRATCH_ROW) };
     (rows.min(MOE_CHUNK_ROWS) * row + 65536).max(rows * scratch).max(rows.min(QWEN_VERIFY_MAX as u64) * MOE_ROW + 65536)
 }
 /// Rows of the peer's batch one pass of expert-parallel help takes (see `@moe:helper`).
 pub(super) const HELP_ROWS: u64 = 2048;
 pub const VERIFY_MAX: usize = 8;
-/// Qwen4-35B-A3B expanded speculative/E2 verification capacity (up to 64 total rows, <= 14 per slot).
+/// Expanded speculative/E2 verification capacity for Qwen4 / Qwen3.8 (up to 64 total rows, <= 14 per slot).
 pub const QWEN_VERIFY_MAX: usize = 64;
 pub const VOCABULARY: u64 = 248320;
 /// The floats after a decode head's logits that the device fills with its non-finite checks' verdicts.

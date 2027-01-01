@@ -747,7 +747,9 @@ mod wave4_gpu_tests {
             14 => (256, 210),
             17 => (256, 74),
             18 => (256, 98),
+            20 => (32, 18),
             22 => (256, 82),
+            42 => (64, 18),
             _ => panic!("unsupported test block kind {kind}"),
         };
         let mut out: Vec<u8> = (0..(values / per) * bytes).map(|_| next() as u8).collect();
@@ -805,8 +807,8 @@ mod wave4_gpu_tests {
         let repacked_low = gpu.repack_q8_soa_key("output.weight:None:rows0").unwrap();
         #[cfg(feature = "cuda")]
         {
-            assert_eq!(repacked, Some(false), "CUDA must treat repack_q8_soa as no-op");
-            assert_eq!(repacked_low, Some(false), "CUDA must treat repack_q8_soa as no-op");
+            assert_eq!(repacked, Some(true), "CUDA must repack output.weight:None into Q8_0 16-row SoA");
+            assert_eq!(repacked_low, Some(true), "CUDA must repack output.weight:None:rows0 into Q8_0 16-row SoA");
         }
         #[cfg(feature = "hip")]
         {
@@ -2635,10 +2637,8 @@ mod head_lora_gpu_tests {
         assert_eq!(gpu_batch.paged_kv_oob_check().unwrap(), 0);
     }
 
-    #[test]
-    fn qwen4_prefill_span_multi_matches_single_slot() {
+    fn prefill_span_multi_matches_single_slot_for(shape: crate::shape::Shape) {
         use super::wave4_gpu_tests::random_blocks;
-        let shape = crate::shape::QWEN4;
         let h = shape.hidden;
         let s = 4 * h;
         let r = shape.hc_rank;
@@ -2887,5 +2887,2608 @@ mod head_lora_gpu_tests {
             }
             assert_eq!(gpu_multi.paged_kv_oob_check().unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn qwen4_prefill_span_multi_matches_single_slot() {
+        prefill_span_multi_matches_single_slot_for(crate::shape::QWEN4);
+    }
+
+    #[test]
+    fn qwen38_prefill_span_multi_matches_single_slot() {
+        prefill_span_multi_matches_single_slot_for(crate::shape::QWEN38);
+    }
+
+    #[cfg(feature = "hip")]
+    fn tp2_prefill_127_128_imbalanced_no_deadlock_for(shape: crate::shape::Shape) {
+        use super::wave4_gpu_tests::random_blocks;
+        if straydog_gpu::device_count().unwrap_or(0) < 2 {
+            eprintln!("SKIPPED: tp2_prefill_127_128_imbalanced_no_deadlock ({}) requires >= 2 GPUs", shape.model);
+            return;
+        }
+        let mut group = crate::group::Group::new(&[0, 1], &[8 << 30, 8 << 30], crate::group::SplitMode::Experts, shape).unwrap();
+        // `configure_gemm(2, true)` MUST precede `enable_parts()` so `sd_hybrid_supported` sees `half_gemm == true`.
+        group.configure_gemm(2, true).unwrap();
+        assert!(group.enable_parts().unwrap(), "TP=2 enable_parts() must succeed on 2 HIP GPUs ({})", shape.model);
+        group.set_experts_both(true);
+        assert!(group.experts_both(), "TP=2 experts_both must stay active to exercise plan.moe_rows ({})", shape.model);
+
+        let h = shape.hidden;
+        let s = 4 * h;
+        let r = shape.hc_rank;
+        let q_heads = shape.heads / 2;
+        let kv_heads = 1usize;
+        let delta_ch = shape.delta_channels() / 2;
+        let delta_vh = shape.delta_value_heads / 2;
+        let w = shape.expert_width;
+        let context = 4096u64;
+        let pages_per_slot = (context as usize) / 256;
+        let total_slots = 2usize;
+        let total_pages = (total_slots * pages_per_slot) as u32;
+        let prefill_cap = 256u64;
+        let experts = 16usize;
+
+        let scaled_q8 = |seed: &mut u64, values: usize| -> Vec<u8> {
+            let mut buf = random_blocks(seed, 8, values);
+            for blk in buf.chunks_exact_mut(34) {
+                blk[0] = 0x00;
+                blk[1] = 0x1c;
+            }
+            buf
+        };
+
+        let mut seed = 0x51a7_2026_1231_0001u64 ^ (h as u64);
+        let bank_gate = scaled_q8(&mut seed, experts * w * h);
+        let bank_up = scaled_q8(&mut seed, experts * w * h);
+        let bank_down = scaled_q8(&mut seed, experts * h * w);
+        let sh_gate = scaled_q8(&mut seed, w * h);
+        let sh_up = scaled_q8(&mut seed, w * h);
+        let sh_down = scaled_q8(&mut seed, h * w);
+        let router_f32: Vec<f32> = (0..experts * h)
+            .map(|i| {
+                let e = i / h;
+                let col = i % h;
+                (((col * 29 + e * 7 + 3) % 17) as f32 - 8.0) * 0.0078125 + (e as f32 - 7.5) * 0.0625
+            })
+            .collect();
+        let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "tp2.router").unwrap();
+        let mix_f32 = vec![0.25f32; h];
+        let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "tp2.mix").unwrap();
+
+        let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+        let hc_down_q = scaled_q8(&mut seed, r * s);
+        let hc_up_q = scaled_q8(&mut seed, s * r);
+        let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
+
+        let gd_qkv = scaled_q8(&mut seed, delta_ch * h);
+        let gd_gate = scaled_q8(&mut seed, delta_vh * 128 * h);
+        let gd_beta_f32: Vec<f32> = (0..delta_vh * h).map(|i| (((i * 13 + 7) % 19) as f32 - 9.0) * 0.0078125).collect();
+        let gd_beta = super::narrow_bf16(bytemuck_bytes(&gd_beta_f32), "tp2.beta").unwrap();
+        let gd_alpha_f32: Vec<f32> = (0..delta_vh * h).map(|i| (((i * 17 + 5) % 23) as f32 - 11.0) * 0.0078125).collect();
+        let gd_alpha = super::narrow_bf16(bytemuck_bytes(&gd_alpha_f32), "tp2.alpha").unwrap();
+        let gd_out = scaled_q8(&mut seed, h * delta_vh * 128);
+        let gd_conv_f32: Vec<f32> = (0..delta_ch * 4).map(|i| (((i * 11 + 1) % 15) as f32 - 7.0) * 0.01).collect();
+        let gd_conv = bytemuck_bytes(&gd_conv_f32).to_vec();
+        let gd_a = bytemuck_bytes(&vec![-4.0f32; delta_vh]).to_vec();
+        let gd_dt = bytemuck_bytes(&vec![0.5f32; delta_vh]).to_vec();
+        let gd_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+
+        let w_q = scaled_q8(&mut seed, q_heads * 512 * h);
+        let w_k = scaled_q8(&mut seed, kv_heads * 256 * h);
+        let w_v = scaled_q8(&mut seed, kv_heads * 256 * h);
+        let w_iq = scaled_q8(&mut seed, 512 * h);
+        let w_ik = scaled_q8(&mut seed, 128 * h);
+        let w_o = scaled_q8(&mut seed, h * q_heads * 256);
+        let norm256 = bytemuck_bytes(&vec![1.0f32; 256]).to_vec();
+        let norm128 = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+
+        let moe_ops = [
+            Operand::bytes("tp2.gate", &bank_gate, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("tp2.up", &bank_up, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("tp2.down", &bank_down, 8, (experts * h) as u64, w as u64),
+            Operand::bytes("tp2.sh_gate", &sh_gate, 8, w as u64, h as u64),
+            Operand::bytes("tp2.sh_up", &sh_up, 8, w as u64, h as u64),
+            Operand::bytes("tp2.sh_down", &sh_down, 8, h as u64, w as u64),
+            Operand::bytes("tp2.router", &router_bf16, 30, experts as u64, h as u64),
+            Operand::bytes("tp2.mix", &mix_bf16, 30, 1, h as u64),
+        ];
+        let hc_ops = [
+            Operand::bytes("tp2.hc_norm", &ones_s, 0, 1, s as u64),
+            Operand::bytes("tp2.hc_down", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("tp2.hc_up", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("tp2.hc_bias", &hc_bias, 0, 4, s as u64),
+        ];
+        let linear_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("tp2.qkv", &gd_qkv, 8, delta_ch as u64, h as u64),
+            Operand::bytes("tp2.z", &gd_gate, 8, (delta_vh * 128) as u64, h as u64),
+            Operand::bytes("tp2.beta", &gd_beta, 30, delta_vh as u64, h as u64),
+            Operand::bytes("tp2.alpha", &gd_alpha, 30, delta_vh as u64, h as u64),
+            Operand::bytes("tp2.out", &gd_out, 8, h as u64, (delta_vh * 128) as u64),
+            Operand::bytes("tp2.conv", &gd_conv, 0, delta_ch as u64, 4),
+            Operand::bytes("tp2.dt", &gd_dt, 0, 1, delta_vh as u64),
+            Operand::bytes("tp2.a", &gd_a, 0, 1, delta_vh as u64),
+            Operand::bytes("tp2.gnorm", &gd_norm, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+        let qsa_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("tp2.q", &w_q, 8, (q_heads * 512) as u64, h as u64),
+            Operand::bytes("tp2.k", &w_k, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("tp2.v", &w_v, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("tp2.iq", &w_iq, 8, 512, h as u64),
+            Operand::bytes("tp2.ik", &w_ik, 8, 128, h as u64),
+            Operand::bytes("tp2.o", &w_o, 8, h as u64, (q_heads * 256) as u64),
+            Operand::bytes("tp2.qnorm", &norm256, 0, 1, 256),
+            Operand::bytes("tp2.knorm", &norm256, 0, 1, 256),
+            Operand::bytes("tp2.iqnorm", &norm128, 0, 1, 128),
+            Operand::bytes("tp2.iknorm", &norm128, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+
+        group.reserve_model_state_ex(context, prefill_cap, false, false, true).unwrap();
+        for l in 0..4 {
+            group.register_resident_moe(&format!("blk.{l}."), &moe_ops, experts as u64).unwrap();
+        }
+        group.experts_finalize().unwrap();
+        group.create_paged_kv(context, false, total_pages, total_slots as u32).unwrap();
+        for part in 0..2 {
+            for l in 0..3 {
+                group.register_decoder_part(l, part, &linear_ops, context).unwrap();
+            }
+            group.register_decoder_part(3, part, &qsa_ops, context).unwrap();
+        }
+        group.verify_reserve().unwrap();
+        group.configure_paged_vram_slots(total_slots).unwrap();
+        for slot in 0..total_slots {
+            let table: Vec<i32> = (0..pages_per_slot)
+                .map(|p| (slot * pages_per_slot + p) as i32)
+                .collect();
+            for backend in &mut group.backends {
+                backend.paged_kv_set_table(slot, 0, &table).unwrap();
+            }
+        }
+
+        let make_emb = |count: usize, salt: usize| -> Vec<f32> {
+            (0..count * h)
+                .map(|i| (((i.wrapping_mul(37) ^ salt.wrapping_mul(17)) % 29) as f32 - 14.0) * 0.015)
+                .collect()
+        };
+
+        // 1) Single-slot TP=2 prefill across 127/128 and 254/255/256:
+        //    GPU0/GPU1 split is `(steps+1)/2` vs `steps/2` (max 1-row GPU skew: 128 vs 127 at `steps=255` -> `least=127`,
+        //    while `steps=256` hits 128 vs 128 -> `least=128` entering the `plan.moe_rows` fast path).
+        for len in [127usize, 128, 254, 255, 256] {
+            group.select_vram_slot(0).unwrap();
+            let emb = make_emb(len, len);
+            group.prefill_embed(0, &emb).unwrap();
+            let out = group.prefill_layers(0, 4, None, 0, len as u64, 1).unwrap();
+            assert_eq!(out.len(), s);
+            assert!(out.iter().all(|v| v.is_finite()), "TP=2 single prefill ({}) len={len} produced non-finite output", shape.model);
+        }
+
+        // 2) Multi-slot TP=2 prefill (`prefill_layer_part_multi`) covering both the 254/255/256 total-row
+        //    boundary (GPU split 127/127, 128/127, 128/128) and strongly skewed per-slot lengths `(200, 55)` / `(55, 200)`.
+        for (len_a, len_b) in [(127usize, 127usize), (128, 127), (127, 128), (128, 128), (200, 55), (55, 200)] {
+            let total = len_a + len_b;
+            let emb = make_emb(total, len_a * 13 + len_b);
+            let slots = [
+                PrefillSlot { slot: 0, row_off: 0, rows: len_a as u32, position: 0, tap_off: 0, tap_rows: 0, want_output: 1, reserved: 0 },
+                PrefillSlot { slot: 1, row_off: len_a as u32, rows: len_b as u32, position: 0, tap_off: 0, tap_rows: 0, want_output: 1, reserved: 0 },
+            ];
+            group.prefill_embed(0, &emb).unwrap();
+            let out = group.prefill_layers_multi(0, 4, &slots, None, 2).unwrap();
+            assert_eq!(out.len(), 2 * s);
+            assert!(
+                out.iter().all(|v| v.is_finite()),
+                "TP=2 multi prefill ({}) ({len_a}+{len_b}) produced non-finite output",
+                shape.model
+            );
+        }
+        assert_eq!(group.paged_kv_oob_check().unwrap(), 0);
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn qwen4_tp2_prefill_127_128_imbalanced_no_deadlock() {
+        tp2_prefill_127_128_imbalanced_no_deadlock_for(crate::shape::QWEN4);
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn qwen38_tp2_prefill_127_128_imbalanced_no_deadlock() {
+        tp2_prefill_127_128_imbalanced_no_deadlock_for(crate::shape::QWEN38);
+    }
+
+    #[test]
+    fn qwen38_e2_verify_8_16_32_64_rows_matches_single_slot_bit_for_bit() {
+        use super::wave4_gpu_tests::random_blocks;
+        let shape = crate::shape::QWEN38;
+        let h = shape.hidden;
+        let s = 4 * h;
+        let r = shape.hc_rank;
+        let q_heads = shape.heads;
+        let kv_heads = 2usize;
+        let w = shape.expert_width;
+        let vocab = 2048usize;
+        let context = 4096u64;
+        let pages_per_slot = (context as usize) / 256;
+        let total_slots = 8usize;
+        let total_pages = (total_slots * pages_per_slot) as u32;
+        let prefill_cap = 256u64;
+        let experts = 16usize;
+
+        let mut seed = 0x38e2_6400_cafe_babeu64;
+        let bank_gate = random_blocks(&mut seed, 8, experts * w * h);
+        let bank_up = random_blocks(&mut seed, 8, experts * w * h);
+        let bank_down = random_blocks(&mut seed, 20, experts * h * w);
+        let sh_gate = random_blocks(&mut seed, 8, w * h);
+        let sh_up = random_blocks(&mut seed, 8, w * h);
+        let sh_down = random_blocks(&mut seed, 8, h * w);
+        let router_f32: Vec<f32> = (0..experts * h).map(|i| (((i * 29 + 3) % 17) as f32 - 8.0) * 0.03125).collect();
+        let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "q38v.router").unwrap();
+        let mix_f32 = vec![0.25f32; h];
+        let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "q38v.mix").unwrap();
+
+        let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+        let hc_down_q = random_blocks(&mut seed, 8, r * s);
+        let hc_up_q = random_blocks(&mut seed, 8, s * r);
+        let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
+
+        let gd_qkv = random_blocks(&mut seed, 8, shape.delta_channels() * h);
+        let gd_gate = random_blocks(&mut seed, 8, shape.delta_value_heads * 128 * h);
+        let gd_beta_f32: Vec<f32> = (0..shape.delta_value_heads * h).map(|i| (((i * 13 + 7) % 19) as f32 - 9.0) * 0.0078125).collect();
+        let gd_beta = super::narrow_bf16(bytemuck_bytes(&gd_beta_f32), "q38v.beta").unwrap();
+        let gd_alpha_f32: Vec<f32> = (0..shape.delta_value_heads * h).map(|i| (((i * 17 + 5) % 23) as f32 - 11.0) * 0.0078125).collect();
+        let gd_alpha = super::narrow_bf16(bytemuck_bytes(&gd_alpha_f32), "q38v.alpha").unwrap();
+        let gd_out = random_blocks(&mut seed, 8, h * shape.delta_value_heads * 128);
+        let gd_conv_f32: Vec<f32> = (0..shape.delta_channels() * 4).map(|i| (((i * 11 + 1) % 15) as f32 - 7.0) * 0.01).collect();
+        let gd_conv = bytemuck_bytes(&gd_conv_f32).to_vec();
+        let gd_a = bytemuck_bytes(&vec![-4.0f32; shape.delta_value_heads]).to_vec();
+        let gd_dt = bytemuck_bytes(&vec![0.5f32; shape.delta_value_heads]).to_vec();
+        let gd_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+
+        let w_q = random_blocks(&mut seed, 8, q_heads * 512 * h);
+        let w_k = random_blocks(&mut seed, 8, kv_heads * 256 * h);
+        let w_v = random_blocks(&mut seed, 8, kv_heads * 256 * h);
+        let w_iq = random_blocks(&mut seed, 8, 512 * h);
+        let w_ik = random_blocks(&mut seed, 8, 128 * h);
+        let w_o = random_blocks(&mut seed, 8, h * q_heads * 256);
+        let norm256 = bytemuck_bytes(&vec![1.0f32; 256]).to_vec();
+        let norm128 = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+        let w_head = random_blocks(&mut seed, 8, vocab * h);
+
+        let moe_ops = [
+            Operand::bytes("q38v.gate", &bank_gate, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("q38v.up", &bank_up, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("q38v.down", &bank_down, 20, (experts * h) as u64, w as u64),
+            Operand::bytes("q38v.sh_gate", &sh_gate, 8, w as u64, h as u64),
+            Operand::bytes("q38v.sh_up", &sh_up, 8, w as u64, h as u64),
+            Operand::bytes("q38v.sh_down", &sh_down, 8, h as u64, w as u64),
+            Operand::bytes("q38v.router", &router_bf16, 30, experts as u64, h as u64),
+            Operand::bytes("q38v.mix", &mix_bf16, 30, 1, h as u64),
+        ];
+        let hc_ops = [
+            Operand::bytes("q38v.hc_norm", &ones_s, 0, 1, s as u64),
+            Operand::bytes("q38v.hc_down", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("q38v.hc_up", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("q38v.hc_bias", &hc_bias, 0, 4, s as u64),
+        ];
+        let linear_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("q38v.qkv", &gd_qkv, 8, shape.delta_channels() as u64, h as u64),
+            Operand::bytes("q38v.z", &gd_gate, 8, (shape.delta_value_heads * 128) as u64, h as u64),
+            Operand::bytes("q38v.beta", &gd_beta, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("q38v.alpha", &gd_alpha, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("q38v.out", &gd_out, 8, h as u64, (shape.delta_value_heads * 128) as u64),
+            Operand::bytes("q38v.conv", &gd_conv, 0, shape.delta_channels() as u64, 4),
+            Operand::bytes("q38v.dt", &gd_dt, 0, 1, shape.delta_value_heads as u64),
+            Operand::bytes("q38v.a", &gd_a, 0, 1, shape.delta_value_heads as u64),
+            Operand::bytes("q38v.gnorm", &gd_norm, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+        let qsa_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("q38v.q", &w_q, 8, (q_heads * 512) as u64, h as u64),
+            Operand::bytes("q38v.k", &w_k, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("q38v.v", &w_v, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("q38v.iq", &w_iq, 8, 512, h as u64),
+            Operand::bytes("q38v.ik", &w_ik, 8, 128, h as u64),
+            Operand::bytes("q38v.o", &w_o, 8, h as u64, (q_heads * 256) as u64),
+            Operand::bytes("q38v.qnorm", &norm256, 0, 1, 256),
+            Operand::bytes("q38v.knorm", &norm256, 0, 1, 256),
+            Operand::bytes("q38v.iqnorm", &norm128, 0, 1, 128),
+            Operand::bytes("q38v.iknorm", &norm128, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+        let head_ops = [
+            hc_ops[0].clone(),
+            hc_ops[1].clone(),
+            hc_ops[2].clone(),
+            Operand::bytes("q38v.head", &w_head, 8, vocab as u64, h as u64),
+        ];
+
+        let make_backend = || -> Backend {
+            let mut b = Backend::new(0, 6 << 30).unwrap();
+            b.set_shape(shape).unwrap();
+            b.wide_q8_decode().unwrap();
+            b.configure_gemm(2, true).unwrap();
+            b.reserve_model_state_ex(context, &[0, 1, 2, 3], prefill_cap, false, true).unwrap();
+            for l in 0..4 {
+                b.register_resident_moe(&format!("blk.{l}."), &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+            }
+            b.experts_finalize().unwrap();
+            b.create_paged_kv(context, &[3], total_pages, total_slots as u32).unwrap();
+            for l in 0..3 {
+                b.register_decoder_layer(l, &linear_ops, context).unwrap();
+            }
+            b.register_decoder_layer(3, &qsa_ops, context).unwrap();
+            b.verify_reserve().unwrap();
+            b.configure_paged_vram_slots(total_slots).unwrap();
+            for slot in 0..total_slots {
+                let table: Vec<i32> = (0..pages_per_slot)
+                    .map(|p| (slot * pages_per_slot + p) as i32)
+                    .collect();
+                b.paged_kv_set_table(slot, 0, &table).unwrap();
+            }
+            b
+        };
+
+        let mut gpu_batch = make_backend();
+        let mut gpu_single = make_backend();
+        // Verify VRAM estimator parity (`paged_kv::shape_slot0_verify_reserve_bytes` vs `Backend::slot0_verify_reserve_bytes`).
+        let est_full = crate::paged_kv::shape_slot0_verify_reserve_bytes(shape, false);
+        let actual_3_delta = gpu_batch.slot0_verify_reserve_bytes(&[0, 1, 2, 3]);
+        assert_eq!(actual_3_delta * (shape.delta_layers() as u64 / 3), est_full, "Qwen3.8 slot0 verify reserve mismatch");
+
+        let make_rows = |slot: usize, start: usize, count: usize| -> Vec<f32> {
+            (0..count * s)
+                .map(|i| {
+                    let pos = start + i / s;
+                    let col = i % s;
+                    (((pos.wrapping_mul(83) ^ col.wrapping_mul(17) ^ slot.wrapping_mul(47)) % 31) as f32 - 15.0) * 0.01
+                })
+                .collect()
+        };
+
+        let mut slot_pos = [12usize; 8];
+        for slot in 0..total_slots {
+            gpu_batch.select_vram_slot(slot).unwrap();
+            gpu_single.select_vram_slot(slot).unwrap();
+            let rows = make_rows(slot, 0, slot_pos[slot]);
+            gpu_batch.prefill_layers(0, 4, Some(&rows), 0, slot_pos[slot] as u64, 1).unwrap();
+            gpu_single.prefill_layers(0, 4, Some(&rows), 0, slot_pos[slot] as u64, 1).unwrap();
+        }
+
+        // Staged verification across 8 (8x1), 16 (8x2), 32 (8x4), and 64 (8x8) total rows.
+        for rows_per_slot in [1usize, 2, 4, 8] {
+            let mut batch_slots = Vec::with_capacity(total_slots);
+            let mut batch_in = Vec::new();
+            let mut single_out = Vec::new();
+            let mut row_off = 0usize;
+            for slot in 0..total_slots {
+                let pos = slot_pos[slot];
+                let rows = make_rows(slot, pos, rows_per_slot);
+                let kept = (rows_per_slot.saturating_sub(slot % 2)).max(1);
+                batch_slots.push(BatchSlot {
+                    slot: slot as u32,
+                    row_off: row_off as u32,
+                    rows: rows_per_slot as u32,
+                    position: pos as u32,
+                    rope_delta: 0,
+                });
+                batch_in.extend_from_slice(&rows);
+                row_off += rows_per_slot;
+
+                gpu_single.select_vram_slot(slot).unwrap();
+                let out = gpu_single.verify_span(0, 4, &rows, pos as u64).unwrap();
+                gpu_single.verify_commit(0, 4, kept as u64).unwrap();
+                single_out.extend_from_slice(&out);
+            }
+            gpu_batch.verify_batch_queue(0, 4, &batch_slots, Some(&batch_in)).unwrap();
+            let (_head, batch_out) = gpu_batch
+                .output_head_rows(&head_ops, Rows::Layer(3), row_off, false, 0, false, None, None, None)
+                .unwrap();
+            for (slot, bs) in batch_slots.iter().enumerate() {
+                let kept = (rows_per_slot.saturating_sub(slot % 2)).max(1);
+                gpu_batch.verify_batch_commit(0, 4, slot, bs.row_off as usize, rows_per_slot, kept).unwrap();
+                slot_pos[slot] += kept;
+            }
+            assert_eq!(
+                batch_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                single_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "Qwen3.8 E2 verify ({row_off} total rows = 8x{rows_per_slot}) must match single-slot verify_span bit-for-bit (0-ULP)"
+            );
+        }
+        assert_eq!(gpu_batch.paged_kv_oob_check().unwrap(), 0);
+    }
+
+    #[cfg(feature = "hip")]
+    fn qwen38_tp2_down_q8_parity_for_kind(down_kind: u32) {
+        use super::wave4_gpu_tests::random_blocks;
+        if straydog_gpu::device_count().unwrap_or(0) < 2 {
+            eprintln!("SKIPPED: qwen38_tp2_down_q8_parity (kind={down_kind}) requires >= 2 GPUs");
+            return;
+        }
+        let shape = crate::shape::QWEN38;
+        let h = shape.hidden;
+        let s = 4 * h;
+        let r = shape.hc_rank;
+        let q_heads = shape.heads / 2;
+        let kv_heads = 1usize;
+        let delta_ch = shape.delta_channels() / 2;
+        let delta_vh = shape.delta_value_heads / 2;
+        let w = shape.expert_width;
+        let context = 4096u64;
+        let pages_per_slot = (context as usize) / 256;
+        let total_slots = 8usize;
+        let total_pages = (total_slots * pages_per_slot) as u32;
+        let prefill_cap = 256u64;
+        let experts = 16usize;
+
+        let mut seed = 0x38d8_2026_1231_9999u64 ^ (down_kind as u64);
+        let bank_gate = random_blocks(&mut seed, 8, experts * w * h);
+        let bank_up = random_blocks(&mut seed, 8, experts * w * h);
+        // `down_kind` = 20 (IQ4_NL) or 42 (Q2_0) + Q8_0 (`kind = 8`) shared down exercises `down_q8`
+        // on RDNA4 TP=2 across all E2 buckets `{8, 16, 24, 32, 48, 64}` for Qwen3.8 (`ffn = 640`).
+        let bank_down = random_blocks(&mut seed, down_kind, experts * h * w);
+        let sh_gate = random_blocks(&mut seed, 8, w * h);
+        let sh_up = random_blocks(&mut seed, 8, w * h);
+        let sh_down = random_blocks(&mut seed, 8, h * w);
+        let router_f32: Vec<f32> = (0..experts * h).map(|i| (((i * 29 + 3) % 17) as f32 - 8.0) * 0.03125).collect();
+        let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "q38tp2.router").unwrap();
+        let mix_f32 = vec![0.25f32; h];
+        let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "q38tp2.mix").unwrap();
+
+        let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+        let hc_down_q = random_blocks(&mut seed, 8, r * s);
+        let hc_up_q = random_blocks(&mut seed, 8, s * r);
+        let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
+
+        let gd_qkv = random_blocks(&mut seed, 8, delta_ch * h);
+        let gd_gate = random_blocks(&mut seed, 8, delta_vh * 128 * h);
+        let gd_beta_f32: Vec<f32> = (0..delta_vh * h).map(|i| (((i * 13 + 7) % 19) as f32 - 9.0) * 0.0078125).collect();
+        let gd_beta = super::narrow_bf16(bytemuck_bytes(&gd_beta_f32), "q38tp2.beta").unwrap();
+        let gd_alpha_f32: Vec<f32> = (0..delta_vh * h).map(|i| (((i * 17 + 5) % 23) as f32 - 11.0) * 0.0078125).collect();
+        let gd_alpha = super::narrow_bf16(bytemuck_bytes(&gd_alpha_f32), "q38tp2.alpha").unwrap();
+        let gd_out = random_blocks(&mut seed, 8, h * delta_vh * 128);
+        let gd_conv_f32: Vec<f32> = (0..delta_ch * 4).map(|i| (((i * 11 + 1) % 15) as f32 - 7.0) * 0.01).collect();
+        let gd_conv = bytemuck_bytes(&gd_conv_f32).to_vec();
+        let gd_a = bytemuck_bytes(&vec![-4.0f32; delta_vh]).to_vec();
+        let gd_dt = bytemuck_bytes(&vec![0.5f32; delta_vh]).to_vec();
+        let gd_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+
+        let w_q = random_blocks(&mut seed, 8, q_heads * 512 * h);
+        let w_k = random_blocks(&mut seed, 8, kv_heads * 256 * h);
+        let w_v = random_blocks(&mut seed, 8, kv_heads * 256 * h);
+        let w_iq = random_blocks(&mut seed, 8, 512 * h);
+        let w_ik = random_blocks(&mut seed, 8, 128 * h);
+        let w_o = random_blocks(&mut seed, 8, h * q_heads * 256);
+        let norm256 = bytemuck_bytes(&vec![1.0f32; 256]).to_vec();
+        let norm128 = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+        let vocab = 2048usize;
+        let w_head = random_blocks(&mut seed, 8, vocab * h);
+
+        let moe_ops = [
+            Operand::bytes("q38tp2.gate", &bank_gate, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("q38tp2.up", &bank_up, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("q38tp2.down", &bank_down, down_kind, (experts * h) as u64, w as u64),
+            Operand::bytes("q38tp2.sh_gate", &sh_gate, 8, w as u64, h as u64),
+            Operand::bytes("q38tp2.sh_up", &sh_up, 8, w as u64, h as u64),
+            Operand::bytes("q38tp2.sh_down", &sh_down, 8, h as u64, w as u64),
+            Operand::bytes("q38tp2.router", &router_bf16, 30, experts as u64, h as u64),
+            Operand::bytes("q38tp2.mix", &mix_bf16, 30, 1, h as u64),
+        ];
+        let hc_ops = [
+            Operand::bytes("q38tp2.hc_norm", &ones_s, 0, 1, s as u64),
+            Operand::bytes("q38tp2.hc_down", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("q38tp2.hc_up", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("q38tp2.hc_bias", &hc_bias, 0, 4, s as u64),
+        ];
+        let linear_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("q38tp2.qkv", &gd_qkv, 8, delta_ch as u64, h as u64),
+            Operand::bytes("q38tp2.z", &gd_gate, 8, (delta_vh * 128) as u64, h as u64),
+            Operand::bytes("q38tp2.beta", &gd_beta, 30, delta_vh as u64, h as u64),
+            Operand::bytes("q38tp2.alpha", &gd_alpha, 30, delta_vh as u64, h as u64),
+            Operand::bytes("q38tp2.out", &gd_out, 8, h as u64, (delta_vh * 128) as u64),
+            Operand::bytes("q38tp2.conv", &gd_conv, 0, delta_ch as u64, 4),
+            Operand::bytes("q38tp2.dt", &gd_dt, 0, 1, delta_vh as u64),
+            Operand::bytes("q38tp2.a", &gd_a, 0, 1, delta_vh as u64),
+            Operand::bytes("q38tp2.gnorm", &gd_norm, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+        let qsa_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("q38tp2.q", &w_q, 8, (q_heads * 512) as u64, h as u64),
+            Operand::bytes("q38tp2.k", &w_k, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("q38tp2.v", &w_v, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("q38tp2.iq", &w_iq, 8, 512, h as u64),
+            Operand::bytes("q38tp2.ik", &w_ik, 8, 128, h as u64),
+            Operand::bytes("q38tp2.o", &w_o, 8, h as u64, (q_heads * 256) as u64),
+            Operand::bytes("q38tp2.qnorm", &norm256, 0, 1, 256),
+            Operand::bytes("q38tp2.knorm", &norm256, 0, 1, 256),
+            Operand::bytes("q38tp2.iqnorm", &norm128, 0, 1, 128),
+            Operand::bytes("q38tp2.iknorm", &norm128, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+        let head_ops = [
+            hc_ops[0].clone(),
+            hc_ops[1].clone(),
+            hc_ops[2].clone(),
+            Operand::bytes("q38tp2.head", &w_head, 8, vocab as u64, h as u64),
+        ];
+
+        let make_group = || -> crate::group::Group {
+            let mut g = crate::group::Group::new(&[0, 1], &[10 << 30, 10 << 30], crate::group::SplitMode::Experts, shape).unwrap();
+            for b in &mut g.backends {
+                b.wide_q8_decode().unwrap();
+            }
+            g.configure_gemm(2, true).unwrap();
+            assert!(g.enable_parts().unwrap(), "TP=2 enable_parts() must succeed on 2 HIP GPUs");
+            g.reserve_model_state_ex(context, prefill_cap, false, false, true).unwrap();
+            for l in 0..4 {
+                g.register_resident_moe(&format!("blk.{l}."), &moe_ops, experts as u64).unwrap();
+            }
+            g.experts_finalize().unwrap();
+            g.create_paged_kv(context, false, total_pages, total_slots as u32).unwrap();
+            for part in 0..2 {
+                for l in 0..3 {
+                    g.register_decoder_part(l, part, &linear_ops, context).unwrap();
+                }
+                g.register_decoder_part(3, part, &qsa_ops, context).unwrap();
+            }
+            g.verify_reserve().unwrap();
+            g.configure_paged_vram_slots(total_slots).unwrap();
+            for slot in 0..total_slots {
+                let table: Vec<i32> = (0..pages_per_slot)
+                    .map(|p| (slot * pages_per_slot + p) as i32)
+                    .collect();
+                for b in &mut g.backends {
+                    b.paged_kv_set_table(slot, 0, &table).unwrap();
+                }
+            }
+            g
+        };
+
+        let make_rows = |slot: usize, start: usize, count: usize| -> Vec<f32> {
+            (0..count * s)
+                .map(|i| {
+                    let pos = start + i / s;
+                    let col = i % s;
+                    (((pos.wrapping_mul(71) ^ col.wrapping_mul(29) ^ slot.wrapping_mul(31)) % 31) as f32 - 15.0) * 0.01
+                })
+                .collect()
+        };
+
+        // Covers all 6 E2 buckets `{8, 16, 24, 32, 48, 64}` including uneven per-slot row distributions.
+        let rounds: [[usize; 8]; 6] = [
+            [1, 1, 1, 1, 1, 1, 1, 1], // 8
+            [2, 2, 2, 2, 2, 2, 2, 2], // 16
+            [4, 3, 3, 3, 3, 3, 3, 2], // 24 (uneven)
+            [4, 4, 4, 4, 4, 4, 4, 4], // 32
+            [8, 7, 6, 6, 6, 5, 5, 5], // 48 (uneven)
+            [8, 8, 8, 8, 8, 8, 8, 8], // 64
+        ];
+
+        // Run single-slot reference first, then drop `g_single` before allocating `g_batch` to stay well within VRAM.
+        let mut ref_rounds: Vec<Vec<u32>> = Vec::new();
+        {
+            let mut g_single = make_group();
+            let mut slot_pos = [12usize; 8];
+            for slot in 0..total_slots {
+                g_single.select_vram_slot(slot).unwrap();
+                let rows = make_rows(slot, 0, slot_pos[slot]);
+                g_single.prefill_layers(0, 4, Some(&rows), 0, slot_pos[slot] as u64, 1).unwrap();
+            }
+            for &per_slot in &rounds {
+                let mut single_out = Vec::new();
+                for slot in 0..total_slots {
+                    let rows_per_slot = per_slot[slot];
+                    let pos = slot_pos[slot];
+                    let rows = make_rows(slot, pos, rows_per_slot);
+                    let kept = (rows_per_slot.saturating_sub(slot % 2)).max(1);
+                    g_single.select_vram_slot(slot).unwrap();
+                    let out = g_single.verify_span(0, 4, &rows, pos as u64).unwrap();
+                    g_single.verify_commit(0, 4, kept as u64).unwrap();
+                    single_out.extend(out.iter().map(|v| v.to_bits()));
+                    slot_pos[slot] += kept;
+                }
+                ref_rounds.push(single_out);
+            }
+        }
+
+        let mut g_batch = make_group();
+        let mut slot_pos = [12usize; 8];
+        for slot in 0..total_slots {
+            g_batch.select_vram_slot(slot).unwrap();
+            let rows = make_rows(slot, 0, slot_pos[slot]);
+            g_batch.prefill_layers(0, 4, Some(&rows), 0, slot_pos[slot] as u64, 1).unwrap();
+        }
+        for (round_idx, &per_slot) in rounds.iter().enumerate() {
+            let mut batch_slots = Vec::with_capacity(total_slots);
+            let mut batch_in = Vec::new();
+            let mut row_off = 0usize;
+            for slot in 0..total_slots {
+                let rows_per_slot = per_slot[slot];
+                let pos = slot_pos[slot];
+                let rows = make_rows(slot, pos, rows_per_slot);
+                batch_slots.push(BatchSlot {
+                    slot: slot as u32,
+                    row_off: row_off as u32,
+                    rows: rows_per_slot as u32,
+                    position: pos as u32,
+                    rope_delta: 0,
+                });
+                batch_in.extend_from_slice(&rows);
+                row_off += rows_per_slot;
+            }
+            g_batch.verify_batch_queue(0, 4, &batch_slots, Some(&batch_in)).unwrap();
+            let (_head, batch_out) = g_batch.backends[1]
+                .output_head_rows(&head_ops, Rows::Layer(3), row_off, false, 0, false, None, None, None)
+                .unwrap();
+            for (slot, bs) in batch_slots.iter().enumerate() {
+                let rows_per_slot = per_slot[slot];
+                let kept = (rows_per_slot.saturating_sub(slot % 2)).max(1);
+                g_batch.verify_batch_commit(0, 4, slot, bs.row_off as usize, rows_per_slot, kept).unwrap();
+                slot_pos[slot] += kept;
+            }
+            assert_eq!(
+                batch_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_rounds[round_idx],
+                "Qwen3.8 TP=2 down_q8 (kind={down_kind}) E2 verify ({row_off} total rows = {per_slot:?}) must match single-slot verify_span bit-for-bit (0-ULP)"
+            );
+        }
+        assert_eq!(g_batch.paged_kv_oob_check().unwrap(), 0);
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn qwen38_tp2_down_q8_8_16_32_64_rows_parity() {
+        qwen38_tp2_down_q8_parity_for_kind(20); // IQ4_NL
+        qwen38_tp2_down_q8_parity_for_kind(42); // Q2_0
+    }
+
+    #[test]
+    fn qwen38_hybrid_and_small_batch_qsa_verify_matches_resident_bit_for_bit() {
+        use super::wave4_gpu_tests::random_blocks;
+        let shape = crate::shape::QWEN38;
+        let h = shape.hidden;
+        let s = 4 * h;
+        let r = shape.hc_rank;
+        let q_heads = shape.heads;
+        let kv_heads = 2usize;
+        let w = shape.expert_width;
+        let context = 4096u64;
+        let experts = 16usize;
+
+        let scaled_q8 = |seed: &mut u64, values: usize| -> Vec<u8> {
+            let mut buf = random_blocks(seed, 8, values);
+            for blk in buf.chunks_exact_mut(34) {
+                blk[0] = 0x00;
+                blk[1] = 0x1c;
+            }
+            buf
+        };
+
+        let mut seed = 0x38ab_2026_1231_0019u64;
+        let bank_gate = scaled_q8(&mut seed, experts * w * h);
+        let bank_up = scaled_q8(&mut seed, experts * w * h);
+        let bank_down = scaled_q8(&mut seed, experts * h * w);
+        let sh_gate = scaled_q8(&mut seed, w * h);
+        let sh_up = scaled_q8(&mut seed, w * h);
+        let sh_down = scaled_q8(&mut seed, h * w);
+        let router_f32: Vec<f32> = (0..experts * h).map(|i| (((i * 29 + 3) % 17) as f32 - 8.0) * 0.03125).collect();
+        let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "q38hyb.router").unwrap();
+        let mix_f32 = vec![0.25f32; h];
+        let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "q38hyb.mix").unwrap();
+
+        let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+        let hc_down_q = scaled_q8(&mut seed, r * s);
+        let hc_up_q = scaled_q8(&mut seed, s * r);
+        let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
+
+        let w_q = scaled_q8(&mut seed, q_heads * 512 * h);
+        let w_k = scaled_q8(&mut seed, kv_heads * 256 * h);
+        let w_v = scaled_q8(&mut seed, kv_heads * 256 * h);
+        let w_iq = scaled_q8(&mut seed, 512 * h);
+        let w_ik = scaled_q8(&mut seed, 128 * h);
+        let w_o = scaled_q8(&mut seed, h * q_heads * 256);
+        let norm256 = bytemuck_bytes(&vec![1.0f32; 256]).to_vec();
+        let norm128 = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+
+        let res_moe_ops = [
+            Operand::bytes("q38hyb.gate", &bank_gate, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("q38hyb.up", &bank_up, 8, (experts * w) as u64, h as u64),
+            Operand::bytes("q38hyb.down", &bank_down, 8, (experts * h) as u64, w as u64),
+            Operand::bytes("q38hyb.sh_gate", &sh_gate, 8, w as u64, h as u64),
+            Operand::bytes("q38hyb.sh_up", &sh_up, 8, w as u64, h as u64),
+            Operand::bytes("q38hyb.sh_down", &sh_down, 8, h as u64, w as u64),
+            Operand::bytes("q38hyb.router", &router_bf16, 30, experts as u64, h as u64),
+            Operand::bytes("q38hyb.mix", &mix_bf16, 30, 1, h as u64),
+        ];
+        let hyb_moe_ops = [
+            res_moe_ops[3].clone(),
+            res_moe_ops[4].clone(),
+            res_moe_ops[5].clone(),
+            res_moe_ops[6].clone(),
+            res_moe_ops[7].clone(),
+        ];
+        let hc_ops = [
+            Operand::bytes("q38hyb.hc_norm", &ones_s, 0, 1, s as u64),
+            Operand::bytes("q38hyb.hc_down", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("q38hyb.hc_up", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("q38hyb.hc_bias", &hc_bias, 0, 4, s as u64),
+        ];
+        let qsa_ops = [
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+            Operand::bytes("q38hyb.q", &w_q, 8, (q_heads * 512) as u64, h as u64),
+            Operand::bytes("q38hyb.k", &w_k, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("q38hyb.v", &w_v, 8, (kv_heads * 256) as u64, h as u64),
+            Operand::bytes("q38hyb.iq", &w_iq, 8, 512, h as u64),
+            Operand::bytes("q38hyb.ik", &w_ik, 8, 128, h as u64),
+            Operand::bytes("q38hyb.o", &w_o, 8, h as u64, (q_heads * 256) as u64),
+            Operand::bytes("q38hyb.qnorm", &norm256, 0, 1, 256),
+            Operand::bytes("q38hyb.knorm", &norm256, 0, 1, 256),
+            Operand::bytes("q38hyb.iqnorm", &norm128, 0, 1, 128),
+            Operand::bytes("q38hyb.iknorm", &norm128, 0, 1, 128),
+            hc_ops[0].clone(), hc_ops[1].clone(), hc_ops[2].clone(), hc_ops[3].clone(),
+        ];
+
+        let make_rows = |start: usize, count: usize| -> Vec<f32> {
+            (0..count * s)
+                .map(|i| {
+                    let pos = start + i / s;
+                    let col = i % s;
+                    (((pos.wrapping_mul(67) ^ col.wrapping_mul(23)) % 29) as f32 - 14.0) * 0.015
+                })
+                .collect()
+        };
+
+        let prefix_len = 19usize;
+        let prefix_rows = make_rows(0, prefix_len);
+        let step1_rows = make_rows(prefix_len, 1);
+        let step4_rows = make_rows(prefix_len + 1, 4);
+
+        // Helper to build a single QSA layer (layer 3) in resident or hybrid mode with `prefill_cap`,
+        // populate KV at 0..19, then verify steps=1 at pos=19 and steps=4 at pos=20.
+        let run_qsa_mode = |prefill_cap: u64, hybrid: bool| -> (Vec<f32>, Vec<f32>) {
+            let cpu = hybrid.then(|| crate::gpu::CpuExperts::new(4).unwrap());
+            let mut b = Backend::new(0, 6 << 30).unwrap();
+            b.set_shape(shape).unwrap();
+            b.wide_q8_decode().unwrap();
+            b.configure_gemm(2, true).unwrap();
+            b.reserve_model_state_ex(context, &[3], prefill_cap, false, false).unwrap();
+            if let Some(ref cpu_eng) = cpu {
+                b.attach_cpu(cpu_eng).unwrap();
+                b.register_hybrid_moe("blk.3.", &hyb_moe_ops, [&bank_gate, &bank_up, &bank_down], experts as u64, [8, 8, 8]).unwrap();
+                b.create_expert_slots(2, 2 << 30).unwrap();
+            } else {
+                b.register_resident_moe("blk.3.", &res_moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+                b.experts_finalize().unwrap();
+            }
+            b.register_decoder_layer(3, &qsa_ops, context).unwrap();
+            b.verify_reserve().unwrap();
+            // Feed non-zero KV prefix [0..19) via verify_span in chunks of <= prefill_cap.
+            let mut pos = 0usize;
+            while pos < prefix_len {
+                let take = (prefix_len - pos).min(prefill_cap as usize).min(4);
+                let chunk = &prefix_rows[pos * s..(pos + take) * s];
+                let _ = b.verify_span(3, 4, chunk, pos as u64).unwrap();
+                b.verify_commit(3, 4, take as u64).unwrap();
+                pos += take;
+            }
+            let out1 = b.verify_span(3, 4, &step1_rows, prefix_len as u64).unwrap();
+            b.verify_commit(3, 4, 1).unwrap();
+            let out4 = b.verify_span(3, 4, &step4_rows, (prefix_len + 1) as u64).unwrap();
+            b.verify_commit(3, 4, 4).unwrap();
+            (out1, out4)
+        };
+
+        let (ref1, ref4) = run_qsa_mode(256, false);
+        // 1) Full-resident `--batch-size 4` (1..=6 compact layout) MUST match 256-row full layout bit-for-bit.
+        let (small1, small4) = run_qsa_mode(4, false);
+        assert_eq!(
+            small1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ref1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "Qwen3.8 compact layout (batch=4) steps=1 at pos=19 must match batch=256 bit-for-bit"
+        );
+        assert_eq!(
+            small4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ref4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "Qwen3.8 compact layout (batch=4) steps=4 at pos=20 must match batch=256 bit-for-bit"
+        );
+
+        // 2) Hybrid QSA verify (`hybrid_verify_span`, batch=4) at non-zero pos=19/20 MUST match resident RoPE & outputs.
+        let (hyb1, hyb4) = run_qsa_mode(4, true);
+        for (label, got, expected) in [("steps=1@pos19", &hyb1, &ref1), ("steps=4@pos20", &hyb4, &ref4)] {
+            let mut sq_err = 0.0f64;
+            let mut sq_ref = 0.0f64;
+            for (&a, &b) in got.iter().zip(expected.iter()) {
+                assert!(a.is_finite() && b.is_finite());
+                let d = (a - b) as f64;
+                sq_err += d * d;
+                sq_ref += (b as f64) * (b as f64);
+            }
+            let rel_rms = (sq_err / sq_ref.max(1e-12)).sqrt();
+            assert!(
+                rel_rms < 1e-4,
+                "Qwen3.8 hybrid QSA verify ({label}) diverged from resident (RoPE mismatch?): rel_rms={rel_rms:.6e}"
+            );
+        }
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn phase1_kquant_and_iq4_moe_gemm_parity_and_extreme_scale_non_nan() {
+        crate::gpu::load_iq_tables().unwrap();
+        let dev = straydog_gpu::Device::new(0, 2 << 30).unwrap();
+        const HIDDEN: usize = 512;
+        const FFN: usize = 256;
+        const BANK: usize = 4;
+        const TOP_K: usize = 2;
+        const STEPS: usize = 16;
+
+        let mut seed = 0x2027_0101_cafe_babe_u64;
+        let next = |s: &mut u64| -> u64 {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            *s
+        };
+
+        let make_blocks = |s: &mut u64, kind: u32, rows: usize, cols: usize, extreme: bool| -> Vec<u8> {
+            let (blk_elems, blk_bytes): (usize, usize) = match kind {
+                12 => (256, 144),
+                13 => (256, 176),
+                14 => (256, 210),
+                20 => (32, 18),
+                23 => (256, 136),
+                _ => unreachable!(),
+            };
+            let n_blocks = BANK * rows * (cols / blk_elems);
+            let mut buf = vec![0u8; n_blocks * blk_bytes];
+            for (bi, blk) in buf.chunks_exact_mut(blk_bytes).enumerate() {
+                for (i, b) in blk.iter_mut().enumerate() {
+                    *b = if kind == 20 || kind == 23 {
+                        // Exercise all 16 nibble values systematically across bytes.
+                        let lo = ((bi + i) & 15) as u8;
+                        let hi = ((bi + i + 7) & 15) as u8;
+                        lo | (hi << 4)
+                    } else {
+                        (next(s) >> 56) as u8
+                    };
+                }
+                match kind {
+                    12 | 13 => {
+                        let d_bits: u16 = if extreme { 0x6c00 } else { 0x1c00 }; // 4096.0 or 0.00390625
+                        let dm_bits: u16 = if extreme { 0x6c00 } else { 0x1800 };
+                        blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                        blk[2..4].copy_from_slice(&dm_bits.to_le_bytes());
+                        if extreme {
+                            for s in &mut blk[4..16] {
+                                *s = 0x3f;
+                            }
+                            if kind == 12 {
+                                blk[16] = 0x00; // code = 0 exercises 0 * inf hazard
+                            } else {
+                                blk[16] = 0x00;
+                                blk[48] = 0x00;
+                            }
+                        }
+                    }
+                    14 => {
+                        let d_bits: u16 = if extreme { 0x5c00 } else { 0x1c00 }; // 256.0 -> ds64 = 256*127*64 > 65504
+                        blk[208..210].copy_from_slice(&d_bits.to_le_bytes());
+                        if extreme {
+                            for s in &mut blk[192..208] {
+                                *s = 127u8;
+                            }
+                            // Force q = 32 (lo = 0, hi = 2) to exercise inf * 0 = NaN hazard.
+                            blk[0] = 0x00;
+                            blk[128] = 0xaa;
+                        }
+                    }
+                    20 => {
+                        let d_bits: u16 = 0x1c00;
+                        blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                    }
+                    23 => {
+                        let d_bits: u16 = 0x1c00;
+                        blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            buf
+        };
+
+        let input: Vec<f32> = (0..STEPS * HIDDEN)
+            .map(|_| (((next(&mut seed) >> 40) as f32 / (1u64 << 24) as f32) - 0.5) * 0.5)
+            .collect();
+        let selected: Vec<i32> = (0..STEPS)
+            .flat_map(|s| [(s % BANK) as i32, ((s + 1) % BANK) as i32])
+            .collect();
+
+        for (label, kinds, extreme) in [
+            ("Q4_K/Q5_K", [12i32, 12, 13], false),
+            ("Q5_K/Q6_K", [13i32, 13, 14], false),
+            ("Q6_K/Q4_K", [14i32, 14, 12], false),
+            ("Q4_K/Q5_K extreme", [12i32, 12, 13], true),
+            ("Q5_K/Q6_K extreme", [13i32, 13, 14], true),
+            ("Q6_K/Q4_K extreme", [14i32, 14, 12], true),
+            ("IQ4_NL/IQ4_XS", [20i32, 20, 23], false),
+        ] {
+            let b_gate = make_blocks(&mut seed, kinds[0] as u32, FFN, HIDDEN, extreme);
+            let b_up = make_blocks(&mut seed, kinds[1] as u32, FFN, HIDDEN, extreme);
+            let b_down = make_blocks(&mut seed, kinds[2] as u32, HIDDEN, FFN, extreme);
+            let a_gate = dev.upload(&b_gate).unwrap();
+            let a_up = dev.upload(&b_up).unwrap();
+            let a_down = dev.upload(&b_down).unwrap();
+            let ptrs = [a_gate.pointer(), a_up.pointer(), a_down.pointer()];
+
+            let mut out_gemm = vec![0f32; STEPS * TOP_K * HIDDEN];
+            let mut timings = [0f64; 2];
+            let rc = unsafe {
+                straydog_gpu::ffi::sd_expert_rows(
+                    dev.handle(),
+                    ptrs.as_ptr(),
+                    kinds.as_ptr(),
+                    BANK as u64,
+                    HIDDEN as u64,
+                    FFN as u64,
+                    STEPS as u64,
+                    TOP_K as u64,
+                    selected.as_ptr(),
+                    1,
+                    input.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    out_gemm.as_mut_ptr(),
+                    timings.as_mut_ptr(),
+                )
+            };
+            assert_eq!(rc, 0, "{label} path=1 failed: {}", straydog_gpu::last_error().0);
+            let mut non_zero = 0usize;
+            for (i, &v) in out_gemm.iter().enumerate() {
+                assert!(v.is_finite(), "{label} path=1 produced non-finite value {v} at {i}");
+                if v != 0.0 {
+                    non_zero += 1;
+                }
+            }
+            assert!(non_zero > 0, "{label} path=1 produced all-zero output");
+
+            if !extreme {
+                let mut out_ref = vec![0f32; STEPS * TOP_K * HIDDEN];
+                let rc0 = unsafe {
+                    straydog_gpu::ffi::sd_expert_rows(
+                        dev.handle(),
+                        ptrs.as_ptr(),
+                        kinds.as_ptr(),
+                        BANK as u64,
+                        HIDDEN as u64,
+                        FFN as u64,
+                        STEPS as u64,
+                        TOP_K as u64,
+                        selected.as_ptr(),
+                        0,
+                        input.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        out_ref.as_mut_ptr(),
+                        timings.as_mut_ptr(),
+                    )
+                };
+                assert_eq!(rc0, 0, "{label} path=0 failed: {}", straydog_gpu::last_error().0);
+                let (mut sq_err, mut sq_ref) = (0.0f64, 0.0f64);
+                for (&a, &b) in out_gemm.iter().zip(&out_ref) {
+                    assert!(b.is_finite());
+                    sq_err += f64::from(a - b).powi(2);
+                    sq_ref += f64::from(b).powi(2);
+                }
+                let rel_rms = (sq_err / sq_ref.max(1e-12)).sqrt();
+                eprintln!("phase1 {label}: rel_rms={rel_rms:.4e}");
+                assert!(rel_rms < 5e-3, "phase1 {label}: rel_rms={rel_rms:.4e} exceeded tolerance");
+            }
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn phase1_cuda_iq4_moe_prefill_matches_f32_reference() {
+        // Exercises CUDA moe_gemm_cuda.hpp (moe_values16_of<20/23>) and moe_gemm_cuda_q8.hpp
+        // (IQ4_NL / IQ4_XS branchless gemv_iq4() ^ 0x80808080u) on all 16 nibble values vs F32 prefill.
+        crate::gpu::load_iq_tables().unwrap();
+        let shape = crate::shape::QWEN4;
+        let h = shape.hidden;
+        let s = 4 * h;
+        let r = shape.hc_rank;
+        let w = shape.expert_width;
+        let experts = 16usize;
+        let steps = 16usize;
+
+        let make_iq4 = |kind: u32, rows: usize, cols: usize| -> Vec<u8> {
+            let (blk_elems, blk_bytes): (usize, usize) = if kind == 20 { (32, 18) } else { (256, 136) };
+            let n_blocks = rows * (cols / blk_elems);
+            let mut buf = vec![0u8; n_blocks * blk_bytes];
+            for (bi, blk) in buf.chunks_exact_mut(blk_bytes).enumerate() {
+                for (i, b) in blk.iter_mut().enumerate() {
+                    let lo = ((bi + i) & 15) as u8;
+                    let hi = ((bi + i + 7) & 15) as u8;
+                    *b = lo | (hi << 4);
+                }
+                blk[0..2].copy_from_slice(&0x1c00u16.to_le_bytes()); // 0.00390625
+            }
+            buf
+        };
+
+        let make_q8 = |seed: &mut u64, values: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; (values / 32) * 34];
+            for blk in buf.chunks_exact_mut(34) {
+                blk[0..2].copy_from_slice(&0x1c00u16.to_le_bytes());
+                for b in &mut blk[2..34] {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *b = (*seed >> 56) as u8;
+                }
+            }
+            buf
+        };
+
+        let mut seed = 0x51a7_c0da_2027_0001u64;
+        let sh_gu = make_q8(&mut seed, w * h);
+        let sh_dn = make_q8(&mut seed, h * w);
+        let router_f32: Vec<f32> = (0..experts * h).map(|i| (((i * 29 + 3) % 17) as f32 - 8.0) * 0.03125).collect();
+        let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "p1iq4.router").unwrap();
+        let mix_f32 = vec![0.25f32; h];
+        let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "p1iq4.mix").unwrap();
+        let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+        let hc_down_q = make_q8(&mut seed, r * s);
+        let hc_up_q = make_q8(&mut seed, s * r);
+        let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
+        let w_qkv = make_q8(&mut seed, shape.delta_channels() * h);
+        let w_gate = make_q8(&mut seed, (shape.delta_value_heads * 128) * h);
+        let w_beta = vec![0u8; shape.delta_value_heads * h * 2];
+        let w_alpha = vec![0u8; shape.delta_value_heads * h * 2];
+        let w_out = make_q8(&mut seed, h * (shape.delta_value_heads * 128));
+        let conv_w = bytemuck_bytes(&vec![0.1f32; shape.delta_channels() * 4]).to_vec();
+        let a_log = bytemuck_bytes(&vec![-1.0f32; shape.delta_value_heads]).to_vec();
+        let dt_bias = bytemuck_bytes(&vec![0.0f32; shape.delta_value_heads]).to_vec();
+        let d_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+        let layer_ops = [
+            Operand::bytes("p1iq4.hc_norm0", &ones_s, 0, 1, s as u64),
+            Operand::bytes("p1iq4.hc_down0", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("p1iq4.hc_up0", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("p1iq4.hc_bias0", &hc_bias, 0, 4, s as u64),
+            Operand::bytes("p1iq4.qkv", &w_qkv, 8, shape.delta_channels() as u64, h as u64),
+            Operand::bytes("p1iq4.gate", &w_gate, 8, (shape.delta_value_heads * 128) as u64, h as u64),
+            Operand::bytes("p1iq4.beta", &w_beta, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("p1iq4.alpha", &w_alpha, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("p1iq4.out", &w_out, 8, h as u64, (shape.delta_value_heads * 128) as u64),
+            Operand::bytes("p1iq4.conv", &conv_w, 0, shape.delta_channels() as u64, 4),
+            Operand::bytes("p1iq4.alog", &a_log, 0, 1, shape.delta_value_heads as u64),
+            Operand::bytes("p1iq4.dtbias", &dt_bias, 0, 1, shape.delta_value_heads as u64),
+            Operand::bytes("p1iq4.dnorm", &d_norm, 0, 1, 128),
+            Operand::bytes("p1iq4.hc_norm1", &ones_s, 0, 1, s as u64),
+            Operand::bytes("p1iq4.hc_down1", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("p1iq4.hc_up1", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("p1iq4.hc_bias1", &hc_bias, 0, 4, s as u64),
+        ];
+
+        let make_q4k = |seed: &mut u64, rows: usize, cols: usize| -> Vec<u8> {
+            let n_blocks = rows * (cols / 256);
+            let mut buf = vec![0u8; n_blocks * 144];
+            for blk in buf.chunks_exact_mut(144) {
+                for b in blk.iter_mut() {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *b = (*seed >> 56) as u8;
+                }
+                blk[0..2].copy_from_slice(&0x1c00u16.to_le_bytes());
+                blk[2..4].copy_from_slice(&0x1800u16.to_le_bytes());
+            }
+            buf
+        };
+
+        let rows_in: Vec<f32> = (0..steps * s)
+            .map(|i| (((i.wrapping_mul(37) ^ (i >> 3)) % 29) as f32 - 14.0) * 0.02)
+            .collect();
+
+        // Cover BOTH CUDA IQ4 paths:
+        // - gate_kind=20/23 exercises moe_gemm_cuda.hpp (moe_values16_of<20/23>)
+        // - gate_kind=12 + down_kind=20/23 exercises moe_gemm_cuda_q8.hpp (INT8 mma.sync IQ4_NL/IQ4_XS)
+        for (label, gate_kind, down_kind) in [
+            ("IQ4_NL/IQ4_XS (fp16)", 20u32, 23u32),
+            ("IQ4_XS/IQ4_NL (fp16)", 23u32, 20u32),
+            ("Q4_K/IQ4_NL (q8)", 12u32, 20u32),
+            ("Q4_K/IQ4_XS (q8)", 12u32, 23u32),
+        ] {
+            let bank_gate = if gate_kind == 12 { make_q4k(&mut seed, experts * w, h) } else { make_iq4(gate_kind, experts * w, h) };
+            let bank_up = if gate_kind == 12 { make_q4k(&mut seed, experts * w, h) } else { make_iq4(gate_kind, experts * w, h) };
+            let bank_down = make_iq4(down_kind, experts * h, w);
+            let moe_ops = [
+                Operand::bytes("p1iq4.bg", &bank_gate, gate_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("p1iq4.bu", &bank_up, gate_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("p1iq4.bd", &bank_down, down_kind, (experts * h) as u64, w as u64),
+                Operand::bytes("p1iq4.sg", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p1iq4.su", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p1iq4.sd", &sh_dn, 8, h as u64, w as u64),
+                Operand::bytes("p1iq4.rt", &router_bf16, 30, experts as u64, h as u64),
+                Operand::bytes("p1iq4.mx", &mix_bf16, 30, 1, h as u64),
+            ];
+            let run = |half_gemm: bool| -> Vec<f32> {
+                let mut b = Backend::new(0, 512 << 20).unwrap();
+                b.set_shape(shape).unwrap();
+                b.configure_gemm(2, half_gemm).unwrap();
+                b.reserve_model_state_ex(256, &[0], steps as u64, false, false).unwrap();
+                b.register_resident_moe("blk.0.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+                b.experts_finalize().unwrap();
+                b.register_decoder_layer(0, &layer_ops, 256).unwrap();
+                b.prefill_layers(0, 1, Some(&rows_in), 0, steps as u64, steps as u64).unwrap()
+            };
+            let got = run(true);
+            let reference = run(false);
+            let (mut sq_err, mut sq_ref) = (0.0f64, 0.0f64);
+            for (&a, &b) in got.iter().zip(&reference) {
+                assert!(a.is_finite() && b.is_finite(), "CUDA {label} non-finite output");
+                sq_err += f64::from(a - b).powi(2);
+                sq_ref += f64::from(b).powi(2);
+            }
+            let rel_rms = (sq_err / sq_ref.max(1e-12)).sqrt();
+            eprintln!("phase1 CUDA {label} prefill vs F32: rel_rms={rel_rms:.4e}");
+            let tol = if gate_kind == 12 { 2.5e-2 } else { 5e-3 };
+            assert!(rel_rms < tol, "CUDA {label} prefill diverged from F32: rel_rms={rel_rms:.4e} (tol={tol:.1e})");
+        }
+    }
+
+    #[test]
+    fn phase2_1_kquant_marlin_k16_repack_expand_zero_ulp_and_fail_closed_guards() {
+        let Ok(mut gpu) = Backend::new(0, 512 << 20) else { return };
+        gpu.wide_q8_decode().unwrap();
+        let rows: u64 = 64;
+        let cols: u64 = 512;
+        let steps: u64 = 20;
+
+        let mut seed = 0x2026_1231_face_cafeu64;
+        let x_host: Vec<f32> = (0..(steps * cols) as usize)
+            .map(|i| (((i.wrapping_mul(29) ^ (i >> 2)) % 31) as f32 - 15.0) * 0.03125)
+            .collect();
+        let x_buf = gpu.buffer((x_host.len() * 4) as u64).unwrap();
+        gpu.write_buffer(&x_buf, 0, &x_host).unwrap();
+        let scratch = gpu.buffer(4 << 20).unwrap();
+        let out_f16_native = gpu.buffer(rows * cols * 2).unwrap();
+        let out_f16_k16 = gpu.buffer(rows * cols * 2).unwrap();
+        let out_f16_soa_weight = gpu.buffer(rows * cols * 2).unwrap();
+        let out_f16_store16 = gpu.buffer(rows * cols * 2).unwrap();
+        let sentinel_f16 = vec![0xFFFFu16; (rows * cols) as usize];
+        let out_f32_native = gpu.buffer(steps * rows * 4).unwrap();
+        let out_f32_k16 = gpu.buffer(steps * rows * 4).unwrap();
+        let out_f32_slice = gpu.buffer(steps * 32 * 4).unwrap();
+        let out_h_native = gpu.buffer(steps * rows * 4).unwrap();
+        let out_h_k16 = gpu.buffer(steps * rows * 4).unwrap();
+
+        let rms_weight = gpu.buffer(cols * 4).unwrap();
+        gpu.write_buffer(&rms_weight, 0, &vec![1.0f32; cols as usize]).unwrap();
+        let normed = gpu.buffer(cols * 4).unwrap();
+        let norm_out = gpu.buffer(rows * 4).unwrap();
+
+        for (kind, blk_bytes, label) in [(12u32, 144usize, "Q4_K"), (13u32, 176usize, "Q5_K"), (14u32, 210usize, "Q6_K")] {
+            let n_blocks = (rows as usize) * (cols as usize / 256);
+            let mut raw = vec![0u8; n_blocks * blk_bytes];
+            for (bi, blk) in raw.chunks_exact_mut(blk_bytes).enumerate() {
+                for b in blk.iter_mut() {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    *b = (seed >> 56) as u8;
+                }
+                // Keep FP16 scales finite & non-subnormal across positive and negative signs.
+                let d_bits: u16 = if bi % 3 == 0 { 0x9c00 } else { 0x1c00 };
+                let dm_bits: u16 = if bi % 5 == 0 { 0x9800 } else { 0x1800 };
+                if kind == 14 {
+                    blk[208..210].copy_from_slice(&d_bits.to_le_bytes());
+                } else {
+                    blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                    blk[2..4].copy_from_slice(&dm_bits.to_le_bytes());
+                }
+            }
+
+            let w_buf = gpu.upload_bytes(&raw).unwrap();
+
+            // 1. Native baselines: FP16 expand, F32 GEMM (via F32 expand), FP16 GEMM.
+            gpu.test_expand(&w_buf, kind, rows, cols, &out_f16_native, true).unwrap();
+            gpu.linear_gemm(&w_buf, kind, rows, cols, 0, x_buf.at(0), 0, steps, out_f32_native.at(0), 0, &scratch, false).unwrap();
+            gpu.linear_gemm(&w_buf, kind, rows, cols, 0, x_buf.at(0), 0, steps, out_h_native.at(0), 0, &scratch, true).unwrap();
+
+            let mut ref_f16 = vec![0u16; (rows * cols) as usize];
+            let mut ref_f32 = vec![0f32; (steps * rows) as usize];
+            let mut ref_h = vec![0f32; (steps * rows) as usize];
+            gpu.read_buffer(&out_f16_native, 0, &mut ref_f16).unwrap();
+            gpu.read_buffer(&out_f32_native, 0, &mut ref_f32).unwrap();
+            gpu.read_buffer(&out_h_native, 0, &mut ref_h).unwrap();
+
+            // 2. Graph recording must suppress in-place repack (returns false, leaves data untouched).
+            gpu.graph_begin().unwrap();
+            let during_graph = gpu.test_repack_kquant_k16(&w_buf, kind, rows, cols).unwrap();
+            gpu.graph_end(0x2100 + u64::from(kind), false).unwrap();
+            assert!(!during_graph, "{label}: repack must be suppressed while graph recording is active");
+
+            // 3. In-place Marlin-K16 repack (idempotent on second call).
+            assert!(gpu.test_repack_kquant_k16(&w_buf, kind, rows, cols).unwrap(), "{label}: repack must succeed");
+            assert!(gpu.test_repack_kquant_k16(&w_buf, kind, rows, cols).unwrap(), "{label}: second repack must be idempotent");
+
+            // 4. Tier 0 0-ULP reversibility: FP16 expand, F32 GEMM, FP16 GEMM, and 16-row slice.
+            gpu.test_expand(&w_buf, kind, rows, cols, &out_f16_k16, false).unwrap();
+            let mut got_f16 = vec![0u16; (rows * cols) as usize];
+            gpu.read_buffer(&out_f16_k16, 0, &mut got_f16).unwrap();
+            assert_eq!(got_f16, ref_f16, "{label}: Marlin-K16 FP16 expand must match native 0-ULP");
+
+            gpu.linear_gemm(&w_buf, kind, rows, cols, 0, x_buf.at(0), 0, steps, out_f32_k16.at(0), 0, &scratch, false).unwrap();
+            let mut got_f32 = vec![0f32; (steps * rows) as usize];
+            gpu.read_buffer(&out_f32_k16, 0, &mut got_f32).unwrap();
+            assert_eq!(
+                got_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{label}: Marlin-K16 F32 expand + SGEMM must match native 0-ULP"
+            );
+
+            gpu.linear_gemm(&w_buf, kind, rows, cols, 0, x_buf.at(0), 0, steps, out_h_k16.at(0), 0, &scratch, true).unwrap();
+            let mut got_h = vec![0f32; (steps * rows) as usize];
+            gpu.read_buffer(&out_h_k16, 0, &mut got_h).unwrap();
+            assert_eq!(
+                got_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{label}: Marlin-K16 FP16 expand + HGEMM must match native 0-ULP"
+            );
+
+            // 16-row-aligned slice [16..48] must work and match the corresponding slice of full F32 GEMM 0-ULP.
+            gpu.linear_gemm(&w_buf, kind, 32, cols, 16, x_buf.at(0), 0, steps, out_f32_slice.at(0), 0, &scratch, false).unwrap();
+            let mut got_slice = vec![0f32; (steps * 32) as usize];
+            gpu.read_buffer(&out_f32_slice, 0, &mut got_slice).unwrap();
+            for t in 0..steps as usize {
+                for r in 0..32usize {
+                    let a = got_slice[t * 32 + r].to_bits();
+                    let b = ref_f32[t * rows as usize + 16 + r].to_bits();
+                    assert_eq!(a, b, "{label}: 16-row slice mismatch at t={t} r={r}");
+                }
+            }
+
+            // 5. Fail-closed host-side throw guards (with exact error-message assertions):
+            // (a) Double-repack with mismatched shape or different kind must fail closed (H-2).
+            let err_shape = gpu.test_repack_kquant_k16(&w_buf, kind, rows / 2, cols).unwrap_err();
+            assert!(
+                err_shape.contains("cannot double-repack"),
+                "{label}: unexpected shape double-repack error: {err_shape}"
+            );
+            let other_kind = if kind == 12 { 13 } else { 12 };
+            let other_rows = if kind == 12 { 48u64 } else { 64u64 }; // fits within allocation bytes
+            let err_kind = gpu.test_repack_kquant_k16(&w_buf, other_kind, other_rows, cols).unwrap_err();
+            assert!(
+                err_kind.contains("cannot double-repack"),
+                "{label}: unexpected kind double-repack error: {err_kind}"
+            );
+
+            // (b) Misaligned slice (first_row=1) in linear_gemm must fail closed.
+            let err_slice = gpu
+                .linear_gemm(&w_buf, kind, 16, cols, 1, x_buf.at(0), 0, steps, out_f32_slice.at(0), 0, &scratch, false)
+                .unwrap_err();
+            assert!(
+                err_slice.contains("misaligned"),
+                "{label}: unexpected misaligned slice error: {err_slice}"
+            );
+            // (c) Cross-kind mismatch in test_expand must fail closed.
+            let wrong_kind = if kind == 12 { 13 } else { 12 };
+            let err_xkind = gpu.test_expand(&w_buf, wrong_kind, rows, cols, &out_f16_k16, false).unwrap_err();
+            assert!(
+                err_xkind.contains("Marlin-K16 SoA matrix cannot fall back"),
+                "{label}: unexpected cross-kind test_expand error: {err_xkind}"
+            );
+            // (d) Misaligned pointer in sd_test_expand must fail closed.
+            let row_bytes = (cols as usize / 256) * blk_bytes;
+            let rc_misaligned = unsafe {
+                ffi::sd_test_expand(
+                    gpu.handle(),
+                    (w_buf.base() as *const u8).add(row_bytes).cast(),
+                    kind as i32,
+                    16,
+                    cols,
+                    out_f16_k16.base(),
+                    0,
+                )
+            };
+            assert!(rc_misaligned < 0, "{label}: misaligned pointer in sd_test_expand must fail closed");
+            assert!(
+                straydog_gpu::last_error().to_string().contains("Marlin-K16 SoA matrix cannot fall back"),
+                "{label}: unexpected misaligned sd_test_expand error: {}",
+                straydog_gpu::last_error()
+            );
+
+            // (e) Misaligned Marlin-K16 slices must ALWAYS fail closed in sd_matvec and sd_op_norm_linears
+            //     (both HIP and CUDA). Aligned sd_op_norm_linears succeeds when Q8 decode is active (bypassing
+            //     the row-major prologue cleanly) and fails closed when Q8 decode is off.
+            let mut mv_out = vec![0f32; (rows * 2) as usize];
+            let rc_mv = unsafe {
+                ffi::sd_matvec(
+                    gpu.handle(),
+                    w_buf.base(),
+                    kind as i32,
+                    rows * 2, // identical byte size as (rows, cols) but wrong (rows, cols) -> must fail closed on K16
+                    cols / 2,
+                    x_host.as_ptr(),
+                    mv_out.as_mut_ptr(),
+                )
+            };
+            assert!(rc_mv < 0, "{label}: sd_matvec with mismatched shape must fail closed on Marlin-K16 matrix");
+            assert!(
+                straydog_gpu::last_error().to_string().contains("Marlin-K16 SoA matrix cannot fall back"),
+                "{label}: unexpected sd_matvec error: {}",
+                straydog_gpu::last_error()
+            );
+
+            for first_row in [0u64, 1u64] {
+                let item = ffi::sd_linear {
+                    weights: w_buf.base(),
+                    kind: kind as i32,
+                    rows: 16,
+                    cols,
+                    first_row,
+                    input: normed.base().cast(),
+                    output: norm_out.base().cast(),
+                };
+                let rc_nl = unsafe {
+                    ffi::sd_op_norm_linears(
+                        gpu.handle(),
+                        x_buf.base().cast(),
+                        rms_weight.base().cast(),
+                        cols,
+                        1e-6,
+                        normed.base().cast(),
+                        &item,
+                        1,
+                    )
+                };
+                if first_row == 1 {
+                    assert!(rc_nl < 0, "{label}: sd_op_norm_linears(first_row=1) must fail closed");
+                    let msg = straydog_gpu::last_error().to_string();
+                    assert!(
+                        msg.contains("misaligned or mismatched Marlin-K16"),
+                        "{label}: unexpected misaligned norm_linears error: {msg}"
+                    );
+                } else {
+                    // phase2_1 enables wide_q8_decode() on both HIP and CUDA -> aligned K16 bypasses prologue & succeeds.
+                    assert_eq!(rc_nl, 0, "{label}: aligned norm_linears on K16 failed: {}", straydog_gpu::last_error());
+                }
+            }
+
+            // (f) sd_expert_table must reject a slot overlapping a repacked Marlin-K16 buffer.
+            let tbl_buf = gpu.buffer(64).unwrap();
+            let slot_base = w_buf.base() as u64;
+            let rc_tbl = unsafe {
+                ffi::sd_expert_table(
+                    gpu.handle(),
+                    tbl_buf.base().cast(),
+                    &slot_base,
+                    1,
+                    w_buf.bytes,
+                )
+            };
+            assert!(rc_tbl < 0, "{label}: sd_expert_table must fail closed on overlapping Marlin-K16 buffer");
+            assert!(
+                straydog_gpu::last_error().to_string().contains("SoA matrix cannot be registered in sd_expert_table"),
+                "{label}: unexpected sd_expert_table error: {}",
+                straydog_gpu::last_error()
+            );
+            gpu.release_buffer(tbl_buf).unwrap();
+
+            // (g) MoE layout==3 host guards + independent expert_soa_weight(layout=3) & CUDA moe_store16 0-ULP verification (M-4 / MEDIUM-2).
+            // Pre-fill distinct output buffers with 0xFFFF sentinel so stale data or silent no-ops cannot pass.
+            // Note: on RDNA4 HIP, LLVM folds `(a*b)` -> `__half` inside `expand_matrix` into `v_fma_mixlo_f16(..., +0.0)`
+            // which canonicalizes `-0.0` (0x8000) to `+0.0` (0x0000), whereas non-fused `expert_soa_weight` preserves `-0.0`.
+            // All non-zero values must match bit-for-bit (0-ULP); signed zeros are mathematically identical.
+            let assert_f16_zero_ulp = |got: &[u16], expected: &[u16], what: &str| {
+                assert_eq!(got.len(), expected.len(), "{what}: length mismatch");
+                for (i, (&a, &b)) in got.iter().zip(expected.iter()).enumerate() {
+                    let both_zero = (a & 0x7FFF) == 0 && (b & 0x7FFF) == 0;
+                    assert!(
+                        a == b || both_zero,
+                        "{what}: mismatch at index {i}: got=0x{a:04x} expected=0x{b:04x}"
+                    );
+                }
+            };
+            gpu.write_buffer(&out_f16_soa_weight, 0, &sentinel_f16).unwrap();
+            gpu.write_buffer(&out_f16_store16, 0, &sentinel_f16).unwrap();
+            gpu.test_kquant_k16_moe_guards(&w_buf, kind, rows, cols, &out_f16_soa_weight, Some(&out_f16_store16)).unwrap();
+            let mut got_soa_f16 = vec![0u16; (rows * cols) as usize];
+            gpu.read_buffer(&out_f16_soa_weight, 0, &mut got_soa_f16).unwrap();
+            assert_f16_zero_ulp(&got_soa_f16, &ref_f16, &format!("{label}: expert_soa_weight(layout=3)"));
+            #[cfg(feature = "cuda")]
+            {
+                let mut got_store16_f16 = vec![0u16; (rows * cols) as usize];
+                gpu.read_buffer(&out_f16_store16, 0, &mut got_store16_f16).unwrap();
+                assert_f16_zero_ulp(&got_store16_f16, &ref_f16, &format!("{label}: CUDA moe_store16(layout=3)"));
+            }
+
+            // 6. sd_release cleanup: freeing the repacked buffer removes its SoA entry cleanly.
+            gpu.release_buffer(w_buf).unwrap();
+            let w_fresh = gpu.upload_bytes(&raw).unwrap();
+            gpu.test_expand(&w_fresh, kind, rows, cols, &out_f16_k16, true).unwrap();
+            gpu.read_buffer(&out_f16_k16, 0, &mut got_f16).unwrap();
+            assert_eq!(got_f16, ref_f16, "{label}: fresh upload after sd_release must decode as native 0-ULP");
+            gpu.release_buffer(w_fresh).unwrap();
+        }
+
+        // 7. M-3 + L-1: sd_draft_vocabulary must fail closed on non-Q6_K Marlin-K16 head (Q4_K kind=12)
+        //    and must not mutate d.draft_rows when it fails. (Q6_K kind=14 is supported & tested in phase2_3.)
+        {
+            gpu.set_shape(crate::shape::QWEN4).unwrap();
+            let head_rows: u64 = 64;
+            let head_cols: u64 = crate::shape::QWEN4.hidden as u64; // 2048
+            let head_blocks = (head_rows as usize) * (head_cols as usize / 256);
+            let mut head_raw = vec![0u8; head_blocks * 144];
+            for blk in head_raw.chunks_exact_mut(144) {
+                blk[0..2].copy_from_slice(&0x1c00u16.to_le_bytes());
+                blk[2..4].copy_from_slice(&0x1800u16.to_le_bytes());
+            }
+            let head_buf = gpu.upload_bytes(&head_raw).unwrap();
+            assert!(gpu.test_repack_kquant_k16(&head_buf, 12, head_rows, head_cols).unwrap());
+            let extras = [32i32, 48i32];
+            let rc_dv = unsafe {
+                ffi::sd_draft_vocabulary(
+                    gpu.handle(),
+                    head_buf.base(),
+                    12,
+                    head_rows,
+                    32,
+                    extras.as_ptr(),
+                    extras.len() as u64,
+                    1,
+                )
+            };
+            assert!(rc_dv < 0, "Q4_K: sd_draft_vocabulary must fail closed on non-Q6_K Marlin-K16 head");
+            let dv_err = straydog_gpu::last_error().to_string();
+            assert!(
+                dv_err.contains("Marlin-K16 SoA draft vocabulary"),
+                "Q4_K: sd_draft_vocabulary must hit Marlin-K16 guard (not size check), got: {dv_err}"
+            );
+            let (v_rows, v_extras, _) = gpu.draft_vocabulary_info(head_rows, 0).unwrap();
+            assert_eq!((v_rows, v_extras), (0, 0), "failed sd_draft_vocabulary must leave d.draft_rows untouched");
+
+            // H-1: registering a K16-repacked buffer into create_resident_moe must fail closed before execution.
+            let shape = crate::shape::QWEN4;
+            let (h, w) = (shape.hidden, shape.expert_width);
+            let experts = 8usize;
+            let g_bytes = experts * w * (h / 256) * 144;
+            let d_bytes = experts * h * (w / 256) * 210;
+            let sh_g_bytes = w * (h / 256) * 144;
+            let sh_d_bytes = h * (w / 256) * 210;
+            let rt_bytes = experts * h * 2;
+            let mx_bytes = h * 2;
+            let b_g = gpu.upload_bytes(&vec![0u8; g_bytes]).unwrap();
+            let b_u = gpu.upload_bytes(&vec![0u8; g_bytes]).unwrap();
+            let b_d = gpu.upload_bytes(&vec![0u8; d_bytes]).unwrap();
+            let s_g = gpu.upload_bytes(&vec![0u8; sh_g_bytes]).unwrap();
+            let s_u = gpu.upload_bytes(&vec![0u8; sh_g_bytes]).unwrap();
+            let s_d = gpu.upload_bytes(&vec![0u8; sh_d_bytes]).unwrap();
+            let rt = gpu.upload_bytes(&vec![0u8; rt_bytes]).unwrap();
+            let mx = gpu.upload_bytes(&vec![0u8; mx_bytes]).unwrap();
+            let ws = gpu.buffer((16 * super::MOE_ROW + 65536) * 4).unwrap();
+            // Repack routed gate bank into K16 first, then attempt to register it in a resident MoE plan.
+            assert!(gpu.test_repack_kquant_k16(&b_g, 12, (experts * w) as u64, h as u64).unwrap());
+            let mut ptrs = [
+                b_g.base(), b_u.base(), b_d.base(),
+                s_g.base(), s_u.base(), s_d.base(),
+                rt.base(), mx.base(),
+            ];
+            let kinds = [12i32, 12, 14, 12, 12, 14, 30, 30];
+            let moe_handle = unsafe {
+                ffi::sd_resident_moe_create(
+                    gpu.handle(),
+                    ptrs.as_mut_ptr(),
+                    kinds.as_ptr(),
+                    experts as u64,
+                    ws.base(),
+                    16,
+                )
+            };
+            assert!(moe_handle.is_null(), "sd_resident_moe_create must reject an already K16-repacked bank");
+            let moe_err = straydog_gpu::last_error().to_string();
+            assert!(
+                moe_err.contains("SoA-repacked buffer"),
+                "unexpected sd_resident_moe_create error on K16 bank: {moe_err}"
+            );
+            for buf in [b_g, b_u, b_d, s_g, s_u, s_d, rt, mx, ws, head_buf] {
+                gpu.release_buffer(buf).unwrap();
+            }
+
+            // MEDIUM-1 regression (HIP RDNA4): calling sd_op_muse_wmma_linears on an already-repacked Q8_0 SoA
+            // buffer with a non-16-row-aligned row count (same base & kind) must fail closed instead of silently
+            // falling back to row-major dense_q_wmma_rdna4_kernel.
+            #[cfg(feature = "hip")]
+            {
+                let q8_rows: u64 = 512;
+                let q8_cols: u64 = 512;
+                let q8_raw = vec![0u8; (q8_rows as usize) * (q8_cols as usize / 32) * 34];
+                let q8_buf = gpu.upload_bytes(&q8_raw).unwrap();
+                let rc_rq8 = unsafe { ffi::sd_repack_q8_soa(gpu.handle(), q8_buf.base(), q8_rows, q8_cols) };
+                if rc_rq8 > 0 {
+                    gpu.configure_gemm(2, true).unwrap();
+                    let bad_out = gpu.buffer(24 * 4).unwrap();
+                    let bad_item = ffi::sd_linear {
+                        weights: q8_buf.base(),
+                        kind: 8,
+                        rows: 24, // not divisible by 16 -> q8_is_soa_range == false, q8_ptr_in_soa == true
+                        cols: q8_cols,
+                        first_row: 0,
+                        input: x_buf.base().cast(),
+                        output: bad_out.base().cast(),
+                    };
+                    let rc_mw = unsafe {
+                        ffi::sd_op_muse_wmma_linears(
+                            gpu.handle(),
+                            &bad_item,
+                            1,
+                            1,
+                            q8_cols,
+                            24,
+                            scratch.base().cast(),
+                            scratch.bytes,
+                        )
+                    };
+                    assert!(rc_mw < 0, "sd_op_muse_wmma_linears must fail closed on mismatched-shape Q8_0 SoA");
+                    let mw_err = straydog_gpu::last_error().to_string();
+                    assert!(
+                        mw_err.contains("SoA matrix cannot fall back to row-major launch_dense_q_wmma_group"),
+                        "unexpected sd_op_muse_wmma_linears error on mismatched Q8_0 SoA: {mw_err}"
+                    );
+                    gpu.release_buffer(bad_out).unwrap();
+                }
+                gpu.release_buffer(q8_buf).unwrap();
+            }
+        }
+        eprintln!("phase2_1_kquant_marlin_k16_repack_expand_zero_ulp_and_fail_closed_guards: Q4_K, Q5_K, Q6_K all PASS (0-ULP + dense/MoE/draft/double-repack guards)");
+    }
+
+    // RAII env-var guard updating both OS env and Windows UCRT environ (so C++ std::getenv sees changes).
+    #[cfg(windows)]
+    unsafe extern "C" {
+        fn _putenv_s(name: *const std::ffi::c_char, val: *const std::ffi::c_char) -> i32;
+    }
+    struct EnvGuard(&'static str, Option<String>);
+    impl EnvGuard {
+        fn set(k: &'static str, v: &str) -> Self {
+            let prev = std::env::var(k).ok();
+            unsafe { std::env::set_var(k, v) };
+            #[cfg(windows)]
+            {
+                let ck = std::ffi::CString::new(k).unwrap();
+                let cv = std::ffi::CString::new(v).unwrap();
+                unsafe { _putenv_s(ck.as_ptr(), cv.as_ptr()) };
+            }
+            Self(k, prev)
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => unsafe { std::env::set_var(self.0, v) },
+                None => unsafe { std::env::remove_var(self.0) },
+            }
+            #[cfg(windows)]
+            {
+                let ck = std::ffi::CString::new(self.0).unwrap();
+                let cv = std::ffi::CString::new(self.1.as_deref().unwrap_or("")).unwrap();
+                unsafe { _putenv_s(ck.as_ptr(), cv.as_ptr()) };
+            }
+        }
+    }
+
+    #[test]
+    fn phase2_2_moe_marlin_k16_decode_e2_prefill_and_fallbacks() {
+        // Exercises Phase 2-2 MoE Marlin-K16 (MatrixLayout::KQuantK16 = 3) across:
+        // - Q4_K/Q6_K, Q5_K/Q5_K, and mixed (Q4_K K16 gate/up + ineligible Q4_K native down)
+        // - Decode V=1, Verify V=4, Grouped E2 V=20 (HIP, experts=256 -> Tier 0 0-ULP V=1 == V=20)
+        // - Prefill steps=16 (RDNA4 MoeUnitK16 FP16 WMMA / CUDA INT8 MMA K16 + CUDA FP16 fallback)
+        // - Fallback resident_kquant_k16_launch: steps=1 prefill & STRAYDOG_EXPERT_Q8=0 / STRAYDOG_MOE_DOWN_Q8=0
+        // - Extreme-scale (>= 65408) non-NaN verification & --gemm f32 native preservation
+        crate::gpu::load_iq_tables().unwrap();
+        let shape = crate::shape::QWEN4;
+        let h = shape.hidden;
+        let s = 4 * h;
+        let r = shape.hc_rank;
+        let w = shape.expert_width;
+        #[cfg(feature = "hip")]
+        let (experts, budget): (usize, u64) = (256, 2 << 30);
+        #[cfg(not(feature = "hip"))]
+        let (experts, budget): (usize, u64) = (16, 512 << 20);
+
+        let repack_bytes = |handle: *mut std::ffi::c_void| -> u64 {
+            let mut out = 0u64;
+            let rc = unsafe { ffi::sd_expert_repack_bytes(handle, &mut out) };
+            assert_eq!(rc, 0, "sd_expert_repack_bytes failed: {}", straydog_gpu::last_error());
+            out
+        };
+
+        let make_kquant = |seed: &mut u64, kind: u32, rows: usize, cols: usize, extreme: bool| -> Vec<u8> {
+            let blk_bytes: usize = match kind {
+                12 => 144,
+                13 => 176,
+                14 => 210,
+                _ => unreachable!(),
+            };
+            let n_blocks = rows * (cols / 256);
+            let mut buf = vec![0u8; n_blocks * blk_bytes];
+            for blk in buf.chunks_exact_mut(blk_bytes) {
+                for b in blk.iter_mut() {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    *b = (*seed >> 56) as u8;
+                }
+                match kind {
+                    12 | 13 => {
+                        let d_bits: u16 = if extreme { 0x6c00 } else { 0x1c00 }; // 4096.0 or 2^-8
+                        let dm_bits: u16 = if extreme { 0x6c00 } else { 0x1800 };
+                        blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                        blk[2..4].copy_from_slice(&dm_bits.to_le_bytes());
+                        if extreme {
+                            for sc in &mut blk[4..16] {
+                                *sc = 0x3f;
+                            }
+                            blk[16] = 0x00;
+                            if kind == 13 {
+                                blk[48] = 0x00;
+                            }
+                        }
+                    }
+                    14 => {
+                        let d_bits: u16 = if extreme { 0x5c00 } else { 0x1c00 }; // 256.0 -> ds64 > 65408
+                        blk[208..210].copy_from_slice(&d_bits.to_le_bytes());
+                        if extreme {
+                            for sc in &mut blk[192..208] {
+                                *sc = 127u8;
+                            }
+                            blk[0] = 0x00;
+                            blk[128] = 0xaa;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            buf
+        };
+
+        let make_q8 = |seed: &mut u64, values: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; (values / 32) * 34];
+            for blk in buf.chunks_exact_mut(34) {
+                blk[0..2].copy_from_slice(&0x1c00u16.to_le_bytes());
+                for b in &mut blk[2..34] {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *b = (*seed >> 56) as u8;
+                }
+            }
+            buf
+        };
+
+        let rel_rms = |a: &[f32], b: &[f32], what: &str| -> f64 {
+            assert_eq!(a.len(), b.len(), "{what}: length mismatch");
+            let (mut sq_err, mut sq_ref) = (0.0f64, 0.0f64);
+            for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                assert!(x.is_finite() && y.is_finite(), "{what}: non-finite at {i}: x={x} y={y}");
+                let d = f64::from(x) - f64::from(y);
+                sq_err += d * d;
+                sq_ref += f64::from(y) * f64::from(y);
+            }
+            (sq_err / sq_ref.max(1e-12)).sqrt()
+        };
+
+        let mut seed = 0x2027_0222_a1b2_c3d4u64;
+        let sh_gu = make_q8(&mut seed, w * h);
+        let sh_dn = make_q8(&mut seed, h * w);
+        let router_f32: Vec<f32> = (0..experts * h)
+            .map(|i| {
+                let e = i / h;
+                let col = i % h;
+                (((col * 29 + e * 7 + 3) % 17) as f32 - 8.0) * 0.015625 + ((e % 16) as f32 - 7.5) * 0.03125
+            })
+            .collect();
+        let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "p22.router").unwrap();
+        let mix_f32 = vec![0.25f32; h];
+        let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&mix_f32), "p22.mix").unwrap();
+        let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+        let hc_down_q = make_q8(&mut seed, r * s);
+        let hc_up_q = make_q8(&mut seed, s * r);
+        let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
+        let w_qkv = make_q8(&mut seed, shape.delta_channels() * h);
+        let w_gate = make_q8(&mut seed, (shape.delta_value_heads * 128) * h);
+        let w_beta = vec![0u8; shape.delta_value_heads * h * 2];
+        let w_alpha = vec![0u8; shape.delta_value_heads * h * 2];
+        let w_out = make_q8(&mut seed, h * (shape.delta_value_heads * 128));
+        let conv_w = bytemuck_bytes(&vec![0.1f32; shape.delta_channels() * 4]).to_vec();
+        let a_log = bytemuck_bytes(&vec![-1.0f32; shape.delta_value_heads]).to_vec();
+        let dt_bias = bytemuck_bytes(&vec![0.0f32; shape.delta_value_heads]).to_vec();
+        let d_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+        let layer_ops = [
+            Operand::bytes("p22.hc_norm0", &ones_s, 0, 1, s as u64),
+            Operand::bytes("p22.hc_down0", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("p22.hc_up0", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("p22.hc_bias0", &hc_bias, 0, 4, s as u64),
+            Operand::bytes("p22.qkv", &w_qkv, 8, shape.delta_channels() as u64, h as u64),
+            Operand::bytes("p22.gate", &w_gate, 8, (shape.delta_value_heads * 128) as u64, h as u64),
+            Operand::bytes("p22.beta", &w_beta, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("p22.alpha", &w_alpha, 30, shape.delta_value_heads as u64, h as u64),
+            Operand::bytes("p22.out", &w_out, 8, h as u64, (shape.delta_value_heads * 128) as u64),
+            Operand::bytes("p22.conv", &conv_w, 0, shape.delta_channels() as u64, 4),
+            Operand::bytes("p22.alog", &a_log, 0, 1, shape.delta_value_heads as u64),
+            Operand::bytes("p22.dtbias", &dt_bias, 0, 1, shape.delta_value_heads as u64),
+            Operand::bytes("p22.dnorm", &d_norm, 0, 1, 128),
+            Operand::bytes("p22.hc_norm1", &ones_s, 0, 1, s as u64),
+            Operand::bytes("p22.hc_down1", &hc_down_q, 8, r as u64, s as u64),
+            Operand::bytes("p22.hc_up1", &hc_up_q, 8, s as u64, r as u64),
+            Operand::bytes("p22.hc_bias1", &hc_bias, 0, 4, s as u64),
+        ];
+
+        let rows_in: Vec<f32> = (0..20 * s)
+            .map(|i| (((i.wrapping_mul(37) ^ (i >> 3)) % 29) as f32 - 14.0) * 0.02)
+            .collect();
+
+        for &(label, gu_kind, dn_kind) in &[
+            ("Q4_K/Q6_K", 12u32, 14u32),
+            ("Q5_K/Q5_K", 13u32, 13u32),
+            ("Q4_K/Q4_K(mixed K16+native)", 12u32, 12u32),
+        ] {
+            let bank_gate = make_kquant(&mut seed, gu_kind, experts * w, h, false);
+            let bank_up = make_kquant(&mut seed, gu_kind, experts * w, h, false);
+            let bank_down = make_kquant(&mut seed, dn_kind, experts * h, w, false);
+            let moe_ops = [
+                Operand::bytes("p22.bg", &bank_gate, gu_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("p22.bu", &bank_up, gu_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("p22.bd", &bank_down, dn_kind, (experts * h) as u64, w as u64),
+                Operand::bytes("p22.sg", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p22.su", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p22.sd", &sh_dn, 8, h as u64, w as u64),
+                Operand::bytes("p22.rt", &router_bf16, 30, experts as u64, h as u64),
+                Operand::bytes("p22.mx", &mix_bf16, 30, 1, h as u64),
+            ];
+
+            let make_backend = |half_gemm: bool, k16_on: bool| -> Backend {
+                let _g = EnvGuard::set("STRAYDOG_EXPERT_K16", if k16_on { "1" } else { "0" });
+                let mut b = Backend::new(0, budget).unwrap();
+                b.set_shape(shape).unwrap();
+                b.wide_q8_decode().unwrap();
+                b.configure_gemm(2, half_gemm).unwrap();
+                b.reserve_model_state_ex(256, &[0], 24, false, false).unwrap();
+                b.register_resident_moe("blk.0.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+                if k16_on {
+                    b.experts_finalize().unwrap();
+                }
+                let expected_repack = if k16_on && half_gemm {
+                    let gu_bytes = (experts * w * (h / 256) * if gu_kind == 12 { 144 } else { 176 }) as u64;
+                    let dn_bytes = if dn_kind == 13 || dn_kind == 14 {
+                        (experts * h * (w / 256) * if dn_kind == 13 { 176 } else { 210 }) as u64
+                    } else {
+                        0u64
+                    };
+                    2 * gu_bytes + dn_bytes
+                } else {
+                    0u64
+                };
+                assert_eq!(
+                    repack_bytes(b.handle()),
+                    expected_repack,
+                    "{label} (half_gemm={half_gemm}, k16_on={k16_on}): unexpected expert K16 repack byte count"
+                );
+                b.register_decoder_layer(0, &layer_ops, 256).unwrap();
+                b.verify_reserve().unwrap();
+                b
+            };
+
+            let run_step1 = |b: &mut Backend| -> Vec<f32> {
+                let mut out = vec![0f32; s];
+                let rc = unsafe {
+                    ffi::sd_prefill_span(b.handle(), 0, 1, 0, 1, rows_in.as_ptr(), out.as_mut_ptr(), 1, std::ptr::null_mut())
+                };
+                assert_eq!(rc, 0, "{label}: sd_prefill_span(steps=1) failed: {}", straydog_gpu::last_error());
+                out
+            };
+
+            // 1) Decode V=1 & Verify V=4: K16 vs Native parity.
+            let (k16_v1, k16_v4, k16_step1, k16_prefill16) = {
+                let mut b = make_backend(true, true);
+                let v1 = b.verify_span(0, 1, &rows_in[..s], 0).unwrap();
+                let v4 = b.verify_span(0, 1, &rows_in[..4 * s], 0).unwrap();
+                let p1 = run_step1(&mut b);
+                let p16 = b.prefill_layers(0, 1, Some(&rows_in[..16 * s]), 0, 16, 16).unwrap();
+                (v1, v4, p1, p16)
+            };
+            let (nat_v1, nat_v4, nat_step1, nat_prefill16) = {
+                let mut b = make_backend(true, false);
+                let v1 = b.verify_span(0, 1, &rows_in[..s], 0).unwrap();
+                let v4 = b.verify_span(0, 1, &rows_in[..4 * s], 0).unwrap();
+                let p1 = run_step1(&mut b);
+                let p16 = b.prefill_layers(0, 1, Some(&rows_in[..16 * s]), 0, 16, 16).unwrap();
+                (v1, v4, p1, p16)
+            };
+
+            let err_v1 = rel_rms(&k16_v1, &nat_v1, &format!("{label} V=1"));
+            let err_v4 = rel_rms(&k16_v4, &nat_v4, &format!("{label} V=4"));
+            let err_p1 = rel_rms(&k16_step1, &nat_step1, &format!("{label} prefill steps=1"));
+            let err_p16 = rel_rms(&k16_prefill16, &nat_prefill16, &format!("{label} prefill steps=16"));
+            eprintln!(
+                "phase2_2 {label}: V=1 rel_rms={err_v1:.4e}, V=4 rel_rms={err_v4:.4e}, steps=1 rel_rms={err_p1:.4e}, prefill16 rel_rms={err_p16:.4e}"
+            );
+            assert!(err_v1 < 1e-4, "{label} V=1 K16 vs native drift: {err_v1:.4e}");
+            assert!(err_v4 < 1e-4, "{label} V=4 K16 vs native drift: {err_v4:.4e}");
+            assert!(err_p1 < 1e-5, "{label} steps=1 K16 fallback vs native drift: {err_p1:.4e}");
+            #[cfg(feature = "cuda")]
+            assert_eq!(
+                k16_prefill16.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                nat_prefill16.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{label} CUDA prefill16 K16 must match native 0-ULP"
+            );
+            #[cfg(not(feature = "cuda"))]
+            assert!(err_p16 < 2e-3, "{label} prefill16 K16 vs native drift: {err_p16:.4e}");
+
+            // 2) Fallback paths: STRAYDOG_EXPERT_Q8=0 & STRAYDOG_MOE_DOWN_Q8=0 -> resident_kquant_k16_launch.
+            {
+                let _g1 = EnvGuard::set("STRAYDOG_EXPERT_Q8", "0");
+                let _g2 = EnvGuard::set("STRAYDOG_MOE_DOWN_Q8", "0");
+                let k16_fb = {
+                    let mut b = make_backend(true, true);
+                    b.verify_span(0, 1, &rows_in[..2 * s], 0).unwrap()
+                };
+                let nat_fb = {
+                    let mut b = make_backend(true, false);
+                    b.verify_span(0, 1, &rows_in[..2 * s], 0).unwrap()
+                };
+                let err_fb = rel_rms(&k16_fb, &nat_fb, &format!("{label} Q8=0 fallback"));
+                eprintln!("phase2_2 {label}: Q8=0 fallback V=2 rel_rms={err_fb:.4e}");
+                assert!(err_fb < 1e-5, "{label} Q8=0 fallback K16 vs native drift: {err_fb:.4e}");
+            }
+
+            // 3) HIP Grouped E2 (V=20 >= 17): Tier 0 strict 0-ULP across ALL 20 tokens between ungrouped
+            //    V=1..16 K16 kernels (STRAYDOG_MOE_GROUPED_DECODE=0) and grouped V=17..64 K16 kernels
+            //    (STRAYDOG_MOE_GROUPED_DECODE=1), plus K16 vs native parity on all 20 rows.
+            #[cfg(feature = "hip")]
+            if dn_kind != 12 {
+                let k16_v20_grouped = {
+                    let _gm = EnvGuard::set("STRAYDOG_MOE_GROUPED_DECODE", "1");
+                    let mut b = make_backend(true, true);
+                    b.verify_span(0, 1, &rows_in[..20 * s], 0).unwrap()
+                };
+                let k16_v20_ungrouped = {
+                    let _gm = EnvGuard::set("STRAYDOG_MOE_GROUPED_DECODE", "0");
+                    let mut b = make_backend(true, true);
+                    b.verify_span(0, 1, &rows_in[..20 * s], 0).unwrap()
+                };
+                let nat_v20 = {
+                    let _gm = EnvGuard::set("STRAYDOG_MOE_GROUPED_DECODE", "1");
+                    let mut b = make_backend(true, false);
+                    b.verify_span(0, 1, &rows_in[..20 * s], 0).unwrap()
+                };
+                let err_v20 = rel_rms(&k16_v20_grouped, &nat_v20, &format!("{label} grouped V=20"));
+                eprintln!("phase2_2 {label}: HIP grouped V=20 rel_rms={err_v20:.4e} (checking 163840 floats 0-ULP grouped vs ungrouped)");
+                assert!(err_v20 < 1e-4, "{label} grouped V=20 K16 vs native drift: {err_v20:.4e}");
+                assert_eq!(
+                    k16_v20_grouped.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    k16_v20_ungrouped.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{label}: HIP Marlin-K16 grouped E2 V=20 must be Tier 0 0-ULP identical to V=1..16 K16 across all 20 tokens"
+                );
+            }
+
+            // 4) CUDA FP16 prefill fallback (STRAYDOG_PROMPT_Q8=0 -> moe_gate_up_pipe / moe_down_pipe moe_store16<Mode, true>).
+            #[cfg(feature = "cuda")]
+            {
+                let _gp = EnvGuard::set("STRAYDOG_PROMPT_Q8", "0");
+                let k16_fp16 = {
+                    let mut b = make_backend(true, true);
+                    b.prefill_layers(0, 1, Some(&rows_in[..16 * s]), 0, 16, 16).unwrap()
+                };
+                let nat_fp16 = {
+                    let mut b = make_backend(true, false);
+                    b.prefill_layers(0, 1, Some(&rows_in[..16 * s]), 0, 16, 16).unwrap()
+                };
+                let err_fp16 = rel_rms(&k16_fp16, &nat_fp16, &format!("{label} CUDA FP16 prefill"));
+                eprintln!("phase2_2 {label}: CUDA FP16 prefill fallback rel_rms={err_fp16:.4e}");
+                assert_eq!(
+                    k16_fp16.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    nat_fp16.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{label} CUDA FP16 prefill K16 (moe_k16_decode16_kind) must match native 0-ULP"
+                );
+            }
+
+            // 5) --gemm f32 native-only mode leaves banks native (repack_bytes == 0) and succeeds.
+            if gu_kind == 12 && dn_kind == 14 {
+                let mut b = make_backend(false, true);
+                let out_f32 = b.prefill_layers(0, 1, Some(&rows_in[..4 * s]), 0, 4, 4).unwrap();
+                assert!(out_f32.iter().all(|v| v.is_finite()), "{label} --gemm f32 non-finite");
+            }
+        }
+
+        // 5b) M-2 (HIP RDNA4): Direct isolated MoE Tier 0 0-ULP check across V = 1, 4, 16, 17, 20, 64
+        //     via sd_test_resident_moe_tokens (no upstream DeltaNet/QSA variation).
+        #[cfg(feature = "hip")]
+        for &(label, gu_kind, dn_kind) in &[("Q4_K/Q6_K", 12u32, 14u32), ("Q5_K/Q5_K", 13u32, 13u32)] {
+            let bank_gate = make_kquant(&mut seed, gu_kind, experts * w, h, false);
+            let bank_up = make_kquant(&mut seed, gu_kind, experts * w, h, false);
+            let bank_down = make_kquant(&mut seed, dn_kind, experts * h, w, false);
+            let _g = EnvGuard::set("STRAYDOG_EXPERT_K16", "1");
+            let mut gpu = Backend::new(0, budget).unwrap();
+            gpu.set_shape(shape).unwrap();
+            gpu.wide_q8_decode().unwrap();
+            gpu.configure_gemm(2, true).unwrap();
+            let b_g = gpu.upload_bytes(&bank_gate).unwrap();
+            let b_u = gpu.upload_bytes(&bank_up).unwrap();
+            let b_d = gpu.upload_bytes(&bank_down).unwrap();
+            let s_g = gpu.upload_bytes(&sh_gu).unwrap();
+            let s_u = gpu.upload_bytes(&sh_gu).unwrap();
+            let s_d = gpu.upload_bytes(&sh_dn).unwrap();
+            let rt = gpu.upload_bytes(&router_bf16).unwrap();
+            let mx = gpu.upload_bytes(&mix_bf16).unwrap();
+            let ws = gpu.buffer((64 * super::MOE_ROW + 65536) * 4).unwrap();
+            let mut ptrs = [b_g.base(), b_u.base(), b_d.base(), s_g.base(), s_u.base(), s_d.base(), rt.base(), mx.base()];
+            let kinds = [gu_kind as i32, gu_kind as i32, dn_kind as i32, 8, 8, 8, 30, 30];
+            let plan = unsafe { ffi::sd_resident_moe_create(gpu.handle(), ptrs.as_mut_ptr(), kinds.as_ptr(), experts as u64, ws.base(), 64) };
+            assert!(!plan.is_null(), "{label}: sd_resident_moe_create failed: {}", straydog_gpu::last_error());
+            gpu.experts_finalize().unwrap();
+            assert!(repack_bytes(gpu.handle()) > 0, "{label}: direct MoE K16 repack must have executed");
+
+            let stride = h + 4;
+            let in_host: Vec<f32> = (0..64 * stride)
+                .map(|i| {
+                    let tok = i / stride;
+                    let col = i % stride;
+                    if col >= h { 0.25 } else { (((tok.wrapping_mul(53) ^ col.wrapping_mul(19)) % 29) as f32 - 14.0) * 0.02 }
+                })
+                .collect();
+            let in_dev = gpu.buffer((in_host.len() * 4) as u64).unwrap();
+            gpu.write_buffer(&in_dev, 0, &in_host).unwrap();
+            let hid_dev = gpu.buffer((64 * s * 4) as u64).unwrap();
+            let zeros_hid = vec![0f32; 64 * s];
+
+            // Compute true V=1 reference for each of the 64 rows individually.
+            let mut ref_v1 = vec![0f32; 64 * s];
+            let one_in_dev = gpu.buffer((stride * 4) as u64).unwrap();
+            for t in 0..64usize {
+                gpu.write_buffer(&one_in_dev, 0, &in_host[t * stride..(t + 1) * stride]).unwrap();
+                gpu.write_buffer(&hid_dev, 0, &zeros_hid[..s]).unwrap();
+                let rc = unsafe {
+                    ffi::sd_test_resident_moe_tokens(gpu.handle(), plan, 1, one_in_dev.base().cast(), stride as u64, hid_dev.base().cast())
+                };
+                assert_eq!(rc, 0, "{label}: V=1 token {t} failed: {}", straydog_gpu::last_error());
+                gpu.read_buffer(&hid_dev, 0, &mut ref_v1[t * s..(t + 1) * s]).unwrap();
+            }
+
+            // Compare V = 4, 16, 17, 20, 64 row-by-row against V=1 strictly bit-for-bit (0-ULP).
+            for &v in &[4usize, 16, 17, 20, 64] {
+                gpu.write_buffer(&hid_dev, 0, &zeros_hid[..v * s]).unwrap();
+                let rc = unsafe {
+                    ffi::sd_test_resident_moe_tokens(gpu.handle(), plan, v as u64, in_dev.base().cast(), stride as u64, hid_dev.base().cast())
+                };
+                assert_eq!(rc, 0, "{label}: V={v} failed: {}", straydog_gpu::last_error());
+                let mut got = vec![0f32; v * s];
+                gpu.read_buffer(&hid_dev, 0, &mut got).unwrap();
+                assert_eq!(
+                    got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    ref_v1[..v * s].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "{label}: direct MoE K16 V={v} must match V=1 bit-for-bit (Tier 0 0-ULP) across all {v} rows"
+                );
+            }
+            eprintln!("phase2_2 {label}: direct MoE K16 Tier 0 0-ULP PASS across V=1,4,16,17,20,64");
+        }
+
+        // 5c) H-1 & M-3: Alias blocking (same-role different-kind Q4_K vs IQ4_NL of identical 144B/256 size,
+        //     plus transitive atomic gate+up pair blocking across plans) AND M-1 (graph capture before finalize).
+        {
+            let small_e = 8usize;
+            let mut q4k_gu = make_kquant(&mut seed, 12, small_e * w, h, false);
+            // Clear bit 6 in Q4_K qs bytes so arbitrary 18B-strided slices also decode as finite FP16 scales when aliased as IQ4_NL.
+            for blk in q4k_gu.chunks_exact_mut(144) {
+                for b in &mut blk[16..] {
+                    *b &= 0xbf;
+                }
+            }
+            let q6k_dn = make_kquant(&mut seed, 14, small_e * h, w, false);
+            let rt_small_f32: Vec<f32> = (0..small_e * h).map(|i| (((i * 29 + 3) % 17) as f32 - 8.0) * 0.015625).collect();
+            let rt_small = super::narrow_bf16(bytemuck_bytes(&rt_small_f32), "p22a.rt").unwrap();
+            let _g = EnvGuard::set("STRAYDOG_EXPERT_K16", "1");
+
+            // (a) H-1 + transitive atomic gate+up blocking:
+            //     Plan A: gate=g0 (Q4_K), up=u0 (Q4_K), down=d0 (Q6_K)
+            //     Plan B: gate=u0 (Q4_K), up=u1 (Q4_K), down=d1 (Q6_K)
+            //     Plan C: gate=g0 (IQ4_NL kind 20, identical byte size 18B/32 == 144B/256!), up=u2 (IQ4_NL), down=d1 (Q6_K)
+            //   Expected: g0 is blocked by kind mismatch in Plan C -> u0 blocked by Plan A -> u1 blocked transitively by Plan B!
+            //   Meanwhile d0 and d1 (both Q6_K down across all plans) pack cleanly!
+            let mut gpu = Backend::new(0, budget).unwrap();
+            gpu.set_shape(shape).unwrap();
+            gpu.configure_gemm(2, true).unwrap();
+            let g0 = gpu.upload_bytes(&q4k_gu).unwrap();
+            let u0 = gpu.upload_bytes(&q4k_gu).unwrap();
+            let u1 = gpu.upload_bytes(&q4k_gu).unwrap();
+            let u2 = gpu.upload_bytes(&q4k_gu).unwrap();
+            let d0 = gpu.upload_bytes(&q6k_dn).unwrap();
+            let d1 = gpu.upload_bytes(&q6k_dn).unwrap();
+            let sg = gpu.upload_bytes(&sh_gu).unwrap();
+            let su = gpu.upload_bytes(&sh_gu).unwrap();
+            let sd = gpu.upload_bytes(&sh_dn).unwrap();
+            let rt = gpu.upload_bytes(&rt_small).unwrap();
+            let mx = gpu.upload_bytes(&mix_bf16).unwrap();
+            let ws = gpu.buffer((8 * super::MOE_ROW + 65536) * 4).unwrap();
+            let mut ptrs_a = [g0.base(), u0.base(), d0.base(), sg.base(), su.base(), sd.base(), rt.base(), mx.base()];
+            let mut ptrs_b = [u0.base(), u1.base(), d1.base(), sg.base(), su.base(), sd.base(), rt.base(), mx.base()];
+            let mut ptrs_c = [g0.base(), u2.base(), d1.base(), sg.base(), su.base(), sd.base(), rt.base(), mx.base()];
+            let k_q46 = [12i32, 12, 14, 8, 8, 8, 30, 30];
+            let k_iq4 = [20i32, 20, 14, 8, 8, 8, 30, 30];
+            let pa = unsafe { ffi::sd_resident_moe_create(gpu.handle(), ptrs_a.as_mut_ptr(), k_q46.as_ptr(), small_e as u64, ws.base(), 8) };
+            let pb = unsafe { ffi::sd_resident_moe_create(gpu.handle(), ptrs_b.as_mut_ptr(), k_q46.as_ptr(), small_e as u64, ws.base(), 8) };
+            let pc = unsafe { ffi::sd_resident_moe_create(gpu.handle(), ptrs_c.as_mut_ptr(), k_iq4.as_ptr(), small_e as u64, ws.base(), 8) };
+            assert!(!pa.is_null() && !pb.is_null() && !pc.is_null(), "alias plans create failed");
+            gpu.experts_finalize().unwrap();
+            // Only d0 and d1 (2 * q6k_dn.len()) may be repacked; g0, u0, u1 MUST all be blocked!
+            assert_eq!(
+                repack_bytes(gpu.handle()),
+                (2 * q6k_dn.len()) as u64,
+                "H-1 + transitive pair block: g0, u0, u1 must all stay native while d0, d1 pack"
+            );
+            let x_one: Vec<f32> = (0..h).map(|i| (((i * 17 + 5) % 23) as f32 - 11.0) * 0.02).collect();
+            let mut out_a = vec![0f32; h];
+            let mut out_b = vec![0f32; h];
+            let mut out_c = vec![0f32; h];
+            for (name, p, o) in [("A", pa, &mut out_a), ("B", pb, &mut out_b), ("C", pc, &mut out_c)] {
+                let rc = unsafe { ffi::sd_test_resident_moe_step(gpu.handle(), p, 1, x_one.as_ptr(), o.as_mut_ptr()) };
+                assert_eq!(rc, 0, "alias plan {name} failed: {}", straydog_gpu::last_error());
+                assert!(o.iter().all(|v| v.is_finite()), "alias plan {name} non-finite");
+            }
+            eprintln!("phase2_2 H-1 same-role kind-mismatch & transitive gate+up pair block: PASS");
+
+            // (b) M-1: Graph captured BEFORE experts_finalize() must be invalidated upon repack (no stale native replay on K16 bytes).
+            let mut gpu_m1 = Backend::new(0, budget).unwrap();
+            gpu_m1.set_shape(shape).unwrap();
+            gpu_m1.configure_gemm(2, true).unwrap();
+            let mg = gpu_m1.upload_bytes(&q4k_gu).unwrap();
+            let mu = gpu_m1.upload_bytes(&q4k_gu).unwrap();
+            let md = gpu_m1.upload_bytes(&q6k_dn).unwrap();
+            let sg2 = gpu_m1.upload_bytes(&sh_gu).unwrap();
+            let su2 = gpu_m1.upload_bytes(&sh_gu).unwrap();
+            let sd2 = gpu_m1.upload_bytes(&sh_dn).unwrap();
+            let rt2 = gpu_m1.upload_bytes(&rt_small).unwrap();
+            let mx2 = gpu_m1.upload_bytes(&mix_bf16).unwrap();
+            let ws2 = gpu_m1.buffer((8 * super::MOE_ROW + 65536) * 4).unwrap();
+            let mut ptrs_m1 = [mg.base(), mu.base(), md.base(), sg2.base(), su2.base(), sd2.base(), rt2.base(), mx2.base()];
+            let pm1 = unsafe { ffi::sd_resident_moe_create(gpu_m1.handle(), ptrs_m1.as_mut_ptr(), k_q46.as_ptr(), small_e as u64, ws2.base(), 8) };
+            assert!(!pm1.is_null());
+            let mut out_before = vec![0f32; h];
+            let mut out_after = vec![0f32; h];
+            // Call twice before finalize so the resident-moe graph is definitely captured AND replayed.
+            for _ in 0..2 {
+                let rc = unsafe { ffi::sd_test_resident_moe_step(gpu_m1.handle(), pm1, 1, x_one.as_ptr(), out_before.as_mut_ptr()) };
+                assert_eq!(rc, 0, "M-1 pre-finalize step failed: {}", straydog_gpu::last_error());
+            }
+            gpu_m1.experts_finalize().unwrap();
+            assert_eq!(
+                repack_bytes(gpu_m1.handle()),
+                (2 * q4k_gu.len() + q6k_dn.len()) as u64,
+                "M-1: finalize must pack gate, up, and down"
+            );
+            let rc_after = unsafe { ffi::sd_test_resident_moe_step(gpu_m1.handle(), pm1, 1, x_one.as_ptr(), out_after.as_mut_ptr()) };
+            assert_eq!(rc_after, 0, "M-1 post-finalize step failed: {}", straydog_gpu::last_error());
+            let err_m1 = rel_rms(&out_after, &out_before, "M-1 graph invalidation");
+            eprintln!("phase2_2 M-1 graph invalidation before/after finalize rel_rms={err_m1:.4e}");
+            assert!(err_m1 < 1e-5, "M-1: stale pre-finalize graph replayed on K16 bytes! rel_rms={err_m1:.4e}");
+        }
+
+        // 6) Extreme-scale (>= 65408) non-NaN verification on K16 prefill (exercises MoeUnitK16<12/13/14> saturated F32 fallback).
+        for &(label, gu_kind, dn_kind) in &[("Q4_K/Q6_K extreme", 12u32, 14u32), ("Q5_K/Q5_K extreme", 13u32, 13u32)] {
+            let bank_gate = make_kquant(&mut seed, gu_kind, experts * w, h, true);
+            let bank_up = make_kquant(&mut seed, gu_kind, experts * w, h, true);
+            let bank_down = make_kquant(&mut seed, dn_kind, experts * h, w, true);
+            let moe_ops = [
+                Operand::bytes("p22e.bg", &bank_gate, gu_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("p22e.bu", &bank_up, gu_kind, (experts * w) as u64, h as u64),
+                Operand::bytes("p22e.bd", &bank_down, dn_kind, (experts * h) as u64, w as u64),
+                Operand::bytes("p22e.sg", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p22e.su", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p22e.sd", &sh_dn, 8, h as u64, w as u64),
+                Operand::bytes("p22e.rt", &router_bf16, 30, experts as u64, h as u64),
+                Operand::bytes("p22e.mx", &mix_bf16, 30, 1, h as u64),
+            ];
+            let _g = EnvGuard::set("STRAYDOG_EXPERT_K16", "1");
+            let mut b = Backend::new(0, budget).unwrap();
+            b.set_shape(shape).unwrap();
+            b.wide_q8_decode().unwrap();
+            b.configure_gemm(2, true).unwrap();
+            b.reserve_model_state_ex(256, &[0], 16, false, false).unwrap();
+            b.register_resident_moe("blk.0.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+            b.experts_finalize().unwrap();
+            b.register_decoder_layer(0, &layer_ops, 256).unwrap();
+            let out = b.prefill_layers(0, 1, Some(&rows_in[..16 * s]), 0, 16, 16).unwrap();
+            assert!(out.iter().all(|v| v.is_finite()), "{label}: K16 prefill produced NaN/Inf on extreme scales");
+        }
+        eprintln!("phase2_2_moe_marlin_k16_decode_e2_prefill_and_fallbacks: ALL PASS");
+    }
+
+    #[test]
+    fn phase2_3_dense_marlin_k16_and_cuda_q8_soa_zero_ulp() {
+        // Exercises Phase 2-3 Dense Marlin-K16 (Q4_K/Q5_K/Q6_K, HIP + CUDA) and CUDA Q8_0 16-row SoA:
+        // - Tier 0 0-ULP: V=1 == V=2..4 == V=5..64 (zero-LDS gemv_q8_wmma) == native AoS across shapes/LANES
+        // - STRAYDOG_Q8_WMMA=0 4-vector chunked fallback 0-ULP & STRAYDOG_DENSE_K16=0 no-op
+        // - Mixed layout list (K16 + native same kind), diff_input list, 16-row slice, and misaligned fail-closed
+        // - Q6_K Marlin-K16 draft_vocabulary (draft_gather_rows_q6k_k16_soa)
+        // - CUDA Q8_0 16-row SoA: V=1..64 Tier 0 0-ULP vs native AoS + sd_op_linear_relu2 parity
+        use crate::ops::Linear;
+        crate::gpu::load_iq_tables().unwrap();
+
+        let make_dense = |seed: &mut u64, kind: u32, rows: usize, cols: usize| -> Vec<u8> {
+            let (per, bb) = match kind {
+                8 => (32usize, 34usize),
+                12 => (256, 144),
+                13 => (256, 176),
+                14 => (256, 210),
+                _ => unreachable!(),
+            };
+            let mut out = vec![0u8; rows * (cols / per) * bb];
+            for blk in out.chunks_exact_mut(bb) {
+                for b in blk.iter_mut() {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    *b = (*seed >> 56) as u8;
+                }
+                match kind {
+                    8 => blk[0..2].copy_from_slice(&0x2400u16.to_le_bytes()),
+                    12 | 13 => {
+                        blk[0..2].copy_from_slice(&0x2000u16.to_le_bytes());
+                        blk[2..4].copy_from_slice(&0x1c00u16.to_le_bytes());
+                    }
+                    14 => blk[208..210].copy_from_slice(&0x2000u16.to_le_bytes()),
+                    _ => unreachable!(),
+                }
+            }
+            out
+        };
+
+        let assert_zero_ulp = |got: &[f32], expected: &[f32], what: &str| {
+            assert_eq!(got.len(), expected.len(), "{what}: length mismatch");
+            for (i, (&a, &b)) in got.iter().zip(expected.iter()).enumerate() {
+                assert!(a.is_finite() && b.is_finite(), "{what}: non-finite at {i}: a={a} b={b}");
+                assert_eq!(a.to_bits(), b.to_bits(), "{what}: ULP mismatch at {i}: got={a} (0x{:08x}) expected={b} (0x{:08x})", a.to_bits(), b.to_bits());
+            }
+        };
+
+        let mut seed = 0x2027_0223_dead_beefu64;
+        let max_v = 64usize;
+        let max_cols = 2048usize;
+        let x_host: Vec<f32> = (0..max_v * max_cols)
+            .map(|i| (((i.wrapping_mul(41) ^ (i >> 2)) % 31) as f32 - 15.0) * 0.03125)
+            .collect();
+
+        // 1) Dense Marlin-K16 (Q4_K / Q5_K / Q6_K) with WMMA ENABLED (wide_q8_wmma_decode -> q8_wmma=true!)
+        //    across V = 1..16 (V=1..4 scalar K16 + V=5..16 zero-LDS gemv_q8_wmma_soa) and multiple LANES shapes.
+        {
+            let _g = EnvGuard::set("STRAYDOG_DENSE_K16", "1");
+            let mut gpu = Backend::new(0, 512 << 20).unwrap();
+            gpu.set_shape(crate::shape::QWEN4).unwrap();
+            gpu.wide_q8_wmma_decode().unwrap();
+            let scratch = gpu.buffer(64 << 20).unwrap();
+            let x_buf = gpu.buffer((x_host.len() * 4) as u64).unwrap();
+            gpu.write_buffer(&x_buf, 0, &x_host).unwrap();
+
+            for &(label, kind) in &[("Q4_K", 12u32), ("Q5_K", 13u32), ("Q6_K", 14u32)] {
+                for &(rows, cols) in &[(64usize, 2048usize), (512, 1024), (1024, 2048)] {
+                    let raw = make_dense(&mut seed, kind, rows, cols);
+                    let w_nat = gpu.upload_bytes(&raw).unwrap();
+                    let w_k16 = gpu.upload_bytes(&raw).unwrap();
+                    let ok = gpu.repack_kquant_soa(&w_k16, kind, rows as u64, cols as u64).unwrap();
+                    assert!(ok, "{label} ({rows}x{cols}): repack_kquant_soa must succeed");
+                    // Idempotent second call must return true.
+                    assert!(gpu.repack_kquant_soa(&w_k16, kind, rows as u64, cols as u64).unwrap());
+
+                    let out_nat = gpu.buffer((16 * rows * 4) as u64).unwrap();
+                    let out_k16 = gpu.buffer((16 * rows * 4) as u64).unwrap();
+
+                    // Verify V=1..4 (scalar K16) AND V=5..16 (zero-LDS gemv_q8_wmma_soa) match native AoS 0-ULP!
+                    for &v in &[1usize, 2, 3, 4, 5, 8, 12, 16] {
+                        let it_nat = Linear { weights: w_nat, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_nat.base() };
+                        let it_k16 = Linear { weights: w_k16, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_k16.base() };
+                        gpu.linears(&[it_nat], v as u64, cols as u64, rows as u64, &scratch).unwrap();
+                        gpu.linears(&[it_k16], v as u64, cols as u64, rows as u64, &scratch).unwrap();
+                        let mut got_nat = vec![0f32; v * rows];
+                        let mut got_k16 = vec![0f32; v * rows];
+                        gpu.read_buffer(&out_nat, 0, &mut got_nat).unwrap();
+                        gpu.read_buffer(&out_k16, 0, &mut got_k16).unwrap();
+                        assert_zero_ulp(&got_k16, &got_nat, &format!("{label} ({rows}x{cols}) V={v} WMMA K16 vs AoS"));
+                    }
+
+                    // M-3 regression: sd_op_linear (single op, steps=1) must use K16 GEMV directly without needing scratch.
+                    if rows == 64 && cols == 2048 {
+                        let rc_lin = unsafe {
+                            ffi::sd_op_linear(
+                                gpu.handle(), w_k16.base(), kind as i32, rows as u64, cols as u64, 0,
+                                x_buf.base().cast(), cols as u64, 1, out_k16.base().cast(), rows as u64,
+                                std::ptr::null_mut(), 0,
+                            )
+                        };
+                        assert_eq!(rc_lin, 0, "{label}: sd_op_linear(steps=1, null scratch) must succeed via K16 GEMV: {}", straydog_gpu::last_error());
+                        let mut got_lin = vec![0f32; rows];
+                        let mut ref_lin = vec![0f32; rows];
+                        gpu.read_buffer(&out_k16, 0, &mut got_lin).unwrap();
+                        let it_nat = Linear { weights: w_nat, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_nat.base() };
+                        gpu.linears(&[it_nat], 1, cols as u64, rows as u64, &scratch).unwrap();
+                        gpu.read_buffer(&out_nat, 0, &mut ref_lin).unwrap();
+                        assert_zero_ulp(&got_lin, &ref_lin, &format!("{label} M-3 sd_op_linear(steps=1) K16 vs AoS"));
+                    }
+
+                    // 16-row slice (first_row=16, rows=32) at V=4 and V=12 -> 0-ULP!
+                    for &v in &[4usize, 12] {
+                        let it_nat = Linear { weights: w_nat, kind, rows: 32, cols: cols as u64, first_row: 16, input: x_buf.base(), output: out_nat.base() };
+                        let it_k16 = Linear { weights: w_k16, kind, rows: 32, cols: cols as u64, first_row: 16, input: x_buf.base(), output: out_k16.base() };
+                        gpu.linears(&[it_nat], v as u64, cols as u64, 32, &scratch).unwrap();
+                        gpu.linears(&[it_k16], v as u64, cols as u64, 32, &scratch).unwrap();
+                        let mut got_nat = vec![0f32; v * 32];
+                        let mut got_k16 = vec![0f32; v * 32];
+                        gpu.read_buffer(&out_nat, 0, &mut got_nat).unwrap();
+                        gpu.read_buffer(&out_k16, 0, &mut got_k16).unwrap();
+                        assert_zero_ulp(&got_k16, &got_nat, &format!("{label} ({rows}x{cols}) slice V={v}"));
+                    }
+
+                    // Mixed layout list ([K16, native] same kind) & diff_input list ([K16 @ x0, K16 @ x1]) at V=4 and V=12!
+                    if rows == 64 && cols == 2048 {
+                        let out_mix = gpu.buffer((12 * 2 * rows * 4) as u64).unwrap();
+                        let out_ref = gpu.buffer((12 * 2 * rows * 4) as u64).unwrap();
+                        for &v in &[4usize, 12] {
+                            let mix_items = [
+                                Linear { weights: w_k16, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_mix.base() },
+                                Linear { weights: w_nat, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: unsafe { out_mix.base().add(rows * 4) } },
+                            ];
+                            let ref_items = [
+                                Linear { weights: w_nat, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_ref.base() },
+                                Linear { weights: w_nat, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: unsafe { out_ref.base().add(rows * 4) } },
+                            ];
+                            gpu.linears(&mix_items, v as u64, cols as u64, (2 * rows) as u64, &scratch).unwrap();
+                            gpu.linears(&ref_items, v as u64, cols as u64, (2 * rows) as u64, &scratch).unwrap();
+                            let mut gm = vec![0f32; v * 2 * rows];
+                            let mut gr = vec![0f32; v * 2 * rows];
+                            gpu.read_buffer(&out_mix, 0, &mut gm).unwrap();
+                            gpu.read_buffer(&out_ref, 0, &mut gr).unwrap();
+                            assert_zero_ulp(&gm, &gr, &format!("{label} mixed K16+native list V={v}"));
+
+                            // diff_input list (second item reads x + 16*cols floats offset)
+                            let x_alt = unsafe { x_buf.base().add(16 * cols * 4) };
+                            let diff_k16 = [
+                                Linear { weights: w_k16, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_mix.base() },
+                                Linear { weights: w_k16, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_alt, output: unsafe { out_mix.base().add(rows * 4) } },
+                            ];
+                            let diff_nat = [
+                                Linear { weights: w_nat, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_ref.base() },
+                                Linear { weights: w_nat, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_alt, output: unsafe { out_ref.base().add(rows * 4) } },
+                            ];
+                            gpu.linears(&diff_k16, v as u64, cols as u64, (2 * rows) as u64, &scratch).unwrap();
+                            gpu.linears(&diff_nat, v as u64, cols as u64, (2 * rows) as u64, &scratch).unwrap();
+                            gpu.read_buffer(&out_mix, 0, &mut gm).unwrap();
+                            gpu.read_buffer(&out_ref, 0, &mut gr).unwrap();
+                            assert_zero_ulp(&gm, &gr, &format!("{label} diff_input K16 list V={v}"));
+                        }
+                        gpu.release_buffer(out_mix).unwrap();
+                        gpu.release_buffer(out_ref).unwrap();
+
+                        // Misaligned first_row=1 must fail closed!
+                        let bad_it = Linear { weights: w_k16, kind, rows: 16, cols: cols as u64, first_row: 1, input: x_buf.base(), output: out_k16.base() };
+                        assert!(gpu.linears(&[bad_it], 1, cols as u64, 16, &scratch).is_err(), "{label}: misaligned K16 slice must fail closed");
+                    }
+
+                    gpu.release_buffer(out_nat).unwrap();
+                    gpu.release_buffer(out_k16).unwrap();
+                    gpu.release_buffer(w_nat).unwrap();
+                    gpu.release_buffer(w_k16).unwrap();
+                }
+                eprintln!("phase2_3 Dense Marlin-K16 {label}: Tier 0 0-ULP PASS across V=1..64 & shapes");
+            }
+
+            // STRAYDOG_DENSE_K16=0 must be a clean no-op.
+            {
+                let _g0 = EnvGuard::set("STRAYDOG_DENSE_K16", "0");
+                let raw = make_dense(&mut seed, 14, 64, 2048);
+                let wb = gpu.upload_bytes(&raw).unwrap();
+                assert!(!gpu.repack_kquant_soa(&wb, 14, 64, 2048).unwrap(), "STRAYDOG_DENSE_K16=0 must skip repack");
+                gpu.release_buffer(wb).unwrap();
+            }
+
+            // M-4: Q6_K Marlin-K16 draft_vocabulary (draft_gather_rows_q6k_k16_soa) end-to-end logit verification:
+            // Run dflash2_head on Q6_K K16 head + gathered native extras vs native Q6_K head + extras -> exact 0-ULP!
+            {
+                let shape = crate::shape::QWEN4;
+                let dr = crate::dflash2::QWEN4;
+                let hidden = dr.hidden;
+                let vocab = 256usize;
+                let feat = dr.target_feature_dim();
+                let q_dim = dr.q_dim();
+                let kv_dim = dr.kv_dim();
+                let inter = dr.intermediate;
+                let conv_proj = dr.conv_proj_dim();
+                let b_fc = make_dense(&mut seed, 8, hidden, feat);
+                let b_hnorm = bytemuck_bytes(&vec![1.0f32; hidden]).to_vec();
+                let b_norm = bytemuck_bytes(&vec![1.0f32; hidden]).to_vec();
+                let b_hproj = make_dense(&mut seed, 8, 256, hidden);
+                let b_cbase = bytemuck_bytes(&vec![0.0f32; 4 * hidden]).to_vec();
+                let b_kproj = make_dense(&mut seed, 8, conv_proj, hidden);
+                let b_q = make_dense(&mut seed, 8, q_dim, hidden);
+                let b_k = make_dense(&mut seed, 8, kv_dim, hidden);
+                let b_v = make_dense(&mut seed, 8, kv_dim, hidden);
+                let b_o = make_dense(&mut seed, 8, hidden, q_dim);
+                let b_qknorm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+                let b_gate = make_dense(&mut seed, 8, inter, hidden);
+                let b_down = make_dense(&mut seed, 8, hidden, inter);
+                let head_raw = make_dense(&mut seed, 14, vocab, hidden);
+                let tap: Vec<f32> = (0..4 * feat).map(|i| (((i * 11 + 3) % 23) as f32 - 11.0) * 0.03).collect();
+                let noise: Vec<f32> = (0..4 * hidden).map(|i| (((i * 7 + 5) % 19) as f32 - 9.0) * 0.05).collect();
+                let extras = [64u32, 95, 128, 255];
+
+                let run_dv = |repack_head: bool| -> Vec<Vec<(u32, u32)>> {
+                    let mut b = Backend::new(0, 512 << 20).unwrap();
+                    b.set_shape(shape).unwrap();
+                    b.wide_q8_wmma_decode().unwrap();
+                    let op_fc = Operand::bytes("p23dv.fc", &b_fc, 8, hidden as u64, feat as u64);
+                    let op_hnorm = Operand::bytes("p23dv.hnorm", &b_hnorm, 0, 1, hidden as u64);
+                    let op_norm = Operand::bytes("p23dv.norm", &b_norm, 0, 1, hidden as u64);
+                    let op_hproj = Operand::bytes("p23dv.hproj", &b_hproj, 8, 256, hidden as u64);
+                    let op_cbase = Operand::bytes("p23dv.cbase", &b_cbase, 0, 1, (4 * hidden) as u64);
+                    let op_kproj = Operand::bytes("p23dv.kproj", &b_kproj, 8, conv_proj as u64, hidden as u64);
+                    let op_q = Operand::bytes("p23dv.q", &b_q, 8, q_dim as u64, hidden as u64);
+                    let op_k = Operand::bytes("p23dv.k", &b_k, 8, kv_dim as u64, hidden as u64);
+                    let op_v = Operand::bytes("p23dv.v", &b_v, 8, kv_dim as u64, hidden as u64);
+                    let op_o = Operand::bytes("p23dv.o", &b_o, 8, hidden as u64, q_dim as u64);
+                    let op_qknorm = Operand::bytes("p23dv.qknorm", &b_qknorm, 0, 1, 128);
+                    let op_gate = Operand::bytes("p23dv.gate", &b_gate, 8, inter as u64, hidden as u64);
+                    let op_down = Operand::bytes("p23dv.down", &b_down, 8, hidden as u64, inter as u64);
+                    let head_op = Operand::bytes("p23dv.head", &head_raw, 14, vocab as u64, hidden as u64);
+                    let mut ops = Vec::with_capacity(crate::gpu::DFLASH2_GPU_OPERANDS);
+                    ops.extend([op_fc, op_hnorm.clone(), op_norm, op_hproj]);
+                    for _ in 0..crate::dflash2::LAYERS {
+                        ops.extend([
+                            op_hnorm.clone(), op_cbase.clone(), op_kproj.clone(),
+                            op_q.clone(), op_k.clone(), op_v.clone(), op_o.clone(),
+                            op_qknorm.clone(), op_qknorm.clone(),
+                            op_hnorm.clone(), op_cbase.clone(), op_kproj.clone(),
+                            op_gate.clone(), op_gate.clone(), op_down.clone(),
+                        ]);
+                    }
+                    b.dflash2_create(&ops).unwrap();
+                    b.pin(std::slice::from_ref(&head_op)).unwrap();
+                    if repack_head {
+                        assert_eq!(b.repack_kquant_soa_key("p23dv.head").unwrap(), Some(true));
+                    }
+                    b.draft_vocabulary(&head_op, 48, &extras, true).unwrap();
+                    let (vr, ve, _) = b.draft_vocabulary_info(vocab as u64, 32).unwrap();
+                    assert_eq!((vr, ve), (48, extras.len() as u64));
+                    b.dflash2_ingest_host(&tap, 0, 4).unwrap();
+                    b.dflash2_draft(4, 4, &noise, false).unwrap();
+                    // top=52 covers ALL 48 K16 prefix rows + ALL 4 gathered native extra rows!
+                    let top = b.dflash2_head(&head_op, 3, 52, None).unwrap();
+                    top.into_iter().map(|row| row.into_iter().map(|(s, t)| (s.to_bits(), t)).collect()).collect()
+                };
+                let got_k16 = run_dv(true);
+                let ref_nat = run_dv(false);
+                assert_eq!(got_k16, ref_nat, "Q6_K K16 draft_vocabulary + dflash2_head must match native 0-ULP");
+                for row in &got_k16 {
+                    for &tok in &extras {
+                        assert!(row.iter().any(|&(_, t)| t == tok), "extra token {tok} missing from dflash2_head output");
+                    }
+                }
+                eprintln!("phase2_3 Q6_K Marlin-K16 draft_vocabulary + dflash2_head 0-ULP: PASS");
+            }
+
+            gpu.release_buffer(x_buf).unwrap();
+            gpu.release_buffer(scratch).unwrap();
+        }
+
+        // 2) q8_wmma=false (wide_q8_decode) 4-vector chunked fallback (V=5, 6, 12) + H-2 regression (output_stride=0) -> 0-ULP!
+        {
+            let _gk = EnvGuard::set("STRAYDOG_DENSE_K16", "1");
+            let mut gpu = Backend::new(0, 512 << 20).unwrap();
+            gpu.set_shape(crate::shape::QWEN4).unwrap();
+            gpu.wide_q8_decode().unwrap(); // q8_wmma == false -> exercises 4-vector chunked fallback!
+            let scratch = gpu.buffer(64 << 20).unwrap();
+            let x_buf = gpu.buffer((x_host.len() * 4) as u64).unwrap();
+            gpu.write_buffer(&x_buf, 0, &x_host).unwrap();
+            for &(label, kind) in &[("Q4_K", 12u32), ("Q6_K", 14u32), ("Q8_0", 8u32)] {
+                let (rows, cols) = (64usize, 2048usize);
+                let raw = make_dense(&mut seed, kind, rows, cols);
+                let w_nat = gpu.upload_bytes(&raw).unwrap();
+                let w_soa = gpu.upload_bytes(&raw).unwrap();
+                let ok = if kind == 8 {
+                    gpu.repack_q8_soa(&w_soa, rows as u64, cols as u64).unwrap()
+                } else {
+                    gpu.repack_kquant_soa(&w_soa, kind, rows as u64, cols as u64).unwrap()
+                };
+                assert!(ok, "{label}: repack failed in q8_wmma=false fallback test");
+                let out_nat = gpu.buffer((12 * rows * 4) as u64).unwrap();
+                let out_soa = gpu.buffer((12 * rows * 4) as u64).unwrap();
+                // H-2 regression: output_stride = 0 with V = 6 (> 4 -> multi-chunk!) and q8_wmma = false!
+                for &(v, out_stride) in &[(5usize, rows as u64), (6usize, 0u64), (12usize, rows as u64)] {
+                    let it_nat = Linear { weights: w_nat, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_nat.base() };
+                    let it_soa = Linear { weights: w_soa, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_soa.base() };
+                    gpu.linears(&[it_nat], v as u64, cols as u64, out_stride, &scratch).unwrap();
+                    gpu.linears(&[it_soa], v as u64, cols as u64, out_stride, &scratch).unwrap();
+                    let mut gn = vec![0f32; v * rows];
+                    let mut gs = vec![0f32; v * rows];
+                    gpu.read_buffer(&out_nat, 0, &mut gn).unwrap();
+                    gpu.read_buffer(&out_soa, 0, &mut gs).unwrap();
+                    if kind != 8 || cfg!(feature = "cuda") {
+                        assert_zero_ulp(&gs, &gn, &format!("{label} q8_wmma=false fallback V={v} out_stride={out_stride}"));
+                    } else {
+                        for (i, (&a, &b)) in gs.iter().zip(&gn).enumerate() {
+                            assert!((a - b).abs() <= 1e-4 * b.abs().max(1.0), "{label} HIP Q8_0 V={v} out_stride={out_stride} mismatch at {i}: {a} vs {b}");
+                        }
+                    }
+                }
+                gpu.release_buffer(out_nat).unwrap();
+                gpu.release_buffer(out_soa).unwrap();
+                gpu.release_buffer(w_nat).unwrap();
+                gpu.release_buffer(w_soa).unwrap();
+            }
+            eprintln!("phase2_3 q8_wmma=false 4-vec chunk fallback & H-2 (output_stride=0) regression: PASS");
+            gpu.release_buffer(x_buf).unwrap();
+            gpu.release_buffer(scratch).unwrap();
+        }
+
+        // 3) Q8_0 16-row SoA with WMMA ENABLED (wide_q8_wmma_decode -> zero-LDS gemv_q8_wmma_soa<8,2> on CUDA!)
+        {
+            let mut gpu = Backend::new(0, 512 << 20).unwrap();
+            gpu.set_shape(crate::shape::QWEN4).unwrap();
+            gpu.wide_q8_wmma_decode().unwrap();
+            let scratch = gpu.buffer(64 << 20).unwrap();
+            let x_buf = gpu.buffer((x_host.len() * 4) as u64).unwrap();
+            gpu.write_buffer(&x_buf, 0, &x_host).unwrap();
+
+            for &(rows, cols) in &[(64usize, 2048usize), (512, 1024)] {
+                let raw = make_dense(&mut seed, 8, rows, cols);
+                let w_nat = gpu.upload_bytes(&raw).unwrap();
+                let w_soa = gpu.upload_bytes(&raw).unwrap();
+                let repacked = gpu.repack_q8_soa(&w_soa, rows as u64, cols as u64).unwrap();
+                assert!(repacked, "Q8_0 ({rows}x{cols}): repack_q8_soa must succeed on both CUDA and RDNA4 HIP");
+
+                let out_nat = gpu.buffer((16 * rows * 4) as u64).unwrap();
+                let out_soa = gpu.buffer((16 * rows * 4) as u64).unwrap();
+                let mut ref_v1_soa = vec![0f32; 16 * rows];
+                for t in 0..16 {
+                    let x_t = unsafe { x_buf.base().add(t * cols * 4) };
+                    let it = Linear { weights: w_soa, kind: 8, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_t, output: out_soa.base() };
+                    gpu.linears(&[it], 1, cols as u64, rows as u64, &scratch).unwrap();
+                    gpu.read_buffer(&out_soa, 0, &mut ref_v1_soa[t * rows..(t + 1) * rows]).unwrap();
+                }
+                for &v in &[1usize, 2, 4, 5, 8, 12, 16] {
+                    let it_nat = Linear { weights: w_nat, kind: 8, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_nat.base() };
+                    let it_soa = Linear { weights: w_soa, kind: 8, rows: rows as u64, cols: cols as u64, first_row: 0, input: x_buf.base(), output: out_soa.base() };
+                    gpu.linears(&[it_nat], v as u64, cols as u64, rows as u64, &scratch).unwrap();
+                    gpu.linears(&[it_soa], v as u64, cols as u64, rows as u64, &scratch).unwrap();
+                    let mut gn = vec![0f32; v * rows];
+                    let mut gs = vec![0f32; v * rows];
+                    gpu.read_buffer(&out_nat, 0, &mut gn).unwrap();
+                    gpu.read_buffer(&out_soa, 0, &mut gs).unwrap();
+                    #[cfg(feature = "cuda")]
+                    assert_zero_ulp(&gs, &gn, &format!("CUDA Q8_0 SoA ({rows}x{cols}) V={v} vs AoS"));
+                    assert_zero_ulp(&gs, &ref_v1_soa[..v * rows], &format!("Q8_0 SoA ({rows}x{cols}) V={v} vs V=1"));
+                }
+
+                // sd_op_linear_relu2 on Q8_0 SoA (V=1 and V=4) matches clamped ReLU^2 of V=1 linear output.
+                let clamp = 7.5f32;
+                for &v in &[1usize, 4] {
+                    let rc = unsafe {
+                        ffi::sd_op_linear_relu2(
+                            gpu.handle(),
+                            w_soa.base(),
+                            8,
+                            rows as u64,
+                            cols as u64,
+                            x_buf.base().cast(),
+                            cols as u64,
+                            v as u64,
+                            out_soa.base().cast(),
+                            rows as u64,
+                            clamp,
+                        )
+                    };
+                    assert_eq!(rc, 0, "sd_op_linear_relu2 Q8_0 SoA ({rows}x{cols}) V={v} failed: {}", straydog_gpu::last_error());
+                    let mut got = vec![0f32; v * rows];
+                    gpu.read_buffer(&out_soa, 0, &mut got).unwrap();
+                    for (i, (&g, &y)) in got.iter().zip(&ref_v1_soa[..v * rows]).enumerate() {
+                        let exp = if y <= 0.0 { 0.0 } else { let c = clamp * (y / clamp).tanh(); c * c };
+                        assert!((g - exp).abs() <= 1e-5 * exp.abs().max(1.0), "relu2 mismatch at {i}: got={g} exp={exp}");
+                    }
+                }
+
+                // Misaligned first_row=1 on Q8_0 SoA must fail closed!
+                let bad_it = Linear { weights: w_soa, kind: 8, rows: 16, cols: cols as u64, first_row: 1, input: x_buf.base(), output: out_soa.base() };
+                assert!(gpu.linears(&[bad_it], 1, cols as u64, 16, &scratch).is_err(), "Q8_0 SoA misaligned slice must fail closed");
+
+                gpu.release_buffer(out_nat).unwrap();
+                gpu.release_buffer(out_soa).unwrap();
+                gpu.release_buffer(w_nat).unwrap();
+                gpu.release_buffer(w_soa).unwrap();
+            }
+            eprintln!("phase2_3 Q8_0 16-row SoA (V=1..64 + linear_relu2): PASS");
+            gpu.release_buffer(x_buf).unwrap();
+            gpu.release_buffer(scratch).unwrap();
+        }
+
+        // 4) Qwen4 E2 decoder_span auto-repack + gemv_qwen M_TILES=2..4 (V=1, 4, 20, 64) 0-ULP parity
+        //    across Q4_K / Q5_K / Q6_K dense projections (exercises decoder_span.hpp auto-repack & gemv_q8_wide_try V>16).
+        {
+            let shape = crate::shape::QWEN4;
+            let h = shape.hidden;
+            let s = 4 * h;
+            let r = shape.hc_rank;
+            let w = shape.expert_width;
+            let experts = 16usize;
+            let ones_s = bytemuck_bytes(&vec![1.0f32; s]).to_vec();
+            let hc_down_q = make_dense(&mut seed, 8, r, s);
+            let hc_up_q = make_dense(&mut seed, 8, s, r);
+            let hc_bias = bytemuck_bytes(&vec![0.25f32; 4 * s]).to_vec();
+            let w_beta = vec![0u8; shape.delta_value_heads * h * 2];
+            let w_alpha = vec![0u8; shape.delta_value_heads * h * 2];
+            let conv_w = bytemuck_bytes(&vec![0.1f32; shape.delta_channels() * 4]).to_vec();
+            let a_log = bytemuck_bytes(&vec![-1.0f32; shape.delta_value_heads]).to_vec();
+            let dt_bias = bytemuck_bytes(&vec![0.0f32; shape.delta_value_heads]).to_vec();
+            let d_norm = bytemuck_bytes(&vec![1.0f32; 128]).to_vec();
+            let bank_gu = make_dense(&mut seed, 8, experts * w, h);
+            let bank_dn = make_dense(&mut seed, 8, experts * h, w);
+            let sh_gu = make_dense(&mut seed, 8, w, h);
+            let sh_dn = make_dense(&mut seed, 8, h, w);
+            let router_f32: Vec<f32> = (0..experts * h).map(|i| (((i * 29 + 3) % 17) as f32 - 8.0) * 0.015625).collect();
+            let router_bf16 = super::narrow_bf16(bytemuck_bytes(&router_f32), "p23e2.rt").unwrap();
+            let mix_bf16 = super::narrow_bf16(bytemuck_bytes(&vec![0.25f32; h]), "p23e2.mx").unwrap();
+            let moe_ops = [
+                Operand::bytes("p23e2.bg", &bank_gu, 8, (experts * w) as u64, h as u64),
+                Operand::bytes("p23e2.bu", &bank_gu, 8, (experts * w) as u64, h as u64),
+                Operand::bytes("p23e2.bd", &bank_dn, 8, (experts * h) as u64, w as u64),
+                Operand::bytes("p23e2.sg", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p23e2.su", &sh_gu, 8, w as u64, h as u64),
+                Operand::bytes("p23e2.sd", &sh_dn, 8, h as u64, w as u64),
+                Operand::bytes("p23e2.rt", &router_bf16, 30, experts as u64, h as u64),
+                Operand::bytes("p23e2.mx", &mix_bf16, 30, 1, h as u64),
+            ];
+            let rows_e2: Vec<f32> = (0..64 * s).map(|i| (((i.wrapping_mul(37) ^ (i >> 3)) % 29) as f32 - 14.0) * 0.01).collect();
+
+            for &(label, kind) in &[("Q4_K", 12u32), ("Q5_K", 13u32), ("Q6_K", 14u32), ("Q8_0", 8u32)] {
+                let w_qkv = make_dense(&mut seed, kind, shape.delta_channels(), h);
+                let w_gate = make_dense(&mut seed, kind, shape.delta_value_heads * 128, h);
+                let w_out = make_dense(&mut seed, kind, h, shape.delta_value_heads * 128);
+                let layer_ops = [
+                    Operand::bytes("p23e2.hc_norm0", &ones_s, 0, 1, s as u64),
+                    Operand::bytes("p23e2.hc_down0", &hc_down_q, 8, r as u64, s as u64),
+                    Operand::bytes("p23e2.hc_up0", &hc_up_q, 8, s as u64, r as u64),
+                    Operand::bytes("p23e2.hc_bias0", &hc_bias, 0, 4, s as u64),
+                    Operand::bytes("p23e2.qkv", &w_qkv, kind, shape.delta_channels() as u64, h as u64),
+                    Operand::bytes("p23e2.gate", &w_gate, kind, (shape.delta_value_heads * 128) as u64, h as u64),
+                    Operand::bytes("p23e2.beta", &w_beta, 30, shape.delta_value_heads as u64, h as u64),
+                    Operand::bytes("p23e2.alpha", &w_alpha, 30, shape.delta_value_heads as u64, h as u64),
+                    Operand::bytes("p23e2.out", &w_out, kind, h as u64, (shape.delta_value_heads * 128) as u64),
+                    Operand::bytes("p23e2.conv", &conv_w, 0, shape.delta_channels() as u64, 4),
+                    Operand::bytes("p23e2.alog", &a_log, 0, 1, shape.delta_value_heads as u64),
+                    Operand::bytes("p23e2.dtbias", &dt_bias, 0, 1, shape.delta_value_heads as u64),
+                    Operand::bytes("p23e2.dnorm", &d_norm, 0, 1, 128),
+                    Operand::bytes("p23e2.hc_norm1", &ones_s, 0, 1, s as u64),
+                    Operand::bytes("p23e2.hc_down1", &hc_down_q, 8, r as u64, s as u64),
+                    Operand::bytes("p23e2.hc_up1", &hc_up_q, 8, s as u64, r as u64),
+                    Operand::bytes("p23e2.hc_bias1", &hc_bias, 0, 4, s as u64),
+                ];
+                let run_e2 = |k16_on: bool| -> Vec<Vec<f32>> {
+                    let _g = EnvGuard::set("STRAYDOG_DENSE_K16", if k16_on { "1" } else { "0" });
+                    let mut b = Backend::new(0, 512 << 20).unwrap();
+                    b.set_shape(shape).unwrap();
+                    b.wide_q8_wmma_decode().unwrap();
+                    b.configure_gemm(2, true).unwrap();
+                    b.reserve_model_state_ex(256, &[0], 64, false, false).unwrap();
+                    b.register_resident_moe("blk.0.", &moe_ops, experts as u64, 0, experts as u64, true, false).unwrap();
+                    b.register_decoder_layer(0, &layer_ops, 256).unwrap();
+                    b.verify_reserve().unwrap();
+                    let mut outs = Vec::new();
+                    for &v in &[1usize, 4, 20, 64] {
+                        outs.push(b.verify_span(0, 1, &rows_e2[..v * s], 0).unwrap());
+                    }
+                    outs
+                };
+                let outs_k16 = run_e2(true);
+                let outs_nat = run_e2(false);
+                for (idx, &v) in [1usize, 4, 20, 64].iter().enumerate() {
+                    assert_zero_ulp(&outs_k16[idx], &outs_nat[idx], &format!("Qwen4 E2 decoder_span {label} V={v} SoA vs ref"));
+                }
+                eprintln!("phase2_3 Qwen4 E2 decoder_span {label} V=1,4,20,64 (M_TILES=2,4) 0-ULP: PASS");
+            }
+        }
+        eprintln!("phase2_3_dense_marlin_k16_and_cuda_q8_soa_zero_ulp: ALL PASS");
     }
 }

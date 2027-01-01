@@ -21,6 +21,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::arch::served::ParallelMode;
+use crate::paged_kv_pool::{ImmediatePoolSnapshot, PhysicalPagePool};
 
 /// Tokens stored in one physical Paged KV page (`256 = 64 * 4-token Indexer blocks`, exact fit).
 pub const PAGE_TOKENS: usize = 256;
@@ -77,8 +78,8 @@ pub fn paged_fixed_slot_bytes_per_gpu(
 }
 
 /// Pure shape-based computation of the per-GPU VRAM bytes `sd_verify_reserve` will allocate for
-/// slot 0's DeltaNet layers (snapshots + 64-row verify projection buffers on Qwen4), matching
-/// `Backend::slot0_verify_reserve_bytes` before state tensors have been allocated.
+/// slot 0's DeltaNet layers (snapshots + 64-row verify projection buffers for Qwen4 / Qwen3.8),
+/// matching `Backend::slot0_verify_reserve_bytes` before state tensors have been allocated.
 pub fn shape_slot0_verify_reserve_bytes(shape: crate::shape::Shape, parts: bool) -> u64 {
     let denom: u64 = if parts { 2 } else { 1 };
     let head = crate::shape::DELTA_HEAD as u64;
@@ -92,11 +93,7 @@ pub fn shape_slot0_verify_reserve_bytes(shape: crate::shape::Shape, parts: bool)
         .saturating_mul(4);
     let proj_floats =
         (shape.delta_channels() as u64 + shape.delta_value_heads as u64 * (head + 2)) / denom;
-    let vmax = if shape.model == crate::bundle::QWEN4 {
-        crate::gpu::QWEN_VERIFY_MAX.max(64) as u64
-    } else {
-        crate::gpu::VERIFY_MAX as u64
-    };
+    let vmax = shape.verify_max_rows() as u64;
     let proj_bytes = vmax.saturating_mul(proj_floats).saturating_mul(4);
     let per_layer = conv_b
         .saturating_add(delta_b)
@@ -324,11 +321,12 @@ pub enum AdmitOutcome {
 }
 
 /// Saved snapshot of [`PagedKvAllocator`] state for two-phase TP=2 rollback on H2D failure.
-/// Intentionally lightweight: never contains Host Park `Box<[u32]>` slab buffers.
+/// Intentionally lightweight: never contains Host Park `Box<[u32]>` slab buffers and never
+/// captures or reverts sticky `slot_table_dirty` flags.
 #[derive(Clone, Debug)]
 pub struct AllocatorSnapshot {
     pages: Vec<PageMeta>,
-    free_list: Vec<u32>,
+    phys: ImmediatePoolSnapshot,
     lru_cached: VecDeque<u32>,
     slot_tables: Vec<Vec<i32>>,
     slot_active: Vec<bool>,
@@ -351,7 +349,6 @@ pub struct AllocatorSnapshot {
 /// Host-side allocator coordinating physical 256-token pages across all GPU copies (TP=1 or TP=2).
 #[derive(Clone, Debug)]
 pub struct PagedKvAllocator {
-    total_pages: usize,
     max_slots: usize,
     max_pages_per_slot: usize,
     page_bytes_all_gpus: u64,
@@ -359,9 +356,13 @@ pub struct PagedKvAllocator {
     host_park_budget_bytes: u64,
     host_park_used_bytes: u64,
     pages: Vec<PageMeta>,
-    free_list: Vec<u32>,
+    phys: PhysicalPagePool,
     lru_cached: VecDeque<u32>,
     slot_tables: Vec<Vec<i32>>,
+    /// Sticky per-slot GPU page-table sync flag: raised on any GPU H2D table patch/restore error,
+    /// NEVER cleared by [`Self::rollback`], and cleared only after a full-slot table sync succeeds
+    /// across every GPU shard.
+    slot_table_dirty: Vec<bool>,
     slot_active: Vec<bool>,
     slot_kept: Vec<bool>,
     slot_reserved_pages: Vec<usize>,
@@ -392,10 +393,9 @@ impl PagedKvAllocator {
         host_park_budget_bytes: u64,
     ) -> Self {
         let max_pages_per_slot = context.div_ceil(PAGE_TOKENS);
-        // Push in reverse so pop() yields 0, 1, 2, ... deterministically.
-        let free_list: Vec<u32> = (0..total_pages as u32).rev().collect();
+        let phys = PhysicalPagePool::new(total_pages)
+            .expect("PagedKvAllocator total_pages must fit in i32");
         Self {
-            total_pages,
             max_slots,
             max_pages_per_slot,
             page_bytes_all_gpus,
@@ -403,9 +403,10 @@ impl PagedKvAllocator {
             host_park_budget_bytes,
             host_park_used_bytes: 0,
             pages: vec![PageMeta::default(); total_pages],
-            free_list,
+            phys,
             lru_cached: VecDeque::new(),
             slot_tables: vec![vec![UNALLOCATED_PAGE; max_pages_per_slot]; max_slots],
+            slot_table_dirty: vec![false; max_slots],
             slot_active: vec![false; max_slots],
             slot_kept: vec![false; max_slots],
             slot_reserved_pages: vec![0; max_slots],
@@ -424,7 +425,7 @@ impl PagedKvAllocator {
     }
 
     pub fn total_pages(&self) -> usize {
-        self.total_pages
+        self.phys.total_pages()
     }
 
     pub fn max_slots(&self) -> usize {
@@ -436,7 +437,7 @@ impl PagedKvAllocator {
     }
 
     pub fn free_pages(&self) -> usize {
-        self.free_list.len()
+        self.phys.free_len()
     }
 
     pub fn cached_pages(&self) -> usize {
@@ -444,7 +445,33 @@ impl PagedKvAllocator {
     }
 
     pub fn active_pages(&self) -> usize {
-        self.total_pages - self.free_list.len() - self.lru_cached.len()
+        self.phys.unique_materialized().saturating_sub(self.lru_cached.len())
+    }
+
+    pub fn is_slot_table_dirty(&self, slot: usize) -> bool {
+        self.slot_table_dirty.get(slot).copied().unwrap_or(false)
+    }
+
+    pub fn mark_slot_table_dirty(&mut self, slot: usize) {
+        if let Some(flag) = self.slot_table_dirty.get_mut(slot) {
+            *flag = true;
+        }
+    }
+
+    pub fn clear_slot_table_dirty(&mut self, slot: usize) {
+        if let Some(flag) = self.slot_table_dirty.get_mut(slot) {
+            *flag = false;
+        }
+    }
+
+    /// Build a full-slot `PageTablePatch` covering `[0..max_pages_per_slot)` to resynchronize a
+    /// sticky-dirty slot's GPU page tables across all shards.
+    pub fn full_slot_table_patch(&self, slot: usize) -> PageTablePatch {
+        PageTablePatch {
+            slot,
+            first_page: 0,
+            phys_pages: self.slot_tables[slot].clone(),
+        }
     }
 
     pub fn reserved_pages(&self) -> usize {
@@ -558,7 +585,7 @@ impl PagedKvAllocator {
             .min(self.max_pages_per_slot)
             + 1;
         let pending_initial = self.pending_initial_pages();
-        let available_now = (self.free_list.len() + self.lru_cached.len()).saturating_sub(pending_initial);
+        let available_now = (self.phys.free_len() + self.lru_cached.len()).saturating_sub(pending_initial);
         let min_need = if is_sole {
             expected_tokens
                 .div_ceil(PAGE_TOKENS)
@@ -579,7 +606,7 @@ impl PagedKvAllocator {
             .reserved_pages_total
             .saturating_add(self.preempted_reserved_pages)
             .saturating_add(worst_pages);
-        if projected_reserved <= self.total_pages {
+        if projected_reserved <= self.total_pages() {
             return true;
         }
         let slab = self.worst_case_park_slab_bytes(expected_tokens, 0, max_drafts);
@@ -610,7 +637,7 @@ impl PagedKvAllocator {
             .reserved_pages_total
             .saturating_add(self.preempted_reserved_pages)
             .saturating_add(worst_pages);
-        if projected_reserved <= self.total_pages {
+        if projected_reserved <= self.total_pages() {
             0
         } else {
             self.worst_case_park_slab_bytes(prompt_len, max_new, max_drafts)
@@ -666,7 +693,7 @@ impl PagedKvAllocator {
         } else {
             if !is_pinned
                 && new_worst > old_worst
-                && new_active_total.saturating_add(self.preempted_reserved_pages) > self.total_pages
+                && new_active_total.saturating_add(self.preempted_reserved_pages) > self.total_pages()
             {
                 return Err("non-ticket slot cannot expand reservation into new overcommit".into());
             }
@@ -708,13 +735,17 @@ impl PagedKvAllocator {
         } else if kept {
             self.slot_kept[slot] = false;
             for phys in released {
-                let meta = &mut self.pages[phys as usize];
-                if meta.kept_owners.remove(&slot) {
-                    meta.kept_refs = meta.kept_refs.saturating_sub(1);
-                }
-                if meta.state() == PageState::Free {
+                let removed = {
+                    let meta = &mut self.pages[phys as usize];
+                    if meta.kept_owners.remove(&slot) {
+                        meta.kept_refs = meta.kept_refs.saturating_sub(1);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if removed && self.phys.dec_ref_immediate(phys) {
                     self.lru_cached.retain(|&p| p != phys);
-                    self.free_list.push(phys);
                 }
             }
         }
@@ -750,11 +781,28 @@ impl PagedKvAllocator {
         })
     }
 
+    /// Fail-closed invalidation of every evicted `Kept` slot and named checkpoint listed in
+    /// `evictions` AFTER rolling back a partially-launched GPU CoW or H2D restore operation.
+    /// Prevents reviving a `Kept` slot or checkpoint whose physical KV page contents may already
+    /// have been overwritten on GPU 0 before a peer GPU or page-table upload failed.
+    pub fn apply_fail_closed_evictions(&mut self, evictions: &EvictionPlan) {
+        for &s in &evictions.evicted_kept_slots {
+            if self.is_slot_kept(s) {
+                self.release_kept_slot(s);
+            }
+            self.mark_slot_table_dirty(s);
+        }
+        for name in &evictions.evicted_checkpoints {
+            self.unregister_checkpoint(name);
+        }
+    }
+
     /// Capture full state before a multi-GPU (TP=2) mutation so any GPU upload failure can roll back.
+    /// Deliberately excludes sticky `slot_table_dirty` flags so rollback never masks GPU table divergence.
     pub fn snapshot(&self) -> AllocatorSnapshot {
         AllocatorSnapshot {
             pages: self.pages.clone(),
-            free_list: self.free_list.clone(),
+            phys: self.phys.snapshot_immediate(),
             lru_cached: self.lru_cached.clone(),
             slot_tables: self.slot_tables.clone(),
             slot_active: self.slot_active.clone(),
@@ -776,9 +824,10 @@ impl PagedKvAllocator {
     }
 
     /// Roll back to a previously captured [`AllocatorSnapshot`].
+    /// Preserves sticky `slot_table_dirty` flags (never reverted by rollback).
     pub fn rollback(&mut self, snap: AllocatorSnapshot) {
         self.pages = snap.pages;
-        self.free_list = snap.free_list;
+        self.phys.rollback_immediate(snap.phys);
         self.lru_cached = snap.lru_cached;
         self.slot_tables = snap.slot_tables;
         self.slot_active = snap.slot_active;
@@ -870,7 +919,7 @@ impl PagedKvAllocator {
             .filter(|&&p| !protected.contains(&p))
             .count();
         let pending_initial = self.pending_initial_pages();
-        let available_now = (self.free_list.len() + evictable_cached).saturating_sub(pending_initial);
+        let available_now = (self.phys.free_len() + evictable_cached).saturating_sub(pending_initial);
         if available_now < initial_need {
             return Ok(AdmitOutcome::Deferred {
                 reason: "insufficient physical pages for prompt admission",
@@ -881,13 +930,13 @@ impl PagedKvAllocator {
             .reserved_pages_total
             .saturating_add(self.preempted_reserved_pages)
             .saturating_add(worst_pages);
-        let overcommits = projected_reserved > self.total_pages;
+        let overcommits = projected_reserved > self.total_pages();
 
         let mut park_slab = 0u64;
         if overcommits {
             if is_sole {
                 // Single sequence exceeding pool should never happen when pool >= context_pages.
-                if prompt_pages > self.total_pages {
+                if prompt_pages > self.total_pages() {
                     return Ok(AdmitOutcome::Deferred {
                         reason: "prompt exceeds total Paged KV pool pages",
                     });
@@ -989,7 +1038,7 @@ impl PagedKvAllocator {
             restore_commit.saturating_add(2)
         };
         let pending_initial = self.pending_initial_pages();
-        let available_now = (self.free_list.len() + self.lru_cached.len()).saturating_sub(pending_initial);
+        let available_now = (self.phys.free_len() + self.lru_cached.len()).saturating_sub(pending_initial);
         if available_now < initial_need {
             // Restore ticket & reservation cleanly on defer (no double counting, no leak).
             self.preempted_reserved_pages = self.preempted_reserved_pages.saturating_add(ticket.worst_pages);
@@ -1192,14 +1241,20 @@ impl PagedKvAllocator {
             .filter_map(|&p| (p >= 0).then_some(p as u32))
             .collect();
         for phys in pages {
-            let meta = &mut self.pages[phys as usize];
-            meta.active_refs = meta.active_refs.saturating_sub(1);
-            if meta.kept_owners.insert(slot) {
-                meta.kept_refs += 1;
+            let inserted = {
+                let meta = &mut self.pages[phys as usize];
+                if meta.kept_owners.insert(slot) {
+                    meta.kept_refs += 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            // Pin `kept_refs` BEFORE dropping `active_refs` so refcount never transiently hits 0.
+            if inserted {
+                self.phys.inc_ref(phys);
             }
-            if meta.state() == PageState::Cached && !self.lru_cached.contains(&phys) {
-                self.lru_cached.push_back(phys);
-            }
+            self.decrement_active_ref(phys);
         }
     }
 
@@ -1246,11 +1301,19 @@ impl PagedKvAllocator {
             phys_list.push(p as u32);
         }
         for &phys in &phys_list {
-            let meta = &mut self.pages[phys as usize];
-            if meta.checkpoint_owners.insert(name.to_string()) {
-                meta.checkpoint_refs += 1;
+            let inserted = {
+                let meta = &mut self.pages[phys as usize];
+                if meta.checkpoint_owners.insert(name.to_string()) {
+                    meta.checkpoint_refs += 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if inserted {
+                self.phys.inc_ref(phys);
             }
-            if meta.state() == PageState::Cached && !self.lru_cached.contains(&phys) {
+            if self.pages[phys as usize].state() == PageState::Cached && !self.lru_cached.contains(&phys) {
                 self.lru_cached.push_back(phys);
             }
         }
@@ -1264,13 +1327,17 @@ impl PagedKvAllocator {
             return;
         };
         for phys in phys_list {
-            let meta = &mut self.pages[phys as usize];
-            if meta.checkpoint_owners.remove(name) {
-                meta.checkpoint_refs = meta.checkpoint_refs.saturating_sub(1);
-            }
-            if meta.state() == PageState::Free {
+            let removed = {
+                let meta = &mut self.pages[phys as usize];
+                if meta.checkpoint_owners.remove(name) {
+                    meta.checkpoint_refs = meta.checkpoint_refs.saturating_sub(1);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed && self.phys.dec_ref_immediate(phys) {
                 self.lru_cached.retain(|&p| p != phys);
-                self.free_list.push(phys);
             }
         }
     }
@@ -1349,18 +1416,25 @@ impl PagedKvAllocator {
             return;
         }
         self.slot_kept[slot] = false;
+        let mut released = Vec::new();
         for entry in &mut self.slot_tables[slot] {
             if *entry >= 0 {
-                let phys = *entry as u32;
+                released.push(*entry as u32);
                 *entry = UNALLOCATED_PAGE;
+            }
+        }
+        for phys in released {
+            let removed = {
                 let meta = &mut self.pages[phys as usize];
                 if meta.kept_owners.remove(&slot) {
                     meta.kept_refs = meta.kept_refs.saturating_sub(1);
+                    true
+                } else {
+                    false
                 }
-                if meta.state() == PageState::Free {
-                    self.lru_cached.retain(|&p| p != phys);
-                    self.free_list.push(phys);
-                }
+            };
+            if removed && self.phys.dec_ref_immediate(phys) {
+                self.lru_cached.retain(|&p| p != phys);
             }
         }
     }
@@ -1368,31 +1442,24 @@ impl PagedKvAllocator {
     fn promote_page_to_active(&mut self, phys: u32) {
         let prev_state = self.pages[phys as usize].state();
         self.pages[phys as usize].active_refs += 1;
-        match prev_state {
-            PageState::Cached => {
-                self.lru_cached.retain(|&p| p != phys);
-            }
-            PageState::Free => {
-                self.free_list.retain(|&p| p != phys);
-            }
-            PageState::Active => {}
+        self.phys.inc_ref(phys);
+        if prev_state == PageState::Cached {
+            self.lru_cached.retain(|&p| p != phys);
         }
     }
 
     fn decrement_active_ref(&mut self, phys: u32) {
-        let meta = &mut self.pages[phys as usize];
-        meta.active_refs = meta.active_refs.saturating_sub(1);
-        match meta.state() {
-            PageState::Free => {
-                self.lru_cached.retain(|&p| p != phys);
-                self.free_list.push(phys);
-            }
-            PageState::Cached => {
-                if !self.lru_cached.contains(&phys) {
-                    self.lru_cached.push_back(phys);
-                }
-            }
-            PageState::Active => {}
+        if self.pages[phys as usize].active_refs == 0 {
+            return;
+        }
+        self.pages[phys as usize].active_refs -= 1;
+        if self.phys.dec_ref_immediate(phys) {
+            debug_assert_eq!(self.pages[phys as usize].state(), PageState::Free);
+            self.lru_cached.retain(|&p| p != phys);
+        } else if self.pages[phys as usize].state() == PageState::Cached
+            && !self.lru_cached.contains(&phys)
+        {
+            self.lru_cached.push_back(phys);
         }
     }
 
@@ -1414,10 +1481,8 @@ impl PagedKvAllocator {
     }
 
     fn alloc_one_page(&mut self, evictions: &mut EvictionPlan) -> Result<u32, PagedWriteError> {
-        while let Some(phys) = self.free_list.pop() {
-            if self.pages[phys as usize].state() != PageState::Free {
-                continue;
-            }
+        if let Some(phys) = self.phys.pop_free_immediate() {
+            debug_assert_eq!(self.pages[phys as usize].state(), PageState::Free);
             self.pages[phys as usize].active_refs = 1;
             return Ok(phys);
         }
@@ -1426,16 +1491,28 @@ impl PagedKvAllocator {
                 continue;
             }
             self.invalidate_inactive_owners_of(victim, evictions);
-            // Invalidating all inactive owners pushed `victim` (and possibly sibling pages) onto `free_list`.
-            while let Some(phys) = self.free_list.pop() {
-                if self.pages[phys as usize].state() != PageState::Free {
-                    continue;
-                }
+            if let Some(phys) = self.phys.pop_free_immediate() {
+                debug_assert_eq!(self.pages[phys as usize].state(), PageState::Free);
                 self.pages[phys as usize].active_refs = 1;
                 return Ok(phys);
             }
         }
         Err(PagedWriteError::Exhausted)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verify_pool_parity(&self) -> Result<(), String> {
+        self.phys.verify_conservation()?;
+        for (p, meta) in self.pages.iter().enumerate() {
+            let expected = meta.total_refs();
+            let actual = self.phys.refcount(p as u32);
+            if expected != actual {
+                return Err(format!(
+                    "page {p} refcount mismatch: PageMeta.total_refs()={expected} != PhysicalPagePool={actual}"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1566,14 +1643,17 @@ mod tests {
         let wp_fill = alloc.ensure_slot_writable(1, 512, 1536).unwrap();
         assert!(wp_fill.evictions.evicted_kept_slots.contains(&0));
         assert!(alloc.checkpoint_pages("root").is_some(), "p0 is still Active in slot 1");
+        alloc.verify_pool_parity().unwrap();
 
         // Cancel slot 1 -> p0 transitions back to Cached (owned by root), others return to Free.
         alloc.cancel_active_slot(1);
         assert_eq!(alloc.page_state(p0), PageState::Cached);
+        alloc.verify_pool_parity().unwrap();
         alloc.unregister_checkpoint("root");
         assert_eq!(alloc.free_pages(), 6);
         assert_eq!(alloc.active_pages(), 0);
         assert_eq!(alloc.cached_pages(), 0);
+        alloc.verify_pool_parity().unwrap();
     }
 
     #[test]
@@ -1626,6 +1706,7 @@ mod tests {
         assert_eq!(released.len(), 3);
         assert_eq!(alloc.preempted_count(), 1);
         assert_eq!(alloc.preempted_reserved_pages(), ticket2.worst_pages);
+        alloc.verify_pool_parity().unwrap();
         // Pinned Survivor now succeeds and completes!
         alloc.ensure_slot_writable(0, 768, 1280).unwrap();
         alloc.complete_slot_to_kept(0);
@@ -1636,6 +1717,7 @@ mod tests {
             alloc.try_admit_restoring(0, ticket2.id, 3).unwrap(),
             AdmitOutcome::Admitted { pinned_survivor: true, ticket: Some(t), .. } if t.id == ticket2.id
         ));
+        alloc.verify_pool_parity().unwrap();
         assert_eq!(alloc.preempted_count(), 0);
         assert_eq!(alloc.preempted_reserved_pages(), 0);
         alloc.cancel_active_slot(0);
@@ -1678,12 +1760,14 @@ mod tests {
             AdmitOutcome::Admitted { .. }
         ));
         assert_eq!(alloc.page_state(p0), PageState::Active);
-        assert!(!alloc.free_list.contains(&p0), "reused active page p0 must never remain in free_list");
+        assert!(!alloc.phys.free_contains(p0), "reused active page p0 must never remain in free_list");
+        alloc.verify_pool_parity().unwrap();
 
         // Register checkpoint on p0, rebind slot 0 to &[p0], then trigger CoW on slot 0 at token 100.
         alloc.register_checkpoint("cp0", 0, 1).unwrap();
         alloc.rebind_slot_pages(0, &[p0]);
-        assert!(!alloc.free_list.contains(&p0), "rebound active page p0 must never enter free_list");
+        assert!(!alloc.phys.free_contains(p0), "rebound active page p0 must never enter free_list");
+        alloc.verify_pool_parity().unwrap();
         let wp = alloc.ensure_slot_writable(0, 100, 120).unwrap();
         assert_eq!(wp.cow_copies.len(), 1);
         assert_ne!(wp.cow_copies[0].src_phys, wp.cow_copies[0].dst_phys, "CoW must never copy a page onto itself");
@@ -1706,13 +1790,16 @@ mod tests {
         let r2 = alloc.allocated_phys_pages(1, 512);
         assert_ne!(r1, r2);
         alloc.rename_checkpoint("root", "root_before");
+        alloc.verify_pool_parity().unwrap();
         alloc.register_checkpoint("root", 1, 2).unwrap();
         assert_eq!(alloc.checkpoint_pages("root_before"), Some(r1.as_slice()));
         assert_eq!(alloc.checkpoint_pages("root"), Some(r2.as_slice()));
         alloc.complete_slot_to_kept(1);
+        alloc.verify_pool_parity().unwrap();
 
         // Client 1 resumes from "root_before" (R1) -> swaps "root" <-> "root_before".
         alloc.swap_checkpoints("root", "root_before");
+        alloc.verify_pool_parity().unwrap();
         assert_eq!(alloc.checkpoint_pages("root"), Some(r1.as_slice()));
         assert_eq!(alloc.checkpoint_pages("root_before"), Some(r2.as_slice()));
 
@@ -1722,6 +1809,7 @@ mod tests {
         alloc.unregister_checkpoint("root");
         alloc.unregister_checkpoint("root_before");
         assert_eq!(alloc.free_pages(), 16);
+        alloc.verify_pool_parity().unwrap();
     }
 
     #[test]
@@ -1945,5 +2033,81 @@ mod tests {
             alloc.try_admit(0, 1024, 0, 7, &all_pages).unwrap(),
             AdmitOutcome::Admitted { .. }
         ));
+        alloc.verify_pool_parity().unwrap();
+    }
+
+    #[test]
+    fn sticky_slot_table_dirty_survives_rollback_and_maintains_pool_parity() {
+        let mut alloc = PagedKvAllocator::new(8, 4, 2048, 1_720_320, 70 << 20, 1 << 30);
+        alloc.try_admit(0, 256, 256, 7, &[]).unwrap();
+        let snap = alloc.snapshot();
+        alloc.ensure_slot_writable(0, 0, 512).unwrap();
+        alloc.verify_pool_parity().unwrap();
+
+        // Simulate TP=2 GPU page-table upload/restore failure: mark sticky dirty BEFORE rollback.
+        alloc.mark_slot_table_dirty(0);
+        alloc.rollback(snap);
+        assert!(
+            alloc.is_slot_table_dirty(0),
+            "sticky slot_table_dirty must NEVER be cleared by rollback()"
+        );
+        assert_eq!(alloc.free_pages(), 8);
+        alloc.verify_pool_parity().unwrap();
+
+        let full = alloc.full_slot_table_patch(0);
+        assert_eq!(full.slot, 0);
+        assert_eq!(full.first_page, 0);
+        assert_eq!(full.phys_pages.len(), alloc.max_pages_per_slot());
+        assert!(full.phys_pages.iter().all(|&p| p == UNALLOCATED_PAGE));
+        alloc.clear_slot_table_dirty(0);
+        assert!(!alloc.is_slot_table_dirty(0));
+    }
+
+    #[test]
+    fn cow_failure_rollback_invalidates_overwritten_evictions_and_preserves_parity() {
+        // Pool has 3 pages: slot 2 fills [p0] + checkpoint "ck" -> Kept (LRU front!),
+        // slot 0 fills [p1, p2] -> Kept. Slot 1 reuses [p1] (shared with Kept slot 0!) while
+        // free_pages() == 0, then writes into p1 (CoW) -> evicts LRU-front p0 (BOTH Kept slot 2
+        // AND checkpoint "ck") to obtain dst_phys = p0!
+        let mut alloc = PagedKvAllocator::new(3, 3, 768, 1_720_320, 70 << 20, 1 << 30);
+        alloc.try_admit(2, 256, 0, 0, &[]).unwrap();
+        alloc.ensure_slot_writable(2, 0, 256).unwrap();
+        alloc.register_checkpoint("ck", 2, 1).unwrap();
+        alloc.complete_slot_to_kept(2);
+
+        alloc.try_admit(0, 512, 0, 0, &[]).unwrap();
+        alloc.ensure_slot_writable(0, 0, 512).unwrap();
+        let p1 = alloc.slot_table(0)[0] as u32;
+        alloc.complete_slot_to_kept(0);
+        assert_eq!(alloc.free_pages(), 0);
+
+        // Slot 1 reuses p1 (shared with Kept slot 0); snapshot before CoW write.
+        alloc.try_admit(1, 256, 0, 0, &[p1]).unwrap();
+        let snap = alloc.snapshot();
+        let plan = alloc.ensure_slot_writable(1, 128, 256).unwrap();
+        assert_eq!(plan.cow_copies.len(), 1, "shared p1 must trigger CoW");
+        assert!(
+            plan.evictions.evicted_kept_slots.contains(&2),
+            "LRU-front Kept slot 2 must be evicted to obtain dst_phys"
+        );
+        assert!(
+            plan.evictions.evicted_checkpoints.iter().any(|c| c == "ck"),
+            "LRU-front checkpoint 'ck' must be evicted to obtain dst_phys"
+        );
+
+        // Simulate GPU 1 CoW/table failure after GPU 0 may have overwritten dst_phys:
+        // rollback slot 1, mark dirty, and fail-close evicted owners so overwritten KV is NEVER revived.
+        alloc.rollback(snap);
+        alloc.mark_slot_table_dirty(1);
+        alloc.apply_fail_closed_evictions(&plan.evictions);
+
+        assert!(alloc.is_slot_table_dirty(1));
+        assert_eq!(alloc.slot_table(1)[0], p1 as i32, "slot 1 rolled back to p1");
+        assert!(!alloc.is_slot_kept(2), "overwritten Kept slot 2 must NOT be revived");
+        assert!(alloc.is_slot_table_dirty(2), "evicted Kept slot 2 must be marked dirty");
+        assert!(alloc.checkpoint_pages("ck").is_none(), "overwritten checkpoint 'ck' must NOT be revived");
+        // Unrelated Kept slot 0 (which still shares intact p1) remains intact!
+        assert!(alloc.is_slot_kept(0), "non-evicted Kept slot 0 must stay intact");
+        alloc.verify_pool_parity().unwrap();
     }
 }

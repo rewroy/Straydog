@@ -141,6 +141,12 @@ impl Shape {
         })
     }
 
+    /// Maximum total rows in one speculative/E2 verification pass (`QWEN_VERIFY_MAX = 64`; per-slot
+    /// cap remains strictly `<= 14` to preserve the 16-row `qsa_history` rolling window).
+    pub const fn verify_max_rows(self) -> usize {
+        crate::gpu::QWEN_VERIFY_MAX
+    }
+
     /// The MTP layer's index.
     pub const fn mtp_layer(self) -> usize {
         self.layers

@@ -5,25 +5,6 @@ use crate::dflash2::{
 use crate::gpu::DFLASH2_GPU_OPERANDS;
 use rayon::prelude::*;
 
-/// Resident thread pool for parallel multi-seat DFlash2 `CandidateSelector` scoring (capped at 8 seats).
-fn dflash2_selector_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let count = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(8);
-        if count < 2 {
-            return None;
-        }
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(count)
-            .thread_name(|i| format!("dflash2-sel-{i}"))
-            .build()
-            .ok()
-    })
-    .as_ref()
-}
-
 /// Per-seat input bundle for batched parallel breadth-first DFlash2 draft selection.
 pub(super) struct E2DFlash2SelectSeat<'a> {
     pub anchor: u32,
@@ -417,7 +398,7 @@ impl Model {
     /// pre-draw `StepStopper` across `2..=8` E2 seats.
     ///
     /// Loads the predecessor/successor codebooks ONCE per batch and executes every seat's full
-    /// `0..gamma` selection loop independently in a single `dflash2_selector_pool()` dispatch
+    /// `0..gamma` selection loop independently in a single `dflash2::selector_pool()` dispatch
     /// (when `seats.len() >= 3`; inline for `<= 2` seats to avoid thread-wake overhead).
     pub(super) fn select_dflash2_drafts_batch(
         &self,
@@ -519,7 +500,7 @@ impl Model {
         };
 
         let out = if n >= 3 {
-            if let Some(pool) = dflash2_selector_pool() {
+            if let Some(pool) = dflash2::selector_pool() {
                 pool.install(|| seats.par_iter_mut().map(run_seat).collect())
             } else {
                 seats.iter_mut().map(run_seat).collect()

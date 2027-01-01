@@ -254,6 +254,51 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_test_repack_kquant_k16(
+        handle: *mut ::std::os::raw::c_void,
+        weights: *const ::std::os::raw::c_void,
+        kind: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_test_kquant_k16_moe_guards(
+        handle: *mut ::std::os::raw::c_void,
+        k16_weights: *const ::std::os::raw::c_void,
+        kind: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        out_soa_f16: *mut ::std::os::raw::c_void,
+        out_store16_f16: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_expert_repack_bytes(
+        handle: *mut ::std::os::raw::c_void,
+        bytes_out: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_test_resident_moe_tokens(
+        handle: *mut ::std::os::raw::c_void,
+        plan: *mut ::std::os::raw::c_void,
+        tokens: u64,
+        input_dev: *const f32,
+        input_stride: u64,
+        hidden_dev: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_test_resident_moe_step(
+        handle: *mut ::std::os::raw::c_void,
+        plan: *mut ::std::os::raw::c_void,
+        steps: u64,
+        input_host: *const f32,
+        output_host: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_test_expert_expand(
         handle: *mut ::std::os::raw::c_void,
         weights: *const ::std::os::raw::c_void,
@@ -673,6 +718,15 @@ unsafe extern "C" {
     pub fn sd_repack_q8_soa(
         handle: *mut ::std::os::raw::c_void,
         weights: *const ::std::os::raw::c_void,
+        rows: u64,
+        cols: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_repack_kquant_soa(
+        handle: *mut ::std::os::raw::c_void,
+        weights: *const ::std::os::raw::c_void,
+        kind: ::std::os::raw::c_int,
         rows: u64,
         cols: u64,
     ) -> ::std::os::raw::c_int;
@@ -2654,17 +2708,6 @@ unsafe extern "C" {
         embeddings: *const f32,
     ) -> ::std::os::raw::c_int;
 }
-unsafe extern "C" {
-    pub fn sd_verify_batch_commit(
-        handle: *mut ::std::os::raw::c_void,
-        begin: u64,
-        end: u64,
-        slot: u64,
-        row_off: u64,
-        rows_fed: u64,
-        kept: u64,
-    ) -> ::std::os::raw::c_int;
-}
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct sd_verify_commit_slot {
@@ -2680,6 +2723,17 @@ pub struct sd_dflash2_ingest_slot {
     pub row_off: u64,
     pub base_pos: u64,
     pub rows: u64,
+}
+unsafe extern "C" {
+    pub fn sd_verify_batch_commit(
+        handle: *mut ::std::os::raw::c_void,
+        begin: u64,
+        end: u64,
+        slot: u64,
+        row_off: u64,
+        rows_fed: u64,
+        kept: u64,
+    ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn sd_verify_batch_commit_many(
@@ -5542,9 +5596,7 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
-    pub fn sd_paged_kv_destroy(
-        handle: *mut ::std::os::raw::c_void,
-    ) -> ::std::os::raw::c_int;
+    pub fn sd_paged_kv_destroy(handle: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn sd_paged_kv_set_table(

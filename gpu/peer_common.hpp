@@ -143,6 +143,17 @@ inline bool ensure_peer_pair(int a, int b, bool required, const char* error_msg 
     return ab && ba;
 }
 
+// Maximum concurrent cooperative AllReduce blocks the device can co-schedule without oversubscription.
+// `threads_per_block` is the thread count per block (wave count is derived internally as `(threads + 31) / 32`).
+// Falls back to 64 CUs when `d.compute_units` is unset (0). Callers decide whether to throw or cap on overflow.
+inline unsigned cooperative_allreduce_max_blocks(const Device& d, unsigned threads_per_block) {
+    if (threads_per_block == 0u) return 0u;
+    const unsigned cu_cap = d.compute_units ? d.compute_units : 64u;
+    const unsigned wgps = std::max<unsigned>(1u, cu_cap / 2u);
+    const unsigned waves_per_block = (threads_per_block + 31u) / 32u;
+    return wgps * (64u / waves_per_block);
+}
+
 // The peer link's transfers (peer.hpp): each queues a copy or a wait on the device's stream.
 void peer_send_rows(Device& d, const float* rows, size_t count, size_t width, size_t stride);
 void peer_signal_peer(Device& d, bool sums = false);

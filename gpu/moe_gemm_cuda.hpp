@@ -120,33 +120,35 @@ __device__ __forceinline__ void moe_values16_of(const uint8_t* data, size_t k0, 
         #pragma unroll
         for (int i = 0; i < 8; ++i) { values[i] = first[i]; values[8 + i] = second[i]; }
     } else if constexpr (Format == 20) {
-        // IQ4_NL's sixteen levels (nonlinear's table) as int8 bytes in four words, looked up with byte permutes in
-        // registers: nonlinear builds its table in a local array for every call, which a CUDA thread keeps in local
-        // memory, and the IQ4_NL layers' experts took 77 us a row against 12-17 us for Q2_0's.
-        constexpr uint32_t low0 = 0xBFAD9881u, low1 = 0xF6EADDCFu, high0 = 0x26190D01u, high1 = 0x71594535u;
+        // IQ4_NL: 18-byte blocks (2-byte aligned); moe_bytes16 loads 16 code bytes safely across alignment,
+        // and gemv_iq4() ^ 0x80808080u maps four nibbles at once branchlessly (0-ULP bit-identical).
         const uint8_t* b = data + (k0 / 32) * 18;
         const float d = half_at(b);
         const unsigned shift = unsigned(k0 % 32) / 16 * 4;
+        uint32_t codes[4];
+        moe_bytes16(b + 2, codes);
         #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const unsigned code = (b[2 + i] >> shift) & 15;
-            const unsigned byte = code < 8 ? __byte_perm(low0, low1, code) : __byte_perm(high0, high1, code - 8);
-            values[i] = d * float(int(int8_t(byte & 0xFFu)));
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t bytes = gemv_iq4((codes[w] >> shift) & 0x0F0F0F0Fu) ^ 0x80808080u;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                values[4 * w + j] = d * float(int(int8_t((bytes >> (8 * j)) & 0xFFu)));
         }
     } else if constexpr (Format == 23) {
-        // IQ4_XS: a 136-byte block of eight 32-value groups; the group's signed six-bit scale and its sixteen code bytes are read once
-        // for the sixteen values, which weight<23> forms as (d * scale) * value, with the nonlinear table by byte permutes as IQ4_NL's.
-        constexpr uint32_t low0 = 0xBFAD9881u, low1 = 0xF6EADDCFu, high0 = 0x26190D01u, high1 = 0x71594535u;
+        // IQ4_XS: 136-byte block of eight 32-value groups; branchless 4-byte vectorized gemv_iq4() ^ 0x80808080u (0-ULP).
         const uint8_t* b = data + (k0 / 256) * 136;
         const unsigned group = unsigned(k0 % 256) / 32, shift = unsigned(k0 % 32) / 16 * 4;
         const unsigned head = unsigned(b[2]) | (unsigned(b[3]) << 8);
         const int scale = int(((b[4 + group / 2] >> ((group % 2) * 4)) & 15) | (((head >> (2 * group)) & 3) << 4)) - 32;
         const float step = half_at(b) * scale;
+        uint32_t codes[4];
+        moe_bytes16(b + 8 + group * 16, codes);
         #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const unsigned code = (b[8 + group * 16 + i] >> shift) & 15;
-            const unsigned byte = code < 8 ? __byte_perm(low0, low1, code) : __byte_perm(high0, high1, code - 8);
-            values[i] = step * float(int(int8_t(byte & 0xFFu)));
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t bytes = gemv_iq4((codes[w] >> shift) & 0x0F0F0F0Fu) ^ 0x80808080u;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                values[4 * w + j] = step * float(int(int8_t((bytes >> (8 * j)) & 0xFFu)));
         }
     } else if constexpr (Format == 8) {
         // Q8_0 (a shared expert's matrices): a 34-byte block of 32 values, its FP16 scale read once for the sixteen, each value
@@ -442,12 +444,96 @@ __device__ __forceinline__ void moe_native16(const uint8_t* data, size_t k0, uin
 // two u16 reads are aligned even when an 18-byte block starts at address 2 mod 4.
 // Keep the F32 multiply then FP16 rounding contract, including subnormal scales.
 // `table`: the block's staged grid codes (moe_stage_grid16) for IQ2_S and IQ2_XXS, or none.
+// Unit-level 16-element Marlin-K16 (layout == 3) decoder for CUDA FP16 prefill (moe_store16):
+// loads the row's header and 2 coalesced uint4 slices once per 16 values (0-ULP identical to kquant_k16_weight).
+template<int Kind>
+__device__ __forceinline__ void moe_k16_decode16_kind(const Matrix& m, size_t row, size_t k0, uint32_t (&words)[8]) {
+    static_assert(Kind == 12 || Kind == 13 || Kind == 14);
+    const size_t units = m.cols / 256u;
+    const size_t tile = row / K16_TILE_ROWS;
+    const unsigned r = unsigned(row & 15u);
+    const size_t u = k0 / 256u;
+    const unsigned col_in_u = unsigned(k0 & 255u);
+    const uint8_t* tb = m.data + (tile * units + u) * kquant_k16_unit_bytes(Kind);
+    if constexpr (Kind == 12 || Kind == 13) {
+        const uint4 head = *reinterpret_cast<const uint4*>(tb + size_t(r) * 16u);
+        const unsigned grp = col_in_u >> 5;
+        const unsigned pair = grp >> 1;
+        const unsigned odd = grp & 1u;
+        const unsigned shift = 4u * odd;
+        const unsigned half16 = (col_in_u >> 4) & 1u;
+        uint32_t scales, mins;
+        gemv_pair_scale_min(int(pair), head.y, head.z, head.w, scales, mins);
+        const float ds = gemv_half(head.x) * float(odd ? (scales >> 8) : (scales & 255u));
+        const float dm = gemv_half(head.x >> 16) * float(odd ? (mins >> 8) : (mins & 255u));
+        constexpr size_t qs_off = (Kind == 13) ? 768u : 256u;
+        const uint8_t* qsl = tb + qs_off + size_t(pair) * 512u;
+        const uint4 qa = *reinterpret_cast<const uint4*>(qsl + size_t(r) * 16u);
+        const uint4 qb = *reinterpret_cast<const uint4*>(qsl + size_t(16u + r) * 16u);
+        const uint32_t qw[4] = {half16 ? qa.y : qa.x, half16 ? qa.w : qa.z, half16 ? qb.y : qb.x, half16 ? qb.w : qb.z};
+        uint32_t hw[4] = {0u, 0u, 0u, 0u};
+        if constexpr (Kind == 13) {
+            const uint4 ha = *reinterpret_cast<const uint4*>(tb + 256u + size_t(r) * 16u);
+            const uint4 hb = *reinterpret_cast<const uint4*>(tb + 256u + size_t(16u + r) * 16u);
+            hw[0] = half16 ? ha.y : ha.x; hw[1] = half16 ? ha.w : ha.z;
+            hw[2] = half16 ? hb.y : hb.x; hw[3] = half16 ? hb.w : hb.z;
+        }
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t cw = qw[w], hword = hw[w];
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int b0 = 2 * p, b1 = 2 * p + 1;
+                unsigned c0 = (cw >> (8 * b0 + int(shift))) & 15u;
+                unsigned c1 = (cw >> (8 * b1 + int(shift))) & 15u;
+                if constexpr (Kind == 13) {
+                    c0 |= ((hword >> (8 * b0 + int(grp))) & 1u) << 4;
+                    c1 |= ((hword >> (8 * b1 + int(grp))) & 1u) << 4;
+                }
+                union { __half2 h; uint32_t u; } pr = {__floats2half2_rn(ds * float(c0) - dm, ds * float(c1) - dm)};
+                words[2 * w + p] = pr.u;
+            }
+        }
+    } else {
+        const unsigned H = col_in_u >> 7;
+        const unsigned rem = col_in_u & 127u;
+        const unsigned k = rem >> 5;
+        const unsigned qtr = k & 1u;
+        const unsigned lsh = 4u * (k >> 1);
+        const unsigned hsh = 2u * k;
+        const unsigned half16 = (rem >> 4) & 1u;
+        const float d = gemv_half(*reinterpret_cast<const uint16_t*>(tb + 3328u + size_t(r) * 2u));
+        const int sc = int(reinterpret_cast<const int8_t*>(tb + 3072u + size_t(H * 16u + r) * 8u)[rem >> 4]);
+        const float ds = d * float(sc);
+        const uint8_t* lsl = tb + size_t(H * 2u + qtr) * 512u;
+        const uint8_t* hsl = tb + 2048u + size_t(H) * 512u;
+        const uint4 la = *reinterpret_cast<const uint4*>(lsl + size_t(r) * 16u);
+        const uint4 lb = *reinterpret_cast<const uint4*>(lsl + size_t(16u + r) * 16u);
+        const uint4 ha = *reinterpret_cast<const uint4*>(hsl + size_t(r) * 16u);
+        const uint4 hb = *reinterpret_cast<const uint4*>(hsl + size_t(16u + r) * 16u);
+        const uint32_t lw[4] = {half16 ? la.y : la.x, half16 ? la.w : la.z, half16 ? lb.y : lb.x, half16 ? lb.w : lb.z};
+        const uint32_t hw[4] = {half16 ? ha.y : ha.x, half16 ? ha.w : ha.z, half16 ? hb.y : hb.x, half16 ? hb.w : hb.z};
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t lword = lw[w], hword = hw[w];
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int b0 = 2 * p, b1 = 2 * p + 1;
+                const int q0 = int(((lword >> (8 * b0 + int(lsh))) & 15u) | (((hword >> (8 * b0 + int(hsh))) & 3u) << 4)) - 32;
+                const int q1 = int(((lword >> (8 * b1 + int(lsh))) & 15u) | (((hword >> (8 * b1 + int(hsh))) & 3u) << 4)) - 32;
+                union { __half2 h; uint32_t u; } pr = {__floats2half2_rn(ds * float(q0), ds * float(q1))};
+                words[2 * w + p] = pr.u;
+            }
+        }
+    }
+}
+
 template<int Mode, bool allow_soa = false>
 __device__ __forceinline__ void moe_store16(const Matrix& m, size_t row, size_t k0, __half* out, const uint16_t* table = nullptr,
                                             const uint32_t* pairs = nullptr) {
     uint32_t words[8];
     if constexpr (allow_soa) {
-        if (m.layout == 1) {
+        if (m.layout == MATRIX_LAYOUT_LATTICE_SOA) {
             if constexpr (Mode == 16 || Mode == 18 || Mode == 21 || Mode == 22) {
                 moe_soa16<Mode>(m, row, k0, words, table, pairs);
             } else {
@@ -458,6 +544,22 @@ __device__ __forceinline__ void moe_store16(const Matrix& m, size_t row, size_t 
                 for (int i = 0; i < 8; ++i) {
                     union { __half2 h; uint32_t u; } pair = {__floats2half2_rn(values[2 * i], values[2 * i + 1])};
                     words[i] = pair.u;
+                }
+            }
+            reinterpret_cast<uint4*>(out)[0] = make_uint4(words[0], words[1], words[2], words[3]);
+            reinterpret_cast<uint4*>(out)[1] = make_uint4(words[4], words[5], words[6], words[7]);
+            return;
+        }
+        if (m.layout == MATRIX_LAYOUT_KQUANT_K16) {
+            if constexpr (Mode == 12 || Mode == 13 || Mode == 14) {
+                moe_k16_decode16_kind<Mode>(m, row, k0, words);
+            } else {
+                if (m.kind == 12) moe_k16_decode16_kind<12>(m, row, k0, words);
+                else if (m.kind == 13) moe_k16_decode16_kind<13>(m, row, k0, words);
+                else if (m.kind == 14) moe_k16_decode16_kind<14>(m, row, k0, words);
+                else {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) words[i] = 0u;
                 }
             }
             reinterpret_cast<uint4*>(out)[0] = make_uint4(words[0], words[1], words[2], words[3]);
@@ -692,7 +794,7 @@ __global__ void __launch_bounds__(256) moe_down_mma(const MoeGroup* groups, cons
             moe_copy8(&lds.in.x[arow * L + chunk + acol], source ? source + k + chunk : nullptr, product);
             #pragma unroll
             for (int row = brow; row < 128; row += 256 / (LOAD_K / 16))
-                moe_store16<Mode>(down, n0 + row, k + chunk + bunit * 16, &lds.in.w[row * L + chunk + bunit * 16]);
+                moe_store16<Mode, true>(down, n0 + row, k + chunk + bunit * 16, &lds.in.w[row * L + chunk + bunit * 16]);
         }
         moe_copy_wait();
         __syncthreads();
@@ -848,7 +950,7 @@ __global__ void __launch_bounds__(256) moe_down_pipe(const MoeGroup* groups, con
     const int arow = t / 4, acol = (t % 4) * 8, brow = t / 2, bunit = t % 2;
     const __half* source = tile.first + arow < count ? product + (first + tile.first + arow) * Q::ffn + acol : nullptr;
     auto copy = [&](size_t k, int b) { moe_copy8(&lds.in.x[b][arow * L + acol], source ? source + k : nullptr, product); };
-    auto decode = [&](size_t k, int b) { moe_store16<Mode>(down, n0 + brow, k + bunit * 16, &lds.in.w[b][brow * L + bunit * 16]); };
+    auto decode = [&](size_t k, int b) { moe_store16<Mode, true>(down, n0 + brow, k + bunit * 16, &lds.in.w[b][brow * L + bunit * 16]); };
     float sum[8][4] = {};
     const bool rows = tile.first + size_t(wm) * 16 < count;
     copy(0, 0);

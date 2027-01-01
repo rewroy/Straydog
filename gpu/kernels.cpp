@@ -320,8 +320,14 @@ void expand_device(const Device& d, const Matrix& item, float* output, hipStream
         launch_expand_q4k_soa(item, output, stream, half);
     } else if (item.kind == 8 && q8_is_soa_range(d, item.data, item.rows, item.cols)) {
         launch_expand_q8_soa(item, output, stream, half);
-    } else if (item.kind == 8 && q8_ptr_in_soa(d, item.data)) {
+    } else if (kquant_k16_kind(item.kind) && kquant_k16_is_soa_range(d, item.kind, item.data, item.rows, item.cols)) {
+        launch_expand_kquant_k16_soa(item, output, stream, half);
+    } else if (q4k_ptr_in_soa(d, item.data)) {
+        throw std::runtime_error("Q4_K SoA matrix cannot fall back to row-major expand");
+    } else if (q8_ptr_in_soa(d, item.data)) {
         throw std::runtime_error("Q8_0 SoA matrix cannot fall back to row-major expand");
+    } else if (dense_ptr_in_any_k16_soa(d, item.data)) {
+        throw std::runtime_error("Marlin-K16 SoA matrix cannot fall back to row-major expand");
     } else {
         expand(item, output, stream, half);
     }
@@ -1165,7 +1171,7 @@ int sd_ple_replay(void* handle,void* const* pointers,const int* kinds,void* hist
                   const float* embeddings) {
     try {
         Device& d=device(handle);
-        const size_t vmax = d.qwen_model == Qwen4::id ? qwen_verify_max : verify_max;
+        const size_t vmax = qwen_verify_max;
         if (!pointers || !kinds || !embeddings || !steps || steps > vmax) throw std::runtime_error("invalid PLE replay");
         with_qwen_model(d.qwen_model,[&](auto m) { ple_replay(d,pointers,kinds,history,snapshot,kept,size_t(steps),embeddings); });
         return 0;
@@ -1413,6 +1419,50 @@ __global__ void draft_gather_rows_q8_soa(const uint8_t* __restrict__ head, size_
         store16(b1 + 18, q1_hi);
     }
 }
+
+// Gather native row-major Q6_K rows (210B per 256-col super-block) from a Marlin-K16 16-row SoA head
+// into `dst` (inverse of kquant_repack_marlin_k16_kernel<14>, 0-ULP bit-exact).
+__global__ void draft_gather_rows_q6k_k16_soa(const uint8_t* __restrict__ head, size_t cols,
+                                              const int32_t* __restrict__ tokens, uint8_t* __restrict__ dst) {
+    const size_t i = size_t(blockIdx.x);
+    const size_t row = size_t(tokens[i]);
+    const size_t units = cols / 256u;
+    const size_t tile = row / K16_TILE_ROWS;
+    const unsigned r = unsigned(row % K16_TILE_ROWS);
+    const size_t row_bytes = units * 210u;
+    auto store16_u32 = [](uint8_t* p, uint32_t w) {
+        uint16_t* h = reinterpret_cast<uint16_t*>(p);
+        h[0] = uint16_t(w);
+        h[1] = uint16_t(w >> 16);
+    };
+    auto unpack_slice32 = [&](const uint8_t* slice512, uint8_t* dst32) {
+        const uint4 a = *reinterpret_cast<const uint4*>(slice512 + size_t(r) * 16u);
+        const uint4 b = *reinterpret_cast<const uint4*>(slice512 + size_t(16u + r) * 16u);
+        store16_u32(dst32 + 0u, a.x);
+        store16_u32(dst32 + 4u, a.z);
+        store16_u32(dst32 + 8u, b.x);
+        store16_u32(dst32 + 12u, b.z);
+        store16_u32(dst32 + 16u, a.y);
+        store16_u32(dst32 + 20u, a.w);
+        store16_u32(dst32 + 24u, b.y);
+        store16_u32(dst32 + 28u, b.w);
+    };
+    for (size_t u = threadIdx.x; u < units; u += blockDim.x) {
+        const uint8_t* tb = head + (tile * units + u) * Q6K_K16_UNIT_BYTES;
+        uint8_t* sb = dst + i * row_bytes + u * 210u;
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) unpack_slice32(tb + size_t(s) * 512u, sb + size_t(s) * 32u);
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) unpack_slice32(tb + 2048u + size_t(h) * 512u, sb + 128u + size_t(h) * 32u);
+        const uint2 sc0 = *reinterpret_cast<const uint2*>(tb + 3072u + size_t(r) * 8u);
+        const uint2 sc1 = *reinterpret_cast<const uint2*>(tb + 3072u + size_t(16u + r) * 8u);
+        store16_u32(sb + 192u, sc0.x);
+        store16_u32(sb + 196u, sc0.y);
+        store16_u32(sb + 200u, sc1.x);
+        store16_u32(sb + 204u, sc1.y);
+        *reinterpret_cast<uint16_t*>(sb + 208u) = *reinterpret_cast<const uint16_t*>(tb + 3328u + size_t(r) * 2u);
+    }
+}
 // A draft's vocabulary (draft_step with the head split, docs/DESIGN.md §8): the head's rows [0, rows) (of the model's hidden width) and
 // those of `count` more tokens (each at least `rows`), after the ones before unless `reset`. Its space (draft_vocabulary_capacity rows) is
 // taken by the first call. rows 0: drafts read the whole head.
@@ -1425,11 +1475,29 @@ int sd_draft_vocabulary(void* handle, void* head, int kind, uint64_t vocabulary,
                         uint64_t count, int reset) {
     try {
         Device& d = device(handle);
-        const size_t row_bytes = matrix_row_bytes(kind, with_qwen_model(d.qwen_model, [](auto m) { return decltype(m)::hidden; }));
+        const size_t hidden = with_qwen_model(d.qwen_model, [](auto m) { return decltype(m)::hidden; });
+        const size_t row_bytes = matrix_row_bytes(kind, hidden);
         auto found = d.allocations.find(head);
         if (found == d.allocations.end() || found->second != vocabulary * row_bytes || rows > vocabulary || (count && !tokens) ||
             (d.draft_extras && d.draft_extra_row_bytes != row_bytes))
             throw std::runtime_error("invalid Straydog draft vocabulary");
+        // Validate SoA compatibility BEFORE mutating d.draft_rows / d.draft_extra_count or allocating extras.
+        const auto* head_bytes = static_cast<const uint8_t*>(head);
+        const bool head_q8_soa = (kind == 8 && q8_ptr_in_soa(d, head_bytes));
+        const bool head_q6k_k16 = (kind == 14 && kquant_k16_ptr_in_soa(d, 14, head_bytes));
+        if (head_q8_soa) {
+            if (!q8_is_soa_range(d, head_bytes, size_t(vocabulary), hidden)) {
+                throw std::runtime_error("Q8_0 SoA draft vocabulary head requires exact SoA range");
+            }
+        } else if (head_q6k_k16) {
+            if (!kquant_k16_is_soa_range(d, 14, head_bytes, size_t(vocabulary), hidden)) {
+                throw std::runtime_error("Q6_K Marlin-K16 SoA draft vocabulary head requires exact SoA range");
+            }
+        } else if (dense_ptr_in_any_k16_soa(d, head_bytes)) {
+            throw std::runtime_error("Marlin-K16 SoA draft vocabulary head gather only supports Q6_K");
+        } else if (q8_ptr_in_soa(d, head_bytes) || q4k_ptr_in_soa(d, head_bytes)) {
+            throw std::runtime_error("SoA draft vocabulary head format mismatch");
+        }
         for (uint64_t i = 0; i < count; ++i)
             if (uint64_t(tokens[i]) < rows || uint64_t(tokens[i]) >= vocabulary) throw std::runtime_error("invalid Straydog draft token");
         const size_t base_count = reset ? 0 : d.draft_extra_count;
@@ -1466,13 +1534,12 @@ int sd_draft_vocabulary(void* handle, void* head, int kind, uint64_t vocabulary,
         }
         if (!count) return 0;
         upload(d, d.draft_extra_tokens + d.draft_extra_count, tokens, size_t(count) * 4);
-        const size_t hidden = with_qwen_model(d.qwen_model, [](auto m) { return decltype(m)::hidden; });
-        const auto* head_bytes = static_cast<const uint8_t*>(head);
-        if (kind == 8 && q8_ptr_in_soa(d, head_bytes)) {
-            if (!q8_is_soa_range(d, head_bytes, size_t(vocabulary), hidden)) {
-                throw std::runtime_error("Q8_0 SoA draft vocabulary head requires exact SoA range");
-            }
+        if (head_q8_soa) {
             draft_gather_rows_q8_soa<<<unsigned(count), 64, 0, d.stream>>>(
+                head_bytes, hidden, d.draft_extra_tokens + d.draft_extra_count,
+                d.draft_extras + d.draft_extra_count * row_bytes);
+        } else if (head_q6k_k16) {
+            draft_gather_rows_q6k_k16_soa<<<unsigned(count), 64, 0, d.stream>>>(
                 head_bytes, hidden, d.draft_extra_tokens + d.draft_extra_count,
                 d.draft_extras + d.draft_extra_count * row_bytes);
         } else {
@@ -1507,7 +1574,7 @@ int sd_draft_rows(void* handle,uint64_t layer,uint64_t first,uint64_t count,floa
     try {
         Device& d=device(handle);
         auto found=d.decoder.find(size_t(layer));
-        const size_t vmax = d.qwen_model == Qwen4::id ? qwen_verify_max : verify_max;
+        const size_t vmax = qwen_verify_max;
         // (only rows the layer's last step wrote: `verified` is that step's row count)
         if (!out || found==d.decoder.end() || !count || first>vmax || count>vmax-first || first+count>found->second.verified)
             throw std::runtime_error("invalid drafting rows");
@@ -1547,7 +1614,7 @@ int sd_draft_head(void* handle,void* const* head,const int* head_kinds,uint64_t 
     try {
         Device& d=device(handle); active = &d;
         auto found=d.decoder.find(size_t(layer));
-        const size_t vmax = d.qwen_model == Qwen4::id ? qwen_verify_max : verify_max;
+        const size_t vmax = qwen_verify_max;
         if (found==d.decoder.end() || row>=vmax || found->second.verified<=row)
             throw std::runtime_error("invalid drafting head row");
         with_qwen_model(d.qwen_model,[&](auto m) {

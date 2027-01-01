@@ -1,6 +1,6 @@
 //! Output-head (`output.weight`) LoRA adapters for `qwen4exp` (`Qwen4-35B-A3B` / `Qwen3.8-Flash-Next`).
 //!
-//! Reuses the GGUF adapter parser in [`crate::arch::muse_glimmer::lora`] and strictly restricts
+//! Reuses the GGUF adapter parser in [`crate::lora`] and strictly restricts
 //! modified tensors to `output.weight` (fail-closed: any adapter touching another tensor is refused).
 //! Multiple adapters (`--lora` / `--lora-scaled`) are merged along the rank dimension:
 //! - `a_scaled`: `[total_rank, hidden]` F32 (pre-multiplied by each adapter's `scale = strength * alpha / rank`)
@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use crate::arch::muse_glimmer::lora::{self, Adapter};
+use crate::lora::{self, Adapter};
 use crate::formats;
 
 pub const ARCHITECTURE: &str = "qwen4exp";
@@ -233,7 +233,7 @@ impl HeadLora {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::muse_glimmer::lora::{parse, Pair};
+    use crate::lora::{parse, Pair};
     use std::collections::BTreeMap;
 
     fn make_adapter(name: &str, site: &str, hidden: usize, vocab: usize, rank: usize, alpha: f32, strength: f32, b_f16: bool) -> Adapter {

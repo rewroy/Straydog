@@ -92,14 +92,14 @@ struct MoeQ8Source {
     const uint8_t* at;   // the row's first byte (native layout), or the matrix's (SoA)
     uint32_t rows;       // (SoA: the matrix's rows)
     uint32_t units;      // (SoA: a row's units of 32 values)
-    bool soa;
+    uint8_t layout;      // 0: native, 1: lattice SoA, 3: Marlin-K16
 };
 __device__ __forceinline__ MoeQ8Source moe_q8_source(const Matrix& m, uint32_t row) {
     MoeQ8Source s;
-    s.soa = m.layout != 0;
+    s.layout = uint8_t(m.layout);
     s.rows = uint32_t(m.rows);
     s.units = uint32_t(m.cols / 32);
-    s.at = s.soa ? m.data : m.data + size_t(row) * m.row_bytes;
+    s.at = s.layout != 0u ? m.data : m.data + size_t(row) * m.row_bytes;
     return s;
 }
 // A unit's fields as read. IQ kinds: h[0] the block's scale, then each 32-bit field as two 16-bit halves (low, high; in the SoA layout the
@@ -118,6 +118,19 @@ template<int Kind>
 __device__ __forceinline__ MoeQ8Raw<Kind> moe_q8_fetch(const MoeQ8Source& s, uint32_t row, uint32_t unit) {
     MoeQ8Raw<Kind> r{};
     if constexpr (Kind == 12) {
+        if (s.layout == MATRIX_LAYOUT_KQUANT_K16) {
+            const size_t n_blk = size_t(s.units / 8u), tile = size_t(row) / K16_TILE_ROWS, blk = size_t(unit / 8u);
+            const unsigned rr = row & 15u, pair = (unit % 8u) / 2u;
+            const uint8_t* tb = s.at + (tile * n_blk + blk) * Q4K_K16_UNIT_BYTES;
+            const uint4 hdr = *reinterpret_cast<const uint4*>(tb + size_t(rr) * 16u);
+            const uint8_t* sl = tb + 256u + size_t(pair) * 512u;
+            const uint4 qa = *reinterpret_cast<const uint4*>(sl + size_t(rr) * 16u);
+            const uint4 qb = *reinterpret_cast<const uint4*>(sl + size_t(16u + rr) * 16u);
+            r.h[0] = hdr.x; r.h[1] = hdr.y; r.h[2] = hdr.z; r.h[3] = hdr.w;
+            r.h[4] = qa.x; r.h[5] = qa.z; r.h[6] = qb.x; r.h[7] = qb.z;
+            r.h[8] = qa.y; r.h[9] = qa.w; r.h[10] = qb.y; r.h[11] = qb.w;
+            return r;
+        }
         const uint8_t* b = s.at + size_t(unit / 8) * 144;
         const unsigned pair = (unit % 8) / 2;
         const uint4 hdr = *reinterpret_cast<const uint4*>(b);
@@ -127,6 +140,24 @@ __device__ __forceinline__ MoeQ8Raw<Kind> moe_q8_fetch(const MoeQ8Source& s, uin
         r.h[4] = q0.x; r.h[5] = q0.y; r.h[6] = q0.z; r.h[7] = q0.w;
         r.h[8] = q1.x; r.h[9] = q1.y; r.h[10] = q1.z; r.h[11] = q1.w;
     } else if constexpr (Kind == 13) {
+        if (s.layout == MATRIX_LAYOUT_KQUANT_K16) {
+            const size_t n_blk = size_t(s.units / 8u), tile = size_t(row) / K16_TILE_ROWS, blk = size_t(unit / 8u);
+            const unsigned rr = row & 15u, pair = (unit % 8u) / 2u;
+            const uint8_t* tb = s.at + (tile * n_blk + blk) * Q5K_K16_UNIT_BYTES;
+            const uint4 hdr = *reinterpret_cast<const uint4*>(tb + size_t(rr) * 16u);
+            const uint8_t* hsl = tb + 256u;
+            const uint8_t* qsl = tb + 768u + size_t(pair) * 512u;
+            const uint4 ha = *reinterpret_cast<const uint4*>(hsl + size_t(rr) * 16u);
+            const uint4 hb = *reinterpret_cast<const uint4*>(hsl + size_t(16u + rr) * 16u);
+            const uint4 qa = *reinterpret_cast<const uint4*>(qsl + size_t(rr) * 16u);
+            const uint4 qb = *reinterpret_cast<const uint4*>(qsl + size_t(16u + rr) * 16u);
+            r.h[0] = hdr.x; r.h[1] = hdr.y; r.h[2] = hdr.z; r.h[3] = hdr.w;
+            r.h[4] = qa.x; r.h[5] = qa.z; r.h[6] = qb.x; r.h[7] = qb.z;
+            r.h[8] = qa.y; r.h[9] = qa.w; r.h[10] = qb.y; r.h[11] = qb.w;
+            r.h[12] = ha.x; r.h[13] = ha.z; r.h[14] = hb.x; r.h[15] = hb.z;
+            r.h[16] = ha.y; r.h[17] = ha.w; r.h[18] = hb.y; r.h[19] = hb.w;
+            return r;
+        }
         const uint8_t* b = s.at + size_t(unit / 8) * 176;
         const unsigned pair = (unit % 8) / 2;
         const uint4 hdr = *reinterpret_cast<const uint4*>(b);
@@ -139,6 +170,28 @@ __device__ __forceinline__ MoeQ8Raw<Kind> moe_q8_fetch(const MoeQ8Source& s, uin
         r.h[12] = h0.x; r.h[13] = h0.y; r.h[14] = h0.z; r.h[15] = h0.w;
         r.h[16] = h1.x; r.h[17] = h1.y; r.h[18] = h1.z; r.h[19] = h1.w;
     } else if constexpr (Kind == 14) {
+        if (s.layout == MATRIX_LAYOUT_KQUANT_K16) {
+            const size_t n_blk = size_t(s.units / 8u), tile = size_t(row) / K16_TILE_ROWS, blk = size_t(unit / 8u);
+            const unsigned rr = row & 15u, half = (unit % 8u) / 4u, k = unit % 4u;
+            const uint8_t* tb = s.at + (tile * n_blk + blk) * Q6K_K16_UNIT_BYTES;
+            const uint8_t* ql_sl = tb + size_t(half * 2u + (k & 1u)) * 512u;
+            const uint8_t* qh_sl = tb + 2048u + size_t(half) * 512u;
+            const uint4 la = *reinterpret_cast<const uint4*>(ql_sl + size_t(rr) * 16u);
+            const uint4 lb = *reinterpret_cast<const uint4*>(ql_sl + size_t(16u + rr) * 16u);
+            const uint4 ha = *reinterpret_cast<const uint4*>(qh_sl + size_t(rr) * 16u);
+            const uint4 hb = *reinterpret_cast<const uint4*>(qh_sl + size_t(16u + rr) * 16u);
+            r.h[0] = la.x; r.h[1] = la.z; r.h[2] = lb.x; r.h[3] = lb.z;
+            r.h[4] = la.y; r.h[5] = la.w; r.h[6] = lb.y; r.h[7] = lb.w;
+            r.h[8] = 0u;
+            r.h[9] = ha.x; r.h[10] = ha.z; r.h[11] = hb.x; r.h[12] = hb.z;
+            r.h[13] = ha.y; r.h[14] = ha.w; r.h[15] = hb.y; r.h[16] = hb.w;
+            r.h[17] = 0u;
+            const uint32_t sc = *reinterpret_cast<const uint16_t*>(tb + 3072u + size_t(half * 16u + rr) * 8u + size_t(k) * 2u);
+            const uint32_t d = *reinterpret_cast<const uint16_t*>(tb + 3328u + size_t(rr) * 2u);
+            r.h[18] = sc | (d << 16);
+            r.h[19] = 0u;
+            return r;
+        }
         const uint8_t* b = s.at + size_t(unit / 8) * 210;
         const unsigned half = (unit % 8) / 4, k = unit % 4;
         const uintptr_t address = reinterpret_cast<uintptr_t>(b);
@@ -174,7 +227,7 @@ __device__ __forceinline__ MoeQ8Raw<Kind> moe_q8_fetch(const MoeQ8Source& s, uin
         for (int i = 0; i < 8; ++i) r.h[3 + i] = codes[i];
     } else {
         if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 21 || Kind == 22) {
-            if (s.soa) {
+            if (s.layout == 1u) {
                 // (expert_soa_fields' places; an SoA matrix has hidden columns, a unit to every 32: Qwen3.8 80 a row)
                 const size_t count = size_t(s.rows) * s.units, index = size_t(unit / 4) * s.rows * 4 + size_t(row) * 4 + unit % 4;
                 const uint32_t* fields = reinterpret_cast<const uint32_t*>(s.at);
@@ -309,22 +362,11 @@ __device__ __forceinline__ void moe_q8_decode(const MoeQ8Raw<Kind>& r, bool soa,
             for (int i = 0; i < 4; ++i) codes[i] = r.h[3 + 2 * i] | (r.h[4 + 2 * i] << 16);
             factor = gemv_half(r.h[0]) * float(scale);
         }
-        // (the nonlinear table's sixteen levels by byte permutes, as moe_values16_of reads them: bytes 0-15 hold values 0-15 in their low
-        // nibbles and values 16-31 in their high ones)
-        constexpr uint32_t low0 = 0xBFAD9881u, low1 = 0xF6EADDCFu, high0 = 0x26190D01u, high1 = 0x71594535u;
+        // Branchless 4-byte vectorized nonlinear LUT via gemv_iq4() ^ 0x80808080u (0-ULP bit-identical to the 16-entry signed table).
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            uint32_t lo = 0, hi = 0;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const unsigned a = (codes[i] >> (8 * j)) & 15, b = (codes[i] >> (8 * j + 4)) & 15;
-                const uint32_t va = a < 8 ? __byte_perm(low0, low1, a) : __byte_perm(high0, high1, a - 8);
-                const uint32_t vb = b < 8 ? __byte_perm(low0, low1, b) : __byte_perm(high0, high1, b - 8);
-                lo |= (va & 0xffu) << (8 * j);
-                hi |= (vb & 0xffu) << (8 * j);
-            }
-            words[i] = lo;
-            words[4 + i] = hi;
+            words[i]     = gemv_iq4(codes[i] & 0x0F0F0F0Fu) ^ 0x80808080u;
+            words[4 + i] = gemv_iq4((codes[i] >> 4) & 0x0F0F0F0Fu) ^ 0x80808080u;
         }
         low = high = factor;
     } else {
@@ -468,7 +510,7 @@ __global__ void __launch_bounds__(256, 2) moe_gate_up_q8(const MoeGroup* groups,
     auto put_w = [&](uint32_t k, int stage) {
         uint32_t words[8];
         float low, high;
-        moe_q8_decode<Kind>(raw, wsrc.soa, k + wunit, lds.grid, lds.masks, words, low, high);
+        moe_q8_decode<Kind>(raw, wsrc.layout == 1u, k + wunit, lds.grid, lds.masks, words, low, high);
         uint4* to = reinterpret_cast<uint4*>(lds.w[stage] + wrow * moe_q8_stride + wunit * 32);
         to[0] = make_uint4(words[0], words[1], words[2], words[3]);
         to[1] = make_uint4(words[4], words[5], words[6], words[7]);
@@ -579,7 +621,7 @@ __global__ void __launch_bounds__(256, 2) moe_down_q8(const MoeGroup* groups, co
     auto put_w = [&](uint32_t k, int stage) {
         uint32_t words[8];
         float low, high;
-        moe_q8_decode<Kind>(raw, wsrc.soa, k + wunit, lds.grid, lds.masks, words, low, high);
+        moe_q8_decode<Kind>(raw, wsrc.layout == 1u, k + wunit, lds.grid, lds.masks, words, low, high);
         uint4* to = reinterpret_cast<uint4*>(lds.w[stage] + wrow * moe_q8_stride + wunit * 32);
         to[0] = make_uint4(words[0], words[1], words[2], words[3]);
         to[1] = make_uint4(words[4], words[5], words[6], words[7]);

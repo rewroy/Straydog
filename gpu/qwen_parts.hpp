@@ -358,8 +358,7 @@ void qwen_sum_rows(Device& d, const float* part, size_t steps, float* hidden, co
     const unsigned sum_blocks = steps == 1 ? 1u : (full_row ? unsigned(steps) : unsigned(steps * 2));
     const unsigned threads = (steps == 1 || full_row) ? one : half;
     const unsigned cu_cap = d.compute_units ? d.compute_units : 64u;
-    const unsigned wgps = std::max<unsigned>(1u, cu_cap / 2u);
-    const unsigned max_coop = wgps * (64u / ((threads + 31u) / 32u));
+    const unsigned max_coop = cooperative_allreduce_max_blocks(d, threads);
     if (sum_blocks > max_coop)
         throw std::runtime_error("Straydog part sum exceeds device cooperative block capacity");
     // Cap HC read-ahead blocks to genuinely idle CUs so they NEVER oversubscribe
@@ -665,7 +664,7 @@ void verify_layer_part(Device& d, DecoderLayer& plan, size_t steps, const Verify
         for (size_t i = 0; i < 5; ++i) { m[i].output_offset = offset; offset += m[i].rows; }
         gemv_qwen(d, m, 5, v.mixed, v.qsa, steps, W + 4, verify_qsa<M>);
         qsa_decode_attend_rows<H>(d, pointers + 4, plan.states[0], plan.states[1], plan.states[2], plan.context, v.positions,
-                                  v.positions + verify_ropes_for<M>(), v.qsa, verify_qsa<M>, v.attended, steps,
+                                  v.ropes, v.qsa, verify_qsa<M>, v.attended, steps,
                                   paged_kv_desc_for(d, plan.paged_qsa_layer, plan.active_paged_slot),
                                   paged_kv_history_for(d, plan.paged_qsa_layer, plan.active_paged_slot,
                                                        static_cast<float*>(plan.states[1]), plan.context / 4 + 1));
@@ -740,7 +739,7 @@ void verify_layer_part_batch(Device& d, DecoderLayer& plan, const sd_batch_slot*
                 const size_t off = slots[s].row_off;
                 const size_t n_i = slots[s].rows;
                 qsa_decode_attend_rows<H>(d, pointers + 4, st.states[0], st.states[1], st.states[2], plan.context,
-                                          v.positions + off, v.positions + verify_ropes_for<M>() + off,
+                                          v.positions + off, v.ropes + off,
                                           v.qsa + off * verify_qsa<M>, verify_qsa<M>,
                                           v.attended + off * H::query * 256, n_i,
                                           paged_kv_desc_for(d, plan.paged_qsa_layer, st.paged_slot),
@@ -1250,9 +1249,11 @@ int sd_moe_shared_half(void* handle, void* plan, void* const* pointers, const in
             auto allocation = d.allocations.find(pointers[i]);
             if (allocation == d.allocations.end() || allocation->second != rows[i] * row_bytes)
                 throw std::runtime_error("invalid Straydog shared expert half");
+            if (soa_range_overlaps_any(d, static_cast<const uint8_t*>(pointers[i]), allocation->second))
+                throw std::runtime_error("cannot register an SoA-repacked buffer as shared expert half");
             moe.half[i] = {static_cast<const uint8_t*>(pointers[i]), row_bytes, rows[i], cols[i], 0, 0, 0, kinds[i]};
             moe.dependencies.push_back(pointers[i]);
-            if (kinds[i] == 8 && pointers[i]) d.q8_no_repack.insert(static_cast<const uint8_t*>(pointers[i]));
+            if (pointers[i]) soa_mark_no_repack(d, kinds[i], pointers[i]);
         }
         // The table as it is (no shared expert) for prompts; the half as the shared expert for decode.
         const size_t bytes = (moe.experts + 1) * sizeof(MoeGroup);

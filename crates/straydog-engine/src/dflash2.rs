@@ -196,6 +196,27 @@ pub fn selector_top_k() -> usize {
             .unwrap_or(SELECTOR_TOP_K)
     })
 }
+
+/// Shared resident thread pool for parallel multi-seat DFlash2 [`CandidateSelector`] scoring
+/// across engines (Qwen3.8 / Qwen4 E2 batched selection and Muse-Glimmer batched draft-tree
+/// selection; capped at 8 worker threads).
+pub(crate) fn selector_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let count = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8);
+        if count < 2 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(count)
+            .thread_name(|i| format!("dflash2-sel-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
 pub const ROPE_THETA: f32 = QWEN38.rope_theta;
 pub const RMS_EPS: f32 = 1e-6;
 pub const VOCABULARY: usize = 248_320;

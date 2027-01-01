@@ -256,7 +256,7 @@ struct Matrix {
     const uint8_t* data;
     size_t row_bytes, rows, cols, input_offset, output_offset, launch_offset;
     int kind;
-    uint32_t layout=0;   // 0 native, 1 capacity-preserving SoA (routed MoE / DFlash2 4-row), 2 unified 16-row Q8_0 SoA.
+    uint32_t layout=0;   // 0 native, 1 capacity-preserving SoA (routed MoE / DFlash2 4-row), 2 unified 16-row Q8_0 SoA, 3 Marlin-K16 K-quant SoA.
 };
 static_assert(sizeof(Matrix)==64);
 struct ExpertBankLayout { int kind; size_t rows,cols,count; uint32_t layout; bool packing=false; };
@@ -291,9 +291,12 @@ struct ResidentMoe {
     size_t experts=0, capacity=0;
     // Original routed bank geometry, before the verified load fills its allocation.
     Matrix routed_banks[2]{};
+    Matrix routed_down_bank{};
     size_t routed_count=0;
     size_t held_count=0;
     bool pack_routed=false;
+    bool pack_kquant_pairs=false;
+    bool pack_kquant_down=false;
     // Partial residency: routed experts live in device slots (null data when absent)
     // and are otherwise read from the authenticated host mapping.
     bool hybrid=false;
@@ -1116,9 +1119,13 @@ struct Device {
     struct Q4kSoaMeta { size_t rows = 0; size_t cols = 0; };
     std::unordered_map<const uint8_t*, Q4kSoaMeta> q4k_soa;
     std::unordered_map<const uint8_t*, Q4kSoaMeta> q8_soa;
+    std::unordered_map<const uint8_t*, Q4kSoaMeta> q4k_k16_soa;
+    std::unordered_map<const uint8_t*, Q4kSoaMeta> q5k_k16_soa;
+    std::unordered_map<const uint8_t*, Q4kSoaMeta> q6k_k16_soa;
     std::unordered_map<const uint8_t*, Q4kSoaMeta> f16_soa;
     std::unordered_set<const uint8_t*> f16_promoted;
     std::unordered_set<const uint8_t*> q8_no_repack;
+    bool cuda_q8_soa_enabled = true;
     uint32_t* q4k_tile_done = nullptr;
     size_t q4k_tile_done_count = 0;
     const float* q4k_prepacked_input = nullptr;

@@ -482,8 +482,15 @@ pub fn run(args: &SetupArgs, machine: &Machine, entries: &[Entry], defaults: &De
     let drafter_extra = (!entry.id.is_on_demand())
         .then(|| [Extra::Dflash, Extra::Mtp].into_iter().find(|extra| extras.contains(extra)))
         .flatten();
-    // (a model whose GGUF holds its MTP layer drafts with it unless told not to: the drafter is the model's own folder)
-    let model_draft = if entry.mtp_in_model() {
+    let dflash_dir = (drafter_extra == Some(Extra::Dflash))
+        .then(|| entry.sidecar(Extra::Dflash))
+        .flatten()
+        .filter(|sidecar| place.drafter.join(&sidecar.file).is_file())
+        .map(|_| place.drafter.clone());
+    // (a model whose GGUF holds its MTP layer drafts with it unless told not to, or unless DFlash2 was chosen instead)
+    let model_draft = if let Some(dir) = dflash_dir {
+        Some(dir)
+    } else if entry.mtp_in_model() {
         (!args.no_mtp).then(|| place.bundle.clone())
     } else {
         drafter_extra
@@ -500,7 +507,7 @@ pub fn run(args: &SetupArgs, machine: &Machine, entries: &[Entry], defaults: &De
         quant: entry.id.quant.to_string(),
         engram: entry.table.clone(),
         model_draft,
-        own_drafter: entry.mtp_in_model().then_some(!args.no_mtp),
+        own_drafter: entry.mtp_in_model().then_some(!args.no_mtp || drafter_extra == Some(Extra::Dflash)),
         gpu: (gpus != [0]).then_some(gpus),
         ctx_size: (*context < DEFAULT_CONTEXT).then_some(*context as u32),
         data_dir: args.data_dir.clone(),
@@ -961,6 +968,29 @@ mod tests {
         drop(calls);
         let read: Options = toml::from_str(&std::fs::read_to_string(&vision_outcome.written.path).unwrap()).unwrap();
         assert_eq!(read.model_draft.as_deref(), Some(dflash_dir.as_path()));
+
+        // Qwen4 has built-in MTP, yet `--dflash` (including with `--no-mtp` or on re-verify) must record `dflash2` and not overwrite it with MTP.
+        let qwen4_dflash_dir = root.join("models").join("Qwen4-35B-A3B").join("dflash2");
+        std::fs::create_dir_all(&qwen4_dflash_dir).unwrap();
+        let qwen4_dflash_file = straydog_engine::dflash2::for_model("Qwen4-35B-A3B").unwrap().asset().name;
+        std::fs::write(qwen4_dflash_dir.join(qwen4_dflash_file), b"stub").unwrap();
+        for no_mtp in [false, true] {
+            let qwen4_args = SetupArgs {
+                model_name: Some("Qwen4-35B-A3B".into()),
+                dir: Some(root.join("models")),
+                dflash: true,
+                no_mtp,
+                yes: true,
+                ..SetupArgs::default()
+            };
+            let (result, _) = run_with(&qwen4_args, &two_r9700s(), &entries, &defaults(&root), &recorder, "", false);
+            let qwen4_outcome = result.unwrap();
+            assert_eq!(qwen4_outcome.extras, [Extra::Dflash, Extra::Vision]);
+            assert_eq!(qwen4_outcome.place.drafter, qwen4_dflash_dir);
+            let read: Options = toml::from_str(&std::fs::read_to_string(&qwen4_outcome.written.path).unwrap()).unwrap();
+            assert_eq!(read.model_draft.as_deref(), Some(qwen4_dflash_dir.as_path()), "no_mtp={no_mtp}");
+            assert_ne!(read.draft_max, Some(0), "no_mtp={no_mtp}");
+        }
 
         // DeepSeek-V4.1 ignores --dflash cleanly
         let ds_args = SetupArgs {

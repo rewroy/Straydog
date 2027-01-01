@@ -142,6 +142,17 @@ The engine is built in layers:
    routed experts, a gathered table, the head, a drafter) and composes its layers from the ops.
    `arch/served.rs` holds what every served model shares: continuing the held sequence,
    checkpoints, sampling, metrics, the warm-up of expert stores.
+   Cross-architecture runtime helpers live in neutral modules: `lora.rs` (GGUF LoRA adapter
+   parsing shared by `head_lora.rs` and `arch/muse_glimmer/lora.rs`), `arch/graph_cache.rs`
+   (symmetric LRU `E2GraphCache<K>` with warmup gating, persistent per-key `disabled` set, and
+   bit-disjoint backend namespaces), `dflash2::selector_pool()` (shared resident rayon pool for
+   parallel host-side `CandidateSelector` scoring), `paged_kv_pool.rs` (thin shared physical page
+   ledger `PhysicalPagePool` and DMA coalescer `PhysicalRun`, keeping Qwen's Host-Park overcommit
+   policy in `paged_kv.rs` and Muse-Glimmer's strict unique-page policy in
+   `arch/muse_glimmer/paged_kv.rs` strictly separate, with sticky `slot_table_dirty`,
+   host-blocking `Backend::stream_synchronize()`, and fail-closed CoW-rollback eviction
+   invalidation), and `gpu/peer_common.hpp::cooperative_allreduce_max_blocks` (shared multi-GPU
+   cooperative AllReduce grid sizing).
 5. **Placement.** Roles go to tiers by their sizes and access patterns: VRAM per device,
    page-locked host memory, the drive (§5). The architecture never chooses between splitting
    by layers and splitting every layer across the GPUs; placement does.
@@ -1292,6 +1303,11 @@ for bit. A deliberate numerical change is checked against an F32-GEMM run, then 
     once across all active rows for `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, and `IQ2_S` (AVX-512 and AVX2) and `Q4_K`, `Q5_K`,
     `Q6_K`, and `IQ4_NL` (AVX2), preserving 0-ULP bit-identity against single-row and pair kernels across all ISA dispatch
     levels (including VEX-encoded `_mm256_dpbusd_avx_epi32` on AVX-VNNI CPUs).
+  - **E2 continuous batching & 64-row verification (`qwen4exp`).** Both Qwen4 and Qwen3.8 share
+    multi-slot batched prefill and 64-row E2 continuous-batch verification
+    (`Shape::verify_max_rows() == 64`, per-slot verify cap `<= 8` for Qwen3.8 and `<= 14` for
+    Qwen4, `e2_verify_rows_for` TP=2 MoE workspace-fit clamping, zero-extra-VRAM `row_base` merge
+    chunking in `qsa_attention_rows_batch`, and clean E1 fallback when `--batch-size < 8`).
   - **Output-head LoRA (`qwen4exp`).** `--lora` / `--lora-scaled` adapters targeting `output.weight` (`head_lora.rs`,
     total merged rank `<= 64`, `<= 64 MiB` per device; any other site is refused) are concatenated along rank with
     `strength * alpha / rank` pre-multiplied into `A_scaled [rank, hidden]` (F32) and `B` transposed to coalesced
@@ -2154,7 +2170,32 @@ GPU library addresses; its state takes 23,936 bytes a token.
     **212.5 / 306.6 / 414.7 / 513.2 tok/s** (`--parallel auto`, TTFT p50 125.9 ms at level 8) at levels 1/2/4/8 (48/48 OK), prefill
     **6,353 → 6,637 tok/s** (2K → 64K), multi-turn cache **99% hit** (TTFT 50.6–52.4 ms), live `--mmproj` Vision image encode
     resident on GPU0 (`0` warnings/OOM).
-- **CUDA.** The Q8_0 HyperConnection decode multiplies with dp4a.
+  - *GGUF dequantization acceleration (Marlin-K16 16-row SoA, zero-LDS WMMA/MMA, CUDA Q8_0 SoA, & packed FP16x2).*
+    - *Phase 1.* RDNA4 `MoeUnit<12/13/14>` decodes `Q4_K`/`Q5_K`/`Q6_K` via packed FP16x2 instructions with a finite-range guard
+      (`< 65408.0f`, falling back to F32 scalar + `moe_store8_sat` on extreme scales to prevent `0 * Inf` NaNs); CUDA
+      `IQ4_NL`/`IQ4_XS` prefill paths (`moe_gemm_cuda_q8.hpp`, `moe_gemm_cuda.hpp`, `muse_prefill_q8_wmma.hpp`) use branchless
+      4-byte `gemv_iq4() ^ 0x80808080u` LUT vectorization (Tier 0 0-ULP).
+    - *Phase 2 (Marlin-K16 `MatrixLayout::KQuantK16 = 3`, 0 B extra VRAM).* `kquant_marlin_soa_common.hpp` / `kquant_marlin_soa.hpp`
+      repack `Q4_K`/`Q5_K`/`Q6_K` in-place into 16×256 tile-units (`16 × {144, 176, 210}` B) with a K16-interleaved 32-byte
+      bijection preserving 16-row slice invariance and strict fail-closed host guards (`soa_mark_no_repack`, `soa_erase_all`,
+      `--gemm f32` native preservation). `finalize_resident_experts` repacks routed MoE `gate+up` pairs (`Q4_K`/`Q5_K`) and `down`
+      (`Q5_K`/`Q6_K`) while blocking shared-expert and cross-role aliases, powering coalesced 16B readers on both RDNA4 HIP
+      (`resident_expert_*_kq8_k16`, `moe_grouped_*_kq8_k16` with Tier 0 0-ULP across `V=1..64`, `MoeUnitK16` FP16 WMMA,
+      `resident_kquant_k16_launch`) and CUDA (`resident_expert_*_k16`, `moe_gemm_cuda_q8` K16 fetch, `resident_kquant_k16_launch`).
+      For dense matrices (`STRAYDOG_DENSE_K16`, `sd_repack_kquant_soa`) and CUDA `Q8_0` 16-row SoA (`q8_soa.hpp`,
+      `d.cuda_q8_soa_enabled = true`), `V=1..4` kernels and zero-LDS `gemv_q8_wmma_soa` (`V=5..64`) share identical K-split
+      reduction order for Tier 0 0-ULP parity across `V=1..64` vs native AoS, and `draft_gather_rows_q6k_k16_soa` enables `Q6_K`
+      `lm_head` repacking alongside `draft_vocabulary`.
+    - *Measured impact (`UD-Q4_K_XL`).* All 40 layers' routed experts repack in `0.29 s` (1×R9700) / `0.58 s` (2×R9700) with
+      **0 B extra VRAM**. On 1×R9700 (MTP-3), warm `N=1` decode improves `204.6 → 217.1 tok/s` (**+6.1%**). On 2×R9700
+      (`--parallel 8`, DFlash2 + `langfix-ja` LoRA, BetterBench `--quick --reasoning-effort none` vs pre-Phase-1 `dev/0.1.38`),
+      single-stream combined decode improves `357.6 → 368.1 tok/s` (**+2.9%**), `@2`/`@4` aggregate `422.9 → 430.2` / `567.3 → 573.7`,
+      `@8` per-req median `135.8 → 140.2 tok/s` (**+3.2%**), and prefill `8,944 → 9,132` (2K, **+2.1%**), `11,201 → 11,365`
+      (16K, **+1.5%**), and `11,797 → 11,969 tok/s` (64K, **+1.5%**, 1%-low `10,732 → 11,893`); `examples/prefill` warm 16K/32K
+      reaches **13,025 / 13,040 tok/s** with 3/3 Top-1 agreement vs `--gemm f32`. In `head_bench` (`Q6_K` 248,320×2560, bit-exact
+      64-bit digests), RDNA4 rises `622→628` (`V=1`), `612→621` (`V=2`), `608→615` (`V=3`), and `584→608 GB/s` (`V=4`, **+4.2%**),
+      and RTX 5070 Ti CUDA `V=1` rises `763→773 GB/s`.
+- **CUDA.** The Q8_0 HyperConnection decode multiplies with dp4a; dense `Q8_0` and `Q4_K`/`Q5_K`/`Q6_K` use 16-row SoA / Marlin-K16 with zero-LDS `gemv_q8_wmma_soa`.
 - **CPU.** A partially resident placement's experts (K-quants) on AVX2 and AVX-512; setup finds a 4 GiB GPU holds it on Linux.
 
 ## 9. Command line, configuration and setup
@@ -2199,7 +2240,7 @@ names (exceptions: `--lora`, `--lora-scaled`, `--no-prefix-cache`, `--keep-conve
 `--no-prefix-cache` and omits `--stop-on-stdin`).
 
 The worker receives the allowlisted engine variables in `straydog_isolation::ENGINE_VARIABLES`
-(80 variables; §3), including the `DS41_*` development controls for DeepSeek-V4.1 (`DS41_DSPARK`,
+(89 variables; §3), including the `DS41_*` development controls for DeepSeek-V4.1 (`DS41_DSPARK`,
 `DS41_DRAFTS`, `DS41_DSPARK_RESIDENT`, `DS41_PROFILE`, `DS41_Q8`) and `STRAYDOG_*` runtime/kernel
 switches. `DS41_PROFILE` also makes Qwen3.8's request report its decode in phases
 (milliseconds a token, and a pass's by its rows: drafting, the first layer, the PLE rows, each
@@ -2400,6 +2441,19 @@ expert-cache state and page-locked layer count when comparing startup with a war
   Both were measured against the alternatives.
 - **DeepSeek-V4.1's template is Straydog's own** (§7.1): a template that misrenders tool calls
   costs every turn a full prompt.
+- **No hybrid INT8 WMMA path for E2 `@8` MoE decode (Phase 3a).** Measured across 22,880 real `@8`
+  `MoeDecodeWorklist` invocations on 2×R9700 Qwen4-35B-A3B (`avgV = 27.66`, mean `2.37` routes per
+  active expert), `96.9%` of active experts (`86.2%` of routes) carry `< 8` routes and only `0.23%`
+  (`1.87%` of routes) reach `>= 16`, leaving `R_TILE = 4` `sdot4` `moe_grouped_*_kq8_k16` strictly
+  optimal without extra gather/branch complexity.
+- **RDNA4 MoE prefill stays on FP16 WMMA K16 rather than INT8 WMMA (Phase 3b).** On 2×R9700
+  (`gfx1201`, Qwen4-35B-A3B `UD-Q4_K_XL`), a full zero-LDS Marlin-K16 INT8 WMMA implementation
+  (`wmma_i32_16x16x16_iu8`, fused `product_q8` epilogue) ran `25.7%`–`34.4%` slower than FP16 WMMA
+  K16 (`9,681` vs `13,025 tok/s` at warm 16K; `9,672` vs `13,040 tok/s` at warm 32K) and regressed
+  logit quality (`KL = 3.81e-2`, Top-1 mismatch at 16K vs FP16 WMMA's `8.16e-3`, 3/3 Top-1 match
+  against `--gemm f32`): RDNA4's `177 TFLOPS` FP16 WMMA folds per-group scales into weights once
+  with zero VALU intervention across M-subtiles, whereas per-32-group INT8 WMMA bottlenecks on
+  `44 TFLOPS` F32 VALU rescaling. The experimental path and switch were withdrawn cleanly.
 
 ## 13. Inkling-2-Mini
 
@@ -2498,9 +2552,10 @@ is smaller than the model (`crates/straydog-engine/src/arch/muse_glimmer`, `gpu/
   and the fused `muse_post_add_pre_norm_part` kernel reads the peer inbox directly into registers without an intermediate sum launch.
   Part-link health (`part_status`) is piggybacked onto the single async top-k / logits readback DMA per pass.
 - **DFlash2 drafter.** When `dflash-*.gguf` sits beside the model, the 5-layer block-diffusion drafter shares the target's GPUs
-  and `lm_head`, tapping 5 target layers (2, 14, 26, 38, 50) into a 2,048-token FP16 K/V ring (`ingest` graph-captured for decode/verify) and running
+  and `lm_head`, tapping 5 target layers (2, 14, 26, 38, 50) into a 2,048-token FP16 K/V ring (`ingest` graph-captured for decode/verify,
+  managed via shared `E2GraphCache` on bit 61 alongside bit 62 for E2 draft graphs and bit 63 for main decoder graphs) and running
   a captured block-diffusion pass (`block_size = 16`, 11 drafts by default via `--draft-max`, up to 15; tree verification supported) with Split-K
-  matrix-core attention and fused dynamic-convolution residual blocks. Candidate selection runs on CPU over the packed GPU top-k
-  and `h_proj` readback.
+  matrix-core attention and fused dynamic-convolution residual blocks. Candidate tree selection runs on CPU over the packed GPU top-k
+  and `h_proj` readback, parallelized across batched slots (`>= 2`) via the shared `dflash2::selector_pool()` with bit-exact determinism.
 - **Images.** When `mmproj-*.gguf` sits beside the model, the vision projector encodes images on GPU 0 and splices visual
   embeddings into the prompt's image token spans (`crates/straydog-engine/src/muse_vision.rs`).

@@ -12,8 +12,10 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use memmap2::Mmap;
+use rayon::prelude::*;
 use straydog_gguf::{ModelHeader, TensorInfo};
 
+use crate::arch::graph_cache::E2GraphCache;
 use crate::arch::served::DraftTree;
 use crate::arch::{Tensor, Tensors};
 use crate::dflash2::CandidateSelector;
@@ -53,7 +55,19 @@ const DRAFT_PARAMS_WORDS: usize = 0; // [3] u64 (6 u32, padded to 8 u32 = 32 byt
 const DRAFT_POS_WORDS: usize = 8;    // [block_size] i32
 const COMBINED_GRAPH_TAG: u64 = 0xFFFF;
 const MAX_BATCH_DRAFT_SLOTS: usize = 4;
-const E2_GRAPH_DISABLED: u32 = u32::MAX - 1;
+/// Bit-disjoint backend graph namespaces on the shared Muse-Glimmer `Backend`s:
+/// bit 63 = main decoder (`engine.rs`), bit 62 = DFlash2 E2 draft, bit 61 = DFlash2 E2 ingest (solo + batch).
+const MUSE_DFLASH_DRAFT_KEY_BIT: u64 = 1u64 << 62;
+const MUSE_DFLASH_INGEST_KEY_BIT: u64 = 1u64 << 61;
+// Shared 32-slot LRU pool for solo `ingest_at` (previously 16) + batched `ingest_batch_slots` (32) on bit 61.
+const MAX_E2_INGEST_GRAPHS: usize = 32;
+const MAX_E2_DRAFT_GRAPHS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum IngestGraphKey {
+    Single { slot_tag: u64, tap_off: usize, keep: usize },
+    Batch(u64),
+}
 
 pub(super) struct DFlashBatchDraftReq<'a> {
     pub slot: usize,
@@ -207,13 +221,10 @@ pub(super) struct DFlashDrafter {
     combined_single: bool,
     combined_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
     combined_ingest_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
-    /// Bounded E2 ingest graph hit/capture table keyed by `(slot_tag, tap_off, keep)` when `tap_off > 0` (P0-2, P1-3).
-    /// Values: `1..=2` = eager hit count, `u32::MAX` = captured on GPU.
-    e2_ingest_graphs: std::collections::HashMap<u64, u32>,
-    e2_ingest_captured: usize,
-    /// Bounded E2 batched draft graph table keyed by `(k, slot_ids, cap_depths)` (S2-3).
-    e2_draft_graphs: std::collections::HashMap<u64, u32>,
-    e2_draft_captured: usize,
+    /// Bounded symmetric LRU E2 ingest graph cache (solo `ingest_at` + batched `ingest_batch_slots`, bit 61).
+    e2_ingest_graphs: E2GraphCache<IngestGraphKey>,
+    /// Bounded symmetric LRU E2 batched draft graph cache keyed by `(k, slot_ids, cap_depths)` (bit 62).
+    e2_draft_graphs: E2GraphCache<u64>,
     draft_meta_batch_host: Vec<u32>,
 }
 
@@ -414,10 +425,8 @@ impl DFlashDrafter {
             combined_single: false,
             combined_graph_warm: [false; MAX_VERIFY_ROWS + 1],
             combined_ingest_graph_warm: [false; MAX_VERIFY_ROWS + 1],
-            e2_ingest_graphs: std::collections::HashMap::new(),
-            e2_ingest_captured: 0,
-            e2_draft_graphs: std::collections::HashMap::new(),
-            e2_draft_captured: 0,
+            e2_ingest_graphs: E2GraphCache::new(MAX_E2_INGEST_GRAPHS, 2, 128, MUSE_DFLASH_INGEST_KEY_BIT),
+            e2_draft_graphs: E2GraphCache::new(MAX_E2_DRAFT_GRAPHS, 2, 128, MUSE_DFLASH_DRAFT_KEY_BIT),
             draft_meta_batch_host: Vec::new(),
         })
     }
@@ -470,10 +479,8 @@ impl DFlashDrafter {
             combined_single: false,
             combined_graph_warm: [false; MAX_VERIFY_ROWS + 1],
             combined_ingest_graph_warm: [false; MAX_VERIFY_ROWS + 1],
-            e2_ingest_graphs: std::collections::HashMap::new(),
-            e2_ingest_captured: 0,
-            e2_draft_graphs: std::collections::HashMap::new(),
-            e2_draft_captured: 0,
+            e2_ingest_graphs: E2GraphCache::new(MAX_E2_INGEST_GRAPHS, 2, 128, MUSE_DFLASH_INGEST_KEY_BIT),
+            e2_draft_graphs: E2GraphCache::new(MAX_E2_DRAFT_GRAPHS, 2, 128, MUSE_DFLASH_DRAFT_KEY_BIT),
             draft_meta_batch_host: Vec::new(),
         })
     }
@@ -1051,25 +1058,25 @@ impl DFlashDrafter {
         for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
             shard.gpu.write_buffer(&df.ingest_pos, 0, &positions)?;
         }
-        const MAX_E2_INGEST_GRAPHS: usize = 16;
-        let key = (1u64 << 63)
-            | (self.graph_slot_tag() << 40)
-            | ((tap_off as u64) << 16)
-            | (300u64 + keep as u64);
+        let key = IngestGraphKey::Single {
+            slot_tag: self.graph_slot_tag(),
+            tap_off,
+            keep,
+        };
         let graph_eligible = !self.fc_split || shards.len() == 1 || linked || part_linked;
         if graph_eligible {
-            let state = self.e2_ingest_graphs.get(&key).copied().unwrap_or(0);
-            if state == u32::MAX {
+            if let Some(phys_key) = self.e2_ingest_graphs.lookup(&key) {
                 let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
-                let replayed = Backend::graph_run_all(&mut gpus, key)?;
+                let replayed = Backend::graph_run_all(&mut gpus, phys_key)?;
                 if !replayed {
                     self.run_ingest_body(shards, linked, part_linked, tap_off, keep, half)?;
                     // Re-arm capture if backend cleared graphs (e.g. after weight repack).
-                    self.e2_ingest_graphs.insert(key, 2);
-                    self.e2_ingest_captured = self.e2_ingest_captured.saturating_sub(1);
+                    self.e2_ingest_graphs.invalidate(&key);
                 }
-            } else if state >= 2 && self.e2_ingest_captured < MAX_E2_INGEST_GRAPHS {
+            } else if self.e2_ingest_graphs.should_capture(&key) {
                 // Capture only shapes seen at least twice so one-off tail lengths never consume graph slots (P1-3).
+                let phys_id = self.e2_ingest_graphs.reserve_id();
+                let phys_key = self.e2_ingest_graphs.phys_key(phys_id);
                 let mut begun = 0usize;
                 let mut begin_err = None;
                 for shard in shards.iter_mut() {
@@ -1083,27 +1090,37 @@ impl DFlashDrafter {
                 }
                 if let Some(err) = begin_err {
                     for shard in shards[..begun].iter_mut() {
-                        let _ = shard.gpu.graph_end(key, false);
+                        let _ = shard.gpu.graph_end(phys_key, false);
                     }
+                    self.e2_ingest_graphs.recycle_id(phys_id);
                     return Err(err);
                 }
                 let recorded = self.run_ingest_body(shards, linked, part_linked, tap_off, keep, half);
                 let keep_graph = recorded.is_ok();
+                let mut end_err = None;
                 for shard in shards.iter_mut() {
-                    shard.gpu.graph_end(key, keep_graph)?;
+                    if let Err(err) = shard.gpu.graph_end(phys_key, keep_graph) {
+                        if end_err.is_none() {
+                            end_err = Some(err);
+                        }
+                    }
                 }
-                recorded?;
-                self.e2_ingest_graphs.insert(key, u32::MAX);
-                self.e2_ingest_captured += 1;
+                if let Err(err) = recorded {
+                    self.e2_ingest_graphs.recycle_id(phys_id);
+                    return Err(err);
+                }
+                if let Some(err) = end_err {
+                    self.e2_ingest_graphs.recycle_id(phys_id);
+                    return Err(err);
+                }
+                self.e2_ingest_graphs.insert(key, phys_id);
                 let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
-                if !Backend::graph_run_all(&mut gpus, key)? {
+                if !Backend::graph_run_all(&mut gpus, phys_key)? {
+                    self.e2_ingest_graphs.invalidate(&key);
                     return Err("recorded Muse-Glimmer E2 DFlash2 ingest graph went missing".into());
                 }
             } else {
                 self.run_ingest_body(shards, linked, part_linked, tap_off, keep, half)?;
-                if self.e2_ingest_graphs.len() < 128 || self.e2_ingest_graphs.contains_key(&key) {
-                    self.e2_ingest_graphs.insert(key, state.saturating_add(1));
-                }
             }
         } else {
             self.run_ingest_body(shards, linked, part_linked, tap_off, keep, half)?;
@@ -1183,22 +1200,22 @@ impl DFlashDrafter {
         let graph_eligible = entries.len() <= 4
             && (!self.fc_split || shards.len() == 1 || linked || part_linked);
         if graph_eligible {
-            const MAX_E2_INGEST_GRAPHS: usize = 32;
-            let mut key = (1u64 << 61) | ((entries.len() as u64) << 56);
+            let mut raw = (entries.len() as u64) << 56;
             for (ci, &(slot, _, keep)) in entries.iter().enumerate() {
                 let packed = ((slot as u64 & 0x1F) << 5) | (keep as u64 & 0x1F);
-                key |= packed << (ci * 10);
+                raw |= packed << (ci * 10);
             }
-            let state = self.e2_ingest_graphs.get(&key).copied().unwrap_or(0);
-            if state == u32::MAX {
+            let key = IngestGraphKey::Batch(raw);
+            if let Some(phys_key) = self.e2_ingest_graphs.lookup(&key) {
                 let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
-                let replayed = Backend::graph_run_all(&mut gpus, key)?;
+                let replayed = Backend::graph_run_all(&mut gpus, phys_key)?;
                 if !replayed {
                     self.run_ingest_batch_body(shards, linked, part_linked, entries, total_keep, half)?;
-                    self.e2_ingest_graphs.insert(key, 2);
-                    self.e2_ingest_captured = self.e2_ingest_captured.saturating_sub(1);
+                    self.e2_ingest_graphs.invalidate(&key);
                 }
-            } else if state >= 2 && state < E2_GRAPH_DISABLED && self.e2_ingest_captured < MAX_E2_INGEST_GRAPHS {
+            } else if self.e2_ingest_graphs.should_capture(&key) {
+                let phys_id = self.e2_ingest_graphs.reserve_id();
+                let phys_key = self.e2_ingest_graphs.phys_key(phys_id);
                 let mut begun = 0usize;
                 let mut begin_err = None;
                 for shard in shards.iter_mut() {
@@ -1212,35 +1229,34 @@ impl DFlashDrafter {
                 }
                 if begin_err.is_some() {
                     for shard in shards[..begun].iter_mut() {
-                        let _ = shard.gpu.graph_end(key, false);
+                        let _ = shard.gpu.graph_end(phys_key, false);
                     }
-                    self.e2_ingest_graphs.insert(key, E2_GRAPH_DISABLED);
+                    self.e2_ingest_graphs.recycle_id(phys_id);
+                    self.e2_ingest_graphs.disable(key);
                     self.run_ingest_batch_body(shards, linked, part_linked, entries, total_keep, half)?;
                 } else {
                     let recorded = self.run_ingest_batch_body(shards, linked, part_linked, entries, total_keep, half);
                     let mut end_ok = recorded.is_ok();
                     for shard in shards.iter_mut() {
-                        if shard.gpu.graph_end(key, end_ok).is_err() {
+                        if shard.gpu.graph_end(phys_key, end_ok).is_err() {
                             end_ok = false;
                         }
                     }
                     if recorded.is_ok() && end_ok {
-                        self.e2_ingest_graphs.insert(key, u32::MAX);
-                        self.e2_ingest_captured += 1;
+                        self.e2_ingest_graphs.insert(key, phys_id);
                         let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
-                        if !Backend::graph_run_all(&mut gpus, key)? {
+                        if !Backend::graph_run_all(&mut gpus, phys_key)? {
+                            self.e2_ingest_graphs.invalidate(&key);
                             return Err("recorded Muse-Glimmer E2 batch DFlash2 ingest graph went missing".into());
                         }
                     } else {
-                        self.e2_ingest_graphs.insert(key, E2_GRAPH_DISABLED);
+                        self.e2_ingest_graphs.recycle_id(phys_id);
+                        self.e2_ingest_graphs.disable(key);
                         self.run_ingest_batch_body(shards, linked, part_linked, entries, total_keep, half)?;
                     }
                 }
             } else {
                 self.run_ingest_batch_body(shards, linked, part_linked, entries, total_keep, half)?;
-                if state < E2_GRAPH_DISABLED && (self.e2_ingest_graphs.len() < 128 || self.e2_ingest_graphs.contains_key(&key)) {
-                    self.e2_ingest_graphs.insert(key, state.saturating_add(1));
-                }
             }
         } else {
             self.run_ingest_batch_body(shards, linked, part_linked, entries, total_keep, half)?;
@@ -1878,108 +1894,18 @@ impl DFlashDrafter {
             target_hp.vocabulary,
             self.hp.selector_rank,
         )?;
-
-        let tree_temp = if temperature > 0.0 {
-            temperature.clamp(0.5, 2.0) as f32
-        } else {
-            1.0f32
-        };
-        let rank = self.hp.selector_rank;
-
-        let mut tokens = Vec::with_capacity(cap_nodes);
-        let mut parents = Vec::with_capacity(cap_nodes);
-        let mut depths = Vec::with_capacity(cap_nodes);
-        let mut ancestors = vec![0u8; cap_nodes * MAX_VERIFY_ROWS];
-        let mut children: Vec<Vec<usize>> = Vec::with_capacity(cap_nodes);
-        tokens.push(anchor);
-        parents.push(-1);
-        depths.push(0);
-        ancestors[0] = 0;
-        children.push(Vec::new());
-
-        // Frontier of candidate edges `(path_prob, parent_idx, token)` ordered deterministically.
-        let mut frontier: Vec<(f32, usize, u32)> = Vec::with_capacity(cap_nodes * 6);
-        let push_children = |frontier: &mut Vec<(f32, usize, u32)>,
-                             parent_idx: usize,
-                             parent_tok: u32,
-                             parent_depth: usize,
-                             parent_prob: f32| {
-            if parent_depth >= cap_depth {
-                return;
-            }
-            let r = parent_depth;
-            let h_row = &h_proj[r * rank..(r + 1) * rank];
-            let scored = selector.score_candidates(parent_tok, h_row, &per_row_top[r]);
-            let Some(&(max_s, _)) = scored.first() else {
-                return;
-            };
-            if !max_s.is_finite() {
-                return;
-            }
-            let inv_t = 1.0f32 / tree_temp;
-            let mut weights = [0.0f32; 16];
-            let count = scored.len().min(weights.len());
-            let mut sum = 0.0f32;
-            for i in 0..count {
-                let w = ((scored[i].0 - max_s) * inv_t).exp();
-                weights[i] = w;
-                sum += w;
-            }
-            if !(sum.is_finite() && sum > 0.0) {
-                return;
-            }
-            let inv_sum = 1.0f32 / sum;
-            const MAX_BRANCH: usize = 6;
-            for i in 0..count.min(MAX_BRANCH) {
-                let prob = parent_prob * (weights[i] * inv_sum);
-                if prob > 0.0 {
-                    frontier.push((prob, parent_idx, scored[i].1));
-                }
-            }
-        };
-
-        push_children(&mut frontier, 0, anchor, 0, 1.0);
-        while tokens.len() < cap_nodes {
-            let best_pos = frontier
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| {
-                    a.0.total_cmp(&b.0)
-                        .then_with(|| b.1.cmp(&a.1))
-                        .then_with(|| b.2.cmp(&a.2))
-                })
-                .map(|(i, _)| i);
-            let Some(pos) = best_pos else {
-                break;
-            };
-            let (prob, parent_idx, tok) = frontier.swap_remove(pos);
-            if children[parent_idx].iter().any(|&c| tokens[c] == tok) {
-                continue;
-            }
-            let idx = tokens.len();
-            let depth = depths[parent_idx] + 1;
-            let p_off = parent_idx * MAX_VERIFY_ROWS;
-            let c_off = idx * MAX_VERIFY_ROWS;
-            for d in 0..depth as usize {
-                ancestors[c_off + d] = ancestors[p_off + d];
-            }
-            ancestors[c_off + depth as usize] = idx as u8;
-            tokens.push(tok);
-            parents.push(parent_idx as i32);
-            depths.push(depth);
-            children.push(Vec::new());
-            children[parent_idx].push(idx);
-            push_children(&mut frontier, idx, tok, depth as usize, prob);
-        }
-        ancestors.truncate(tokens.len() * MAX_VERIFY_ROWS);
-
-        Ok(DraftTree {
-            tokens,
-            parents,
-            depths,
-            ancestors,
-            children,
-        })
+        Ok(build_draft_tree_with_selector(
+            &selector,
+            self.hp.selector_rank,
+            &DraftTreeJob {
+                anchor,
+                cap_nodes,
+                cap_depth,
+                temperature,
+                per_row_top,
+                h_proj,
+            },
+        ))
     }
 
     /// Run one batched 5-layer DFlash2 block-diffusion pass across `reqs` (chunked to at most
@@ -2125,22 +2051,21 @@ impl DFlashDrafter {
                 && total_gamma <= head_cap
                 && (shards.len() == 1 || (part_linked && total_bs <= part_link_rows));
             if can_graph {
-                const MAX_E2_DRAFT_GRAPHS: usize = 16;
-                let mut key = (1u64 << 62) | ((k as u64) << 56);
+                let mut key = (k as u64) << 56;
                 for (ci, &(slot, _, cap_depth)) in slot_specs.iter().enumerate() {
                     let entry = ((slot as u64 & 0x1F) << 4) | (cap_depth as u64 & 0x0F);
                     key |= entry << (ci * 9);
                 }
-                let state = self.e2_draft_graphs.get(&key).copied().unwrap_or(0);
-                if state == u32::MAX {
+                if let Some(phys_key) = self.e2_draft_graphs.lookup(&key) {
                     let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
-                    let replayed = Backend::graph_run_all(&mut gpus, key)?;
+                    let replayed = Backend::graph_run_all(&mut gpus, phys_key)?;
                     if !replayed {
                         self.run_draft_body_batched(shards, part_linked, part_link_rows, &slot_specs, block_size, total_gamma, top_k, half)?;
-                        self.e2_draft_graphs.insert(key, 2);
-                        self.e2_draft_captured = self.e2_draft_captured.saturating_sub(1);
+                        self.e2_draft_graphs.invalidate(&key);
                     }
-                } else if state >= 2 && state < E2_GRAPH_DISABLED && self.e2_draft_captured < MAX_E2_DRAFT_GRAPHS {
+                } else if self.e2_draft_graphs.should_capture(&key) {
+                    let phys_id = self.e2_draft_graphs.reserve_id();
+                    let phys_key = self.e2_draft_graphs.phys_key(phys_id);
                     let mut begun = 0usize;
                     let mut begin_err = None;
                     for shard in shards.iter_mut() {
@@ -2154,37 +2079,36 @@ impl DFlashDrafter {
                     }
                     if begin_err.is_some() {
                         for shard in shards[..begun].iter_mut() {
-                            let _ = shard.gpu.graph_end(key, false);
+                            let _ = shard.gpu.graph_end(phys_key, false);
                         }
-                        self.e2_draft_graphs.insert(key, E2_GRAPH_DISABLED);
+                        self.e2_draft_graphs.recycle_id(phys_id);
+                        self.e2_draft_graphs.disable(key);
                         self.run_draft_body_batched(shards, part_linked, part_link_rows, &slot_specs, block_size, total_gamma, top_k, half)?;
                     } else {
                         let recorded =
                             self.run_draft_body_batched(shards, part_linked, part_link_rows, &slot_specs, block_size, total_gamma, top_k, half);
                         let mut end_ok = recorded.is_ok();
                         for shard in shards.iter_mut() {
-                            if shard.gpu.graph_end(key, end_ok).is_err() {
+                            if shard.gpu.graph_end(phys_key, end_ok).is_err() {
                                 end_ok = false;
                             }
                         }
                         if recorded.is_ok() && end_ok {
-                            self.e2_draft_graphs.insert(key, u32::MAX);
-                            self.e2_draft_captured += 1;
+                            self.e2_draft_graphs.insert(key, phys_id);
                             let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
-                            if !Backend::graph_run_all(&mut gpus, key)? {
+                            if !Backend::graph_run_all(&mut gpus, phys_key)? {
+                                self.e2_draft_graphs.invalidate(&key);
                                 return Err("recorded Muse-Glimmer E2 DFlash2 batch draft graph went missing".into());
                             }
                         } else {
                             // Safely disable graph capture for this shape (e.g. if BLAS cannot capture) and run eagerly.
-                            self.e2_draft_graphs.insert(key, E2_GRAPH_DISABLED);
+                            self.e2_draft_graphs.recycle_id(phys_id);
+                            self.e2_draft_graphs.disable(key);
                             self.run_draft_body_batched(shards, part_linked, part_link_rows, &slot_specs, block_size, total_gamma, top_k, half)?;
                         }
                     }
                 } else {
                     self.run_draft_body_batched(shards, part_linked, part_link_rows, &slot_specs, block_size, total_gamma, top_k, half)?;
-                    if state < E2_GRAPH_DISABLED && (self.e2_draft_graphs.len() < 128 || self.e2_draft_graphs.contains_key(&key)) {
-                        self.e2_draft_graphs.insert(key, state.saturating_add(1));
-                    }
                 }
             } else {
                 self.run_draft_body_batched(shards, part_linked, part_link_rows, &slot_specs, block_size, total_gamma, top_k, half)?;
@@ -2237,18 +2161,33 @@ impl DFlashDrafter {
             }
 
             let rank = self.hp.selector_rank;
-            for (&(req_idx, cap_nodes, cap_depth), &(_, g_off, _)) in chunk.iter().zip(&slot_specs) {
-                let req = &reqs[req_idx];
-                let tree = self.build_draft_tree_from_readback(
-                    target_hp,
-                    req.anchor,
-                    cap_nodes,
-                    cap_depth,
-                    req.temperature,
-                    &per_row_top[g_off..g_off + cap_depth],
-                    &h_proj[g_off * rank..(g_off + cap_depth) * rank],
-                )?;
-                results[req_idx] = (tree.tokens.len() >= 2).then_some(tree);
+            let (pred_bytes, succ_bytes) = self.codebooks.slices();
+            let selector = CandidateSelector::with_kinds(
+                pred_bytes,
+                self.pred_kind,
+                succ_bytes,
+                self.succ_kind,
+                target_hp.vocabulary,
+                rank,
+            )?;
+            let jobs: Vec<DraftTreeJob<'_>> = chunk
+                .iter()
+                .zip(&slot_specs)
+                .map(|(&(req_idx, cap_nodes, cap_depth), &(_, g_off, _))| {
+                    let req = &reqs[req_idx];
+                    DraftTreeJob {
+                        anchor: req.anchor,
+                        cap_nodes,
+                        cap_depth,
+                        temperature: req.temperature,
+                        per_row_top: &per_row_top[g_off..g_off + cap_depth],
+                        h_proj: &h_proj[g_off * rank..(g_off + cap_depth) * rank],
+                    }
+                })
+                .collect();
+            let trees = select_draft_trees_batch(&selector, rank, &jobs);
+            for (&(req_idx, _, _), tree) in chunk.iter().zip(trees) {
+                results[req_idx] = tree;
             }
         }
         Ok(results)
@@ -3025,5 +2964,274 @@ impl DFlashDrafter {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct DraftTreeJob<'a> {
+    anchor: u32,
+    cap_nodes: usize,
+    cap_depth: usize,
+    temperature: f64,
+    per_row_top: &'a [Vec<(f32, u32)>],
+    h_proj: &'a [f32],
+}
+
+fn build_draft_tree_with_selector(
+    selector: &CandidateSelector<'_>,
+    rank: usize,
+    job: &DraftTreeJob<'_>,
+) -> DraftTree {
+    let anchor = job.anchor;
+    let cap_nodes = job.cap_nodes;
+    let cap_depth = job.cap_depth;
+    let temperature = job.temperature;
+    let per_row_top = job.per_row_top;
+    let h_proj = job.h_proj;
+    let tree_temp = if temperature > 0.0 {
+        temperature.clamp(0.5, 2.0) as f32
+    } else {
+        1.0f32
+    };
+
+    let mut tokens = Vec::with_capacity(cap_nodes);
+    let mut parents = Vec::with_capacity(cap_nodes);
+    let mut depths = Vec::with_capacity(cap_nodes);
+    let mut ancestors = vec![0u8; cap_nodes * MAX_VERIFY_ROWS];
+    let mut children: Vec<Vec<usize>> = Vec::with_capacity(cap_nodes);
+    tokens.push(anchor);
+    parents.push(-1);
+    depths.push(0);
+    ancestors[0] = 0;
+    children.push(Vec::new());
+
+    // Frontier of candidate edges `(path_prob, parent_idx, token)` ordered deterministically.
+    let mut frontier: Vec<(f32, usize, u32)> = Vec::with_capacity(cap_nodes * 6);
+    let push_children = |frontier: &mut Vec<(f32, usize, u32)>,
+                         parent_idx: usize,
+                         parent_tok: u32,
+                         parent_depth: usize,
+                         parent_prob: f32| {
+        if parent_depth >= cap_depth {
+            return;
+        }
+        let r = parent_depth;
+        let h_row = &h_proj[r * rank..(r + 1) * rank];
+        let scored = selector.score_candidates(parent_tok, h_row, &per_row_top[r]);
+        let Some(&(max_s, _)) = scored.first() else {
+            return;
+        };
+        if !max_s.is_finite() {
+            return;
+        }
+        let inv_t = 1.0f32 / tree_temp;
+        let mut weights = [0.0f32; 16];
+        let count = scored.len().min(weights.len());
+        let mut sum = 0.0f32;
+        for i in 0..count {
+            let w = ((scored[i].0 - max_s) * inv_t).exp();
+            weights[i] = w;
+            sum += w;
+        }
+        if !(sum.is_finite() && sum > 0.0) {
+            return;
+        }
+        let inv_sum = 1.0f32 / sum;
+        const MAX_BRANCH: usize = 6;
+        for i in 0..count.min(MAX_BRANCH) {
+            let prob = parent_prob * (weights[i] * inv_sum);
+            if prob > 0.0 {
+                frontier.push((prob, parent_idx, scored[i].1));
+            }
+        }
+    };
+
+    push_children(&mut frontier, 0, anchor, 0, 1.0);
+    while tokens.len() < cap_nodes {
+        let best_pos = frontier
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.2.cmp(&a.2))
+            })
+            .map(|(i, _)| i);
+        let Some(pos) = best_pos else {
+            break;
+        };
+        let (prob, parent_idx, tok) = frontier.swap_remove(pos);
+        if children[parent_idx].iter().any(|&c| tokens[c] == tok) {
+            continue;
+        }
+        let idx = tokens.len();
+        let depth = depths[parent_idx] + 1;
+        let p_off = parent_idx * MAX_VERIFY_ROWS;
+        let c_off = idx * MAX_VERIFY_ROWS;
+        for d in 0..depth as usize {
+            ancestors[c_off + d] = ancestors[p_off + d];
+        }
+        ancestors[c_off + depth as usize] = idx as u8;
+        tokens.push(tok);
+        parents.push(parent_idx as i32);
+        depths.push(depth);
+        children.push(Vec::new());
+        children[parent_idx].push(idx);
+        push_children(&mut frontier, idx, tok, depth as usize, prob);
+    }
+    ancestors.truncate(tokens.len() * MAX_VERIFY_ROWS);
+
+    DraftTree {
+        tokens,
+        parents,
+        depths,
+        ancestors,
+        children,
+    }
+}
+
+/// Build draft trees across `jobs` in parallel using the shared [`crate::dflash2::selector_pool`]
+/// when `jobs.len() >= 2` (inline otherwise). Unlike Qwen's linear 5-token chain (`>= 3` seats),
+/// each Muse-Glimmer tree expands up to 16 nodes (`cap_nodes <= 16`, `MAX_BATCH_DRAFT_SLOTS = 4`),
+/// so parallelizing from 2 slots already amortizes thread wakeup cost. Every slot operates on
+/// disjoint read-only slices, producing bit-for-bit identical trees to sequential execution.
+fn select_draft_trees_batch(
+    selector: &CandidateSelector<'_>,
+    rank: usize,
+    jobs: &[DraftTreeJob<'_>],
+) -> Vec<Option<DraftTree>> {
+    let run_job = |job: &DraftTreeJob<'_>| {
+        let tree = build_draft_tree_with_selector(selector, rank, job);
+        (tree.tokens.len() >= 2).then_some(tree)
+    };
+    if jobs.len() >= 2 {
+        if let Some(pool) = crate::dflash2::selector_pool() {
+            return pool.install(|| jobs.par_iter().map(run_job).collect());
+        }
+    }
+    jobs.iter().map(run_job).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f32_to_bf16_le(v: f32) -> [u8; 2] {
+        ((v.to_bits() >> 16) as u16).to_le_bytes()
+    }
+
+    #[test]
+    fn selector_pool_parallel_draft_trees_match_sequential_bit_for_bit() {
+        const VOCAB: usize = 64;
+        const RANK: usize = 32;
+        let mut pred = Vec::with_capacity(VOCAB * RANK * 2);
+        let mut succ = Vec::with_capacity(VOCAB * RANK * 2);
+        for v in 0..VOCAB {
+            for r in 0..RANK {
+                let p = (((v * 17 + r * 31) % 97) as f32 - 48.0) * 0.025;
+                let s = (((v * 23 + r * 13 + 7) % 89) as f32 - 44.0) * 0.025;
+                pred.extend_from_slice(&f32_to_bf16_le(p));
+                succ.extend_from_slice(&f32_to_bf16_le(s));
+            }
+        }
+        let selector = CandidateSelector::with_kinds(
+            &pred,
+            crate::dflash2::GGML_BF16,
+            &succ,
+            crate::dflash2::GGML_BF16,
+            VOCAB,
+            RANK,
+        )
+        .unwrap();
+
+        // Edge case: truncated codebook is rejected cleanly.
+        assert!(CandidateSelector::with_kinds(
+            &pred[..pred.len() - 2],
+            crate::dflash2::GGML_BF16,
+            &succ,
+            crate::dflash2::GGML_BF16,
+            VOCAB,
+            RANK,
+        )
+        .is_err());
+
+        // Edge case: empty batch returns empty Vec.
+        assert!(select_draft_trees_batch(&selector, RANK, &[]).is_empty());
+
+        let depths = [4usize, 5, 3, 4];
+        let anchors = [3u32, 11, 29, 47];
+        let temps = [0.0f64, 0.7, 1.2, 2.5];
+        let mut all_top: Vec<Vec<Vec<(f32, u32)>>> = Vec::new();
+        let mut all_h: Vec<Vec<f32>> = Vec::new();
+        for s in 0..4 {
+            let d = depths[s];
+            let mut top_rows = Vec::with_capacity(d);
+            let mut h_rows = Vec::with_capacity(d * RANK);
+            for r in 0..d {
+                let mut cands = Vec::with_capacity(12);
+                for k in 0..12usize {
+                    let tok = ((s * 13 + r * 7 + k * 5) % VOCAB) as u32;
+                    // Include intentional near-ties / exact ties to verify deterministic tie-breaking.
+                    let logit = 8.0 - (k / 2) as f32 * 0.35;
+                    cands.push((logit, tok));
+                }
+                top_rows.push(cands);
+                for j in 0..RANK {
+                    h_rows.push((((s * 29 + r * 11 + j * 3) % 41) as f32 - 20.0) * 0.04);
+                }
+            }
+            all_top.push(top_rows);
+            all_h.push(h_rows);
+        }
+
+        let jobs: Vec<DraftTreeJob<'_>> = (0..4)
+            .map(|s| DraftTreeJob {
+                anchor: anchors[s],
+                cap_nodes: 12,
+                cap_depth: depths[s],
+                temperature: temps[s],
+                per_row_top: &all_top[s],
+                h_proj: &all_h[s],
+            })
+            .collect();
+
+        // Edge case: single job inline path matches sequential.
+        let single = select_draft_trees_batch(&selector, RANK, &jobs[..1]);
+        assert_eq!(single.len(), 1);
+        let single_seq = build_draft_tree_with_selector(&selector, RANK, &jobs[0]);
+        assert_eq!(single[0].as_ref().unwrap().tokens, single_seq.tokens);
+
+        // Edge case: empty candidates produce a 1-node tree which maps to `None`.
+        let empty_top: Vec<Vec<(f32, u32)>> = vec![Vec::new()];
+        let empty_h = vec![0.0f32; RANK];
+        let empty_jobs = [
+            DraftTreeJob {
+                anchor: 1,
+                cap_nodes: 8,
+                cap_depth: 1,
+                temperature: 1.0,
+                per_row_top: &empty_top,
+                h_proj: &empty_h,
+            },
+            jobs[0].clone(),
+        ];
+        let mixed = select_draft_trees_batch(&selector, RANK, &empty_jobs);
+        assert!(mixed[0].is_none(), "1-node tree with no candidates must map to None");
+        assert!(mixed[1].is_some());
+
+        let parallel = select_draft_trees_batch(&selector, RANK, &jobs);
+        assert_eq!(parallel.len(), jobs.len());
+        for (i, (par, job)) in parallel.iter().zip(&jobs).enumerate() {
+            let seq_tree = build_draft_tree_with_selector(&selector, RANK, job);
+            let seq = (seq_tree.tokens.len() >= 2).then_some(seq_tree);
+            let (Some(p), Some(q)) = (par.as_ref(), seq.as_ref()) else {
+                panic!("slot {i} unexpectedly produced empty draft tree");
+            };
+            assert_eq!(p.tokens, q.tokens, "slot {i} tokens mismatch");
+            assert_eq!(p.parents, q.parents, "slot {i} parents mismatch");
+            assert_eq!(p.depths, q.depths, "slot {i} depths mismatch");
+            assert_eq!(p.ancestors, q.ancestors, "slot {i} ancestors mismatch");
+            assert_eq!(p.children, q.children, "slot {i} children mismatch");
+        }
     }
 }

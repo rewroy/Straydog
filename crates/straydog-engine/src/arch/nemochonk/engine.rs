@@ -13,7 +13,7 @@
 //! - Whole-sequence state snapshots (GDP recurrent states + conv histories + MQA KV/indexer rows)
 //!   for multi-turn checkpoints and `--keep-conversation`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -100,90 +100,10 @@ struct E2GraphKey {
     slots: Vec<(usize, usize, usize)>,
 }
 
-#[derive(Default)]
-struct E2GraphCache {
-    entries: HashMap<E2GraphKey, (u64, u64)>,
-    seen: HashMap<E2GraphKey, u32>,
-    free_ids: Vec<u64>,
-    next_id: u64,
-    clock: u64,
-}
+use crate::arch::graph_cache::E2GraphCache;
 
-impl E2GraphCache {
-    #[inline]
-    fn phys_key(phys_id: u64) -> u64 {
-        E2_GRAPH_KEY_BIT | phys_id
-    }
-
-    fn lookup(&mut self, key: &E2GraphKey) -> Option<u64> {
-        let entry = self.entries.get_mut(key)?;
-        self.clock = self.clock.wrapping_add(1);
-        entry.1 = self.clock;
-        Some(Self::phys_key(entry.0))
-    }
-
-    /// Returns `true` when `key` has already completed 2 eager runs and is ready to be captured.
-    fn should_capture(&mut self, key: &E2GraphKey) -> bool {
-        if let Some(count) = self.seen.get_mut(key) {
-            if *count >= 2 {
-                return true;
-            }
-            *count += 1;
-            return false;
-        }
-        if self.seen.len() >= MAX_SEEN_KEYS {
-            self.seen.clear();
-        }
-        self.seen.insert(key.clone(), 1);
-        false
-    }
-
-    fn reserve_id(&mut self) -> u64 {
-        if let Some(id) = self.free_ids.pop() {
-            return id;
-        }
-        if (self.next_id as usize) < MAX_E2_GRAPHS {
-            let id = self.next_id;
-            self.next_id += 1;
-            return id;
-        }
-        // Immediately evict the LRU victim (and clear its `seen` count so evicted keys must earn
-        // 2 eager runs again before re-capturing, preventing 3+ slot thrashing).
-        let victim = self
-            .entries
-            .iter()
-            .min_by_key(|(_, &(_, last_used))| last_used)
-            .map(|(k, _)| k.clone())
-            .expect("E2GraphCache full with no entries");
-        let (phys_id, _) = self.entries.remove(&victim).unwrap();
-        self.seen.remove(&victim);
-        phys_id
-    }
-
-    fn recycle_id(&mut self, phys_id: u64) {
-        if !self.free_ids.contains(&phys_id) {
-            self.free_ids.push(phys_id);
-        }
-    }
-
-    fn insert(&mut self, key: E2GraphKey, phys_id: u64) {
-        self.clock = self.clock.wrapping_add(1);
-        self.entries.insert(key, (phys_id, self.clock));
-    }
-
-    fn invalidate(&mut self, key: &E2GraphKey) {
-        if let Some((phys_id, _)) = self.entries.remove(key) {
-            self.recycle_id(phys_id);
-        }
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.seen.clear();
-        self.free_ids.clear();
-        self.next_id = 0;
-        self.clock = 0;
-    }
+fn new_nemo_e2_graph_cache() -> E2GraphCache<E2GraphKey> {
+    E2GraphCache::new(MAX_E2_GRAPHS, 2, MAX_SEEN_KEYS, E2_GRAPH_KEY_BIT)
 }
 
 /// Build a single-launch `nemo_gdp_restore_all` pointer table (`layers * 4` u64s:
@@ -797,7 +717,7 @@ pub struct Engine<'a, T: Tensors> {
     last_verify_tokens: Vec<u32>,
     last_batch_rows: usize,
     batch_rewinds: Vec<BatchRewindEntry>,
-    e2_graphs: E2GraphCache,
+    e2_graphs: E2GraphCache<E2GraphKey>,
     inject_void_passes: usize,
     inject_e2_graph_miss: bool,
     draft_calls: usize,
@@ -1675,7 +1595,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             last_verify_tokens: Vec::new(),
             last_batch_rows: 0,
             batch_rewinds: Vec::new(),
-            e2_graphs: E2GraphCache::default(),
+            e2_graphs: new_nemo_e2_graph_cache(),
             inject_void_passes: 0,
             inject_e2_graph_miss: false,
             draft_calls: 0,
@@ -2949,7 +2869,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     }
                 } else if self.e2_graphs.should_capture(&graph_key) {
                     let phys_id = self.e2_graphs.reserve_id();
-                    let phys_key = E2GraphCache::phys_key(phys_id);
+                    let phys_key = self.e2_graphs.phys_key(phys_id);
                     let mut begun = 0usize;
                     let mut begin_err: Option<String> = None;
                     for shard in &mut self.shards {
@@ -5764,7 +5684,7 @@ mod tests {
 
     #[test]
     fn e2_graph_cache_promotes_at_seen2_evicts_lru_and_isolates_bit63() {
-        let mut cache = E2GraphCache::default();
+        let mut cache = new_nemo_e2_graph_cache();
         let make_key = |a: usize, b: usize, c: usize, d: usize, bkt: usize| E2GraphKey {
             slots: vec![(a, 1, bkt), (b, 1, bkt), (c, 1, bkt), (d, 2, bkt)],
         };
@@ -5777,9 +5697,9 @@ mod tests {
         assert!(cache.should_capture(&k0));  // ready on 3rd pass
         let id0 = cache.reserve_id();
         assert_eq!(id0, 0);
-        assert_ne!(E2GraphCache::phys_key(id0) & E2_GRAPH_KEY_BIT, 0);
+        assert_ne!(cache.phys_key(id0) & E2_GRAPH_KEY_BIT, 0);
         cache.insert(k0.clone(), id0);
-        assert_eq!(cache.lookup(&k0), Some(E2GraphCache::phys_key(0)));
+        assert_eq!(cache.lookup(&k0), Some(cache.phys_key(0)));
 
         // Fill all MAX_E2_GRAPHS entries (k0..k15), then touch k0 so k1 becomes LRU victim.
         let mut keys = vec![k0.clone()];
@@ -5790,7 +5710,7 @@ mod tests {
             cache.insert(ki.clone(), id);
             keys.push(ki);
         }
-        assert_eq!(cache.entries.len(), MAX_E2_GRAPHS);
+        assert_eq!(cache.len(), MAX_E2_GRAPHS);
         assert!(cache.lookup(&keys[0]).is_some()); // touch k0; k1 is now oldest
 
         // Reserving when full immediately evicts LRU victim k1 (and clears its `seen` entry so
@@ -5806,7 +5726,7 @@ mod tests {
         assert_eq!(cache.reserve_id(), 1);
         let k_new = make_key(3, 2, 1, 0, 99);
         cache.insert(k_new.clone(), 1);
-        assert_eq!(cache.lookup(&k_new), Some(E2GraphCache::phys_key(1)));
+        assert_eq!(cache.lookup(&k_new), Some(cache.phys_key(1)));
 
         // Invalidate removes entry and recycles its physical ID.
         cache.invalidate(&k_new);
@@ -5818,7 +5738,7 @@ mod tests {
         for i in 0..(MAX_SEEN_KEYS + 32) {
             let k = make_key(0, 1, 2, 3, i);
             assert!(!cache.should_capture(&k));
-            assert!(cache.seen.len() <= MAX_SEEN_KEYS);
+            assert!(cache.seen_len() <= MAX_SEEN_KEYS);
         }
     }
 

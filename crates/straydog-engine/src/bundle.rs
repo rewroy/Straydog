@@ -1585,7 +1585,7 @@ mod tests {
         // (a LoRA adapter names its model's architecture but is not a model: alone it is no model, and beside one it is not a second)
         let adapter = temp.join("adapter");
         std::fs::create_dir_all(&adapter).unwrap();
-        let bytes = crate::arch::muse_glimmer::lora::testing::gguf(
+        let bytes = crate::lora::testing::gguf(
             &[("general.architecture", "muse-glimmer"), ("general.type", "adapter"), ("adapter.type", "lora")],
             Some(1.0),
             &[("blk.0.ffn_down.weight.lora_a", [8, 1], vec![0.5; 8]), ("blk.0.ffn_down.weight.lora_b", [1, 4], vec![0.25; 4])],

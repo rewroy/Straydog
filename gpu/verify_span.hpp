@@ -29,11 +29,11 @@ static_assert(qwen_per_slot_max + 2 <= qsa_history, "Qwen4 per-slot rows must pr
 constexpr size_t verify_ropes = verify_max;
 constexpr size_t qwen_verify_ropes = qwen_verify_max;
 
-template<class M> constexpr size_t verify_max_for() { return M::id == Qwen4::id ? qwen_verify_max : verify_max; }
+template<class M> constexpr size_t verify_max_for() { return qwen_verify_max; }
 template<class M> constexpr size_t verify_ropes_for() { return verify_max_for<M>(); }
 
 struct VerifyLayout {
-    float* hidden; float* mixed; float* branch; uint32_t* positions;
+    float* hidden; float* mixed; float* branch; uint32_t* positions; uint32_t* ropes;
     float* post; float* qsa; float* attended;
 };
 constexpr size_t verify_front = 131072;
@@ -43,18 +43,17 @@ static_assert(qwen_verify_max * (10240 + 2564 + 2560) + qwen_verify_max * 2 <= q
 // (Qwen3.8's, the widest model's: the decoder workspace a verification needs for every model)
 constexpr size_t verify_extent = verify_front + verify_max * (6144 + verify_qsa<Qwen38> + 6144);
 constexpr size_t qwen_verify_extent = qwen_verify_front + qwen_verify_max * (6144 + verify_qsa<Qwen38> + 6144);
-template<class M> constexpr size_t verify_extent_for() { return M::id == Qwen4::id ? qwen_verify_extent : verify_extent; }
+template<class M> constexpr size_t verify_extent_for() { return qwen_verify_extent; }
 // The rows of a model's verification in a decoder workspace: hidden rows of 4 x hidden, mixed rows of hidden + 4, branch rows of hidden;
-// from verify_front (or qwen_verify_front for Qwen4) on, the DeltaNet outputs, the attention projections and the attended rows.
-template<class M>
+// from qwen_verify_front on, the DeltaNet outputs, the attention projections and the attended rows.
+template<class M, size_t VMAX = verify_max_for<M>(), size_t FRONT = qwen_verify_front>
 VerifyLayout verify_layout(float* workspace) {
     using L = QwenLayer<M>;
     constexpr size_t H = M::hidden;
-    constexpr size_t VMAX = verify_max_for<M>();
-    constexpr size_t FRONT = M::id == Qwen4::id ? qwen_verify_front : verify_front;
     VerifyLayout v{};
     v.hidden = workspace; v.mixed = v.hidden + VMAX * 4 * H; v.branch = v.mixed + VMAX * (H + 4);
     v.positions = reinterpret_cast<uint32_t*>(v.branch + VMAX * H);
+    v.ropes = v.positions + VMAX;
     v.post = workspace + FRONT; v.qsa = v.post + VMAX * L::gate; v.attended = v.qsa + VMAX * verify_qsa<M>;
     return v;
 }
@@ -143,7 +142,7 @@ VerifyLayout verify_rows(const VerifyLayout& v, size_t first) {
     using L = QwenLayer<M>;
     constexpr size_t H = M::hidden;
     VerifyLayout rows = v;
-    rows.hidden += first * 4 * H; rows.mixed += first * (H + 4); rows.branch += first * H; rows.positions += first;
+    rows.hidden += first * 4 * H; rows.mixed += first * (H + 4); rows.branch += first * H; rows.positions += first; rows.ropes += first;
     rows.post += first * L::gate; rows.qsa += first * verify_qsa<M>; rows.attended += first * L::query * 256;
     return rows;
 }
@@ -185,10 +184,10 @@ void verify_layer_front(Device& d, DecoderLayer& plan, size_t steps, const Verif
                                                  static_cast<float*>(plan.states[1]), plan.context / 4 + 1);
         if (steps == 1)
             qsa_decode_attend<M>(d, pointers + 4, plan.states[0], plan.states[1], plan.states[2], plan.context,
-                                 v.positions, v.positions + verify_ropes_for<M>(), v.qsa, v.attended, paged, history_ov);
+                                 v.positions, v.ropes, v.qsa, v.attended, paged, history_ov);
         else   // (the rows side by side: each row the one token's arithmetic)
             qsa_decode_attend_rows<QwenLayer<M>>(d, pointers + 4, plan.states[0], plan.states[1], plan.states[2], plan.context,
-                                      v.positions, v.positions + verify_ropes_for<M>(), v.qsa, verify_qsa<M>, v.attended, steps, paged, history_ov);
+                                      v.positions, v.ropes, v.qsa, verify_qsa<M>, v.attended, steps, paged, history_ov);
         gemv_qwen(d, &m[5], 1, v.attended, nullptr, steps, L::query * 256, 0, residual);
     }
     hc_operands<M>(pointers + 4 + attention, kinds + 4 + attention, hc);
@@ -264,7 +263,7 @@ void verify_layer_batch(Device& d, DecoderLayer& plan, const sd_batch_slot* slot
                 const size_t off = slots[s].row_off;
                 const size_t n_i = slots[s].rows;
                 qsa_decode_attend_rows<L>(d, pointers + 4, st.states[0], st.states[1], st.states[2], plan.context,
-                                          v.positions + off, v.positions + verify_ropes_for<M>() + off,
+                                          v.positions + off, v.ropes + off,
                                           v.qsa + off * verify_qsa<M>, verify_qsa<M>,
                                           v.attended + off * L::query * 256, n_i,
                                           paged_kv_desc_for(d, plan.paged_qsa_layer, st.paged_slot),
@@ -314,7 +313,7 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
         workspace = found->second.workspace;
         if (decoder_linear<M>(layer)) verify_buffers<M>(d, found->second);
     }
-    if (d.allocations.find(workspace)->second / 4 < verify_extent_for<M>())
+    if (d.allocations.find(workspace)->second / 4 < verify_extent)
         throw std::runtime_error("speculative verification needs a larger decoder workspace");
 #if !defined(__HIPCC__)
     if (d.aborted()) throw SpanAborted();
@@ -323,11 +322,11 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
     if (epoch && (d.front_position[d.window]!=position || d.front_rows[d.window]!=steps))
         throw std::runtime_error("verification front differs from its generation");
     kv_prepare_span(d, begin, end, position, steps);
-    const VerifyLayout v = verify_layout<M>(workspace);
+    const VerifyLayout v = verify_layout<M, verify_max, verify_front>(workspace);
     if (input) upload(d, v.hidden, input, steps * S * 4);
     else if (source != v.hidden) check(hipMemcpyAsync(v.hidden, source, steps * S * 4, hipMemcpyDeviceToDevice, d.stream));
-    constexpr size_t VMAX = verify_max_for<M>();
-    constexpr size_t VROPES = verify_ropes_for<M>();
+    constexpr size_t VMAX = verify_max;
+    constexpr size_t VROPES = verify_ropes;
     uint32_t positions[VMAX + VROPES]{};
     for (size_t b = 0; b < steps; ++b) {
         positions[b] = uint32_t(position + b);
@@ -583,18 +582,29 @@ float* verify_span_queue(Device& d, size_t begin, size_t end, size_t position, s
         if (decoder_linear<M>(layer)) verify_buffers<M>(d, found->second);
         dependencies.insert(dependencies.end(), found->second.dependencies.begin(), found->second.dependencies.end());
     }
-    if (d.allocations.find(workspace)->second / 4 < verify_extent_for<M>())
+    const size_t ws_floats = d.allocations.find(workspace)->second / 4;
+    const bool compact_layout = ws_floats < verify_extent_for<M>();
+    if (compact_layout && (steps > verify_max || ws_floats < verify_extent))
         throw std::runtime_error("speculative verification needs a larger decoder workspace");
     kv_prepare_span(d,begin,end,position,steps);
-    const VerifyLayout v = verify_layout<M>(workspace);
+    const VerifyLayout v = compact_layout ? verify_layout<M, verify_max, verify_front>(workspace) : verify_layout<M>(workspace);
     if (input) upload(d, v.hidden, input, steps * S * 4);
     else if (source && source != v.hidden) check(hipMemcpyAsync(v.hidden, source, steps * S * 4, hipMemcpyDeviceToDevice, d.stream));
-    uint32_t positions[VMAX + VROPES]{};
-    for (size_t b = 0; b < steps; ++b) {
-        positions[b] = uint32_t(position + b);
-        positions[VROPES + b] = positions[b] - d.rope_delta;
+    if (compact_layout) {
+        uint32_t positions[verify_max + verify_ropes]{};
+        for (size_t b = 0; b < steps; ++b) {
+            positions[b] = uint32_t(position + b);
+            positions[verify_ropes + b] = positions[b] - d.rope_delta;
+        }
+        upload(d, v.positions, positions, sizeof(positions));
+    } else {
+        uint32_t positions[VMAX + VROPES]{};
+        for (size_t b = 0; b < steps; ++b) {
+            positions[b] = uint32_t(position + b);
+            positions[VROPES + b] = positions[b] - d.rope_delta;
+        }
+        upload(d, v.positions, positions, sizeof(positions));
     }
-    upload(d, v.positions, positions, sizeof(positions));
     auto submit = [&]() {
         for (size_t layer = begin; layer < end; ++layer) {
             DecoderLayer& plan = d.decoder.find(layer)->second;
@@ -607,7 +617,7 @@ float* verify_span_queue(Device& d, size_t begin, size_t end, size_t position, s
     parts = span_has_parts(d, begin, end);
     if (parts) {
         run_with_helper(d, begin, end, steps, [&]() {
-            run_graph(d, "verify-span", dependencies.data(), dependencies.size(), (begin * 64 + end) * 128 + steps, submit);
+            run_graph(d, "verify-span", dependencies.data(), dependencies.size(), ((begin * 64 + end) * 128 + steps) * 2 + size_t(compact_layout), submit);
         });
     } else if (d.decoder.find(begin)->second.parts == 2) {
         // Layers in parts run as graphs of a few layers: the first graph is two layers (the device's start), and the rest
@@ -619,7 +629,7 @@ float* verify_span_queue(Device& d, size_t begin, size_t end, size_t position, s
                 const auto& plan = d.decoder.find(layer)->second;
                 chunk.insert(chunk.end(), plan.dependencies.begin(), plan.dependencies.end());
             }
-            run_graph(d, "verify-span", chunk.data(), chunk.size(), (first * 64 + last) * 128 + steps, [&]() {
+            run_graph(d, "verify-span", chunk.data(), chunk.size(), ((first * 64 + last) * 128 + steps) * 2 + size_t(compact_layout), [&]() {
                 for (size_t layer = first; layer < last; ++layer) {
                     const DecoderLayer* next = layer + 1 < last ? &d.decoder.find(layer + 1)->second : nullptr;
                     verify_layer_part<M>(d, d.decoder.find(layer)->second, steps, v, next && next->parts == 2 ? next : nullptr);
@@ -628,7 +638,7 @@ float* verify_span_queue(Device& d, size_t begin, size_t end, size_t position, s
             });
             first = last;
         }
-    } else run_graph(d, "verify-span", dependencies.data(), dependencies.size(), (begin * 64 + end) * 128 + steps, submit);
+    } else run_graph(d, "verify-span", dependencies.data(), dependencies.size(), ((begin * 64 + end) * 128 + steps) * 2 + size_t(compact_layout), submit);
     for (size_t layer = begin; layer < end; ++layer) d.decoder.find(layer)->second.verified = steps;
     return v.hidden;
 }
@@ -2151,7 +2161,7 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
                  float inv_temp = 0.0f, float* z_out = nullptr) {
     constexpr size_t H = M::hidden, S = 4 * M::hidden;
     constexpr size_t VMAX = verify_max_for<M>();
-    constexpr size_t TOP_FLOATS = M::id == Qwen4::id ? qwen_head_top_floats : head_top_floats;
+    constexpr size_t TOP_FLOATS = qwen_head_top_floats;
 #if !defined(__HIPCC__)
     // Bucket extra rows to 1024-row steps on CUDA so growing dynamic draft vocabulary tokens does not
     // invalidate and re-capture the output-head CUDA graph on every new token. Unused trailing slots hold -1
@@ -2384,7 +2394,7 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
         (!want_z && inv_temp != 0.0f))
         throw std::runtime_error("invalid Straydog split output head rows");
     constexpr size_t VMAX = verify_max_for<M>();
-    constexpr size_t TOP_FLOATS = M::id == Qwen4::id ? qwen_head_top_floats : head_top_floats;
+    constexpr size_t TOP_FLOATS = qwen_head_top_floats;
     const size_t low_rows = rows_of.low, high_rows = rows_of.end - rows_of.first, own_rows = high_rows + rows_of.extra_count;
     if (!peer || !steps || steps > VMAX || (!input && !source) || !tokens || !split || split >= vocabulary)
         throw std::runtime_error("invalid Straydog split output head");
@@ -2826,26 +2836,37 @@ float* draft_queue(Device& d, void* const* mtp, const int* mtp_kinds, size_t lay
     if (!hybrid && plan.parts == 2 && !span_has_parts(d, layer, layer + 1)) {
         if (position + steps > plan.context) throw std::runtime_error("verification span has no compatible resident layer");
         if (decoder_linear<M>(layer)) verify_buffers<M>(d, plan);
-        if (d.allocations.find(plan.workspace)->second / 4 < verify_extent_for<M>())
+        const size_t ws_floats = d.allocations.find(plan.workspace)->second / 4;
+        const bool compact_layout = ws_floats < verify_extent_for<M>();
+        if (compact_layout && ws_floats < verify_extent)
             throw std::runtime_error("speculative verification needs a larger decoder workspace");
         kv_prepare_span(d, layer, layer + 1, position, steps);
-        const VerifyLayout v = verify_layout<M>(plan.workspace);
+        const VerifyLayout v = compact_layout ? verify_layout<M, verify_max, verify_front>(plan.workspace) : verify_layout<M>(plan.workspace);
         upload(d, mtp_prologue_embeddings(d), embeddings, steps * H * 4);
         float* rows = mtp_prologue_hidden<M>(d, steps);
         const float* h_in = hidden ? rows : (v.hidden + (previous - 1) * S);
         if (hidden) upload(d, rows, hidden, steps * S * 4);
-        constexpr size_t VMAX = verify_max_for<M>();
-        constexpr size_t VROPES = verify_ropes_for<M>();
-        uint32_t positions[VMAX + VROPES]{};
-        for (size_t b = 0; b < steps; ++b) {
-            positions[b] = uint32_t(position + b);
-            positions[VROPES + b] = positions[b] - d.rope_delta;
+        if (compact_layout) {
+            uint32_t positions[verify_max + verify_ropes]{};
+            for (size_t b = 0; b < steps; ++b) {
+                positions[b] = uint32_t(position + b);
+                positions[verify_ropes + b] = positions[b] - d.rope_delta;
+            }
+            upload(d, v.positions, positions, sizeof(positions));
+        } else {
+            constexpr size_t VMAX = verify_max_for<M>();
+            constexpr size_t VROPES = verify_ropes_for<M>();
+            uint32_t positions[VMAX + VROPES]{};
+            for (size_t b = 0; b < steps; ++b) {
+                positions[b] = uint32_t(position + b);
+                positions[VROPES + b] = positions[b] - d.rope_delta;
+            }
+            upload(d, v.positions, positions, sizeof(positions));
         }
-        upload(d, v.positions, positions, sizeof(positions));
         std::vector<void*> deps = plan.dependencies;
         for (size_t i = 0; i < 4; ++i) deps.push_back(mtp[i]);
         deps.push_back(d.input); deps.push_back(d.output);
-        const size_t variant = ((layer * 16 + (hidden ? 0 : previous)) * 16) + steps;
+        const size_t variant = (((layer * 16 + (hidden ? 0 : previous)) * 16) + steps) * 2 + size_t(compact_layout);
         parts = false;
         run_graph(d, "draft-step", deps.data(), deps.size(), variant, [&]() {
             mtp_prologue_launches<M>(d, mtp, mtp_kinds, steps, true, h_in, v.hidden);
@@ -2855,7 +2876,9 @@ float* draft_queue(Device& d, void* const* mtp, const int* mtp_kinds, size_t lay
         plan.verified = steps;
         return v.hidden;
     }
-    const VerifyLayout v = verify_layout<M>(plan.workspace);
+    const size_t ws_floats = d.allocations.find(plan.workspace)->second / 4;
+    const bool compact_layout = hybrid || ws_floats < verify_extent_for<M>();
+    const VerifyLayout v = compact_layout ? verify_layout<M, verify_max, verify_front>(plan.workspace) : verify_layout<M>(plan.workspace);
     upload(d, mtp_prologue_embeddings(d), embeddings, steps * H * 4);
     float* rows = mtp_prologue_hidden<M>(d, steps);
 #if !defined(__HIPCC__)
@@ -2864,19 +2887,17 @@ float* draft_queue(Device& d, void* const* mtp, const int* mtp_kinds, size_t lay
         auto& experts = *d.resident.find(plan.moe)->second;
         bool all_resident = !hybrid_check() && !d.front_active && !d.aborted() && position + steps <= plan.context &&
                             steps <= size_t(gemv_wide_vectors) && steps <= experts.capacity &&
-                            d.allocations.find(plan.workspace)->second / 4 >= verify_extent_for<M>() && !experts.part;
+                            ws_floats >= verify_extent && !experts.part;
         for (size_t e = 0; all_resident && e < experts.experts; ++e) all_resident = experts.slot_of[e] >= 0;
         if (all_resident) {
             if (decoder_linear<M>(layer)) verify_buffers<M>(d, plan);
             kv_prepare_span(d, layer, layer + 1, position, steps);
             const float* h_in = hidden ? rows : (v.hidden + (previous - 1) * S);
             if (hidden) upload(d, rows, hidden, steps * S * 4);
-            constexpr size_t VMAX = verify_max_for<M>();
-            constexpr size_t VROPES = verify_ropes_for<M>();
-            uint32_t positions[VMAX + VROPES]{};
+            uint32_t positions[verify_max + verify_ropes]{};
             for (size_t b = 0; b < steps; ++b) {
                 positions[b] = uint32_t(position + b);
-                positions[VROPES + b] = positions[b] - d.rope_delta;
+                positions[verify_ropes + b] = positions[b] - d.rope_delta;
             }
             upload(d, v.positions, positions, sizeof(positions));
             std::vector<void*> deps = plan.dependencies;
@@ -2941,17 +2962,21 @@ void draft_head(Device& d, void* const* head, const int* head_kinds, size_t voca
     HeadRows rows_of{};
     if (split && d.draft_rows && d.draft_rows < vocabulary) {
         size_t low = std::min({split, (d.draft_rows + d.draft_extra_count) / 2, d.draft_rows - 1});
-        const bool head_soa = head_kinds[3] == 8 && (
+        const bool head_q8_soa = head_kinds[3] == 8 && (
             q8_ptr_in_soa(d, static_cast<const uint8_t*>(head[3])) ||
             (d.link.peer && peer_head && q8_ptr_in_soa(*d.link.peer, static_cast<const uint8_t*>(peer_head))));
+        const bool head_k16_soa = kquant_k16_kind(head_kinds[3]) && (
+            kquant_k16_ptr_in_soa(d, head_kinds[3], static_cast<const uint8_t*>(head[3])) ||
+            (d.link.peer && peer_head && kquant_k16_ptr_in_soa(*d.link.peer, head_kinds[3], static_cast<const uint8_t*>(peer_head))));
+        const bool head_soa = head_q8_soa || head_k16_soa;
         if (head_soa) {
             if (d.draft_rows < 2 * Q8_SOA_TILE_ROWS || (d.draft_rows % Q8_SOA_TILE_ROWS) != 0 || split < Q8_SOA_TILE_ROWS) {
-                throw std::runtime_error("Q8_0 SoA split draft head requires 16-row-aligned draft_rows");
+                throw std::runtime_error("SoA split draft head requires 16-row-aligned draft_rows");
             }
             const size_t max_low = std::min(split & ~size_t(Q8_SOA_TILE_ROWS - 1), d.draft_rows - Q8_SOA_TILE_ROWS);
             low = std::clamp<size_t>(low & ~size_t(Q8_SOA_TILE_ROWS - 1), Q8_SOA_TILE_ROWS, max_low);
             if ((low % Q8_SOA_TILE_ROWS) != 0 || ((d.draft_rows - low) % Q8_SOA_TILE_ROWS) != 0) {
-                throw std::runtime_error("Q8_0 SoA split draft head alignment invariant violated");
+                throw std::runtime_error("SoA split draft head alignment invariant violated");
             }
         }
         rows_of = {low, low, d.draft_rows, d.draft_extra_count, d.draft_extras, d.draft_extra_tokens};

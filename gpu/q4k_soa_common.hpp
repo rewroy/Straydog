@@ -105,14 +105,21 @@ inline bool q8_is_soa_range(const Device& d, const uint8_t* ptr, size_t rows, si
 }
 
 inline void soa_invalidate_graphs(Device& d) {
-    if (d.graphs.empty()) return;
+    if (d.graphs.empty() && d.e2_graphs.empty()) return;
     // Synchronize the stream first so direct-replayed or in-flight graph executables are never destroyed while active.
-    check(hipStreamSynchronize(d.stream));
+    if (d.stream) check(hipStreamSynchronize(d.stream));
     for (auto& entry : d.graphs) {
         if (entry.second.executable) check(hipGraphExecDestroy(entry.second.executable));
         if (entry.second.graph) check(hipGraphDestroy(entry.second.graph));
     }
     d.graphs.clear();
+    for (auto& entry : d.e2_graphs) {
+        if (entry.second.executable) check(hipGraphExecDestroy(entry.second.executable));
+        if (entry.second.graph) check(hipGraphDestroy(entry.second.graph));
+    }
+    d.e2_graphs.clear();
+    d.e2_graph_lru.clear();
+    d.e2_graph_lru_pos.clear();
 }
 
 void launch_expand_q4k_soa(const Matrix& item, float* output, hipStream_t stream, bool half);
@@ -124,3 +131,5 @@ bool q8_maybe_repack_soa(Device& d, const uint8_t* ptr, size_t rows, size_t cols
 bool q8_maybe_repack_soa_min(Device& d, const uint8_t* ptr, size_t rows, size_t cols, size_t min_rows);
 
 } // namespace sdgpu
+
+#include "kquant_marlin_soa_common.hpp"
